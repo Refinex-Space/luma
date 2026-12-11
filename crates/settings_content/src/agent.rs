@@ -47,7 +47,7 @@ pub struct ThreadsSidebarSettingsContent {
     pub auto_open: Option<bool>,
     /// Where to position the threads sidebar.
     ///
-    /// Default: left
+    /// Default: right
     pub position: Option<SidebarDockPosition>,
     /// Default width of the threads sidebar in pixels.
     ///
@@ -227,7 +227,7 @@ pub struct AgentSettingsContent {
     pub button: Option<bool>,
     /// Where to dock the agent panel.
     ///
-    /// Default: left (Agentic layout), right (Classic layout)
+    /// Default: right (Classic layout), left (Agentic layout)
     pub dock: Option<DockPosition>,
     /// Whether the agent panel should use flexible (proportional) sizing when docked to the
     /// left or right.

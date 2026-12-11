@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # Luma
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
