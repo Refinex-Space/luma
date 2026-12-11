@@ -796,6 +796,16 @@ pub enum GitAccess {
     No,
 }
 
+#[derive(Debug, Clone)]
+pub enum BranchOperation {
+    Switch,
+    Merge,
+    Create { name: String },
+    Rename { name: String },
+    Delete,
+    CherryPick,
+}
+
 pub trait GitRepository: Send + Sync {
     /// Returns the contents of an entry in the repository's index, or None if there is no entry for the given path.
     ///
@@ -868,6 +878,17 @@ pub trait GitRepository: Send + Sync {
     fn branches(&self) -> BoxFuture<'_, Result<BranchesScanResult>>;
 
     fn change_branch(&self, name: String) -> BoxFuture<'_, Result<()>>;
+    fn apply_branch_operation(
+        &self,
+        _operation: BranchOperation,
+        _source_ref: Option<SharedString>,
+        _source_tip: Oid,
+        _expected_branch: Option<SharedString>,
+        _expected_head: Oid,
+    ) -> BoxFuture<'_, Result<()>> {
+        async { bail!("Branch operations are not supported by this repository") }.boxed()
+    }
+
     fn create_branch(&self, name: String, base_branch: Option<String>)
     -> BoxFuture<'_, Result<()>>;
     fn rename_branch(&self, branch: String, new_name: String) -> BoxFuture<'_, Result<()>>;
@@ -2515,6 +2536,82 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn apply_branch_operation(
+        &self,
+        operation: BranchOperation,
+        source_ref: Option<SharedString>,
+        source_tip: Oid,
+        expected_branch: Option<SharedString>,
+        expected_head: Oid,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        let trusted = self.is_trusted.clone();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let check_trust = || {
+                    anyhow::ensure!(
+                        git.is_trusted && trusted.load(std::sync::atomic::Ordering::Acquire),
+                        "Branch operations require a trusted repository"
+                    );
+                    Ok(())
+                };
+                check_trust()?;
+                let source_tip = source_tip.to_string();
+                let source_ref = source_ref.as_deref();
+                let expected_branch = expected_branch.as_deref();
+                let resolved;
+                let command_ref = if let (BranchOperation::Switch, Some(reference)) = (&operation, source_ref)
+                    && reference.starts_with("refs/remotes/")
+                {
+                    // A remote's HEAD is a symbolic ref, not a local branch named HEAD.
+                    resolved = git
+                        .run(&["rev-parse", "--symbolic-full-name", "--verify", reference])
+                        .await?;
+                    if resolved != reference {
+                        let remote = reference.strip_suffix("HEAD").context("Unexpected remote alias")?;
+                        anyhow::ensure!(
+                            remote.ends_with('/') && resolved.starts_with(remote),
+                            "Remote HEAD must point to a branch on the same remote."
+                        );
+                    }
+                    Some(resolved.as_str())
+                } else {
+                    source_ref
+                };
+                let args = git
+                    .branch_operation_args(&operation, command_ref, &source_tip, expected_branch)
+                    .await?;
+                if let Some(reference) = source_ref {
+                    anyhow::ensure!(
+                        git.run(&["show-ref", "--verify", "--hash", reference]).await? == source_tip,
+                        "The source branch {reference} has changed. Refresh and try again."
+                    );
+                }
+                let branch = git.run(&["branch", "--show-current"]).await?;
+                let current_ref = (!branch.is_empty()).then(|| format!("refs/heads/{branch}"));
+                anyhow::ensure!(
+                    current_ref.as_deref() == expected_branch
+                        && git.run(&["rev-parse", "--verify", "HEAD"]).await? == expected_head.to_string(),
+                    "HEAD has changed. Refresh and try again."
+                );
+                check_trust()?;
+                if let Err(error) = git.run(&args).await {
+                    let (command, marker) = match operation {
+                        BranchOperation::Merge => ("merge", "MERGE_HEAD"),
+                        BranchOperation::CherryPick => ("cherry-pick", "CHERRY_PICK_HEAD"),
+                        _ => return Err(error),
+                    };
+                    if git.git_directory.join(marker).try_exists()? {
+                        bail!("Resolve conflicts and run `git {command} --continue`, or run `git {command} --abort` to cancel.\n{error}");
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            })
+            .boxed()
+    }
+
     fn create_branch(
         &self,
         name: String,
@@ -3769,6 +3866,172 @@ pub(crate) struct GitBinary {
 }
 
 impl GitBinary {
+    async fn validate_branch_name(&self, name: &str) -> Result<()> {
+        ensure_revision_is_not_an_option(name)?;
+        // --branch expands checkout history expressions such as @{-1}.
+        anyhow::ensure!(
+            self.run(&["check-ref-format", "--branch", name]).await? == name,
+            "Invalid literal branch name: {name}"
+        );
+        Ok(())
+    }
+
+    async fn branch_operation_args<'a>(
+        &self,
+        operation: &'a BranchOperation,
+        source_ref: Option<&'a str>,
+        source_tip: &'a str,
+        expected_branch: Option<&str>,
+    ) -> Result<Vec<&'a str>> {
+        let local_name = source_ref.and_then(|reference| reference.strip_prefix("refs/heads/"));
+        if let Some(name) = local_name {
+            self.validate_branch_name(name).await?;
+        } else if let Some(reference) = source_ref {
+            anyhow::ensure!(
+                reference.starts_with("refs/remotes/"),
+                "Expected a full branch reference"
+            );
+            self.run(&["check-ref-format", reference]).await?;
+        } else {
+            anyhow::ensure!(
+                matches!(operation, BranchOperation::CherryPick),
+                "Missing source branch"
+            );
+        }
+        match operation {
+            BranchOperation::Switch => {
+                let name = if let Some(name) = local_name {
+                    name
+                } else {
+                    let reference = source_ref.context("Missing remote branch")?;
+                    let remote_branch = reference
+                        .strip_prefix("refs/remotes/")
+                        .context("Expected remote branch")?;
+                    let remotes = self.run(&["remote"]).await?;
+                    let mut names = remotes
+                        .lines()
+                        .filter_map(|remote| remote_branch.strip_prefix(remote)?.strip_prefix('/'));
+                    let name = names.next().context("Remote not found")?;
+                    anyhow::ensure!(
+                        names.next().is_none(),
+                        "Ambiguous remote branch {reference}"
+                    );
+                    self.validate_branch_name(name).await?;
+                    let local_ref = format!("refs/heads/{name}");
+                    let tracking = self
+                        .run(&[
+                            "for-each-ref",
+                            "--format=%(refname)%00%(upstream)",
+                            &local_ref,
+                        ])
+                        .await?;
+                    if tracking.is_empty() {
+                        return Ok(vec![
+                            "switch",
+                            "--no-overwrite-ignore",
+                            "--track",
+                            "-c",
+                            name,
+                            "--",
+                            reference,
+                        ]);
+                    }
+                    anyhow::ensure!(
+                        tracking == format!("{local_ref}\0{reference}"),
+                        "Local branch {name} does not track {reference}. Create a branch with a different name."
+                    );
+                    name
+                };
+                Ok(vec![
+                    "switch",
+                    "--no-overwrite-ignore",
+                    "--no-guess",
+                    "--",
+                    name,
+                ])
+            }
+            BranchOperation::Create { name } => {
+                self.validate_branch_name(name).await?;
+                Ok(vec![
+                    "switch",
+                    "--no-overwrite-ignore",
+                    "--no-track",
+                    "-c",
+                    name,
+                    "--",
+                    source_tip,
+                ])
+            }
+            BranchOperation::Rename { name } => {
+                let branch = local_name.context("Only local branches can be renamed")?;
+                self.validate_branch_name(name).await?;
+                Ok(vec!["branch", "-m", "--", branch, name])
+            }
+            BranchOperation::Delete => {
+                let branch = local_name.context("Only local branches can be deleted")?;
+                anyhow::ensure!(
+                    source_ref != expected_branch,
+                    "Cannot delete the current branch"
+                );
+                Ok(vec!["branch", "-d", "--", branch])
+            }
+            BranchOperation::Merge | BranchOperation::CherryPick => {
+                for marker in [
+                    "MERGE_HEAD",
+                    "CHERRY_PICK_HEAD",
+                    "REVERT_HEAD",
+                    "REBASE_HEAD",
+                    "APPLY_HEAD",
+                    crate::REBASE_MERGE_DIR,
+                    crate::REBASE_APPLY_DIR,
+                    crate::SEQUENCER_DIR,
+                    crate::BISECT_LOG,
+                ] {
+                    anyhow::ensure!(
+                        !self.git_directory.join(marker).try_exists()?,
+                        "Finish the Git operation already in progress ({marker}) first."
+                    );
+                }
+                anyhow::ensure!(
+                    self.run(&[
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=no",
+                        "--ignore-submodules=none"
+                    ])
+                    .await?
+                    .is_empty(),
+                    "Commit or stash changes to tracked files first."
+                );
+                if matches!(operation, BranchOperation::Merge) {
+                    anyhow::ensure!(
+                        source_ref != expected_branch,
+                        "Cannot merge a branch into itself"
+                    );
+                    Ok(vec![
+                        "merge",
+                        "--no-edit",
+                        "--no-autostash",
+                        "--no-overwrite-ignore",
+                        "--",
+                        source_tip,
+                    ])
+                } else {
+                    let commit = self
+                        .run(&["rev-list", "--parents", "-1", source_tip, "--"])
+                        .await?;
+                    let mut fields = commit.split_whitespace();
+                    anyhow::ensure!(fields.next() == Some(source_tip), "Invalid commit");
+                    anyhow::ensure!(
+                        fields.count() <= 1,
+                        "Cherry-picking a merge commit requires a mainline parent."
+                    );
+                    Ok(vec!["cherry-pick", "--", source_tip])
+                }
+            }
+        }
+    }
+
     pub(crate) fn new(
         git_binary_path: PathBuf,
         working_directory: PathBuf,
@@ -5299,6 +5562,407 @@ mod tests {
                 .await
                 .unwrap(),
             "true"
+        );
+    }
+
+    fn branch_operation_repository(
+        cx: &mut TestAppContext,
+    ) -> (tempfile::TempDir, RealGitRepository, Oid, Oid) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path();
+        git_init_repo(path);
+        git_command(path, ["config", "user.name", "test"]);
+        git_command(path, ["config", "user.email", "test@zed.dev"]);
+        fs::write(path.join("common"), "base").expect("write common file");
+        git_command(path, ["add", "common"]);
+        git_command(path, ["commit", "-m", "base"]);
+        git_command(path, ["switch", "-c", "feature"]);
+        fs::write(path.join("common"), "feature").expect("write feature");
+        git_command(path, ["commit", "-am", "feature"]);
+        git_command(path, ["switch", "main"]);
+        git_command(path, ["commit", "--allow-empty", "-m", "target"]);
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("open repository");
+        repository.set_trusted(true);
+        let main = git_command_output(path, ["rev-parse", "main"])
+            .parse()
+            .expect("main oid");
+        let feature = git_command_output(path, ["rev-parse", "feature"])
+            .parse()
+            .expect("feature oid");
+        (directory, repository, main, feature)
+    }
+
+    #[gpui::test]
+    async fn test_branch_operation_create_rename_switch_delete(cx: &mut TestAppContext) {
+        let (directory, repository, main, feature) = branch_operation_repository(cx);
+        let path = directory.path();
+        let apply = |operation, source: &'static str, tip, current: &'static str, head| {
+            repository.apply_branch_operation(
+                operation,
+                Some(source.into()),
+                tip,
+                Some(current.into()),
+                head,
+            )
+        };
+        let target = "refs/heads/main";
+        let source = "refs/heads/feature";
+        let draft = "refs/heads/review/draft";
+        let renamed = "refs/heads/review/ready";
+        apply(
+            BranchOperation::Create {
+                name: "review/draft".into(),
+            },
+            source,
+            feature,
+            target,
+            main,
+        )
+        .await
+        .expect("create and switch");
+        assert_eq!(git_command_output(path, ["symbolic-ref", "HEAD"]), draft);
+        assert_eq!(
+            git_command_output(path, ["rev-parse", "HEAD"]),
+            feature.to_string()
+        );
+        apply(
+            BranchOperation::Rename {
+                name: "review/ready".into(),
+            },
+            draft,
+            feature,
+            draft,
+            feature,
+        )
+        .await
+        .expect("rename checked-out branch");
+        assert_eq!(git_command_output(path, ["symbolic-ref", "HEAD"]), renamed);
+        apply(BranchOperation::Switch, target, main, renamed, feature)
+            .await
+            .expect("switch to main");
+        assert!(
+            apply(BranchOperation::Delete, renamed, feature, target, main)
+                .await
+                .is_err()
+        );
+        apply(BranchOperation::Merge, source, feature, target, main)
+            .await
+            .expect("merge feature");
+        let merge: Oid = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("merge oid");
+        assert_eq!(
+            git_command_output(path, ["rev-list", "-1", "--parents", "HEAD"]),
+            format!("{merge} {main} {feature}")
+        );
+        apply(BranchOperation::Delete, renamed, feature, target, merge)
+            .await
+            .expect("delete merged branch");
+        assert!(git_command_output(path, ["for-each-ref", "refs/heads/review/"]).is_empty());
+        apply(BranchOperation::Switch, source, feature, target, merge)
+            .await
+            .expect("switch to feature");
+        let error = repository
+            .apply_branch_operation(
+                BranchOperation::CherryPick,
+                None,
+                merge,
+                Some(source.into()),
+                feature,
+            )
+            .await
+            .expect_err("merge has two parents");
+        assert!(error.to_string().contains("mainline"));
+    }
+
+    #[gpui::test]
+    async fn test_branch_operation_cherry_pick(cx: &mut TestAppContext) {
+        let (directory, repository, main, feature) = branch_operation_repository(cx);
+        let path = directory.path();
+        fs::write(path.join("untracked"), "keep").expect("untracked file");
+        for source in [None, Some("refs/heads/feature".into())] {
+            repository
+                .apply_branch_operation(
+                    BranchOperation::CherryPick,
+                    source,
+                    feature,
+                    Some("refs/heads/main".into()),
+                    main,
+                )
+                .await
+                .expect("cherry-pick one commit");
+            assert_eq!(
+                git_command_output(path, ["rev-parse", "HEAD^"]),
+                main.to_string()
+            );
+            assert_eq!(git_command_output(path, ["show", "HEAD:common"]), "feature");
+            assert_eq!(
+                git_command_output(path, ["rev-parse", "feature"]),
+                feature.to_string()
+            );
+            assert_eq!(
+                git_command_output(path, ["status", "--short"]),
+                "?? untracked"
+            );
+            git_command(path, ["reset", "--keep", &main.to_string()]);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_branch_operation_rejects_stale_or_unsafe_requests(cx: &mut TestAppContext) {
+        let (directory, repository, main, feature) = branch_operation_repository(cx);
+        let path = directory.path();
+        let apply = |operation, source: &'static str, tip| {
+            repository.apply_branch_operation(
+                operation,
+                Some(source.into()),
+                tip,
+                Some("refs/heads/main".into()),
+                main,
+            )
+        };
+        let source = "refs/heads/feature";
+        let target = "refs/heads/main";
+        let before = git_command_output(path, ["show-ref"]);
+        for name in ["-D", "bad..name", "@{-1}"] {
+            assert!(
+                apply(
+                    BranchOperation::Create { name: name.into() },
+                    source,
+                    feature
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                apply(
+                    BranchOperation::Rename { name: name.into() },
+                    source,
+                    feature
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(apply(BranchOperation::Delete, target, main).await.is_err());
+        assert!(apply(BranchOperation::Merge, target, main).await.is_err());
+        assert!(
+            apply(BranchOperation::Switch, "feature", feature)
+                .await
+                .is_err()
+        );
+        assert!(
+            apply(BranchOperation::CherryPick, source, main)
+                .await
+                .is_err()
+        );
+        assert!(apply(BranchOperation::Merge, source, main).await.is_err());
+        assert_eq!(git_command_output(path, ["show-ref"]), before);
+        let switch = || apply(BranchOperation::Switch, source, feature);
+        let pending = switch();
+        repository.set_trusted(false);
+        assert!(pending.await.is_err());
+        repository.set_trusted(true);
+        git_command(path, ["switch", "-c", "different"]);
+        assert!(switch().await.is_err());
+        assert_eq!(
+            git_command_output(path, ["branch", "--show-current"]),
+            "different"
+        );
+        git_command(path, ["switch", "main"]);
+        git_command(path, ["commit", "--allow-empty", "-m", "moved"]);
+        assert!(switch().await.is_err());
+        assert_eq!(
+            git_command_output(path, ["branch", "--show-current"]),
+            "main"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_branch_operation_dirty_in_progress_and_conflict(cx: &mut TestAppContext) {
+        let (directory, repository, main, feature) = branch_operation_repository(cx);
+        let path = directory.path();
+        let apply = |operation, head| {
+            repository.apply_branch_operation(
+                operation,
+                Some("refs/heads/feature".into()),
+                feature,
+                Some("refs/heads/main".into()),
+                head,
+            )
+        };
+        let marker = repository.git_dir.join(crate::SEQUENCER_DIR);
+        fs::create_dir(&marker).expect("simulate sequencer");
+        for operation in [BranchOperation::Merge, BranchOperation::CherryPick] {
+            assert!(
+                apply(operation, main)
+                    .await
+                    .expect_err("sequencer in progress")
+                    .to_string()
+                    .contains("sequencer")
+            );
+        }
+        fs::remove_dir(marker).expect("remove empty sequencer");
+        fs::write(path.join("common"), "main").expect("edit common");
+        for staged in [false, true] {
+            if staged {
+                git_command(path, ["add", "common"]);
+            }
+            for operation in [
+                BranchOperation::Merge,
+                BranchOperation::CherryPick,
+                BranchOperation::Switch,
+            ] {
+                assert!(apply(operation, main).await.is_err());
+            }
+            assert_eq!(
+                fs::read_to_string(path.join("common")).expect("read changes"),
+                "main"
+            );
+        }
+        git_command(path, ["commit", "-m", "conflict"]);
+        let head: Oid = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("head oid");
+        for (operation, command) in [
+            (BranchOperation::Merge, "merge"),
+            (BranchOperation::CherryPick, "cherry-pick"),
+        ] {
+            let error = apply(operation, head)
+                .await
+                .expect_err("expected conflict")
+                .to_string();
+            assert!(
+                error.contains(&format!("git {command} --continue")),
+                "{error}"
+            );
+            assert!(error.contains(&format!("git {command} --abort")), "{error}");
+            assert!(!git_command_output(path, ["ls-files", "-u"]).is_empty());
+            git_command(path, [command, "--abort"]);
+            assert_eq!(
+                git_command_output(path, ["rev-parse", "HEAD"]),
+                head.to_string()
+            );
+            assert!(git_command_output(path, ["status", "--short"]).is_empty());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_branch_operation_remote_switch(cx: &mut TestAppContext) {
+        let (directory, repository, main, feature) = branch_operation_repository(cx);
+        let path = directory.path();
+        let remote = "refs/remotes/origin/feature";
+        git_command(path, ["remote", "add", "origin", "."]);
+        git_command(path, ["update-ref", remote, "feature"]);
+        git_command(path, ["update-ref", "refs/remotes/origin/main", "main"]);
+        git_command(path, ["branch", "-f", "feature", "main"]);
+        let switch = || {
+            repository.apply_branch_operation(
+                BranchOperation::Switch,
+                Some(remote.into()),
+                feature,
+                Some("refs/heads/main".into()),
+                main,
+            )
+        };
+        for operation in [
+            BranchOperation::Delete,
+            BranchOperation::Rename {
+                name: "changed".into(),
+            },
+        ] {
+            assert!(
+                repository
+                    .apply_branch_operation(
+                        operation,
+                        Some(remote.into()),
+                        feature,
+                        Some("refs/heads/main".into()),
+                        main
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        let invalid = "refs/remotes/origin/-broken";
+        git_command(path, ["update-ref", invalid, "feature"]);
+        assert!(
+            repository
+                .apply_branch_operation(
+                    BranchOperation::Switch,
+                    Some(invalid.into()),
+                    main,
+                    Some("refs/heads/main".into()),
+                    main
+                )
+                .await
+                .is_err()
+        );
+        assert!(switch().await.is_err());
+        git_command(path, ["branch", "--set-upstream-to=origin/main", "feature"]);
+        assert!(switch().await.is_err());
+        assert_eq!(
+            git_command_output(path, ["config", "branch.feature.merge"]),
+            "refs/heads/main"
+        );
+        assert_eq!(
+            git_command_output(path, ["branch", "--show-current"]),
+            "main"
+        );
+        git_command(
+            path,
+            ["branch", "--set-upstream-to=origin/feature", "feature"],
+        );
+        switch().await.expect("reuse tracking branch");
+        assert_eq!(
+            git_command_output(path, ["branch", "--show-current"]),
+            "feature"
+        );
+        assert_eq!(
+            git_command_output(path, ["rev-parse", "HEAD"]),
+            main.to_string()
+        );
+        git_command(path, ["switch", "main"]);
+        git_command(path, ["branch", "-m", "feature", "other"]);
+        switch().await.expect("create tracking branch");
+        assert_eq!(
+            git_command_output(path, ["rev-parse", "HEAD"]),
+            feature.to_string()
+        );
+        assert_eq!(
+            git_command_output(path, ["rev-parse", "--symbolic-full-name", "@{u}"]),
+            remote
+        );
+        git_command(path, ["switch", "main"]);
+        let alias = "refs/remotes/origin/HEAD";
+        git_command(path, ["remote", "add", "other", "."]);
+        git_command(
+            path,
+            ["update-ref", "refs/remotes/other/different", "feature"],
+        );
+        git_command(
+            path,
+            ["symbolic-ref", alias, "refs/remotes/other/different"],
+        );
+        let switch_alias = || {
+            repository.apply_branch_operation(
+                BranchOperation::Switch,
+                Some(alias.into()),
+                feature,
+                Some("refs/heads/main".into()),
+                main,
+            )
+        };
+        assert!(switch_alias().await.is_err());
+        git_command(path, ["symbolic-ref", alias, remote]);
+        switch_alias().await.expect("switch via remote HEAD");
+        assert_eq!(
+            git_command_output(path, ["branch", "--show-current"]),
+            "feature"
         );
     }
 

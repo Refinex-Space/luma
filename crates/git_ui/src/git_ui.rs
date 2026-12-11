@@ -1,4 +1,3 @@
-use anyhow::anyhow;
 use commit_modal::CommitModal;
 use editor::{Editor, actions::DiffClipboardWithSelectionData};
 
@@ -38,6 +37,7 @@ use crate::{
     text_diff_view::TextDiffView,
 };
 
+mod branch_actions;
 pub mod branch_diff;
 pub mod branch_picker;
 mod commit_context_menu;
@@ -47,6 +47,7 @@ pub mod commit_view;
 mod conflict_view;
 mod diff_multibuffer;
 pub mod git_graph;
+mod git_log_panel;
 pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
@@ -65,6 +66,7 @@ pub mod unstaged_diff;
 
 pub use blame_ui::GitBlameStatus;
 pub use conflict_view::MergeConflictIndicator;
+pub use git_log_panel::add_to_workspace as add_git_log_panel;
 
 pub fn init(cx: &mut App) {
     editor::set_blame_renderer(blame_ui::GitBlameRenderer, cx);
@@ -117,6 +119,7 @@ pub fn init(cx: &mut App) {
         branch_diff::BranchDiff::register(workspace, cx);
         CommitModal::register(workspace);
         git_panel::register(workspace);
+        git_log_panel::register(workspace);
         repository_selector::register(workspace);
         git_picker::register(workspace);
 
@@ -451,23 +454,35 @@ pub fn git_status_icon(status: FileStatus) -> impl IntoElement {
     GitStatusIcon::new(status)
 }
 
-struct RenameBranchModal {
+#[derive(Clone)]
+enum BranchNameAction {
+    RenameCurrent(Entity<Repository>),
+    RenameSelected(branch_actions::OperationTarget),
+    CreateFrom(branch_actions::OperationTarget),
+}
+
+struct BranchNameModal {
     current_branch: SharedString,
     editor: Entity<Editor>,
-    repo: Entity<Repository>,
+    action: BranchNameAction,
     _editor_subscription: Subscription,
 }
 
-impl RenameBranchModal {
+impl BranchNameModal {
     fn new(
         current_branch: String,
-        repo: Entity<Repository>,
+        action: BranchNameAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_text(current_branch.clone(), window, cx);
+            if matches!(action, BranchNameAction::CreateFrom(_)) {
+                editor.set_placeholder_text("New branch name", window, cx);
+            } else {
+                editor.set_text(current_branch.clone(), window, cx);
+                editor.select_all(&Default::default(), window, cx);
+            }
             editor
         });
         let editor_subscription = cx.subscribe(&editor, |_, _, event, cx| {
@@ -478,7 +493,7 @@ impl RenameBranchModal {
         Self {
             current_branch: current_branch.into(),
             editor,
-            repo,
+            action,
             _editor_subscription: editor_subscription,
         }
     }
@@ -489,41 +504,67 @@ impl RenameBranchModal {
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
         let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
-        if new_name.is_empty() || new_name == self.current_branch.as_ref() {
-            cx.emit(DismissEvent);
+        if new_name.is_empty() || new_name.starts_with('-') {
             return;
         }
 
-        let repo = self.repo.clone();
-        let current_branch = self.current_branch.to_string();
-        cx.spawn(async move |_, cx| {
-            match repo
-                .update(cx, |repo, _| {
-                    repo.rename_branch(current_branch, new_name.clone())
-                })
-                .await
-            {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(error)) => Err(error),
-                Err(_) => Err(anyhow!("Operation was canceled")),
+        match &self.action {
+            BranchNameAction::RenameCurrent(repo) => {
+                if new_name != self.current_branch.as_ref() {
+                    let current_branch = self.current_branch.to_string();
+                    let repo = repo.clone();
+                    cx.spawn(async move |_, cx| {
+                        repo.update(cx, |repo, _| repo.rename_branch(current_branch, new_name))
+                            .await??;
+                        Ok(())
+                    })
+                    .detach_and_prompt_err(
+                        "Failed to rename branch",
+                        window,
+                        cx,
+                        |_, _, _| None,
+                    );
+                }
             }
-        })
-        .detach_and_prompt_err("Failed to rename branch", window, cx, |_, _, _| None);
+            BranchNameAction::CreateFrom(target) => target.execute(
+                git::repository::BranchOperation::Create { name: new_name },
+                window,
+                cx,
+            ),
+            BranchNameAction::RenameSelected(target) => {
+                if new_name != self.current_branch.as_ref() {
+                    target.execute(
+                        git::repository::BranchOperation::Rename { name: new_name },
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
         cx.emit(DismissEvent);
     }
 }
 
-impl EventEmitter<DismissEvent> for RenameBranchModal {}
-impl ModalView for RenameBranchModal {}
-impl Focusable for RenameBranchModal {
+impl EventEmitter<DismissEvent> for BranchNameModal {}
+impl ModalView for BranchNameModal {}
+impl Focusable for BranchNameModal {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.editor.focus_handle(cx)
     }
 }
 
-impl Render for RenameBranchModal {
+impl Render for BranchNameModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
+        let create = matches!(self.action, BranchNameAction::CreateFrom(_));
+        let title = if create {
+            format!("New Branch from {}", self.current_branch)
+        } else {
+            format!("Rename Branch ({})", self.current_branch)
+        };
+        let invalid = new_name.is_empty()
+            || new_name.starts_with('-')
+            || (!create && new_name == self.current_branch.as_ref());
         v_flex()
             .key_context("RenameBranchModal")
             .on_action(cx.listener(Self::cancel))
@@ -538,10 +579,7 @@ impl Render for RenameBranchModal {
                     .w_full()
                     .gap_1p5()
                     .child(Icon::new(IconName::GitBranch).size(IconSize::XSmall))
-                    .child(
-                        Headline::new(format!("Rename Branch ({})", self.current_branch))
-                            .size(HeadlineSize::XSmall),
-                    ),
+                    .child(Headline::new(title).size(HeadlineSize::XSmall)),
             )
             .child(
                 v_flex()
@@ -551,11 +589,35 @@ impl Render for RenameBranchModal {
                     .gap_2()
                     .child(self.editor.clone())
                     .child(
-                        Label::new(new_name)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .single_line()
-                            .truncate(),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().child(
+                                    Label::new(new_name)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .single_line()
+                                        .truncate(),
+                                ),
+                            )
+                            .child(Button::new("cancel", "Cancel").on_click(
+                                cx.listener(|this, _, window, cx| this.cancel(&Cancel, window, cx)),
+                            ))
+                            .child(
+                                Button::new(
+                                    "confirm",
+                                    if create {
+                                        "Create and Switch"
+                                    } else {
+                                        "Rename"
+                                    },
+                                )
+                                .style(ButtonStyle::Filled)
+                                .disabled(invalid)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.confirm(&Confirm, window, cx),
+                                )),
+                            ),
                     ),
             )
     }
@@ -693,7 +755,12 @@ fn rename_current_branch(
     };
 
     workspace.toggle_modal(window, cx, |window, cx| {
-        RenameBranchModal::new(current_branch_name, repo, window, cx)
+        BranchNameModal::new(
+            current_branch_name,
+            BranchNameAction::RenameCurrent(repo),
+            window,
+            cx,
+        )
     });
 }
 

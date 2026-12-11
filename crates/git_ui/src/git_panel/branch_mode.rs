@@ -702,8 +702,14 @@ impl GitPanel {
         });
     }
 
-    pub(super) fn render_changes_mode_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_changes_mode_menu(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let label: SharedString = match (self.is_branch_mode(), self.branch_base.effective()) {
+            (true, _) if compact => "Branch".into(),
+            (false, _) if compact => "Local".into(),
             (true, Some(base_ref)) => format!("Since {base_ref}").into(),
             (true, None) => "Branch Changes".into(),
             (false, _) => "Uncommitted".into(),
@@ -714,6 +720,7 @@ impl GitPanel {
             .with_handle(self.changes_mode_menu_handle.clone())
             .trigger_with_tooltip(
                 Button::new("git-panel-changes-mode-trigger", label)
+                    .truncate(true)
                     .label_size(LabelSize::Small)
                     .end_icon(
                         Icon::new(IconName::ChevronDown)

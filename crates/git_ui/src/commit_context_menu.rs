@@ -50,6 +50,8 @@ pub(crate) fn commit_context_menu(
 ) -> Entity<ContextMenu> {
     let sha = commit.sha;
     let sha_short = sha.display_short();
+    let cherry_pick =
+        crate::branch_actions::cherry_pick_entry(&workspace, repository.as_ref(), sha, cx);
     let git_tasks = git_context_menu_tasks(
         git_task_context(&repository, sha, ref_name.as_deref(), cx),
         &workspace,
@@ -136,6 +138,7 @@ pub(crate) fn commit_context_menu(
                     }
                 })
             })
+            .when_some(cherry_pick, |menu, entry| menu.item(entry))
             .entry("Create Tag…", None, {
                 let repository = repository.clone();
                 let workspace = workspace.clone();

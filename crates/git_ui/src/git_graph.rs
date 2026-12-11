@@ -670,6 +670,15 @@ impl Settings for GitGraphSettings {
 }
 
 fn format_timestamp(timestamp: i64, date_style: GitDateStyle, cx: &App) -> String {
+    format_timestamp_with_default(timestamp, date_style, timestamp_format(), cx)
+}
+
+fn format_timestamp_with_default(
+    timestamp: i64,
+    date_style: GitDateStyle,
+    default_format: &[BorrowedFormatItem<'_>],
+    cx: &App,
+) -> String {
     let Ok(datetime) = OffsetDateTime::from_unix_timestamp(timestamp) else {
         return "Unknown".to_string();
     };
@@ -684,11 +693,7 @@ fn format_timestamp(timestamp: i64, date_style: GitDateStyle, cx: &App) -> Strin
         .git
         .date_format
         .format(local_datetime)
-        .unwrap_or_else(|| {
-            local_datetime
-                .format(timestamp_format())
-                .unwrap_or_default()
-        })
+        .unwrap_or_else(|| local_datetime.format(default_format).unwrap_or_default())
 }
 
 fn accent_colors_count(accents: &AccentColors) -> usize {
@@ -1523,6 +1528,7 @@ pub struct GitGraph {
     selected_commit_message: Option<DetailPanelCommitMessage>,
     _selected_commit_message_task: Option<Task<()>>,
     commit_details_split_state: Entity<SplitState>,
+    in_log_panel: bool,
     repo_id: RepositoryId,
     changed_files_scroll_handle: UniformListScrollHandle,
     changed_files_view_mode: ChangedFilesViewMode,
@@ -1692,13 +1698,50 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_layout(
+            repo_id,
+            git_store,
+            workspace,
+            log_source.unwrap_or_default(),
+            false,
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn new_for_log_panel(
+        repo_id: RepositoryId,
+        git_store: Entity<GitStore>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_layout(
+            repo_id,
+            git_store,
+            workspace,
+            LogSource::All,
+            true,
+            window,
+            cx,
+        )
+    }
+
+    fn new_with_layout(
+        repo_id: RepositoryId,
+        git_store: Entity<GitStore>,
+        workspace: WeakEntity<Workspace>,
+        log_source: LogSource,
+        in_log_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         cx.on_focus(&focus_handle, window, |_, _, cx| cx.notify())
             .detach();
 
         let accent_colors = cx.theme().accents();
         let graph = GraphData::new(accent_colors_count(accent_colors));
-        let log_source = log_source.unwrap_or_default();
         let log_order = LogOrder::default();
 
         cx.subscribe(&git_store, |this, _, event, cx| match event {
@@ -1718,6 +1761,22 @@ impl GitGraph {
             editor.set_placeholder_text("Search commits…", window, cx);
             editor
         });
+        if in_log_panel {
+            cx.subscribe(&search_editor, |graph, editor, event, cx| {
+                if let editor::EditorEvent::BufferEdited = event {
+                    let current = editor.read(cx).text(cx);
+                    match &graph.search_state.state {
+                        QueryState::Confirmed((query, _)) | QueryState::Pending(query)
+                            if query.as_str() != current =>
+                        {
+                            graph.search(SharedString::default(), cx);
+                        }
+                        _ => cx.notify(),
+                    }
+                }
+            })
+            .detach();
+        }
 
         let table_interaction_state = cx.new(|cx| {
             let mut state = TableInteractionState::new(cx);
@@ -1725,46 +1784,28 @@ impl GitGraph {
             state
         });
 
-        let column_widths = if matches!(log_source, LogSource::Path(_)) {
-            cx.new(|_cx| {
-                RedistributableColumnsState::new(
-                    4,
-                    vec![
-                        DefiniteLength::Fraction(0.64),
-                        DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.12),
-                        DefiniteLength::Fraction(0.10),
-                    ],
-                    vec![TableResizeBehavior::Resizable; 4],
-                )
-            })
+        let fractions = if matches!(log_source, LogSource::Path(_)) {
+            vec![0.64, 0.14, 0.12, 0.10]
+        } else if in_log_panel {
+            vec![0.12, 0.065, 0.40, 0.15, 0.165, 0.10]
         } else {
-            cx.new(|_cx| {
-                RedistributableColumnsState::new(
-                    GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT,
-                    vec![
-                        DefiniteLength::Fraction(0.18),
-                        DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.35),
-                        DefiniteLength::Fraction(0.13),
-                        DefiniteLength::Fraction(0.11),
-                        DefiniteLength::Fraction(0.09),
-                    ],
-                    vec![
-                        TableResizeBehavior::Resizable;
-                        GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
-                    ],
-                )
-            })
+            vec![0.18, 0.14, 0.35, 0.13, 0.11, 0.09]
         };
-        let column_visibility = TableRow::from_element(
-            false,
-            if matches!(log_source, LogSource::Path(_)) {
-                TABLE_COLUMN_COUNT
-            } else {
-                GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
-            },
-        );
+        let column_count = fractions.len();
+        let column_widths = cx.new(|_| {
+            RedistributableColumnsState::new(
+                column_count,
+                fractions
+                    .into_iter()
+                    .map(DefiniteLength::Fraction)
+                    .collect(),
+                vec![TableResizeBehavior::Resizable; column_count],
+            )
+        });
+        let mut column_visibility = TableRow::from_element(false, column_count);
+        if in_log_panel && let Some(commit) = column_visibility.as_mut_slice().last_mut() {
+            *commit = true;
+        }
         let mut row_height = Self::row_height(window, cx);
         let mut was_date_style = GitGraphSettings::get_global(cx).date_style;
         let mut was_date_format = ProjectSettings::get_global(cx).git.date_format.clone();
@@ -1820,10 +1861,11 @@ impl GitGraph {
             log_source,
             log_order,
             commit_details_split_state: cx.new(|_cx| SplitState::new()),
+            in_log_panel,
             repo_id,
             changed_files_scroll_handle: UniformListScrollHandle::new(),
             changed_files_view_mode: ChangedFilesViewMode::default(),
-            commit_details_metadata_collapsed: false,
+            commit_details_metadata_collapsed: in_log_panel,
             commit_details_message_collapsed: false,
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
@@ -1832,6 +1874,38 @@ impl GitGraph {
 
         this.fetch_initial_graph_data(cx);
         this
+    }
+
+    pub(super) fn log_filter(&self) -> &LogSource {
+        &self.log_source
+    }
+
+    pub(super) fn set_log_filter(&mut self, source: LogSource, cx: &mut Context<Self>) {
+        if self.log_source != source {
+            self.log_source = source;
+            self.clear_selection();
+            self.invalidate_state(cx);
+            self.table_interaction_state
+                .read(cx)
+                .scroll_handle
+                .scroll_to_item(0, ScrollStrategy::Top);
+        }
+    }
+
+    pub(super) fn reveal_log_commit(
+        &mut self,
+        sha: Oid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A pending search would select its first match over the requested commit.
+        self.clear_log_search(window, cx);
+        self.set_log_filter(LogSource::All, cx);
+        self.clear_selection();
+        // The repository may already have the full graph cached before our first render.
+        self.commit_count_and_loading_state(cx);
+        self.select_commit_by_sha(sha, cx);
+        cx.notify();
     }
 
     fn on_repository_event(
@@ -2256,9 +2330,14 @@ impl GitGraph {
                     author_name = data.author_name.clone();
                     author_email =
                         (!data.author_email.is_empty()).then(|| data.author_email.clone());
-                    formatted_time = format_timestamp(
+                    formatted_time = format_timestamp_with_default(
                         data.commit_timestamp,
                         GitGraphSettings::get_global(cx).date_style,
+                        if self.in_log_panel {
+                            time::macros::format_description!("[day] [month repr:short] [year]")
+                        } else {
+                            timestamp_format()
+                        },
                         cx,
                     );
                 } else {
@@ -2493,6 +2572,13 @@ impl GitGraph {
     fn confirm_search(&mut self, _: &menu::Confirm, _window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_state.editor.read(cx).text(cx).into();
         self.search(query, cx);
+    }
+
+    fn clear_log_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_state
+            .editor
+            .update(cx, |editor, cx| editor.set_text("", window, cx));
+        self.search(SharedString::default(), cx);
     }
 
     fn activate_search_editor_if_focused(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3100,7 +3186,33 @@ impl GitGraph {
                     .rounded_md()
                     .bg(color.toolbar_background)
                     .on_action(cx.listener(Self::confirm_search))
+                    .when(self.in_log_panel, |bar| {
+                        bar.child(
+                            IconButton::new("search-log", IconName::MagnifyingGlass)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text("Search Commits (Enter)"))
+                                .on_click(cx.listener(|graph, _, window, cx| {
+                                    window.focus(&graph.search_state.editor.focus_handle(cx), cx);
+                                    graph.confirm_search(&menu::Confirm, window, cx);
+                                })),
+                        )
+                    })
                     .child(self.search_state.editor.clone())
+                    .when(
+                        self.in_log_panel && !self.search_state.editor.read(cx).text(cx).is_empty(),
+                        |bar| {
+                            bar.child(
+                                IconButton::new("clear-log-search", IconName::Close)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Clear Commit Search"))
+                                    .on_click(cx.listener(|graph, _, window, cx| {
+                                        graph.clear_log_search(window, cx);
+                                        window
+                                            .focus(&graph.search_state.editor.focus_handle(cx), cx);
+                                    })),
+                            )
+                        },
+                    )
                     .child({
                         let focus_handle = query_focus_handle.clone();
                         IconButton::new("git-graph-search-case-sensitive", IconName::CaseSensitive)
@@ -3127,7 +3239,7 @@ impl GitGraph {
             )
             .child(
                 h_flex()
-                    .min_w_64()
+                    .when(!self.in_log_panel, |this| this.min_w_64())
                     .gap_1()
                     .child({
                         let focus_handle = self.focus_handle.clone();
@@ -4516,7 +4628,7 @@ impl GitGraph {
                                 .id("commit-message")
                                 .text_sm()
                                 .w_full()
-                                .max_h(line_height * 12.)
+                                .max_h(line_height * if self.in_log_panel { 3. } else { 12. })
                                 .overflow_y_scroll()
                                 .track_scroll(scroll_handle)
                                 .child(MarkdownElement::new(message.clone(), message_style)),
@@ -6724,6 +6836,38 @@ mod tests {
     fn selected_row_sha(graph: &GitGraph) -> Option<Oid> {
         let index = graph.selected_entry_idx?;
         Some(graph.graph_data.commits.get(index)?.data.sha)
+    }
+
+    #[gpui::test]
+    async fn test_log_panel_reveals_history_commit_after_branch_filter(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second] = [1, 2].map(test_oid);
+        let (_project, graph, cx) = open_git_graph_with_history(&fs, &[second, first], cx).await;
+        graph.update(cx, |graph, cx| {
+            graph.select_commit_by_sha(first, cx);
+            graph.set_log_filter(LogSource::Branch("HEAD".into()), cx);
+            assert_eq!(selected_row_sha(graph), None);
+            assert!(graph.selected_commit_diff.is_none());
+        });
+        cx.run_until_parked();
+        graph.update_in(cx, |graph, window, cx| {
+            graph.search_state.state = QueryState::Pending("old search".into());
+            graph.reveal_log_commit(second, window, cx);
+        });
+        cx.run_until_parked();
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.log_source, LogSource::All);
+            assert!(matches!(graph.search_state.state, QueryState::Empty));
+            assert_eq!(selected_row_sha(graph), Some(second));
+            assert_eq!(
+                graph
+                    .selected_commit_message
+                    .as_ref()
+                    .map(|message| message.sha),
+                Some(second)
+            );
+        });
     }
 
     #[gpui::test]

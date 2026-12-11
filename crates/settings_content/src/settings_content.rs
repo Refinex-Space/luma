@@ -927,12 +927,12 @@ pub struct GitPanelSettingsContent {
     pub default_width: Option<PixelSetting>,
     /// How entry statuses are displayed.
     ///
-    /// Default: icon
+    /// Default: label_color
     pub status_style: Option<StatusStyle>,
 
     /// Whether to show file icons in the git panel.
     ///
-    /// Default: false
+    /// Default: true
     pub file_icons: Option<bool>,
 
     /// What to show for directories in the git panel.
