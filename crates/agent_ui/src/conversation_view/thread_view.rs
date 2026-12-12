@@ -5703,6 +5703,11 @@ impl ThreadView {
 
         let focus_handle = self.message_editor.focus_handle(cx);
         let editor_bg_color = cx.theme().colors().editor_background;
+        let composer_border = if focus_handle.contains_focused(window, cx) {
+            cx.theme().colors().border_focused
+        } else {
+            cx.theme().colors().border
+        };
 
         let editor_expanded = self.editor_expanded;
         let (expand_icon, expand_tooltip) = if editor_expanded {
@@ -5733,15 +5738,13 @@ impl ThreadView {
         });
 
         h_flex()
-            .py_2()
-            .bg(editor_bg_color)
+            .p(DynamicSpacing::Base08.rems(cx))
+            .bg(cx.theme().colors().panel_background)
             .justify_center()
             .on_action(cx.listener(Self::handle_message_editor_move_up))
             .map(|this| {
                 if has_messages {
                     this.on_action(cx.listener(Self::expand_message_editor))
-                        .border_t_1()
-                        .border_color(cx.theme().colors().border)
                         .when(editor_expanded, |this| this.h(vh(0.8, window)))
                 } else {
                     this.flex_1().size_full()
@@ -5753,7 +5756,12 @@ impl ThreadView {
                     .when(max_content_width.is_none(), |this| this.w_full())
                     .min_w_0()
                     .when(fills_container, |this| this.h_full())
+                    .bg(editor_bg_color)
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(composer_border)
                     .px_2()
+                    .py_1p5()
                     .flex_shrink_1()
                     .flex_grow_0()
                     .justify_between()
@@ -7006,12 +7014,14 @@ impl ThreadView {
                 IconName::Send
             };
             IconButton::new("send-message", send_icon)
-                .style(ButtonStyle::Filled)
                 .map(|this| {
                     if is_editor_empty && !is_generating {
-                        this.disabled(true).icon_color(Color::Muted)
+                        this.style(ButtonStyle::Filled)
+                            .disabled(true)
+                            .icon_color(Color::Muted)
                     } else {
-                        this.icon_color(Color::Accent)
+                        this.style(ButtonStyle::Tinted(TintColor::Accent))
+                            .icon_color(Color::Accent)
                     }
                 })
                 .tooltip(move |_window, cx| {

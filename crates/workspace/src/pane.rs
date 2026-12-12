@@ -321,6 +321,7 @@ actions!(
 );
 
 const MAX_NAVIGATION_HISTORY_LEN: usize = 1024;
+const MAX_TAB_TITLE_CHARS: usize = 32;
 
 pub enum Event {
     AddItem {
@@ -2841,7 +2842,11 @@ impl Pane {
         let icon = item
             .tab_icon(window, cx)?
             .size(IconSize::Small)
-            .color(Color::Muted);
+            .color(if is_active {
+                Color::Accent
+            } else {
+                Color::Muted
+            });
 
         let item_diagnostic = item
             .project_path(cx)
@@ -2900,7 +2905,7 @@ impl Pane {
                 selected: is_active,
                 preview: is_preview,
                 deemphasized: !self.has_focus(window, cx),
-                max_title_len: None,
+                max_title_len: Some(MAX_TAB_TITLE_CHARS),
                 truncate_title_middle: false,
             },
             window,
@@ -5146,7 +5151,7 @@ impl Render for DraggedTab {
                 selected: false,
                 preview: false,
                 deemphasized: false,
-                max_title_len: None,
+                max_title_len: Some(MAX_TAB_TITLE_CHARS),
                 truncate_title_middle: false,
             },
             window,

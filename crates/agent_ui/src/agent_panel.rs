@@ -6337,15 +6337,17 @@ impl AgentPanel {
 
         let has_custom_icon = selected_agent_custom_icon.is_some();
         let selected_agent_builtin_icon = if showing_terminal {
-            Some(IconName::Terminal)
+            IconName::Terminal
         } else {
-            self.selected_agent.icon()
+            self.selected_agent.icon().unwrap_or(IconName::Sparkle)
         };
         let selected_agent_label_for_tooltip = selected_agent_label.clone();
 
-        let selected_agent = div()
+        let selected_agent = h_flex()
             .id("selected_agent_icon")
-            .px_0p5()
+            .flex_none()
+            .justify_center()
+            .size_5()
             .when_some(selected_agent_custom_icon, |this, icon_path| {
                 this.child(
                     Icon::from_external_svg(icon_path)
@@ -6354,9 +6356,7 @@ impl AgentPanel {
                 )
             })
             .when(!has_custom_icon, |this| {
-                this.when_some(selected_agent_builtin_icon, |this, icon| {
-                    this.child(Icon::new(icon).color(Color::Muted))
-                })
+                this.child(Icon::new(selected_agent_builtin_icon).color(Color::Accent))
             })
             .tooltip(move |_, cx| {
                 Tooltip::with_meta(
@@ -6403,6 +6403,8 @@ impl AgentPanel {
         };
         let full_screen_button = IconButton::new("toggle-full-screen", icon_name)
             .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .aria_label(tooltip_text)
             .toggle_state(is_full_screen)
             .tooltip(move |_, cx| Tooltip::for_action(tooltip_text, &ToggleZoom, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -6424,7 +6426,7 @@ impl AgentPanel {
             Label::new(crate::draft_prompt_store::new_thread_label(
                 &selected_agent_label,
             ))
-            .color(Color::Muted)
+            .weight(gpui::FontWeight::MEDIUM)
             .truncate()
             .into_any_element()
         });
@@ -6433,6 +6435,8 @@ impl AgentPanel {
             let new_thread_menu = PopoverMenu::new("new_thread_menu")
                 .trigger_with_tooltip(
                     IconButton::new("new_thread_menu_btn", IconName::Plus)
+                        .aria_label(ui::t("New Thread"))
+                        .icon_color(Color::Muted)
                         .icon_size(IconSize::Small),
                     {
                         move |_window, cx| {
@@ -6464,8 +6468,8 @@ impl AgentPanel {
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .gap(DynamicSpacing::Base04.rems(cx))
-                        .pl(DynamicSpacing::Base04.rems(cx))
+                        .gap(DynamicSpacing::Base06.rems(cx))
+                        .pl(DynamicSpacing::Base08.rems(cx))
                         .child(selected_agent.into_any_element())
                         .child(match empty_thread_title {
                             Some(title) => title,
@@ -6491,9 +6495,9 @@ impl AgentPanel {
             .h(Tab::container_height(cx))
             .flex_shrink_0()
             .max_w_full()
-            .bg(cx.theme().colors().tab_bar_background)
+            .bg(cx.theme().colors().panel_background)
             .border_b_1()
-            .border_color(cx.theme().colors().border)
+            .border_color(cx.theme().colors().border_variant)
             .child(toolbar_content)
     }
 
@@ -6587,7 +6591,7 @@ impl AgentPanel {
 
         Some(
             div()
-                .bg(cx.theme().colors().editor_background)
+                .bg(cx.theme().colors().panel_background)
                 .child(self.new_user_onboarding.clone()),
         )
     }

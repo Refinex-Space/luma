@@ -113,6 +113,26 @@ struct Results {
     visible: usize,
 }
 
+impl Results {
+    fn summary(&self) -> String {
+        if ui::is_chinese() {
+            format!(
+                "{} / {} 个问题 · {} 个文件",
+                self.visible, self.total, self.files
+            )
+        } else {
+            format!(
+                "{} / {} {} · {} {}",
+                self.visible,
+                self.total,
+                if self.total == 1 { "issue" } else { "issues" },
+                self.files,
+                if self.files == 1 { "file" } else { "files" },
+            )
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Row {
     path: Arc<PathBuf>,
@@ -288,7 +308,7 @@ impl QualityPanel {
         cx.stop_propagation();
     }
 
-    fn filter_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn filter_menu(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         let panel = cx.weak_entity();
         let count = self.filters.values.len();
         let label = if count == 0 {
@@ -300,18 +320,34 @@ impl QualityPanel {
                 format!("Filter ({count})")
             }
         };
+        let color = if count == 0 {
+            Color::Muted
+        } else {
+            Color::Accent
+        };
         PopoverMenu::new("quality-filters")
-            .trigger(
-                Button::new("filter", label).tab_index(0_isize).start_icon(
-                    Icon::new(IconName::Filter)
-                        .size(IconSize::Small)
-                        .color(if count == 0 {
-                            Color::Muted
-                        } else {
-                            Color::Accent
-                        }),
-                ),
-            )
+            .map(|menu| {
+                if compact {
+                    menu.trigger_with_tooltip(
+                        IconButton::new("filter", IconName::Filter)
+                            .aria_label(label.clone())
+                            .icon_color(color)
+                            .tab_index(0_isize),
+                        Tooltip::text(label),
+                    )
+                } else {
+                    menu.trigger(
+                        Button::new("filter", label)
+                            .tab_index(0_isize)
+                            .label_size(LabelSize::Small)
+                            .start_icon(
+                                Icon::new(IconName::Filter)
+                                    .size(IconSize::Small)
+                                    .color(color),
+                            ),
+                    )
+                }
+            })
             .menu(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |mut menu, _, cx| {
                     let Some(panel) = panel.upgrade() else {
@@ -387,6 +423,7 @@ impl QualityPanel {
             .trigger(
                 Button::new("analyze", ui::t("Analyze"))
                     .tab_index(0_isize)
+                    .label_size(LabelSize::Small)
                     .start_icon(
                         Icon::new(IconName::PlayFilled)
                             .size(IconSize::Small)
@@ -456,10 +493,12 @@ impl QualityPanel {
             .px_2()
             .py_1()
             .gap_1()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
             .when(!compact, |bar| {
-                bar.child(Label::new(ui::t("Code Quality")).mr_2())
+                bar.child(
+                    Label::new(ui::t("Code Quality"))
+                        .weight(gpui::FontWeight::MEDIUM)
+                        .mr_2(),
+                )
             })
             .children(
                 [
@@ -475,22 +514,36 @@ impl QualityPanel {
                 ]
                 .into_iter()
                 .map(|(current, title)| {
-                    Button::new(title, title)
-                        .toggle_state(current == self.current_only)
-                        .tab_index(0_isize)
-                        .label_size(LabelSize::Small)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.current_only = current;
-                            this.refilter(cx);
-                        }))
+                    Button::new(
+                        if current {
+                            "quality-current"
+                        } else {
+                            "quality-analyzed"
+                        },
+                        title,
+                    )
+                    .toggle_state(current == self.current_only)
+                    .tab_index(0_isize)
+                    .label_size(LabelSize::Small)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.current_only = current;
+                        this.refilter(cx);
+                    }))
                 }),
             )
-            .child(div().flex_1())
+            .map(|bar| {
+                if compact {
+                    bar.child(div().flex_1())
+                } else {
+                    bar.child(self.filter_bar(false, cx))
+                }
+            })
             .when(!running, |bar| bar.child(self.scan_menu()))
             .when(running, |bar| {
                 bar.child(
                     Button::new("cancel", ui::t("Cancel"))
                         .tab_index(0_isize)
+                        .label_size(LabelSize::Small)
                         .start_icon(
                             Icon::new(IconName::Stop)
                                 .size(IconSize::Small)
@@ -517,32 +570,20 @@ impl QualityPanel {
             )
     }
 
-    fn filter_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let summary = format!(
-            "{} / {} {} · {} {}",
-            self.results.visible,
-            self.results.total,
-            if self.results.total == 1 {
-                "issue"
-            } else {
-                "issues"
-            },
-            self.results.files,
-            if self.results.files == 1 {
-                "file"
-            } else {
-                "files"
-            },
-        );
+    fn filter_bar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .px_2()
-            .py_1()
+            .min_w_0()
+            .map(|bar| {
+                if compact {
+                    bar.w_full().flex_shrink_0().px_2().pb_1()
+                } else {
+                    bar.flex_1().mx_2()
+                }
+            })
             .gap_1()
             .child(
                 h_flex()
-                    .h_7()
+                    .h_6()
                     .flex_1()
                     .min_w_0()
                     .px_1p5()
@@ -558,7 +599,7 @@ impl QualityPanel {
                     )
                     .children(self.search.clone()),
             )
-            .child(self.filter_menu(cx))
+            .child(self.filter_menu(compact, cx))
             .when(self.filters.active(), |bar| {
                 bar.child(
                     IconButton::new("clear-quality-filters", IconName::Close)
@@ -573,11 +614,6 @@ impl QualityPanel {
                         })),
                 )
             })
-            .child(
-                Label::new(summary)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
     }
 
     fn draft(&mut self, row: &Row, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
@@ -607,6 +643,8 @@ impl QualityPanel {
         let header = row.issue.is_none();
         let target = row.clone();
         let item = ListItem::new(("quality-row", index))
+            .inset(true)
+            .aria_role(gpui::Role::Button)
             .toggle_state(self.selection == Some(index))
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
@@ -615,18 +653,24 @@ impl QualityPanel {
                     }
                 }),
             );
-        let path = self.service.read(cx).display_path(&row.path, cx);
         Some(if let Some(issue) = row.issue {
             let issue = file.issues.get(issue)?;
-            let color = match issue.severity.as_str() {
-                "BLOCKER" | "CRITICAL" => Color::Error,
-                "MAJOR" => Color::Warning,
-                _ => Color::Muted,
+            let (icon, color) = match issue.severity.as_str() {
+                "BLOCKER" | "CRITICAL" => (IconName::XCircle, Color::Error),
+                "MAJOR" => (IconName::Warning, Color::Warning),
+                _ => (IconName::Info, Color::Muted),
             };
             let message = issue.message.clone();
+            let metadata = format!(
+                "{} · {} · {}",
+                issue.severity,
+                issue.rule,
+                location(issue.range)
+            );
             let can_use_agent = self.service.read(cx).agent_available(&row.path, cx);
             let item = item
-                .indent_level(1)
+                .aria_label(format!("{metadata} · {message}"))
+                .start_slot(Icon::new(icon).size(IconSize::Small).color(color))
                 .when(can_use_agent, |item| {
                     let row = row.clone();
                     item.end_slot_on_hover(
@@ -645,17 +689,14 @@ impl QualityPanel {
                         .w_full()
                         .min_w_0()
                         .gap_2()
-                        .child(
-                            Label::new(issue.severity.clone())
-                                .size(LabelSize::Small)
-                                .color(color)
-                                .flex_none(),
-                        )
                         .child(Label::new(message.clone()).truncate().flex_1())
                         .child(
-                            Label::new(issue.rule.clone())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                            div().min_w_0().max_w_32().child(
+                                Label::new(issue.rule.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .truncate_start(),
+                            ),
                         )
                         .child(
                             Label::new(location(issue.range))
@@ -672,7 +713,9 @@ impl QualityPanel {
                     if active {
                         item.toggle_state(true)
                     } else {
-                        item.tooltip(move |_, cx| Tooltip::simple(message.clone(), cx))
+                        item.tooltip(move |_, cx| {
+                            Tooltip::with_meta(message.clone(), None, metadata.clone(), cx)
+                        })
                     }
                 })
                 .maybe_menu(move |window, cx| {
@@ -715,12 +758,18 @@ impl QualityPanel {
                 })
                 .into_any_element()
         } else {
+            let path = self.service.read(cx).display_path(&row.path, cx);
             let collapsed = self.collapsed.contains(row.path.as_ref());
-            let tooltip = file
-                .degraded
-                .as_ref()
-                .map_or_else(|| path.clone(), |reason| format!("{path}\n{reason}"));
-            item.start_slot(
+            let degraded = file.degraded.clone();
+            let (directory, name) = path
+                .rsplit_once(std::path::is_separator)
+                .unwrap_or(("", &path));
+            item.aria_label(
+                degraded
+                    .as_ref()
+                    .map_or_else(|| path.clone(), |reason| format!("{path} · {reason}")),
+            )
+            .start_slot(
                 Icon::new(if collapsed {
                     IconName::ChevronRight
                 } else {
@@ -734,23 +783,46 @@ impl QualityPanel {
                     .w_full()
                     .min_w_0()
                     .gap_2()
-                    .child(Label::new(path).truncate_start().flex_1())
-                    .when_some(file.degraded.clone(), |row, reason| {
+                    .child(
+                        Label::new(name.to_owned())
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .truncate_middle(),
+                    )
+                    .child(
+                        Label::new(directory.to_owned())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate_start()
+                            .flex_1(),
+                    )
+                    .when(degraded.is_some(), |row| {
                         row.child(
-                            Label::new(reason)
-                                .color(Color::Warning)
-                                .size(LabelSize::Small)
-                                .truncate()
-                                .flex_1(),
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .child(
+                                    Icon::new(IconName::Info)
+                                        .size(IconSize::Small)
+                                        .color(Color::Warning),
+                                )
+                                .child(
+                                    Label::new(ui::t("Limited analysis"))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
                         )
                     })
                     .child(
                         Label::new(file.issues.len().to_string())
                             .size(LabelSize::Small)
-                            .color(Color::Muted),
+                            .color(Color::Muted)
+                            .flex_none(),
                     ),
             )
-            .tooltip(move |_, cx| Tooltip::simple(tooltip.clone(), cx))
+            .tooltip(move |_, cx| match &degraded {
+                Some(reason) => Tooltip::with_meta(path.clone(), None, reason.clone(), cx),
+                None => Tooltip::simple(path.clone(), cx),
+            })
             .into_any_element()
         })
     }
@@ -790,7 +862,11 @@ impl QualityPanel {
                                 cx.notify();
                             })),
                     )
-                    .child(Label::new(issue.rule.clone()).color(Color::Accent))
+                    .child(
+                        Label::new(issue.rule.clone())
+                            .color(Color::Accent)
+                            .truncate_start(),
+                    )
                     .child(
                         Label::new(format!("{} · {}", issue.severity, issue.kind))
                             .size(LabelSize::Small)
@@ -815,13 +891,41 @@ impl QualityPanel {
                         })),
                     ),
             )
-            .child(
-                Label::new(self.service.read(cx).display_path(&path, cx))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .truncate_start(),
-            )
+            .child({
+                let path = self.service.read(cx).display_path(path, cx);
+                div()
+                    .id("quality-details-path")
+                    .min_w_0()
+                    .child(
+                        Label::new(path.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate_middle(),
+                    )
+                    .tooltip(Tooltip::text(path))
+            })
             .child(Label::new(issue.message.clone()))
+            .when_some(file.degraded.clone(), |details, reason| {
+                details.child(
+                    h_flex()
+                        .id("quality-analysis-limitation")
+                        .gap_1()
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Info)
+                                .size(IconSize::Small)
+                                .color(Color::Warning),
+                        )
+                        .child(
+                            Label::new(format!("{} · {reason}", ui::t("Limited analysis")))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate()
+                                .flex_1(),
+                        )
+                        .tooltip(Tooltip::text(reason)),
+                )
+            })
             .when(self.service.read(cx).agent_available(path, cx), |details| {
                 details.child(
                     h_flex().w_full().flex_wrap().gap_1().children(
@@ -992,7 +1096,12 @@ impl QualityPanel {
         } else {
             None
         };
-        let mut body = h_flex().w_full().flex_1().min_h_0();
+        let mut body = h_flex()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .border_t_1()
+            .border_color(cx.theme().colors().border_variant);
         if !compact || details.is_none() {
             body = if self.results.rows.is_empty() {
                 body.justify_center()
@@ -1019,7 +1128,7 @@ impl QualityPanel {
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .child(self.toolbar(compact, cx))
-            .child(self.filter_bar(cx))
+            .when(compact, |this| this.child(self.filter_bar(true, cx)))
             .child(body.children(details))
             .child(
                 h_flex()
@@ -1027,13 +1136,21 @@ impl QualityPanel {
                     .w_full()
                     .flex_shrink_0()
                     .px_2()
-                    .py_1()
+                    .py_0p5()
+                    .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().colors().border_variant)
                     .child(
                         Label::new(status.clone())
                             .size(LabelSize::Small)
                             .color(if failed { Color::Error } else { Color::Muted })
+                            .truncate()
+                            .flex_1(),
+                    )
+                    .child(
+                        Label::new(self.results.summary())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
                             .truncate(),
                     )
                     .tooltip(move |_, cx| Tooltip::simple(status.clone(), cx)),
@@ -1089,8 +1206,9 @@ impl Render for QualityPanel {
                 },
             ))
             .on_key_down(cx.listener(Self::key_down))
-            .child(container_query(move |size, _, cx| {
-                panel.update(cx, |this, cx| this.content(size.width < px(760.), cx))
+            .child(container_query(move |size, window, cx| {
+                let compact = size.width < rems_from_px(760_f32).to_pixels(window.rem_size());
+                panel.update(cx, |this, cx| this.content(compact, cx))
             }))
     }
 }
@@ -1118,7 +1236,7 @@ impl Panel for QualityPanel {
     }
     fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
     fn default_size(&self, _: &Window, _: &App) -> Pixels {
-        px(340.)
+        px(240.)
     }
     fn min_size(&self, _: &Window, _: &App) -> Option<Pixels> {
         Some(px(160.))
@@ -1179,6 +1297,21 @@ mod tests {
     use gpui::TestAppContext;
     use project::{FakeFs, Project};
     use workspace::MultiWorkspace;
+
+    #[test]
+    fn code_quality_summary_retains_filtered_counts() {
+        let mut results = Results {
+            files: 1,
+            total: 1,
+            visible: 0,
+            ..Default::default()
+        };
+        assert_eq!(results.summary(), "0 / 1 issue · 1 file");
+        results.files = 2;
+        results.total = 5;
+        results.visible = 3;
+        assert_eq!(results.summary(), "3 / 5 issues · 2 files");
+    }
 
     #[test]
     fn code_quality_rule_switch_preserves_parameters() -> anyhow::Result<()> {

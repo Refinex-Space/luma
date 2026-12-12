@@ -3,6 +3,7 @@ pub mod collab;
 mod onboarding_banner;
 mod plan_chip;
 mod update_version;
+mod workbench;
 
 use crate::application_menu::{ApplicationMenu, show_menus};
 use crate::plan_chip::PlanChip;
@@ -251,7 +252,8 @@ impl Render for TitleBar {
 
         let show_menus = show_menus(cx);
 
-        let mut children = <ArrayVec<_, 5>>::new();
+        let mut children = <ArrayVec<_, 3>>::new();
+        let width = workbench::TitleBarWidth::for_window(self, window, cx);
 
         let mut project_name = None;
         let mut repository = None;
@@ -325,58 +327,66 @@ impl Render for TitleBar {
             }
         }
 
+        let project_controls = h_flex()
+            .id("project-controls")
+            .h_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .gap_0p5()
+            .map(|title_bar| {
+                let mut render_project_items =
+                    title_bar_settings.show_branch_name || title_bar_settings.show_project_items;
+                title_bar
+                    .when_some(
+                        self.application_menu.clone().filter(|_| !show_menus),
+                        |title_bar, menu| {
+                            // Hide the project/branch items to make room when the
+                            // menu bar is expanded -- except in accessible mode,
+                            // where the menu bar is always expanded but those
+                            // controls must still remain reachable.
+                            render_project_items &= !menu
+                                .update(cx, |menu, cx| menu.all_menus_shown(cx))
+                                || cx.accessible_mode();
+                            title_bar.child(menu)
+                        },
+                    )
+                    .children(self.render_restricted_mode(cx))
+                    .when(render_project_items, |title_bar| {
+                        title_bar
+                            .when(title_bar_settings.show_project_items, |title_bar| {
+                                title_bar
+                                    .children(self.render_project_host(cx))
+                                    .child(self.render_project_name(project_name, window, cx))
+                            })
+                            .when_some(
+                                repository.filter(|_| is_git_enabled),
+                                |title_bar, repository| {
+                                    title_bar.children(self.render_worktree_and_branch(
+                                        repository,
+                                        linked_worktree_name,
+                                        cx,
+                                    ))
+                                },
+                            )
+                    })
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        let in_call = ActiveCall::global(cx).read(cx).room().is_some();
         children.push(
             h_flex()
+                .flex_1()
+                .min_w_0()
                 .h_full()
-                .gap_0p5()
-                .map(|title_bar| {
-                    let mut render_project_items = title_bar_settings.show_branch_name
-                        || title_bar_settings.show_project_items;
-                    title_bar
-                        .when_some(
-                            self.application_menu.clone().filter(|_| !show_menus),
-                            |title_bar, menu| {
-                                // Hide the project/branch items to make room when the
-                                // menu bar is expanded -- except in accessible mode,
-                                // where the menu bar is always expanded but those
-                                // controls must still remain reachable.
-                                render_project_items &= !menu
-                                    .update(cx, |menu, cx| menu.all_menus_shown(cx))
-                                    || cx.accessible_mode();
-                                title_bar.child(menu)
-                            },
-                        )
-                        .children(self.render_restricted_mode(cx))
-                        .when(render_project_items, |title_bar| {
-                            title_bar
-                                .when(title_bar_settings.show_project_items, |title_bar| {
-                                    title_bar
-                                        .children(self.render_project_host(cx))
-                                        .child(self.render_project_name(project_name, window, cx))
-                                })
-                                .when_some(
-                                    repository.filter(|_| is_git_enabled),
-                                    |title_bar, repository| {
-                                        title_bar.children(self.render_worktree_and_branch(
-                                            repository,
-                                            linked_worktree_name,
-                                            cx,
-                                        ))
-                                    },
-                                )
-                        })
+                .gap_1()
+                .child(project_controls)
+                .when(in_call, |row| {
+                    row.child(self.render_collaborator_list(window, cx))
                 })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .into_any_element(),
         );
 
-        children.push(self.render_collaborator_list(window, cx).into_any_element());
-
-        if title_bar_settings.show_onboarding_banner {
-            if let Some(banner) = &self.banner {
-                children.push(banner.clone().into_any_element())
-            }
-        }
+        children.push(workbench::quick_open(width, cx).into_any_element());
 
         let status = self.client.status();
         let status = &*status.borrow();
@@ -396,35 +406,46 @@ impl Render for TitleBar {
 
         children.push(
             h_flex()
+                .flex_1()
+                .justify_end()
                 .pr_1()
                 .gap_1()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(self.render_call_controls(window, cx))
-                .children(self.render_connection_status(status, cx))
-                .child(self.update_version.clone())
-                .when(
-                    user.is_none()
-                        && is_signed_out_or_auth_error
-                        && TitleBarSettings::get_global(cx).show_sign_in,
-                    |this| this.child(self.render_sign_in_button(cx)),
+                .when(title_bar_settings.show_onboarding_banner, |row| {
+                    row.children(self.banner.clone())
+                })
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .children(self.render_layout_controls(width, cx))
+                        .child(self.render_call_controls(window, cx))
+                        .children(self.render_connection_status(status, cx))
+                        .child(self.update_version.clone())
+                        .when(
+                            user.is_none()
+                                && is_signed_out_or_auth_error
+                                && TitleBarSettings::get_global(cx).show_sign_in,
+                            |this| this.child(self.render_sign_in_button(cx)),
+                        )
+                        .when(is_signing_in, |this| {
+                            this.child(
+                                Label::new(ui::t("Signing in…"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .with_animation(
+                                        "signing-in",
+                                        Animation::new(Duration::from_secs(2))
+                                            .repeat()
+                                            .with_easing(pulsating_between(0.4, 0.8)),
+                                        |label, delta| label.alpha(delta),
+                                    ),
+                            )
+                        })
+                        .when(TitleBarSettings::get_global(cx).show_user_menu, |this| {
+                            this.child(self.render_user_menu_button(cx))
+                        }),
                 )
-                .when(is_signing_in, |this| {
-                    this.child(
-                        Label::new(ui::t("Signing in…"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .with_animation(
-                                "signing-in",
-                                Animation::new(Duration::from_secs(2))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.4, 0.8)),
-                                |label, delta| label.alpha(delta),
-                            ),
-                    )
-                })
-                .when(TitleBarSettings::get_global(cx).show_user_menu, |this| {
-                    this.child(self.render_user_menu_button(cx))
-                })
                 .into_any_element(),
         );
 
@@ -501,6 +522,9 @@ impl TitleBar {
             }),
         );
 
+        for dock in workspace.all_docks() {
+            subscriptions.push(cx.observe(dock, |_, _, cx| cx.notify()));
+        }
         subscriptions.push(cx.observe(&active_call, |this, _, cx| this.active_call_changed(cx)));
         subscriptions.push(
             cx.subscribe(&git_store, move |_, _, event, cx| match event {
@@ -516,7 +540,10 @@ impl TitleBar {
             subscriptions.push(cx.subscribe(
                 &workspace_entity,
                 |_, _, event: &workspace::Event, cx| {
-                    if matches!(event, workspace::Event::WorktreeCreationChanged) {
+                    if matches!(
+                        event,
+                        workspace::Event::WorktreeCreationChanged | workspace::Event::ZoomChanged
+                    ) {
                         cx.notify();
                     }
                 },
@@ -900,6 +927,11 @@ impl TitleBar {
             })
             .trigger_with_tooltip(
                 Button::new("project_name_trigger", display_name)
+                    .start_icon(
+                        Icon::new(IconName::FolderOpen)
+                            .size(IconSize::Small)
+                            .color(Color::Accent),
+                    )
                     .label_size(LabelSize::Small)
                     .tab_index(0isize)
                     .when(self.worktree_count(cx) > 1, |this| {
@@ -956,6 +988,11 @@ impl TitleBar {
             })
             .trigger_with_tooltip(
                 Button::new("project_name_trigger", display_name)
+                    .start_icon(
+                        Icon::new(IconName::FolderOpen)
+                            .size(IconSize::Small)
+                            .color(Color::Accent),
+                    )
                     .label_size(LabelSize::Small)
                     .tab_index(0isize)
                     .when(self.worktree_count(cx) > 1, |this| {
@@ -1585,6 +1622,32 @@ mod tests {
 
         set_visibility(None, cx);
         assert_eq!(chrome(&workspace, cx), Chrome::SHOWN);
+    }
+
+    #[gpui::test]
+    async fn workbench_controls_fit_narrow_title_bar(cx: &mut TestAppContext) {
+        let (_workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        let mut wide_controls = None;
+        for width in [px(1440.), px(640.), px(1440.)] {
+            cx.simulate_resize(gpui::size(width, px(800.)));
+            cx.run_until_parked();
+            let search = cx
+                .debug_bounds("titlebar-quick-open")
+                .expect("file and command search");
+            let layout = cx
+                .debug_bounds("titlebar-layout-controls")
+                .expect("layout menu");
+            assert!(search.size.width > px(0.) && search.left() >= px(0.));
+            assert!(search.right() <= layout.left() && layout.right() <= width);
+            if width == px(1440.) {
+                assert_eq!(
+                    layout.size.width,
+                    *wide_controls.get_or_insert(layout.size.width)
+                );
+            } else {
+                assert!(layout.size.width < wide_controls.expect("measured wide controls"));
+            }
+        }
     }
 
     #[gpui::test]

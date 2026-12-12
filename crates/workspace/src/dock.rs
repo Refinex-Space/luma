@@ -8,21 +8,20 @@ use client::proto;
 use db::kvp::KeyValueStore;
 
 use gpui::{
-    Action, Anchor, AnyView, App, Axis, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
-    Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, deferred, div,
-    px,
+    Action, Anchor, Animation, AnimationExt, AnyView, App, Axis, Context, Entity, EntityId,
+    EventEmitter, FocusHandle, Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent,
+    MouseUpEvent, ParentElement, Render, RenderOnce as _, SharedString, StyleRefinement, Styled,
+    Subscription, WeakEntity, Window, deferred, div, px,
 };
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
-use ui::{
-    ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
-    right_click_menu,
-};
+use ui::{ContextMenu, CountBadge, Divider, DividerColor, Tooltip, prelude::*, right_click_menu};
 use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
+pub(super) const DOCK_GAP: Pixels = px(2.);
+const RESIZE_HITBOX: Pixels = px(10.);
 
 pub enum PanelEvent {
     ZoomIn,
@@ -277,6 +276,8 @@ pub struct Dock {
     panel_entries: Vec<PanelEntry>,
     workspace: WeakEntity<Workspace>,
     is_open: bool,
+    // A viewport constraint must not be serialized as the user closing the panel.
+    hidden_for_width: bool,
     active_panel_index: Option<usize>,
     focus_handle: FocusHandle,
     restoration: DockRestoreState,
@@ -444,6 +445,7 @@ impl Dock {
                 panel_entries: Default::default(),
                 active_panel_index: None,
                 is_open: false,
+                hidden_for_width: false,
                 focus_handle: focus_handle.clone(),
                 _subscriptions: [focus_subscription, zoom_subscription],
                 restoration: DockRestoreState::Restoring { pending: None },
@@ -476,7 +478,10 @@ impl Dock {
         .detach();
 
         cx.observe_in(&dock, window, move |workspace, dock, window, cx| {
-            if dock.read(cx).is_open()
+            if position != DockPosition::Bottom {
+                workspace.fit_side_docks(Some(position), window, cx);
+            }
+            if dock.read(cx).is_visible()
                 && let Some(panel) = dock.read(cx).active_panel()
                 && panel.is_zoomed(window, cx)
             {
@@ -504,6 +509,17 @@ impl Dock {
         self.is_open
     }
 
+    pub(super) fn is_visible(&self) -> bool {
+        self.is_open && !self.hidden_for_width
+    }
+
+    pub(super) fn set_hidden_for_width(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.hidden_for_width != hidden {
+            self.hidden_for_width = hidden;
+            cx.notify();
+        }
+    }
+
     fn resizable(&self, cx: &App) -> bool {
         !(self.zoom_layer_open || self.modal_layer.read(cx).has_active_modal())
     }
@@ -524,6 +540,37 @@ impl Dock {
         self.panel_entries
             .iter()
             .position(|entry| entry.panel.persistent_name() == ui_name)
+    }
+
+    pub fn has_enabled_panel(&self, cx: &App) -> bool {
+        self.panel_entries
+            .iter()
+            .any(|entry| entry.panel.enabled(cx))
+    }
+
+    pub(super) fn enabled_panel_index(&self, name: &str, cx: &App) -> Option<usize> {
+        self.panel_entries
+            .iter()
+            .position(|entry| entry.panel.persistent_name() == name && entry.panel.enabled(cx))
+    }
+
+    pub(super) fn apply_layout_target(
+        &mut self,
+        target: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restoration.discard_pending();
+        if let Some(index) = target {
+            if self.is_open {
+                self.activate_panel(index, window, cx);
+            } else {
+                // Opening first would activate the previously selected panel, which
+                // can have side effects such as launching a terminal.
+                self.active_panel_index = Some(index);
+            }
+        }
+        self.set_open(target.is_some(), window, cx);
     }
 
     pub fn panel_index_for_proto_id(&self, panel_id: PanelId) -> Option<usize> {
@@ -573,6 +620,7 @@ impl Dock {
     }
 
     fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_hidden_for_width(false, cx);
         if open != self.is_open {
             self.is_open = open;
             if let Some(active_panel) = self.active_panel_entry() {
@@ -957,7 +1005,7 @@ impl Dock {
     }
 
     fn visible_entry(&self) -> Option<&PanelEntry> {
-        if self.is_open {
+        if self.is_visible() {
             self.active_panel_entry()
         } else {
             None
@@ -1265,8 +1313,22 @@ impl Render for Dock {
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
             let create_resize_handle = || {
+                let accent = cx.theme().colors().icon_accent.opacity(0.72);
+                let offset = -(RESIZE_HITBOX + DOCK_GAP) / 2.;
+                let marker = div()
+                    .rounded_full()
+                    .group_hover("dock-resize", move |style| style.bg(accent))
+                    .map(|marker| match position.axis() {
+                        Axis::Horizontal => marker.w(px(2.)).h_full(),
+                        Axis::Vertical => marker.h(px(2.)).w_full(),
+                    });
                 let handle = div()
                     .id("resize-handle")
+                    .group("dock-resize")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(marker)
                     .on_drag(DraggedDock(position), |dock, _, _, cx| {
                         cx.stop_propagation();
                         cx.new(|_| dock.clone())
@@ -1296,28 +1358,28 @@ impl Render for Dock {
                     DockPosition::Left => deferred(
                         handle
                             .absolute()
-                            .right(-RESIZE_HANDLE_SIZE / 2.)
+                            .right(offset)
                             .top(px(0.))
                             .h_full()
-                            .w(RESIZE_HANDLE_SIZE)
+                            .w(RESIZE_HITBOX)
                             .cursor_col_resize(),
                     ),
                     DockPosition::Bottom => deferred(
                         handle
                             .absolute()
-                            .top(-RESIZE_HANDLE_SIZE / 2.)
+                            .top(offset)
                             .left(px(0.))
                             .w_full()
-                            .h(RESIZE_HANDLE_SIZE)
+                            .h(RESIZE_HITBOX)
                             .cursor_row_resize(),
                     ),
                     DockPosition::Right => deferred(
                         handle
                             .absolute()
                             .top(px(0.))
-                            .left(-RESIZE_HANDLE_SIZE / 2.)
+                            .left(offset)
                             .h_full()
-                            .w(RESIZE_HANDLE_SIZE)
+                            .w(RESIZE_HITBOX)
                             .cursor_col_resize(),
                     ),
                 }
@@ -1337,11 +1399,6 @@ impl Render for Dock {
                     // render_dock, so fill whatever space the wrapper provides.
                     Axis::Horizontal => this.w_full().h_full().flex_row(),
                     Axis::Vertical => this.h_full().w_full().flex_col(),
-                })
-                .map(|this| match self.position() {
-                    DockPosition::Left => this.border_r_1(),
-                    DockPosition::Right => this.border_l_1(),
-                    DockPosition::Bottom => this.border_t_1(),
                 })
                 .child(
                     div()
@@ -1383,14 +1440,18 @@ impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dock = self.dock.read(cx);
         let active_index = dock.active_panel_index;
-        let is_open = dock.is_open;
+        let is_open = dock.is_visible();
         let dock_position = dock.position;
 
         let (menu_anchor, menu_attach) = match dock.position {
-            DockPosition::Left => (Anchor::BottomLeft, Anchor::TopLeft),
+            DockPosition::Left => (Anchor::TopLeft, Anchor::TopRight),
             DockPosition::Bottom | DockPosition::Right => (Anchor::BottomRight, Anchor::TopRight),
         };
 
+        let rail = dock_position == DockPosition::Left;
+        let labels = dock_position == DockPosition::Bottom
+            && window.viewport_size().width > window.rem_size() * 76.
+            && dock.panels_len() <= 4;
         let dock_entity = self.dock.clone();
         let workspace = dock.workspace.clone();
         let mut buttons: Vec<_> = dock
@@ -1530,14 +1591,19 @@ impl Render for PanelButtons {
                         })
                         .anchor(menu_anchor)
                         .attach(menu_attach)
-                        .trigger(move |is_active, _window, _cx| {
-                            // Include active state in element ID to invalidate the cached
-                            // tooltip when panel state changes (e.g., via keyboard shortcut)
+                        .trigger(move |is_active, window, cx| {
+                            let icon_size = if rail {
+                                IconSize::Custom(rems_from_px(19_f32))
+                            } else {
+                                IconSize::Small
+                            };
                             let button = IconButton::new((name, is_active_button as u64), icon)
-                                .icon_size(IconSize::Small)
-                                .toggle_state(is_active_button)
+                                .icon_size(icon_size)
+                                .icon_color(Color::Muted)
+                                .selected_icon_color(Color::Accent)
                                 .tab_index(0isize)
                                 .aria_label(icon_tooltip)
+                                .toggle_state(is_active_button)
                                 .on_click({
                                     let action = action.boxed_clone();
                                     move |_, window, cx| {
@@ -1549,15 +1615,63 @@ impl Render for PanelButtons {
                                     this.tooltip(move |_window, cx| {
                                         Tooltip::for_action(tooltip.clone(), &*action, cx)
                                     })
+                                })
+                                .render(window, cx)
+                                .when(rail, |button| {
+                                    button
+                                        .width(rems_from_px(34_f32))
+                                        .height(rems_from_px(34_f32).into())
+                                })
+                                .when(labels, |button| {
+                                    button.child(
+                                        Label::new(icon_tooltip).size(LabelSize::Small).color(
+                                            if is_active_button {
+                                                Color::Accent
+                                            } else {
+                                                Color::Muted
+                                            },
+                                        ),
+                                    )
                                 });
 
-                            div().relative().child(button).when_some(
-                                icon_label
-                                    .clone()
-                                    .filter(|_| !is_active_button)
-                                    .and_then(|label| label.parse::<usize>().ok()),
-                                |this, count| this.child(CountBadge::new(count)),
-                            )
+                            div()
+                                .relative()
+                                .when(is_active_button, |this| {
+                                    this.rounded_md()
+                                        .bg(cx.theme().colors().ghost_element_selected)
+                                })
+                                .child(button)
+                                .when(is_active_button && rail, |this| {
+                                    let marker = div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_1p5()
+                                        .bottom_1p5()
+                                        .w(px(2.))
+                                        .rounded_full()
+                                        .bg(cx.theme().colors().icon_accent);
+                                    if cx.reduce_motion() {
+                                        this.child(marker)
+                                    } else {
+                                        this.child(marker.with_animation(
+                                            ("active-tool", i),
+                                            Animation::new(std::time::Duration::from_millis(130)),
+                                            |marker, progress| {
+                                                let inset = rems_from_px(
+                                                    6_f32 + 7. * (1. - progress).powi(2),
+                                                );
+                                                marker.top(inset).bottom(inset)
+                                            },
+                                        ))
+                                    }
+                                })
+                                .when_some(
+                                    icon_label
+                                        .clone()
+                                        .filter(|_| !is_active_button)
+                                        .and_then(|label| label.parse::<usize>().ok()),
+                                    |this, count| this.child(CountBadge::new(count)),
+                                )
                         }),
                 )
             })
@@ -1568,19 +1682,25 @@ impl Render for PanelButtons {
         }
 
         let has_buttons = !buttons.is_empty();
-
+        if rail {
+            return v_flex()
+                .flex_none()
+                .gap_1()
+                .children(buttons)
+                .into_any_element();
+        }
         h_flex()
             .gap_1()
             .when(
-                has_buttons
-                    && (dock.position == DockPosition::Bottom
-                        || dock.position == DockPosition::Right),
+                has_buttons && dock_position == DockPosition::Right,
                 |this| this.child(Divider::vertical().color(DividerColor::Border)),
             )
             .children(buttons)
-            .when(has_buttons && dock.position == DockPosition::Left, |this| {
-                this.child(Divider::vertical().color(DividerColor::Border))
-            })
+            .when(
+                has_buttons && dock_position == DockPosition::Bottom,
+                |this| this.child(Divider::vertical().color(DividerColor::Border)),
+            )
+            .into_any_element()
     }
 }
 

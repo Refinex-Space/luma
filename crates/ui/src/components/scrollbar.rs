@@ -26,8 +26,10 @@ const SCROLLBAR_HIDE_DELAY_INTERVAL: Duration = Duration::from_secs(1);
 const SCROLLBAR_HIDE_DURATION: Duration = Duration::from_millis(400);
 const SCROLLBAR_SHOW_DURATION: Duration = Duration::from_millis(50);
 
-pub const EDITOR_SCROLLBAR_WIDTH: Pixels = ScrollbarStyle::Editor.to_pixels();
-const SCROLLBAR_PADDING: Pixels = px(4.);
+const SCROLLBAR_TRACK_WIDTH: Pixels = px(12.);
+const SCROLLBAR_PADDING: Pixels = px(2.);
+const THUMB_THICKNESS: Pixels = px(4.);
+pub const EDITOR_SCROLLBAR_WIDTH: Pixels = SCROLLBAR_TRACK_WIDTH;
 const BORDER_WIDTH: Pixels = px(1.);
 
 pub mod scrollbars {
@@ -420,11 +422,31 @@ impl ScrollbarRevealPolicy {
     }
 }
 
+/// Only shrink the painted cross axis. Hit testing, drag offsets and editor
+/// markers use the full logical bounds, including at the ends of the track.
+pub fn scrollbar_thumb_quad(
+    bounds: Bounds<Pixels>,
+    axis: ScrollbarAxis,
+    color: Hsla,
+) -> gpui::PaintQuad {
+    let cross_axis = axis.invert();
+    let width = bounds.size.along(cross_axis);
+    let thickness = width.min(THUMB_THICKNESS);
+    let inset = ((width - thickness) / 2.).floor();
+    let painted = Bounds::new(
+        bounds
+            .origin
+            .apply_along(cross_axis, |origin| origin + inset),
+        bounds.size.apply_along(cross_axis, |_| thickness),
+    );
+    fill(painted, color).corner_radii(thickness.min(bounds.size.along(axis)) / 2.)
+}
+
 impl ScrollbarStyle {
     pub const fn to_pixels(&self) -> Pixels {
         match self {
-            ScrollbarStyle::Regular => px(6.),
-            ScrollbarStyle::Editor => px(15.),
+            ScrollbarStyle::Regular => px(8.),
+            ScrollbarStyle::Editor => SCROLLBAR_TRACK_WIDTH,
         }
     }
 }
@@ -841,7 +863,7 @@ impl<T: ScrollableHandle> ScrollbarState<T> {
     }
 
     fn space_to_reserve(&self) -> Pixels {
-        self.style.to_pixels() + 2 * SCROLLBAR_PADDING
+        SCROLLBAR_TRACK_WIDTH
     }
 
     fn handle_to_track<Handle: ScrollableHandle>(&self) -> Option<&Handle> {
@@ -1307,13 +1329,9 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                                 let scroll_track_bounds = Bounds::from_anchor_and_size(
                                     track_anchor,
                                     self.origin + bounds.corner(track_anchor),
-                                    bounds.size.apply_along(axis.invert(), |_| {
-                                        width
-                                            + match state.style {
-                                                ScrollbarStyle::Regular => 2 * SCROLLBAR_PADDING,
-                                                ScrollbarStyle::Editor => Pixels::ZERO,
-                                            }
-                                    }),
+                                    bounds
+                                        .size
+                                        .apply_along(axis.invert(), |_| SCROLLBAR_TRACK_WIDTH),
                                 );
 
                                 let has_border =
@@ -1469,7 +1487,6 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                 let state = self.state.read(cx);
                 let colors = state.theme.as_ref().unwrap_or_else(|| cx.theme()).colors();
                 let thumb_state = &state.thumb_state;
-                let style = state.style;
                 let track_corner_radii = state.track_corner_radii;
 
                 if thumb_state.is_dragging() {
@@ -1593,18 +1610,7 @@ impl<T: ScrollableHandle> Element for ScrollbarElement<T> {
                         }
                     }
 
-                    window.paint_quad(quad(
-                        *thumb_bounds,
-                        match style {
-                            ScrollbarStyle::Regular => Corners::all(Pixels::MAX)
-                                .clamp_radii_for_quad_size(thumb_bounds.size),
-                            ScrollbarStyle::Editor => Corners::default(),
-                        },
-                        thumb_color,
-                        Edges::default(),
-                        Hsla::transparent_black(),
-                        BorderStyle::default(),
-                    ));
+                    window.paint_quad(scrollbar_thumb_quad(*thumb_bounds, *axis, thumb_color));
 
                     if thumb_state.is_dragging() {
                         window.set_window_cursor_style(CursorStyle::Arrow);
@@ -1823,6 +1829,23 @@ mod tests {
     }
 
     #[test]
+    fn thumb_paint_preserves_scroll_extent_and_hit_area_on_both_axes() {
+        for axis in [ScrollbarAxis::Vertical, ScrollbarAxis::Horizontal] {
+            for style in [ScrollbarStyle::Editor, ScrollbarStyle::Regular] {
+                let hit_size =
+                    size(style.to_pixels(), style.to_pixels()).apply_along(axis, |_| px(73.));
+                let hit = Bounds::new(point(px(12.), px(21.)), hit_size);
+                let thumb = scrollbar_thumb_quad(hit, axis, gpui::red());
+                assert_eq!(thumb.bounds.center(), hit.center());
+                assert_eq!(thumb.bounds.size.along(axis), px(73.));
+                assert_eq!(thumb.bounds.size.along(axis.invert()), px(4.));
+                assert!(hit.size.along(axis.invert()) >= px(8.));
+                assert_eq!(thumb.corner_radii, Corners::all(px(2.)));
+            }
+        }
+    }
+
+    #[test]
     fn default_reveal_policy_reveals_for_content_changes() {
         assert_eq!(
             ScrollbarRevealPolicy::default(),
@@ -1904,6 +1927,7 @@ mod tests {
             let mut custom_theme = cx.theme().as_ref().clone();
             assert_ne!(custom_theme.colors().border_variant, custom_border_variant);
             custom_theme.styles.colors.border_variant = custom_border_variant;
+            custom_theme.styles.colors.scrollbar_thumb_background = gpui::red();
             Arc::new(custom_theme)
         });
 
@@ -1953,6 +1977,21 @@ mod tests {
                 .map(|quad| quad.border_color)
                 .collect::<Vec<_>>();
             assert_eq!(border_colors, [custom_border_variant.opacity(0.6)]);
+            // GPUI can split a rounded quad into a rectangular middle and
+            // masked strips. Only the outer strips carry the corner radii.
+            let thumb = window
+                .painted_quads()
+                .into_iter()
+                .find(|quad| {
+                    quad.background == gpui::Background::from(gpui::red())
+                        && quad.content_mask.bounds.top() == quad.bounds.top()
+                })
+                .expect("top of the visible scrollbar thumb");
+            assert_eq!(thumb.bounds.size.width.as_f32(), 4. * window.scale_factor());
+            assert_eq!(
+                thumb.corner_radii.top_left.as_f32(),
+                2. * window.scale_factor()
+            );
         });
     }
 }

@@ -60,9 +60,10 @@ use std::{
 use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    ContextMenu, DecoratedIcon, IconButtonShape, IconDecoration, IconDecorationKind,
+    IndentGuideColors, IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing,
+    PopoverMenu, ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate,
+    Tooltip, WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TryFutureExt,
@@ -751,8 +752,10 @@ impl ProjectPanel {
                             this.reveal_entry(project.clone(), *entry_id, true, window, cx)
                                 .ok();
                         }
+                        cx.notify();
                     }
                     project::Event::ActiveEntryChanged(None) => {
+                        cx.notify();
                         let is_active_item_file_diff_view = this
                             .workspace
                             .upgrade()
@@ -6286,7 +6289,24 @@ impl ProjectPanel {
             }
         }
 
-        let filename_text_color = details.filename_text_color;
+        let filename_text_color = if settings.git_status_indicator
+            && matches!(
+                details.filename_text_color,
+                Color::Created | Color::Modified
+            ) {
+            if is_marked {
+                Color::Default
+            } else {
+                Color::Muted
+            }
+        } else {
+            details.filename_text_color
+        };
+        let icon_color = if kind.is_dir() && details.is_expanded && !details.is_ignored {
+            Color::Accent
+        } else {
+            Color::Muted
+        };
         let diagnostic_severity = details.diagnostic_severity;
         let diagnostic_mark = details.diagnostic_mark;
         let reserves_chevron_slot = details.reserves_chevron_slot;
@@ -6419,10 +6439,9 @@ impl ProjectPanel {
                 },
             )
             .cursor_pointer()
-            .rounded_none()
+            .rounded_md()
             .bg(bg_color)
             .border_1()
-            .border_r_2()
             .border_color(border_color)
             .hover(|style| style.bg(bg_hover_color).border_color(border_hover_color))
             .when(is_sticky, |this| this.block_mouse_except_scroll())
@@ -6809,7 +6828,7 @@ impl ProjectPanel {
                                 h_flex()
                                     .gap_1()
                                     .flex_none()
-                                    .pr_3()
+                                    .pr_1()
                                     .when_some(diagnostic_count, |this, count| {
                                         this.when(count.error_count > 0, |this| {
                                             this.child(
@@ -6877,7 +6896,7 @@ impl ProjectPanel {
                                     div().child(decorated(icon.clone(), decoration_kind, color))
                                 }
                                 _ => h_flex()
-                                    .child(Icon::from_path(icon.to_string()).color(Color::Muted)),
+                                    .child(Icon::from_path(icon.to_string()).color(icon_color)),
                             })
                         } else if let Some(DiagnosticMark::Standalone(icon_name)) = diagnostic_mark
                         {
@@ -6935,7 +6954,10 @@ impl ProjectPanel {
                         h_flex().h_6().w_full().child(self.filename_editor.clone())
                     } else {
                         h_flex()
-                            .h_6()
+                            .h(DynamicSpacing::Base24.rems(cx))
+                            .when(!settings.scrollbar.horizontal_scroll, |this| {
+                                this.min_w_0().flex_1()
+                            })
                             .map(|this| match self.state.ancestors.get(&entry_id) {
                                 Some(folded_ancestors) => {
                                     this.children(self.render_folder_elements(
@@ -6959,8 +6981,12 @@ impl ProjectPanel {
                                     Label::new(file_name)
                                         .single_line()
                                         .color(filename_text_color)
+                                        .when(!settings.scrollbar.horizontal_scroll, |this| {
+                                            this.truncate_middle()
+                                        })
                                         .when(
-                                            settings.bold_folder_labels && kind.is_dir(),
+                                            is_marked
+                                                || (settings.bold_folder_labels && kind.is_dir()),
                                             |this| this.weight(FontWeight::SEMIBOLD),
                                         )
                                         .into_any_element(),
@@ -6987,7 +7013,9 @@ impl ProjectPanel {
                             );
                         },
                     ))
-                    .overflow_x(),
+                    .when(settings.scrollbar.horizontal_scroll, |item| {
+                        item.overflow_x()
+                    }),
             )
             .when_some(validation_color_and_message, |this, (color, message)| {
                 this.relative().child(deferred(
@@ -7688,6 +7716,92 @@ fn item_width_estimate(depth: usize, item_text_chars: usize, is_symlink: bool) -
     item_width
 }
 
+impl ProjectPanel {
+    fn render_header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let editing = self.state.edit_state.is_some();
+        let active_entry = self.project.read(cx).active_entry();
+        let button = |id: &'static str, icon: IconName, label: &'static str| {
+            IconButton::new(id, icon)
+                .shape(IconButtonShape::Square)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .aria_label(label)
+                .tab_index(0_isize)
+        };
+
+        h_flex()
+            .w_full()
+            .h(ui::Tab::container_height(cx))
+            .flex_none()
+            .pl_3()
+            .pr_1p5()
+            .gap_0p5()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    Label::new(ui::t("Project"))
+                        .weight(FontWeight::SEMIBOLD)
+                        .truncate(),
+                ),
+            )
+            .child(
+                button(
+                    "reveal-active-file",
+                    IconName::Crosshair,
+                    ui::t("Reveal Active File"),
+                )
+                .disabled(editing || active_entry.is_none())
+                .tooltip(Tooltip::text(ui::t("Reveal Active File")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let entry = this.project.read(cx).active_entry();
+                    if let Some(entry) = entry {
+                        this.reveal_entry(this.project.clone(), entry, false, window, cx)
+                            .log_err();
+                    }
+                })),
+            )
+            .child(
+                button(
+                    "collapse-all",
+                    IconName::ListCollapse,
+                    ui::t("Collapse All"),
+                )
+                .disabled(editing)
+                .tooltip(Tooltip::for_action_title(
+                    ui::t("Collapse All"),
+                    &CollapseAllEntries,
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.collapse_all_entries(&CollapseAllEntries, window, cx);
+                })),
+            )
+            .when(!self.project.read(cx).is_read_only(cx), |header| {
+                let focus = self.focus_handle.clone();
+                header.child(
+                    PopoverMenu::new("project-create-menu")
+                        .trigger_with_tooltip(
+                            button("new-entry", IconName::Plus, ui::t("New")).disabled(editing),
+                            Tooltip::text(ui::t("New")),
+                        )
+                        .anchor(Anchor::TopRight)
+                        .menu(move |window, cx| {
+                            Some(ContextMenu::build(window, cx, |menu, _, _| {
+                                menu.context(focus.clone())
+                                    .action(ui::t("New File"), Box::new(NewFile))
+                                    .action(ui::t("New Folder"), Box::new(NewDirectory))
+                            }))
+                        }),
+                )
+            })
+            .child(
+                button("close-project-panel", IconName::Dash, ui::t("Close Panel"))
+                    .tooltip(Tooltip::text(ui::t("Close Panel")))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
+            )
+    }
+}
+
 impl Render for ProjectPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !cx.has_active_drag() {
@@ -7796,7 +7910,7 @@ impl Render for ProjectPanel {
                     }
                 }));
             }
-            h_flex()
+            v_flex()
                 .id("project-panel")
                 .group("project-panel")
                 .when(panel_settings.drag_and_drop, |this| {
@@ -7892,8 +8006,15 @@ impl Render for ProjectPanel {
                         .on_action(cx.listener(Self::download_from_remote))
                 })
                 .track_focus(&self.focus_handle(cx))
+                .child(self.render_header(cx))
                 .child(
                     v_flex()
+                        .debug_selector(|| "project-panel-entries".into())
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px(DynamicSpacing::Base04.rems(cx))
                         .child(
                             uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {
@@ -8282,23 +8403,22 @@ impl Render for ProjectPanel {
                                     ))
                                 }),
                         )
-                        .size_full(),
-                )
-                .custom_scrollbars(
-                    {
-                        let mut scrollbars =
-                            Scrollbars::for_settings::<ProjectPanelScrollbarProxy>()
-                                .tracked_scroll_handle(&self.scroll_handle);
-                        if horizontal_scroll {
-                            scrollbars = scrollbars.with_track_along(
-                                ScrollAxes::Horizontal,
-                                cx.theme().colors().panel_background,
-                            );
-                        }
-                        scrollbars.notify_content()
-                    },
-                    window,
-                    cx,
+                        .custom_scrollbars(
+                            {
+                                let mut scrollbars =
+                                    Scrollbars::for_settings::<ProjectPanelScrollbarProxy>()
+                                        .tracked_scroll_handle(&self.scroll_handle);
+                                if horizontal_scroll {
+                                    scrollbars = scrollbars.with_track_along(
+                                        ScrollAxes::Horizontal,
+                                        cx.theme().colors().panel_background,
+                                    );
+                                }
+                                scrollbars.notify_content()
+                            },
+                            window,
+                            cx,
+                        ),
                 )
                 .children(self.context_menu.as_ref().map(|context_menu| {
                     deferred(

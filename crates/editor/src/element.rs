@@ -6333,14 +6333,11 @@ impl EditorElement {
                                 cx.theme().colors().scrollbar_thumb_background
                             }
                         };
-                        window.paint_quad(quad(
-                            thumb_bounds,
-                            Corners::default(),
-                            scrollbar_thumb_color,
-                            scrollbar_edges,
-                            cx.theme().colors().scrollbar_thumb_border,
-                            BorderStyle::Solid,
-                        ));
+                        window.paint_quad(
+                            ui::scrollbar_thumb_quad(thumb_bounds, axis, scrollbar_thumb_color)
+                                .border_widths(scrollbar_edges)
+                                .border_color(cx.theme().colors().scrollbar_thumb_border),
+                        );
 
                         if any_scrollbar_dragged {
                             window.set_window_cursor_style(CursorStyle::Arrow);
@@ -7235,6 +7232,14 @@ impl Gutter<'_> {
     }
 }
 
+fn breadcrumb_path_components<'a>(path: &'a str, separator: &str) -> Vec<&'a str> {
+    let components = path.split(separator).collect::<Vec<_>>();
+    match components.as_slice() {
+        [first, _, _, .., parent, file] => vec![first, "…", parent, file],
+        _ => components,
+    }
+}
+
 pub fn render_breadcrumb_text(
     mut segments: Vec<HighlightedText>,
     breadcrumb_font: Option<Font>,
@@ -7247,6 +7252,26 @@ pub fn render_breadcrumb_text(
     const MAX_SEGMENTS: usize = 12;
 
     let element = h_flex().flex_grow_1().text_ui(cx);
+    let editor = active_item.downcast::<Editor>();
+    let has_project_path = active_item.project_path(cx).is_some();
+    let path_separator = editor.as_ref().and_then(|editor| {
+        if multibuffer_header || !has_project_path {
+            return None;
+        }
+        let editor = editor.read(cx);
+        if editor.breadcrumb_header.is_some() {
+            return None;
+        }
+        Some(
+            editor
+                .project()?
+                .read(cx)
+                .path_style(cx)
+                .primary_separator(),
+        )
+    });
+    let full_path =
+        path_separator.and_then(|_| segments.first().map(|segment| segment.text.clone()));
 
     let prefix_end_ix = cmp::min(segments.len(), MAX_SEGMENTS / 2);
     let suffix_start_ix = cmp::max(
@@ -7264,7 +7289,44 @@ pub fn render_breadcrumb_text(
         );
     }
 
+    let separator = || {
+        Icon::new(IconName::ChevronRight)
+            .size(IconSize::XSmall)
+            .color(Color::Placeholder)
+            .into_any_element()
+    };
     let highlighted_segments = segments.into_iter().enumerate().map(|(index, segment)| {
+        if index == 0
+            && let Some(path_separator) = path_separator
+            && segment.highlights.is_empty()
+        {
+            let path = segment.text.replace('\n', " ");
+            let components = breadcrumb_path_components(&path, path_separator);
+            let count = components.len();
+            let dirty = !workspace::TabBarSettings::get_global(cx).show && active_item.is_dirty(cx);
+            let labels = components
+                .into_iter()
+                .enumerate()
+                .map(|(index, component)| {
+                    let filename = index + 1 == count;
+                    Label::new(component.to_owned())
+                        .size(LabelSize::Small)
+                        .single_line()
+                        .color(if filename {
+                            Color::Default
+                        } else {
+                            Color::Muted
+                        })
+                        .when(filename && dirty, |label| label.weight(FontWeight::BOLD))
+                        .into_any_element()
+                });
+
+            return h_flex()
+                .gap_0p5()
+                .children(Itertools::intersperse_with(labels, separator))
+                .into_any_element();
+        }
+
         let mut text_style = window.text_style();
         if let Some(font) = &breadcrumb_font {
             text_style.font_family = font.family.clone();
@@ -7287,12 +7349,11 @@ pub fn render_breadcrumb_text(
             .into_any()
     });
 
-    let breadcrumbs = Itertools::intersperse_with(highlighted_segments, || {
-        Label::new("›").color(Color::Placeholder).into_any_element()
-    });
+    let breadcrumbs = Itertools::intersperse_with(highlighted_segments, separator);
 
     let breadcrumbs_stack = h_flex()
-        .gap_1()
+        .gap_0p5()
+        .when(!multibuffer_header, |this| this.text_ui_sm(cx))
         .when(multibuffer_header, |this| {
             this.pl_2()
                 .border_l_1()
@@ -7306,12 +7367,6 @@ pub fn render_breadcrumb_text(
         breadcrumbs_stack
     };
 
-    let editor = active_item
-        .downcast::<Editor>()
-        .map(|editor| editor.downgrade());
-
-    let has_project_path = active_item.project_path(cx).is_some();
-
     match editor {
         Some(editor) => element
             .id("breadcrumb_container")
@@ -7323,11 +7378,20 @@ pub fn render_breadcrumb_text(
                         this.style(ButtonStyle::Transparent)
                     })
                     .when(!multibuffer_header, |this| {
-                        let focus_handle = editor.upgrade().unwrap().focus_handle(&cx);
+                        let focus_handle = editor.focus_handle(cx);
+                        let editor = editor.downgrade();
 
                         this.tooltip(Tooltip::element(move |_window, cx| {
                             v_flex()
+                                .max_w(rems(35.))
                                 .gap_1()
+                                .when_some(full_path.as_ref(), |this, path| {
+                                    this.child(
+                                        Label::new(path.clone())
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .gap_1()
@@ -14179,6 +14243,26 @@ mod tests {
             .flat_map(|line_with_invisibles| &line_with_invisibles.invisibles)
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn breadcrumbs_keep_the_module_parent_and_filename() {
+        assert_eq!(
+            breadcrumb_path_components("module/src/main/java/redis/消息.java", "/"),
+            ["module", "…", "redis", "消息.java"]
+        );
+        assert_eq!(
+            breadcrumb_path_components(r"module\src\main\redis\Cache.java", r"\"),
+            ["module", "…", "redis", "Cache.java"]
+        );
+        assert_eq!(
+            breadcrumb_path_components("src/main/redis/Cache.java", "/"),
+            ["src", "main", "redis", "Cache.java"]
+        );
+        assert_eq!(
+            breadcrumb_path_components(r"data\backup.txt", "/"),
+            [r"data\backup.txt"]
+        );
     }
 
     #[gpui::test]

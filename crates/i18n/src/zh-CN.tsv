@@ -508,6 +508,7 @@ Commit Title Max Length	提交标题长度上限
 Commit Tracked	提交已跟踪的更改
 Commit in progress	正在提交
 Committing…	正在提交…
+Compact	紧凑
 Compacting Context…	正在压缩上下文…
 Compaction Canceled	已取消压缩
 Compaction Failed	压缩失败
@@ -723,6 +724,7 @@ Cycle Response Speed	循环切换响应速度
 Cycle Thinking Effort	循环切换思考强度
 Cycle Through Modes	循环切换模式
 Cycle Through Profiles	循环切换配置
+Daily Coding	日常编码
 Dark	深色
 Dark Icon Theme	深色图标主题
 Dark Theme	深色主题
@@ -1227,6 +1229,7 @@ Filter events...	筛选事件…
 Filters	筛选
 Find	查找
 Find All References	查找所有引用
+Find File	查找文件
 Find a debug task, or debug a command	查找调试任务或调试命令
 Find a task, or run a command	查找任务或运行命令
 Find a task, or run a command in the central pane	查找任务，或在中央窗格中运行命令
@@ -1257,6 +1260,7 @@ Focus Project	聚焦项目
 Focus Sidebar	聚焦侧栏
 Focus an editor to show a new tree view	聚焦编辑器以显示新树视图
 Focus an editor to show highlights	聚焦编辑器以显示高亮
+Focus on Editor	专注编辑
 Fold	折叠
 Fold Commit Description	折叠提交说明
 Fold Directory	折叠目录
@@ -1581,6 +1585,7 @@ Installing Zed…	正在安装 Zed…
 Instruction	指令
 Instrumentation	性能监测
 Interface	接口
+Interface Density (Preview)	界面密度（预览）
 Interrupt	中断
 Interrupt Kernel	中断内核
 Interrupted Edit	编辑已中断
@@ -1593,6 +1598,7 @@ Invalid image folder	图片文件夹无效
 Invalid image path	图片路径无效
 Invalid issue location	问题位置无效
 Invalid path	路径无效
+Investigate Issues	问题排查
 Invite Members	邀请成员
 Invite new contacts	邀请新联系人
 Invited	已邀请
@@ -1685,6 +1691,7 @@ Light Theme	浅色主题
 Limit Content Width	限制内容宽度
 Limit Markdown Preview Width	限制 Markdown 预览宽度
 Limit each scan to 1–5,000 files.	每次扫描的文件数量上限，范围为 1–5,000。
+Limited analysis	分析受限
 Line	行
 Line Ending	行尾符
 Line Endings Button	行尾符按钮
@@ -2168,6 +2175,7 @@ Padding between the end of the source line and the start of the inline blame in 
 Pane Modifiers	窗格样式
 Pane Split Direction	窗格拆分方向
 Panel Layout	面板布局
+Panel unavailable	面板不可用
 Panels	面板
 Paragraph	正文
 Parser	解析器
@@ -2261,6 +2269,7 @@ Pro Trial	Pro 试用版
 Profile name	配置名称
 Profiles	配置
 Program	程序
+Project	项目
 Project Diagnostics	项目诊断
 Project Diff	项目差异
 Project Panel	项目面板
@@ -2478,6 +2487,7 @@ Restore File	还原文件
 Restore File State	恢复文件状态
 Restore Hunk	还原差异块
 Restore On Startup	启动时恢复
+Restore Panels	还原面板
 Restore Selected Hunks	还原所选差异块
 Restore Tracked Files	还原已跟踪的文件
 Restore Unsaved Buffers	恢复未保存的缓冲区
@@ -2493,6 +2503,7 @@ Retry	重试
 Retry Generation	重新生成
 Retrying. Next attempt in 1 second.	正在重试，1 秒后再次尝试。
 Return to Onboarding	返回初始设置
+Reveal Active File	定位当前文件
 Reveal If Open	定位到已打开的文件
 Reveal In Project Panel	在项目面板中显示
 Reveal in File Explorer	在文件资源管理器中显示
@@ -3323,6 +3334,7 @@ Toggle relative line numbers in Vim mode.	在 Vim 模式下切换相对行号。
 Toggles inlay hints (hides or shows) when the user presses the modifiers specified.	按下指定的修饰键时切换内嵌提示的显示状态。
 Tokens in the Zed agent	Zed 智能体词元额度
 Tool Permissions	工具权限
+Tool Windows	工具窗口
 Toolbar	工具栏
 Tools Unsupported	不支持工具
 Top	顶部
@@ -3741,6 +3753,7 @@ Words Min Length	单词最小长度
 Work with your team in realtime with collaborative editing, voice, shared notes and more.	与团队实时协作，支持共同编辑、语音通话和共享笔记等功能。
 Working Directory	工作目录
 Workspace	工作区
+Workspace Layout	工作区布局
 Workspace Restoration	恢复工作区
 Workspace closed	工作区已关闭
 Worktree	工作树
