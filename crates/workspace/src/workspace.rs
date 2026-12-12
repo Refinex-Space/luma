@@ -5201,6 +5201,7 @@ impl Workspace {
                 cx,
             );
             pane.set_can_split(Some(Arc::new(|_, _, _, _| true)));
+            pane.set_should_display_welcome_page(true);
             pane
         });
         cx.subscribe_in(&pane, window, Self::handle_pane_event)
@@ -19318,6 +19319,113 @@ mod tests {
             !has_item,
             "Navigation history should not contain closed item entries"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn test_empty_project_pane_after_last_tab(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({"notes.txt": "hello"}))
+            .await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("idle-reopen").is_none());
+        assert!(cx.debug_bounds("idle-search").is_some());
+        assert!(cx.debug_bounds("idle-commands").is_some());
+        assert!(cx.debug_bounds("idle-agent").is_some());
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |settings, cx| {
+                settings.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(true.into());
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("idle-agent").is_none());
+
+        let file = cx.update(|_, cx| TestProjectItem::new(1, "notes.txt", cx));
+        let item = cx.new(|cx| TestItem::new(cx).with_project_items(&[file]));
+        pane.update_in(cx, |pane, window, cx| {
+            pane.add_item(Box::new(item.clone()), true, true, None, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("idle-actions").is_none());
+        pane.update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(item.item_id(), SaveIntent::Skip, window, cx)
+        })
+        .await
+        .expect("close the last file");
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 0);
+        assert!(cx.debug_bounds("idle-actions").is_some());
+        assert!(cx.debug_bounds("idle-logo").is_some());
+        assert!(cx.debug_bounds("idle-reopen").is_some());
+        pane.update(cx, |pane, cx| pane.nav_history_mut().clear(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("idle-reopen").is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn test_empty_project_pane_targets_clicked_split(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({})).await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| {
+                let mut workspace = Workspace::test_new(project, window, cx);
+                workspace.register_action(|workspace, _: &NewFile, window, cx| {
+                    let item = cx.new(TestItem::new);
+                    workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+                });
+                workspace
+            });
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let first = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        add_an_item_to_active_pane(cx, &workspace, 1);
+        let second = split_pane(cx, &workspace);
+        cx.focus(&first);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("idle-logo").is_none());
+        assert!(cx.debug_bounds("idle-search").is_none());
+        assert!(cx.debug_bounds("idle-find").is_some());
+        assert!(cx.debug_bounds("idle-reopen").is_none());
+        let new_file = cx.debug_bounds("idle-new").expect("new file in split");
+        cx.simulate_click(new_file.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(first.read_with(cx, |pane, _| pane.items_len()), 1);
+        assert_eq!(second.read_with(cx, |pane, _| pane.items_len()), 1);
+        assert!(cx.debug_bounds("idle-actions").is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn test_empty_project_pane_without_folder_after_join(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("empty-welcome").is_some());
+        let first = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let second = split_pane(cx, &workspace);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("empty-welcome").is_none());
+        assert!(cx.debug_bounds("idle-new").is_some());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.remove_pane(first, Some(second.clone()), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("empty-welcome").is_some());
+        assert!(cx.debug_bounds("idle-actions").is_none());
+        assert_eq!(second.read_with(cx, |pane, _| pane.items_len()), 0);
     }
 
     #[gpui::test]

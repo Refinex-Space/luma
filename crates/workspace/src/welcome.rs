@@ -1,7 +1,8 @@
 use crate::{
     NewFile, Open, OpenMode, PathList, RecentWorkspace, SerializedWorkspaceLocation,
-    ToggleWorkspaceSidebar, Workspace, WorkspaceSettings,
+    ToggleFileFinder, ToggleWorkspaceSidebar, Workspace, WorkspaceSettings,
     item::{Item, ItemEvent},
+    pane::{DeploySearch, ReopenClosedItem},
     persistence::WorkspaceDb,
 };
 use agent_settings::AgentSettings;
@@ -32,7 +33,7 @@ pub struct OpenRecentProject {
 actions!(
     zed,
     [
-        /// Show the Zed welcome screen
+        /// Show the Luma welcome screen.
         ShowWelcome
     ]
 );
@@ -99,6 +100,7 @@ impl RenderOnce for SectionButton {
         let action_ref: &dyn Action = &*self.action;
 
         ButtonLike::new(id)
+            .aria_label(self.label.clone())
             .tab_index(self.tab_index as isize)
             .full_width()
             .size(ButtonSize::Medium)
@@ -128,6 +130,95 @@ impl RenderOnce for SectionButton {
                 self.focus_handle.dispatch_action(&*self.action, window, cx)
             })
     }
+}
+
+pub(super) fn idle_actions(
+    focus: FocusHandle,
+    split: bool,
+    can_reopen: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let mut rows = Vec::new();
+    let mut add = |id: &'static str, title: &'static str, icon, action: &dyn Action| {
+        let button = SectionButton::new(ui::t(title), icon, action, rows.len(), focus.clone());
+        rows.push(div().w_full().debug_selector(|| id.into()).child(button));
+    };
+    add(
+        "idle-find",
+        "Find File",
+        IconName::MagnifyingGlass,
+        &ToggleFileFinder::default(),
+    );
+    if !split {
+        add(
+            "idle-search",
+            "Find in Project",
+            IconName::FolderSearch,
+            &DeploySearch::default(),
+        );
+    }
+    add("idle-new", "New File", IconName::Plus, &NewFile);
+    if can_reopen {
+        add(
+            "idle-reopen",
+            "Reopen Closed Tab",
+            IconName::HistoryRerun,
+            &ReopenClosedItem,
+        );
+    }
+    if !split {
+        add(
+            "idle-commands",
+            "Open Command Palette",
+            IconName::ListCollapse,
+            &command_palette::Toggle,
+        );
+        if AgentSettings::get_global(cx).enabled(cx) {
+            add(
+                "idle-agent",
+                "Open Agent Panel",
+                IconName::LumaAssistant,
+                &ToggleFocus,
+            );
+        }
+    }
+
+    v_flex()
+        .id("idle-actions")
+        .debug_selector(|| "idle-actions".into())
+        .size_full()
+        .overflow_y_scroll()
+        .items_center()
+        .px_3()
+        .py_3()
+        .child(div().flex_1())
+        .child(
+            v_flex()
+                .w_full()
+                .max_w(rems(21.))
+                .flex_none()
+                .gap_1()
+                .when(!split, |content| {
+                    content.pb_12().child(
+                        h_flex()
+                            .debug_selector(|| "idle-logo".into())
+                            .justify_center()
+                            .mb_5()
+                            .opacity(0.4)
+                            .child(
+                                Vector::square(VectorName::LumaLogo, rems_from_px(88_f32))
+                                    .color(Color::Muted),
+                            ),
+                    )
+                })
+                // Workspace actions such as NewFile use the active pane, even when
+                // a button dispatches the action through a different focus handle.
+                .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                    focus.focus(window, cx);
+                })
+                .children(rows),
+        )
+        .child(div().flex_1())
 }
 
 enum SectionVisibility {
@@ -470,6 +561,7 @@ impl Render for WelcomePage {
             .child(
                 v_flex()
                     .id("welcome-content")
+                    .debug_selector(|| "empty-welcome".into())
                     .p_8()
                     .max_w_128()
                     .size_full()

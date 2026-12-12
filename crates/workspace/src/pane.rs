@@ -971,8 +971,47 @@ impl Pane {
         }
     }
 
+    fn render_empty_content(
+        &mut self,
+        project: &Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.should_display_welcome_page {
+            return None;
+        }
+
+        let split = self.workspace.upgrade()?.read(cx).panes().len() > 1;
+        if !split && project.read(cx).visible_worktrees(cx).next().is_none() {
+            let welcome = self.welcome_page.get_or_insert_with(|| {
+                cx.new(|cx| {
+                    crate::welcome::WelcomePage::new(self.workspace.clone(), true, window, cx)
+                })
+            });
+            return Some(welcome.clone().into_any_element());
+        }
+
+        // focus_in must not redirect focus to a previously visible welcome page.
+        self.welcome_page = None;
+        let can_reopen = {
+            let history = self.nav_history.0.lock();
+            history
+                .closed_stack
+                .iter()
+                .rev()
+                .any(|entry| history.paths_by_item.contains_key(&entry.item.id()))
+        };
+        Some(
+            crate::welcome::idle_actions(self.focus_handle.clone(), split, can_reopen, cx)
+                .into_any_element(),
+        )
+    }
+
     fn history_updated(&mut self, cx: &mut Context<Self>) {
         self.toolbar.update(cx, |_, cx| cx.notify());
+        if self.items.is_empty() {
+            cx.notify();
+        }
     }
 
     pub fn preview_item_id(&self) -> Option<EntityId> {
@@ -4655,7 +4694,6 @@ impl Render for Pane {
                 pane.child((self.render_tab_bar.clone())(self, window, cx))
             })
             .child({
-                let has_worktrees = project.read(cx).visible_worktrees(cx).next().is_some();
                 // main content
                 div()
                     .flex_1()
@@ -4691,19 +4729,7 @@ impl Render for Pane {
                                         }
                                     },
                                 ));
-                            if has_worktrees || !self.should_display_welcome_page {
-                                placeholder
-                            } else {
-                                if self.welcome_page.is_none() {
-                                    let workspace = self.workspace.clone();
-                                    self.welcome_page = Some(cx.new(|cx| {
-                                        crate::welcome::WelcomePage::new(
-                                            workspace, true, window, cx,
-                                        )
-                                    }));
-                                }
-                                placeholder.child(self.welcome_page.clone().unwrap())
-                            }
+                            placeholder.children(self.render_empty_content(&project, window, cx))
                         }
                         .focus_follows_mouse(self.focus_follows_mouse, cx)
                     })
