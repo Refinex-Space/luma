@@ -1,0 +1,39 @@
+{
+  "format": [
+    {
+      "name": "Rust 单文件格式化",
+      "match": "^(?:crates|extensions|tooling)/(?!lints/)(?!.*(?:fixtures|test_fixture|target)/).*\\.rs$",
+      "run": ["rustfmt", "--edition", "2024", "--config", "skip_children=true", "{file}"],
+      "timeoutSec": 15
+    }
+  ],
+  "edit": [
+    {
+      "name": "Node 脚本语法",
+      "match": "^script/(?:lib/)?[^/]+\\.m?js$",
+      "run": ["node", "--check", "{file}"],
+      "baseline": false,
+      "timeoutSec": 10
+    }
+  ],
+  "stop": [
+    {
+      "name": "界面翻译和默认快捷键",
+      "when": "^(?:crates/[^/]+/src/.*\\.(?:rs|tsv)|assets/keymaps/default-(?:macos|linux|windows)\\.json|script/check-i18n\\.mjs)$",
+      "run": ["node", "script/check-i18n.mjs"],
+      "timeoutSec": 30
+    },
+    {
+      "name": "工作区 Rust 格式",
+      "when": "^(?:Cargo\\.toml|rustfmt\\.toml|(?:crates|extensions|tooling)/(?!lints/)(?!.*(?:fixtures|test_fixture|target)/).*(?:\\.rs|/Cargo\\.toml))$",
+      "run": ["cargo", "fmt", "--all", "--", "--check"],
+      "timeoutSec": 120
+    },
+    {
+      "name": "工作流校验",
+      "when": "^(?:(?:\\.github|extensions)/workflows/.*\\.ya?ml|tooling/xtask/src/tasks/workflow.*\\.rs)$",
+      "run": ["cargo", "xtask", "check-workflows"],
+      "timeoutSec": 150
+    }
+  ]
+}
