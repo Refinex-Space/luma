@@ -83,6 +83,20 @@ Local editing needs no service credentials or environment file. Leave `RUSTFLAGS
 
 For a development build with local analysis, run `python3 script/prepare-code-quality --output target/debug/code-quality` with a JDK 17+ on the build machine. The desktop packaging scripts prepare this bundle automatically. Luma integrates independently licensed SonarSource components. This integration has no official SonarSource endorsement.
 
+### Local user data
+
+Without `--user-data-dir`, Luma starts with its own profile. It does not import or move settings, databases, or extensions from Zed. Project files under `.zed/` still apply to both editors.
+
+| Platform | Settings | Data and extensions |
+| --- | --- | --- |
+| macOS | `~/.config/luma` | `~/Library/Application Support/Luma` |
+| Windows | `%APPDATA%\Luma` | `%LOCALAPPDATA%\Luma` |
+| Linux and FreeBSD | `$XDG_CONFIG_HOME/luma` (normally `~/.config/luma`) | `$XDG_DATA_HOME/luma` (normally `~/.local/share/luma`) |
+
+To reuse a dedicated Luma profile, close Luma and start the editor binary with `--user-data-dir <directory>`. The directory contains `config/`, `db/`, and `extensions/`. Avoid pointing it at Zed's data. Cache and state paths remain application-wide. Logs use `~/Library/Logs/Luma/Luma.log` on macOS and `logs/Luma.log` under the data directory elsewhere.
+
+Development packages still use upstream application identifiers. Do not install them over Zed or run the upstream `script/uninstall.sh` to remove Luma. Default CLI builds exclude that script.
+
 ## Build binaries and packages
 
 To compile without launching, choose the dev or release build.

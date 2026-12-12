@@ -85,13 +85,13 @@ struct Args {
     /// Use the classic open behavior: new window for directories, reuse for files
     #[arg(long, hide = true, overrides_with_all = ["add", "new", "reuse", "existing"])]
     classic: bool,
-    /// Sets a custom directory for all user data (e.g., database, extensions, logs).
+    /// Sets the data directory (database, extensions, and the config subdirectory).
     /// This overrides the default platform-specific data directory location:
-    #[cfg_attr(target_os = "macos", doc = "`~/Library/Application Support/Zed`.")]
-    #[cfg_attr(target_os = "windows", doc = "`%LOCALAPPDATA%\\Zed`.")]
+    #[cfg_attr(target_os = "macos", doc = "`~/Library/Application Support/Luma`.")]
+    #[cfg_attr(target_os = "windows", doc = "`%LOCALAPPDATA%\\Luma`.")]
     #[cfg_attr(
         not(any(target_os = "windows", target_os = "macos")),
-        doc = "`$XDG_DATA_HOME/zed`."
+        doc = "`$XDG_DATA_HOME/luma`."
     )]
     #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
     user_data_dir: Option<String>,
@@ -1331,6 +1331,21 @@ mod mac_os {
                 Self::App { app_bundle, .. } => {
                     let app_path = app_bundle;
 
+                    // Launch Services' URL spec cannot pass startup arguments. Use the
+                    // absolute profile path because the app may start in a different directory.
+                    if user_data_dir.is_some() {
+                        let status = Command::new("/usr/bin/open")
+                            .args(["-g", "-a"])
+                            .arg(app_path)
+                            .arg(&url)
+                            .args(["--args", "--user-data-dir"])
+                            .arg(paths::data_dir())
+                            .status()
+                            .context("Launching Luma with a custom data directory")?;
+                        anyhow::ensure!(status.success(), "cannot start {}", app_path.display());
+                        return Ok(());
+                    }
+
                     let status = unsafe {
                         let app_url = CFURL::from_path(app_path, true)
                             .with_context(|| format!("invalid app path {app_path:?}"))?;
@@ -1368,7 +1383,7 @@ mod mac_os {
                         .parent()
                         .with_context(|| format!("Executable {executable:?} path has no parent"))?;
                     let subprocess_stdout_file = fs::File::create(
-                        executable_parent.join("zed_dev.log"),
+                        executable_parent.join("luma_dev.log"),
                     )
                     .with_context(|| format!("Log file creation in {executable_parent:?}"))?;
                     let subprocess_stdin_file =

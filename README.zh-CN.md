@@ -80,6 +80,20 @@ cargo run --locked --release -p zed --bin zed -- --user-data-dir target/luma-dev
 
 开发版要启用本地分析，请在构建机准备 JDK 17+，运行 `python3 script/prepare-code-quality --output target/debug/code-quality`。桌面打包脚本会自动准备离线组件。Luma 独立集成 SonarSource 相关组件，未获得 SonarSource 官方认证。
 
+### 本地用户数据
+
+未指定 `--user-data-dir` 时，Luma 使用自己的用户目录，首次启动不会导入或移动 Zed 的配置、数据库和扩展。项目中的 `.zed/` 仍由两款编辑器共用。
+
+| 平台 | 用户配置 | 数据与扩展 |
+| --- | --- | --- |
+| macOS | `~/.config/luma` | `~/Library/Application Support/Luma` |
+| Windows | `%APPDATA%\Luma` | `%LOCALAPPDATA%\Luma` |
+| Linux 和 FreeBSD | `$XDG_CONFIG_HOME/luma`，通常为 `~/.config/luma` | `$XDG_DATA_HOME/luma`，通常为 `~/.local/share/luma` |
+
+要复用已有的 Luma 专用目录，先退出 Luma，再用 `--user-data-dir <目录>` 启动编辑器可执行文件。该目录下直接存放 `config/`、`db/` 和 `extensions/`。请勿指定 Zed 的数据目录。缓存和状态仍使用 Luma 的应用级路径。macOS 日志位于 `~/Library/Logs/Luma/Luma.log`，其他平台使用数据目录下的 `logs/Luma.log`。
+
+开发包仍沿用上游应用标识，请勿覆盖安装到 Zed 的位置。默认构建的 CLI 已排除上游卸载脚本，请勿使用 `script/uninstall.sh` 卸载 Luma。
+
 ## 编译与打包
 
 只编译编辑器时，按需选择 dev 或 release 构建。

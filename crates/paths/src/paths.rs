@@ -1,4 +1,4 @@
-//! Paths to locations used by Zed.
+//! Paths to locations used by Luma.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,8 @@ pub const EDITORCONFIG_NAME: &str = ".editorconfig";
 /// The application name, used to derive platform-specific data, config, cache,
 /// and state directory paths.
 ///
-/// Forks should change this to avoid colliding with Zed's user data.
-pub const APP_NAME: &str = "Zed";
+/// This namespace is independent of the upstream Cargo binary name.
+pub const APP_NAME: &str = "Luma";
 
 /// Lowercased form of [`APP_NAME`], for use in XDG-style paths on
 /// Linux/FreeBSD and the macOS `~/.config` fallback.
@@ -53,16 +53,16 @@ static CUSTOM_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// The resolved data directory, combining custom override or platform defaults.
 /// This is set once and cached for subsequent calls.
-/// On macOS, this is `~/Library/Application Support/Zed`.
-/// On Linux/FreeBSD, this is `$XDG_DATA_HOME/zed`.
-/// On Windows, this is `%LOCALAPPDATA%\Zed`.
+/// On macOS, this is `~/Library/Application Support/Luma`.
+/// On Linux/FreeBSD, this is `$XDG_DATA_HOME/luma`.
+/// On Windows, this is `%LOCALAPPDATA%\Luma`.
 static CURRENT_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// The resolved config directory, combining custom override or platform defaults.
 /// This is set once and cached for subsequent calls.
-/// On macOS, this is `~/.config/zed`.
-/// On Linux/FreeBSD, this is `$XDG_CONFIG_HOME/zed`.
-/// On Windows, this is `%APPDATA%\Zed`.
+/// On macOS, this is `~/.config/luma`.
+/// On Linux/FreeBSD, this is `$XDG_CONFIG_HOME/luma`.
+/// On Windows, this is `%APPDATA%\Luma`.
 static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Returns the relative path to the zed_server directory on the ssh host.
@@ -80,7 +80,8 @@ pub fn remote_wsl_server_dir_relative() -> &'static RelPath {
     *CACHED
 }
 
-/// Sets a custom directory for all user data, overriding the default data directory.
+/// Overrides the user data and configuration roots. Platform cache and state
+/// directories and the macOS log directory remain application-wide.
 /// This function must be called before any other path operations that depend on the data directory.
 /// The directory's path will be canonicalized to an absolute path by a blocking FS operation.
 /// The directory will be created if it doesn't exist.
@@ -88,7 +89,7 @@ pub fn remote_wsl_server_dir_relative() -> &'static RelPath {
 /// # Arguments
 ///
 /// * `dir` - The path to use as the custom data directory. This will be used as the base
-///   directory for all user data, including databases, extensions, and logs.
+///   directory for databases, extensions, and the config subdirectory.
 ///
 /// # Returns
 ///
@@ -118,7 +119,7 @@ pub fn set_custom_data_dir(dir: &str) -> &'static PathBuf {
     })
 }
 
-/// Returns the path to the configuration directory used by Zed.
+/// Returns the path to the configuration directory used by Luma.
 pub fn config_dir() -> &'static PathBuf {
     CONFIG_DIR.get_or_init(|| {
         if let Some(custom_dir) = CUSTOM_DATA_DIR.get() {
@@ -140,7 +141,7 @@ pub fn config_dir() -> &'static PathBuf {
     })
 }
 
-/// Returns the path to the data directory used by Zed.
+/// Returns the path to the data directory used by Luma.
 pub fn data_dir() -> &'static PathBuf {
     CURRENT_DATA_DIR.get_or_init(|| {
         if let Some(custom_dir) = CUSTOM_DATA_DIR.get() {
@@ -189,7 +190,7 @@ pub fn state_dir() -> &'static PathBuf {
     })
 }
 
-/// Returns the path to the temp directory used by Zed.
+/// Returns the path to the temp directory used by Luma.
 pub fn temp_dir() -> &'static PathBuf {
     static TEMP_DIR: OnceLock<PathBuf> = OnceLock::new();
     TEMP_DIR.get_or_init(|| {
@@ -242,13 +243,13 @@ pub fn remote_server_state_dir() -> &'static PathBuf {
     REMOTE_SERVER_STATE.get_or_init(|| data_dir().join("server_state"))
 }
 
-/// Returns the path to the `Zed.log` file.
+/// Returns the path to the `Luma.log` file.
 pub fn log_file() -> &'static PathBuf {
     static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
     LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log", APP_NAME)))
 }
 
-/// Returns the path to the `Zed.log.old` file.
+/// Returns the path to the `Luma.log.old` file.
 pub fn old_log_file() -> &'static PathBuf {
     static OLD_LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
     OLD_LOG_FILE.get_or_init(|| logs_dir().join(format!("{}.log.old", APP_NAME)))
@@ -556,4 +557,40 @@ pub fn global_gitignore_path() -> Option<PathBuf> {
     GLOBAL_GITIGNORE_PATH
         .get_or_init(::ignore::gitignore::gitconfig_excludes_path)
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luma_user_directories_are_separate_from_zed() {
+        let data_name = if cfg!(any(target_os = "windows", target_os = "macos")) {
+            "Luma"
+        } else {
+            "luma"
+        };
+        let config_name = if cfg!(target_os = "windows") {
+            "Luma"
+        } else {
+            "luma"
+        };
+        assert!(config_dir().ends_with(config_name));
+        assert!(data_dir().ends_with(data_name));
+        assert!(state_dir().ends_with(data_name));
+        assert!(temp_dir().ends_with(data_name));
+        assert_eq!(settings_file(), &config_dir().join("settings.json"));
+        assert_eq!(keymap_file(), &config_dir().join("keymap.json"));
+        assert_eq!(database_dir(), &data_dir().join("db"));
+        assert_eq!(extensions_dir(), &data_dir().join("extensions"));
+        assert_eq!(languages_dir(), &data_dir().join("languages"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(logs_dir(), &home_dir().join("Library/Logs/Luma"));
+        } else {
+            assert_eq!(logs_dir(), &data_dir().join("logs"));
+        }
+        assert_eq!(log_file(), &logs_dir().join("Luma.log"));
+        assert_eq!(old_log_file(), &logs_dir().join("Luma.log.old"));
+        assert_eq!(local_settings_folder_name(), ".zed");
+    }
 }
