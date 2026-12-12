@@ -454,7 +454,7 @@ pub struct StickyScrollContent {
 pub struct MinimapContent {
     /// When to show the minimap in the editor.
     ///
-    /// Default: never
+    /// Default: always
     pub show: Option<ShowMinimap>,
 
     /// Where to show the minimap in the editor.
@@ -469,7 +469,7 @@ pub struct MinimapContent {
 
     /// Defines the border style for the minimap's scrollbar thumb.
     ///
-    /// Default: left_open
+    /// Default: none
     pub thumb_border: Option<MinimapThumbBorder>,
 
     /// How to highlight the current line in the minimap.
@@ -726,7 +726,7 @@ pub enum MinimapThumb {
 
 /// Defines the border style for the minimap's scrollbar thumb.
 ///
-/// Default: left_open
+/// Default: none
 #[derive(
     Copy,
     Clone,
@@ -746,13 +746,13 @@ pub enum MinimapThumbBorder {
     /// Displays a border on all sides of the thumb.
     Full,
     /// Displays a border on all sides except the left side of the thumb.
-    #[default]
     LeftOpen,
     /// Displays a border on all sides except the right side of the thumb.
     RightOpen,
     /// Displays a border only on the left side of the thumb.
     LeftOnly,
     /// Displays the thumb without any border.
+    #[default]
     None,
 }
 
@@ -1054,7 +1054,7 @@ pub struct DragAndDropSelectionContent {
 
 /// When to show the minimap in the editor.
 ///
-/// Default: never
+/// Default: always
 #[derive(
     Copy,
     Clone,
@@ -1074,15 +1074,15 @@ pub enum ShowMinimap {
     /// Follow the visibility of the scrollbar.
     Auto,
     /// Always show the minimap.
+    #[default]
     Always,
     /// Never show the minimap.
-    #[default]
     Never,
 }
 
 /// Where to show the minimap in the editor.
 ///
-/// Default: all_editors
+/// Default: active_editor
 #[derive(
     Copy,
     Clone,

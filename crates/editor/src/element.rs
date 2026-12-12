@@ -1640,19 +1640,6 @@ impl EditorElement {
 
         let minimap_settings = EditorSettings::get_global(cx).minimap;
 
-        if minimap_settings.on_active_editor() {
-            let active_editor = self.editor.read(cx).workspace().and_then(|ws| {
-                ws.read(cx)
-                    .active_pane()
-                    .read(cx)
-                    .active_item()
-                    .and_then(|i| i.act_as::<Editor>(cx))
-            });
-            if active_editor.is_some_and(|e| e != self.editor) {
-                return None;
-            }
-        }
-
         if !snapshot.mode.is_full()
             || minimap_width.is_zero()
             || matches!(
@@ -1737,23 +1724,17 @@ impl EditorElement {
             editor.set_scroll_position(point(0., minimap_scroll_top), window, cx)
         });
 
-        // Required for the drop shadow to be visible
-        const PADDING_OFFSET: Pixels = px(4.);
-
         let mut minimap = div()
             .size_full()
-            .shadow_xs()
-            .px(PADDING_OFFSET)
+            .border_l_1()
+            .border_color(cx.theme().colors().border_variant.opacity(0.65))
+            .pl(px(3.))
+            .bg(cx.theme().colors().editor_background)
             .child(minimap_editor)
             .into_any_element();
 
-        let extended_bounds = minimap_bounds.extend(Edges {
-            right: PADDING_OFFSET,
-            left: PADDING_OFFSET,
-            ..Default::default()
-        });
-        minimap.layout_as_root(extended_bounds.size.into(), window, cx);
-        window.with_absolute_element_offset(extended_bounds.origin, |window| {
+        minimap.layout_as_root(minimap_bounds.size.into(), window, cx);
+        window.with_absolute_element_offset(minimap_bounds.origin, |window| {
             minimap.prepaint(window, cx)
         });
 
@@ -1794,24 +1775,35 @@ impl EditorElement {
             return None;
         }
 
-        let minimap_font_size = self.editor.read_with(cx, |editor, cx| {
-            editor.minimap().map(|minimap_editor| {
-                minimap_editor
-                    .read(cx)
-                    .text_style_refinement
-                    .as_ref()
-                    .and_then(|refinement| refinement.font_size)
-                    .unwrap_or(MINIMAP_FONT_SIZE)
-            })
-        })?;
+        let editor = self.editor.read(cx);
+        let minimap = editor.minimap()?;
+        if minimap_settings.on_active_editor()
+            && let Some(workspace) = editor.workspace()
+        {
+            let active_editor = workspace
+                .read(cx)
+                .active_pane()
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.act_as::<Editor>(cx));
+            if active_editor.as_ref() != Some(&self.editor) {
+                return None;
+            }
+        }
 
+        let minimap_font_size = minimap
+            .read(cx)
+            .text_style_refinement
+            .as_ref()
+            .and_then(|refinement| refinement.font_size)
+            .unwrap_or(MINIMAP_FONT_SIZE);
         let minimap_em_width = em_width * (minimap_font_size.to_pixels(rem_size) / font_size);
-
-        let minimap_width = (text_width * MinimapLayout::MINIMAP_WIDTH_PCT)
-            .min(minimap_em_width * minimap_settings.max_width_columns.get() as f32);
-
-        (minimap_width >= minimap_em_width * MinimapLayout::MINIMAP_MIN_WIDTH_COLUMNS)
-            .then_some(minimap_width)
+        MinimapLayout::width(
+            text_width,
+            em_width,
+            minimap_em_width,
+            minimap_settings.max_width_columns.get(),
+        )
     }
 
     fn prepaint_crease_toggles(
@@ -6016,9 +6008,15 @@ impl EditorElement {
     }
 
     fn paint_text(&mut self, layout: &mut EditorLayout, window: &mut Window, cx: &mut App) {
+        let mut text_bounds = layout.position_map.text_hitbox.bounds;
+        if let Some(minimap) = &layout.minimap {
+            // Long lines must not reappear in the transparent scrollbar beyond the minimap.
+            text_bounds.size.width =
+                (minimap.thumb_layout.hitbox.left() - text_bounds.left()).max(Pixels::ZERO);
+        }
         window.with_content_mask(
             Some(ContentMask {
-                bounds: layout.position_map.text_hitbox.bounds,
+                bounds: text_bounds,
             }),
             |window| {
                 let editor = self.editor.read(cx);
@@ -6856,7 +6854,7 @@ impl EditorElement {
 
                     window.paint_quad(quad(
                         thumb_bounds,
-                        Corners::default(),
+                        Corners::all(px(4.)).clamp_radii_for_quad_size(thumb_bounds.size),
                         minimap_thumb_color,
                         minimap_thumb_border,
                         cx.theme().colors().minimap_thumb_border,
@@ -6866,7 +6864,14 @@ impl EditorElement {
             });
 
             if dragging_minimap {
-                window.set_window_cursor_style(CursorStyle::Arrow);
+                window.set_window_cursor_style(CursorStyle::ClosedHand);
+            } else if let Some(thumb) = layout.thumb_layout.thumb_bounds {
+                let cursor = if thumb.contains(&window.mouse_position()) {
+                    CursorStyle::OpenHand
+                } else {
+                    CursorStyle::PointingHand
+                };
+                window.set_cursor_style(cursor, &minimap_hitbox);
             } else {
                 window.set_cursor_style(CursorStyle::Arrow, &minimap_hitbox);
             }
@@ -6960,6 +6965,10 @@ impl EditorElement {
 
                     move |event: &MouseDownEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture || !minimap_hitbox.is_hovered(window) {
+                            return;
+                        }
+                        if event.button != MouseButton::Left {
+                            cx.stop_propagation();
                             return;
                         }
 
@@ -8913,7 +8922,7 @@ impl Element for EditorElement {
                         .get_minimap_width(
                             &settings.minimap,
                             scrollbars_shown,
-                            text_width,
+                            text_width - vertical_scrollbar_width,
                             em_width,
                             font_size,
                             rem_size,
@@ -11008,10 +11017,19 @@ struct MinimapLayout {
 }
 
 impl MinimapLayout {
-    /// The minimum width of the minimap in columns. If the minimap is smaller than this, it will be hidden.
-    const MINIMAP_MIN_WIDTH_COLUMNS: f32 = 20.;
-    /// The minimap width as a percentage of the editor width.
-    const MINIMAP_WIDTH_PCT: f32 = 0.15;
+    fn width(
+        available_width: Pixels,
+        em_width: Pixels,
+        minimap_em_width: Pixels,
+        max_columns: u32,
+    ) -> Option<Pixels> {
+        // Keep enough code visible when a pane is split or a dock is expanded.
+        let width = (available_width * 0.12)
+            .min(available_width - em_width * 44.)
+            .min(minimap_em_width * max_columns as f32);
+        (width >= minimap_em_width * 20.).then_some(width)
+    }
+
     /// Calculates the scroll top offset the minimap editor has to have based on the
     /// current scroll progress.
     fn calculate_minimap_top_offset(
@@ -11948,6 +11966,19 @@ mod tests {
             assert!(!has_highlight_underline(editor, &minimap_style, cx));
         })
         .expect("checked full editor and minimap");
+    }
+
+    #[test]
+    fn test_minimap_width_preserves_code_in_narrow_panes() {
+        let width = |available| MinimapLayout::width(px(available), px(10.), px(1.), 80);
+        assert_eq!(width(1000.), Some(px(80.)));
+        assert_eq!(width(500.), Some(px(60.)));
+        assert_eq!(width(470.), Some(px(30.)));
+        assert_eq!(width(459.), None);
+        assert_eq!(
+            MinimapLayout::width(px(1000.), px(10.), px(1.), 40),
+            Some(px(40.))
+        );
     }
 
     struct MinimapGeometry {

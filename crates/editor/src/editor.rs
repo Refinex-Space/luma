@@ -656,10 +656,10 @@ pub enum MinimapVisibility {
 }
 
 impl MinimapVisibility {
-    fn for_mode(mode: &EditorMode, cx: &App) -> Self {
+    fn for_mode(mode: &EditorMode, setting_configuration: bool) -> Self {
         if mode.is_full() {
             Self::Enabled {
-                setting_configuration: EditorSettings::get_global(cx).minimap.minimap_enabled(),
+                setting_configuration,
                 toggle_override: false,
             }
         } else {
@@ -2424,7 +2424,7 @@ impl Editor {
                 horizontal: full_mode,
                 vertical: full_mode,
             },
-            minimap_visibility: MinimapVisibility::for_mode(&mode, cx),
+            minimap_visibility: MinimapVisibility::for_mode(&mode, false),
             offset_content: !matches!(mode, EditorMode::SingleLine),
             breadcrumbs_visibility: BreadcrumbsVisibility::from_settings(cx),
             show_gutter: full_mode,
@@ -2756,8 +2756,7 @@ impl Editor {
 
             editor.go_to_active_debug_line(window, cx);
 
-            editor.minimap =
-                editor.create_minimap(EditorSettings::get_global(cx).minimap, window, cx);
+            editor.sync_minimap_settings(window, cx);
             editor.colors = Some(LspColorData::new(cx));
             editor.use_document_folding_ranges = true;
             editor.inlay_hints = Some(LspInlayHintData::new(inlay_hint_settings));
@@ -9057,6 +9056,28 @@ impl Editor {
             .text()
     }
 
+    fn sync_minimap_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.minimap_visibility.disabled() {
+            return;
+        }
+        let settings = EditorSettings::get_global(cx).minimap;
+        // Full-sized embedded editors are not workspace items. Only opt them in
+        // when the user explicitly requests the minimap in all editors.
+        let enabled = settings.minimap_enabled()
+            && (self.workspace.is_some() || !settings.on_active_editor());
+        if self.minimap_visibility.settings_visibility() != enabled {
+            self.set_minimap_visibility(
+                MinimapVisibility::for_mode(self.mode(), enabled),
+                window,
+                cx,
+            );
+        } else if let Some(minimap) = &self.minimap {
+            minimap.update(cx, |editor, cx| {
+                editor.update_minimap_configuration(settings, cx)
+            });
+        }
+    }
+
     fn create_minimap(
         &self,
         minimap_settings: MinimapSettings,
@@ -10486,22 +10507,7 @@ impl Editor {
                 self.toggle_git_blame_inline_internal(false, window, cx);
             }
 
-            let minimap_settings = EditorSettings::get_global(cx).minimap;
-            if self.minimap_visibility != MinimapVisibility::Disabled {
-                if self.minimap_visibility.settings_visibility()
-                    != minimap_settings.minimap_enabled()
-                {
-                    self.set_minimap_visibility(
-                        MinimapVisibility::for_mode(self.mode(), cx),
-                        window,
-                        cx,
-                    );
-                } else if let Some(minimap_entity) = self.minimap.as_ref() {
-                    minimap_entity.update(cx, |minimap_editor, cx| {
-                        minimap_editor.update_minimap_configuration(minimap_settings, cx)
-                    })
-                }
-            }
+            self.sync_minimap_settings(window, cx);
 
             if language_settings_changed || accents_changed {
                 self.colorize_brackets(true, cx);
@@ -11708,8 +11714,9 @@ impl Editor {
         let background = match self.mode {
             EditorMode::SingleLine => cx.theme().system().transparent,
             EditorMode::AutoHeight { .. } => cx.theme().system().transparent,
-            EditorMode::Full { .. } => cx.theme().colors().editor_background,
-            EditorMode::Minimap { .. } => cx.theme().colors().editor_background.opacity(0.7),
+            EditorMode::Full { .. } | EditorMode::Minimap { .. } => {
+                cx.theme().colors().editor_background
+            }
         };
 
         EditorStyle {

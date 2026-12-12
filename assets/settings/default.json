@@ -719,10 +719,10 @@
     // 1. Show the minimap if the editor's scrollbar is visible:
     //    "auto"
     // 2. Always show the minimap:
-    //    "always"
+    //    "always" (default)
     // 3. Never show the minimap:
-    //    "never" (default)
-    "show": "never",
+    //    "never"
+    "show": "always",
     // Where to show the minimap in the editor.
     // This setting can take two values:
     // 1. Show the minimap on the focused editor only:
@@ -742,14 +742,14 @@
     // 1. Display a border on all sides of the thumb:
     //    "thumb_border": "full"
     // 2. Display a border on all sides except the left side of the thumb:
-    //    "thumb_border": "left_open" (default)
+    //    "thumb_border": "left_open"
     // 3. Display a border on all sides except the right side of the thumb:
     //    "thumb_border": "right_open"
     // 4. Display a border only on the left side of the thumb:
     //    "thumb_border": "left_only"
     // 5. Display the thumb without any border:
-    //    "thumb_border": "none"
-    "thumb_border": "left_open",
+    //    "thumb_border": "none" (default)
+    "thumb_border": "none",
     // How to highlight the current line in the minimap.
     // This setting can take the following values:
     //

@@ -1757,11 +1757,11 @@ Diagnostic indicators appear as colored marks showing errors, warnings, and othe
 ```json [settings]
 {
   "minimap": {
-    "show": "never",
+    "show": "always",
     "display_in": "active_editor",
     "max_width_columns": 80,
     "thumb": "always",
-    "thumb_border": "left_open",
+    "thumb_border": "none",
     "current_line_highlight": null
   }
 }
@@ -1771,7 +1771,7 @@ Diagnostic indicators appear as colored marks showing errors, warnings, and othe
 
 - Description: When to show the minimap in the editor.
 - Setting: `show`
-- Default: `never`
+- Default: `always`
 
 **Options**
 
@@ -1857,7 +1857,7 @@ Positive `integer` values
 
 - Description: How the minimap thumb border should look.
 - Setting: `thumb_border`
-- Default: `left_open`
+- Default: `none`
 
 **Options**
 
