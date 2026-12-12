@@ -114,15 +114,17 @@ cargo --config .cargo/bundle-config.toml build --locked ${build_flag} ${remote_s
 
 echo "Creating application bundle"
 pushd crates/zed
-cp Cargo.toml Cargo.toml.backup
 sed \
     -i.backup \
     "s/package.metadata.bundle-${channel}/package.metadata.bundle/" \
     Cargo.toml
 
-app_path=$(TERM="${TERM:-xterm-256color}" cargo bundle ${build_flag} --target $target_triple --select-workspace-root | xargs)
+trap 'mv Cargo.toml.backup Cargo.toml' EXIT
+# cargo-bundle panics when a CI runner provides TERM=dumb.
+app_path=$(TERM=xterm-256color cargo bundle ${build_flag} --target $target_triple --select-workspace-root | xargs)
 
 mv Cargo.toml.backup Cargo.toml
+trap - EXIT
 popd
 echo "Bundled ${app_path}"
 
