@@ -39,6 +39,7 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::message_editor::QualityContext;
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
@@ -3891,19 +3892,19 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
-    fn show_deferred_toast(
+    pub(super) fn show_deferred_toast(
         workspace: &WeakEntity<workspace::Workspace>,
-        message: &'static str,
+        message: impl Into<std::borrow::Cow<'static, str>> + 'static,
         cx: &mut App,
     ) {
         let workspace = workspace.clone();
         cx.defer(move |cx| {
             if let Some(workspace) = workspace.upgrade() {
                 workspace.update(cx, |workspace, cx| {
-                    struct ClipboardToast;
+                    struct AgentPanelToast;
                     workspace.show_toast(
                         workspace::Toast::new(
-                            workspace::notifications::NotificationId::unique::<ClipboardToast>(),
+                            workspace::notifications::NotificationId::unique::<AgentPanelToast>(),
                             message,
                         )
                         .autohide(),
@@ -4108,6 +4109,76 @@ impl AgentPanel {
             BaseView::AgentThread { conversation_view } => Some(conversation_view),
             _ => None,
         }
+    }
+
+    pub fn add_quality_context(
+        workspace: Entity<Workspace>,
+        buffer: Entity<language::Buffer>,
+        range: std::ops::Range<text::Anchor>,
+        summary: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        let panel = workspace
+            .read(cx)
+            .panel::<Self>(cx)
+            .filter(|panel| panel.read(cx).enabled(cx))
+            .context("Enable the Agent panel to add this issue.")?;
+        // Focusing an uninitialized panel can spawn the user's default terminal.
+        let targets_terminal = match &panel.read(cx).base_view {
+            BaseView::Terminal { .. } => true,
+            BaseView::AgentThread { .. } => false,
+            BaseView::Uninitialized => panel.read(cx).should_create_terminal_for_new_entry(cx),
+        };
+        anyhow::ensure!(
+            !targets_terminal,
+            "Open an Agent thread to add this issue. Terminal sessions do not support drafts."
+        );
+        // Capture the issue before opening the panel. Session startup can outlive the source revision.
+        let snapshot = buffer.read(cx).snapshot();
+        anyhow::ensure!(
+            range.start.is_valid(&snapshot) && range.end.is_valid(&snapshot),
+            "This issue has changed. Run code analysis again."
+        );
+        let points = range.to_point(&snapshot);
+        anyhow::ensure!(
+            points.start < points.end,
+            "This issue has no source selection."
+        );
+        let abs_path = buffer
+            .read(cx)
+            .project_path(cx)
+            .and_then(|path| {
+                workspace
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .absolute_path(&path, cx)
+            })
+            .context("The issue file is no longer in this project.")?;
+        let context = QualityContext {
+            buffer,
+            uri: MentionUri::Selection {
+                abs_path: Some(abs_path),
+                line_range: points.start.row..=points.end.row,
+                column: None,
+            },
+            content: snapshot.text_for_range(range).collect(),
+            summary,
+        };
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.focus_panel::<Self>(window, cx)
+            })
+            .context("The Agent panel is unavailable.")?;
+        let conversation = panel
+            .read(cx)
+            .active_conversation_view()
+            .cloned()
+            .context("Open an Agent thread to add this issue.")?;
+        conversation.update(cx, |conversation, cx| {
+            conversation.insert_quality_context(context, window, cx)
+        })
     }
 
     pub(crate) fn visible_conversation_view(&self) -> Option<&Entity<ConversationView>> {
@@ -9613,6 +9684,109 @@ mod tests {
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
         }
+    }
+
+    #[gpui::test]
+    async fn test_quality_context_appends_issue_snapshot_to_draft(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let (workspace, project) = panel.read_with(&cx, |panel, _| {
+            (
+                panel.workspace.upgrade().expect("workspace"),
+                panel.project.clone(),
+            )
+        });
+        let buffer = project
+            .update(&mut cx, |project, cx| {
+                let path = project
+                    .find_project_path("file.txt", cx)
+                    .expect("issue file");
+                project.open_buffer(path, cx)
+            })
+            .await
+            .expect("issue buffer");
+        let (release, ready) = async_channel::bounded(1);
+        let conversation = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_draft_with_server(
+                Rc::new(DelayedSelectionAgentServer { ready }),
+                window,
+                cx,
+            );
+            panel.active_conversation_view().cloned().expect("draft")
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let other = project.update(cx, |project, cx| {
+                project.create_local_buffer("unrelated editor", None, false, cx)
+            });
+            let editor = cx.new(|cx| Editor::for_buffer(other, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+        });
+        let add_issue = |summary: &str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let source = buffer.read(cx);
+                AgentPanel::add_quality_context(
+                    workspace.clone(),
+                    buffer.clone(),
+                    source.anchor_before(6)..source.anchor_after(11),
+                    summary.to_owned(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        buffer.update(&mut cx, |buffer, cx| {
+            buffer.set_text("first\nissue\n", cx);
+        });
+        add_issue("Explain rule S1", &mut cx).expect("queue issue");
+        assert!(conversation.read_with(&cx, |view, _| view.has_pending_selections()));
+        buffer.update(&mut cx, |buffer, cx| {
+            buffer.set_text("first\nother\n", cx);
+        });
+        release.try_send(()).expect("release agent startup");
+        cx.run_until_parked();
+        let thread = conversation.read_with(&cx, |view, _| {
+            view.active_thread().cloned().expect("thread")
+        });
+        let draft = thread.read_with(&cx, |thread, _| thread.message_editor.clone());
+        draft.update_in(&mut cx, |editor, window, cx| {
+            editor.set_cursor_offset(0, window, cx);
+        });
+        add_issue("Fix rule S2", &mut cx).expect("append issue");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(draft.focus_handle(cx).is_focused(window));
+            assert!(thread.read(cx).thread.read(cx).entries().is_empty());
+            assert!(!thread.read(cx).has_queued_messages());
+        });
+        let (blocks, _) = draft
+            .update(&mut cx, |editor, cx| editor.contents(true, cx))
+            .await
+            .expect("draft context");
+        let mut chunks = Vec::new();
+        for block in blocks {
+            match block {
+                acp_v2::ContentBlock::Resource(resource) => {
+                    if let acp_v2::EmbeddedResourceResource::TextResourceContents(content) =
+                        resource.resource
+                    {
+                        assert!(content.uri.ends_with("file.txt#L2:2"));
+                        chunks.push(content.text);
+                    }
+                }
+                acp_v2::ContentBlock::Text(text) => chunks.push(text.text.trim().to_owned()),
+                _ => {}
+            }
+        }
+        assert_eq!(chunks, ["issue", "Explain rule S1", "other", "Fix rule S2"]);
+
+        draft.update(&mut cx, |editor, cx| editor.set_read_only(true, cx));
+        assert!(add_issue("read-only", &mut cx).is_err());
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .insert_test_terminal("Terminal", true, window, cx)
+                .expect("display-only terminal");
+        });
+        let error = add_issue("terminal", &mut cx).expect_err("terminal must reject drafts");
+        assert!(error.to_string().contains("Terminal"));
     }
 
     #[gpui::test]

@@ -778,6 +778,7 @@ pub struct ThreadView {
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
+    pending_draft_reads: Rc<()>,
     pub new_server_version_available: Option<SharedString>,
     pub resumed_without_history: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
@@ -1363,6 +1364,7 @@ impl ThreadView {
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
+            pending_draft_reads: Rc::new(()),
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
@@ -1625,6 +1627,11 @@ impl ThreadView {
 
     pub fn has_queued_messages(&self) -> bool {
         !self.message_queue.is_empty()
+    }
+
+    pub(super) fn is_submitting_draft(&self) -> bool {
+        // Queueing and interrupting can still consume the live draft before send_content starts.
+        self.is_loading_contents || Rc::strong_count(&self.pending_draft_reads) > 1
     }
 
     fn materialize_tool_call_views(
@@ -2671,7 +2678,9 @@ impl ThreadView {
 
         let cancelled = thread.update(cx, |thread, cx| thread.cancel(cx));
 
+        let pending_read = self.pending_draft_reads.clone();
         cx.spawn_in(window, async move |this, cx| {
+            let _pending_read = pending_read;
             if let Err(error) = cancelled.await {
                 this.update(cx, |this, cx| this.handle_thread_error(error, cx))
                     .log_err();
@@ -2977,7 +2986,9 @@ impl ThreadView {
 
         let contents = self.resolve_message_contents(&message_editor, cx);
 
+        let pending_read = self.pending_draft_reads.clone();
         cx.spawn_in(window, async move |this, cx| {
+            let _pending_read = pending_read;
             let (content, tracked_buffers) = contents.await?;
 
             if content.is_empty() {

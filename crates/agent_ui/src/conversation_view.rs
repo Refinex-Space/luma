@@ -86,7 +86,7 @@ use crate::agent_connection_store::{
 use crate::agent_diff::AgentDiff;
 use crate::completion_provider::{AgentContextSelection, AvailableSkill};
 use crate::entry_view_state::{EntryViewEvent, ViewEvent};
-use crate::message_editor::{InputAttempt, MessageEditor, MessageEditorEvent};
+use crate::message_editor::{InputAttempt, MessageEditor, MessageEditorEvent, QualityContext};
 use crate::profile_selector::{ProfileProvider, ProfileSelector};
 
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore};
@@ -824,6 +824,11 @@ pub enum AcpServerViewEvent {
 
 impl EventEmitter<AcpServerViewEvent> for ConversationView {}
 
+enum PendingSelection {
+    Selection(AgentContextSelection),
+    Quality(QualityContext),
+}
+
 pub struct ConversationView {
     agent: Rc<dyn AgentServer>,
     connection_store: Entity<AgentConnectionStore>,
@@ -837,7 +842,7 @@ pub struct ConversationView {
     server_state: ServerState,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
-    pending_selections: Vec<AgentContextSelection>,
+    pending_selections: Vec<PendingSelection>,
     focus_handle: FocusHandle,
     notification_tag: Option<NotificationTag>,
     notification_for_action: bool,
@@ -1549,11 +1554,26 @@ impl ConversationView {
 
                         if this.has_pending_selections() {
                             current.update(cx, |thread, cx| {
-                                thread.message_editor.update(cx, |editor, cx| {
-                                    for selection in std::mem::take(&mut this.pending_selections) {
-                                        editor.insert_selections(selection, window, cx);
+                                for selection in std::mem::take(&mut this.pending_selections) {
+                                    match selection {
+                                        PendingSelection::Selection(selection) => {
+                                            thread.message_editor.update(cx, |editor, cx| {
+                                                editor.insert_selections(selection, window, cx);
+                                            });
+                                        }
+                                        PendingSelection::Quality(context) => {
+                                            if let Err(error) = Self::append_quality_context(
+                                                thread, context, window, cx,
+                                            ) {
+                                                AgentPanel::show_deferred_toast(
+                                                    &this.workspace,
+                                                    error.to_string(),
+                                                    cx,
+                                                );
+                                            }
+                                        }
                                     }
-                                });
+                                }
                             });
                         }
 
@@ -3876,9 +3896,56 @@ impl ConversationView {
                 })
             });
         } else {
-            self.pending_selections.push(selection);
+            self.pending_selections
+                .push(PendingSelection::Selection(selection));
             cx.notify();
         }
+    }
+
+    pub(crate) fn insert_quality_context(
+        &mut self,
+        context: QualityContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.is_loading() {
+            self.pending_selections
+                .push(PendingSelection::Quality(context));
+            cx.notify();
+            return Ok(());
+        }
+        let thread = self
+            .as_connected()
+            .filter(|state| state.auth_state.is_ok() && state.active_id == self.root_session_id)
+            .and_then(ConnectedServerState::active_view)
+            .context("Open an editable Agent thread to add this issue.")?;
+        thread.update(cx, |thread, cx| {
+            Self::append_quality_context(thread, context, window, cx)?;
+            thread.message_editor.focus_handle(cx).focus(window, cx);
+            Ok(())
+        })
+    }
+
+    fn append_quality_context(
+        thread: &ThreadView,
+        context: QualityContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        // Sending resolves mentions asynchronously and reads the live editor before clearing it.
+        anyhow::ensure!(
+            !thread.is_submitting_draft(),
+            "Wait for the current message to finish sending, then add the issue again."
+        );
+        let editor = &thread.message_editor;
+        anyhow::ensure!(
+            thread.editing_message.is_none() && !editor.read(cx).editor().read(cx).read_only(cx),
+            "Open an editable Agent draft to add this issue."
+        );
+        editor.update(cx, |editor, cx| {
+            editor.append_quality_context(context, window, cx)
+        });
+        Ok(())
     }
 
     fn current_model_name(&self, cx: &App) -> SharedString {

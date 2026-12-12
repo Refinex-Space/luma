@@ -719,6 +719,7 @@ fn main() {
         image_viewer::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
+        diagnostics::set_quality_agent(agent_ui::AgentPanel::add_quality_context, cx);
 
         audio::init(cx);
         workspace::init(app_state.clone(), cx);

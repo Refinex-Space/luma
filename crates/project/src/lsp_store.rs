@@ -13826,6 +13826,47 @@ impl LspStore {
         )
     }
 
+    /// Remove an editor-local provider on shutdown or before a project is shared.
+    /// Ordinary diagnostic updates would send file names and counts downstream.
+    pub fn clear_local_diagnostic_source(
+        &mut self,
+        server_id: LanguageServerId,
+        cx: &mut Context<Self>,
+    ) {
+        let LspStoreMode::Local(local) = &mut self.mode else {
+            return;
+        };
+        local.buffer_pull_diagnostics_result_ids.remove(&server_id);
+        let mut paths = Vec::new();
+        for (worktree_id, files) in &mut local.diagnostics {
+            files.retain(|path, sources| {
+                if let Ok(index) = sources.binary_search_by_key(&server_id, |entry| entry.0) {
+                    sources.remove(index);
+                    if let Some(summary) = self
+                        .diagnostic_summaries
+                        .get_mut(worktree_id)
+                        .and_then(|files| files.get_mut(path))
+                    {
+                        summary.remove(&server_id);
+                    }
+                    paths.push(ProjectPath {
+                        worktree_id: *worktree_id,
+                        path: path.clone(),
+                    });
+                }
+                !sources.is_empty()
+            });
+        }
+        for buffer in self.buffer_store.read(cx).buffers().collect::<Vec<_>>() {
+            buffer.update(cx, |buffer, cx| {
+                buffer.clear_local_diagnostics(server_id, cx)
+            });
+        }
+        if !paths.is_empty() {
+            cx.emit(LspStoreEvent::DiagnosticsUpdated { server_id, paths });
+        }
+    }
+
     pub fn merge_lsp_diagnostics(
         &mut self,
         source_kind: DiagnosticSourceKind,

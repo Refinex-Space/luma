@@ -30,6 +30,42 @@ impl IntoIterator for LspSettingsMap {
     }
 }
 
+#[with_fallible_options]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct CodeQualitySettingsContent {
+    /// Enable local Code Quality analysis.
+    pub enabled: Option<bool>,
+    /// Analyze files automatically. Manual scans remain available when disabled.
+    pub automatic: Option<bool>,
+    /// Enable or disable analysis by lowercase file extension, without the dot.
+    pub languages: Option<BTreeMap<String, bool>>,
+    /// File patterns excluded from analysis.
+    pub exclude: Option<Vec<String>>,
+    /// Overrides by rule key, for example "python:S139".
+    pub rules: Option<BTreeMap<String, CodeQualityRule>>,
+    /// Maximum file size in KiB.
+    pub max_file_kb: Option<u32>,
+    /// Maximum Java heap size in MiB.
+    pub heap_mb: Option<u32>,
+    /// Idle time in milliseconds before automatic analysis.
+    pub debounce_ms: Option<u32>,
+    /// Maximum number of files per scan.
+    pub max_files: Option<u32>,
+    /// Minimum reported severity (INFO, MINOR, MAJOR, CRITICAL or BLOCKER).
+    pub minimum_severity: Option<String>,
+    /// Log level for local analysis.
+    pub log_level: Option<String>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct CodeQualityRule {
+    /// Override the analyzer's default activation for this rule.
+    pub enabled: Option<bool>,
+    /// Rule parameters as string values.
+    pub parameters: Option<BTreeMap<String, String>>,
+}
+
 impl RootUserSettings for ProjectSettingsContent {
     fn parse_json(json: &str) -> (Option<Self>, ParseStatus) {
         fallible_options::parse_json(json)
@@ -47,6 +83,9 @@ pub struct ProjectSettingsContent {
 
     #[serde(flatten)]
     pub worktree: WorktreeSettingsContent,
+
+    /// Local, offline Code Quality analysis in trusted workspaces.
+    pub code_quality: Option<CodeQualitySettingsContent>,
 
     /// Configuration for language servers.
     ///
@@ -90,7 +129,7 @@ pub struct ProjectSettingsContent {
 crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
-        terminal, context_server_timeout, load_direnv, git_hosting_providers, disable_ai,
+        code_quality, terminal, context_server_timeout, load_direnv, git_hosting_providers, disable_ai,
     },
     defaults: { lsp, dap, context_servers },
 });
@@ -1122,6 +1161,43 @@ pub enum GitHostingProviderKind {
 mod tests {
     use super::*;
     use crate::merge_from::MergeFrom;
+
+    #[test]
+    fn code_quality_project_overrides_merge_rules_and_file_types() -> anyhow::Result<()> {
+        let mut user = crate::SettingsContent::parse_json_with_comments(
+            r#"{"code_quality": {
+                "enabled": true,
+                "languages": {"js": false, "py": true},
+                "rules": {"python:S139": {"enabled": true, "parameters": {"format": "old"}}}
+            }}"#,
+        )?;
+        let project = ProjectSettingsContent::parse_json_with_comments(
+            r#"{"code_quality": {
+                "automatic": false,
+                "languages": {"py": false},
+                "rules": {"python:S139": {"parameters": {"format": "new"}}}
+            }}"#,
+        )?;
+        user.project.merge_from(&project);
+        let quality = user
+            .project
+            .code_quality
+            .context("missing Code Quality settings")?;
+        assert_eq!(quality.enabled, Some(true));
+        assert_eq!(quality.automatic, Some(false));
+        assert_eq!(
+            quality.languages,
+            Some(BTreeMap::from([("js".into(), false), ("py".into(), false)]))
+        );
+        let rules = quality.rules.context("missing rules")?;
+        let rule = rules.get("python:S139").context("missing override")?;
+        assert_eq!(rule.enabled, Some(true));
+        assert_eq!(
+            rule.parameters,
+            Some(BTreeMap::from([("format".into(), "new".into())]))
+        );
+        Ok(())
+    }
 
     fn exclusions(globs: &[&str]) -> WorktreeSettingsContent {
         WorktreeSettingsContent {

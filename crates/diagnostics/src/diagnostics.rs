@@ -2,6 +2,8 @@ pub mod items;
 mod toolbar_controls;
 
 mod buffer_diagnostics;
+mod code_quality;
+pub use code_quality::set_quality_agent;
 mod diagnostic_renderer;
 
 #[cfg(test)]
@@ -67,6 +69,7 @@ pub(crate) struct IncludeWarnings(bool);
 impl Global for IncludeWarnings {}
 
 pub fn init(cx: &mut App) {
+    code_quality::init(cx);
     editor::set_diagnostic_renderer(diagnostic_renderer::DiagnosticRenderer {}, cx);
     cx.observe_new(ProjectDiagnosticsEditor::register).detach();
     cx.observe_new(BufferDiagnosticsEditor::register).detach();

@@ -1787,6 +1787,22 @@
   //
   // Default: true
   "lsp_document_links": true,
+  // Offline Code Quality analysis for trusted local workspaces.
+  "code_quality": {
+    "enabled": true,
+    "automatic": true,
+    // Use lowercase file extensions, e.g. { "js": false }.
+    "languages": {},
+    "exclude": [],
+    // Overrides by rule key, e.g. { "python:S139": { "enabled": false } }.
+    "rules": {},
+    "max_file_kb": 1024,
+    "heap_mb": 1024,
+    "debounce_ms": 750,
+    "max_files": 500,
+    "minimum_severity": "INFO",
+    "log_level": "warn",
+  },
   // Diagnostics configuration.
   "diagnostics": {
     // Whether to show the project diagnostics button in the status bar.

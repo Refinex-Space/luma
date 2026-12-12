@@ -17,10 +17,11 @@ The current checkout inherits the Zed editor and workflows below. The desktop ap
 
 ## What works in the current source tree
 
-| Area | Inherited from Zed |
+| Area | Available in Luma |
 | --- | --- |
 | Editing and files | GPU-accelerated GPUI editor, project tree, file finder, image viewing, and Markdown preview. [Editor](./crates/editor) · [Project panel](./crates/project_panel) · [Image viewer](./crates/image_viewer) · [Markdown preview](./crates/markdown_preview) |
 | Code navigation | Tree-sitter syntax and structure, plus language server features such as go to definition, find references, and workspace symbols. Available commands depend on the language server. [Language support](./crates/language) · [LSP](./crates/lsp) |
+| Code Quality | Local SonarLint Core checks run automatically in trusted project folders. Use the Code Quality panel for rule details, supported fixes and optional Agent drafts. [Usage and limits](./docs/src/code-quality.md) · [Build the offline bundle](./docs/src/development/code-quality-bundle.md) |
 | Git | Stage changes, commit, switch branches, compare a branch against its base, review diffs, browse the commit graph, resolve conflicts, and manage linked worktrees. [Git UI](./crates/git_ui) · [Worktree operations](./crates/git_ui_core) |
 | Terminal and agents | An Alacritty-based terminal backed by a PTY, Terminal Threads, and an Agent Panel for the built-in Zed Agent and compatible Agent Client Protocol (ACP) agents. [Terminal](./crates/terminal) · [Agent UI](./crates/agent_ui) · [ACP threads](./crates/acp_thread) |
 | Extensions | A Wasmtime host runs WebAssembly extensions. Language support, themes, and other contributions depend on what each extension provides. [Extension host](./crates/extension_host) · [Extension API](./crates/extension_api) |
@@ -79,6 +80,8 @@ cargo run --locked --release -p zed --bin zed -- --user-data-dir target/luma-dev
 The first command uses Cargo's dev profile. The second builds and runs the optimized editor. The `zed` crate is the workspace default and its desktop entry point needs no extra feature flag. Debug builds read assets from the checkout. Release builds embed them. `--user-data-dir` gives the development build a separate settings and data directory.
 
 Local editing needs no service credentials or environment file. Leave `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` unset unless you need a custom toolchain configuration, so Cargo can apply the target flags in [`.cargo/config.toml`](./.cargo/config.toml).
+
+For a development build with local analysis, run `python3 script/prepare-code-quality --output target/debug/code-quality` with a JDK 17+ on the build machine. The desktop packaging scripts prepare this bundle automatically. Luma integrates independently licensed SonarSource components. This integration has no official SonarSource endorsement.
 
 ## Build binaries and packages
 

@@ -3643,6 +3643,100 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
         ]
     }
 
+    fn code_quality_section() -> [SettingsPageItem; 12] {
+        macro_rules! setting {
+            ($field:ident, $files:expr, $title:literal, $description:literal $(, $renderer:ident)?) => {
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: $title,
+                    description: $description,
+                    field: Box::new(SettingField {
+                        organization_override: None,
+                        json_path: Some(concat!("code_quality.", stringify!($field))),
+                        pick: |settings| settings.project.code_quality.as_ref()?.$field.as_ref(),
+                        write: |settings, value, _| {
+                            settings.project.code_quality.get_or_insert_default().$field = value;
+                        },
+                    }$(.$renderer())?),
+                    metadata: None,
+                    files: $files,
+                })
+            };
+        }
+
+        [
+            SettingsPageItem::SectionHeader("Code Quality"),
+            setting!(
+                enabled,
+                USER | PROJECT,
+                "Enable Code Quality",
+                "Run local Sonar analyzers in trusted workspaces."
+            ),
+            setting!(
+                automatic,
+                USER | PROJECT,
+                "Automatic Analysis",
+                "Analyze files automatically. Turn this off to run only manual scans."
+            ),
+            setting!(
+                languages,
+                USER | PROJECT,
+                "Languages",
+                "Enable or disable analysis by lowercase file extension, without the dot.",
+                unimplemented
+            ),
+            setting!(
+                exclude,
+                USER | PROJECT,
+                "Excluded Files",
+                "File patterns to exclude from analysis.",
+                unimplemented
+            ),
+            setting!(
+                rules,
+                USER | PROJECT,
+                "Rule Overrides",
+                "Enable or disable rules and set parameters by rule key.",
+                unimplemented
+            ),
+            setting!(
+                minimum_severity,
+                USER | PROJECT,
+                "Minimum Severity",
+                "Report issues at or above INFO, MINOR, MAJOR, CRITICAL or BLOCKER."
+            ),
+            setting!(
+                debounce_ms,
+                USER | PROJECT,
+                "Analysis Delay (ms)",
+                "Wait 100–10,000 ms after editing before starting analysis."
+            ),
+            setting!(
+                max_file_kb,
+                USER | PROJECT,
+                "Maximum File Size (KiB)",
+                "Skip files larger than this size (1–8,192 KiB)."
+            ),
+            setting!(
+                max_files,
+                USER,
+                "Maximum Files per Scan",
+                "Limit each scan to 1–5,000 files."
+            ),
+            setting!(
+                heap_mb,
+                USER | PROJECT,
+                "Java Heap Limit (MiB)",
+                "Maximum Java heap size for the local analyzer (384–4,096 MiB)."
+            ),
+            setting!(
+                log_level,
+                USER | PROJECT,
+                "Analyzer Log Level",
+                "Use debug to log analysis times or warn for warnings and errors."
+            ),
+        ]
+    }
+
     fn diagnostics_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader("Diagnostics"),
@@ -3924,6 +4018,7 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
             concat_sections!(
                 non_editor_language_settings_data(),
                 file_types_section(),
+                code_quality_section(),
                 diagnostics_section(),
                 inline_diagnostics_section(),
                 lsp_pull_diagnostics_section(),

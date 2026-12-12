@@ -1,0 +1,1539 @@
+use super::{Issue, QualityService, Scope, agent::Intent};
+use editor::{Editor, EditorEvent};
+use gpui::{
+    Action, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ScrollStrategy,
+    UniformListScrollHandle, actions, container_query, uniform_list,
+};
+use settings::{SettingsContent, SettingsFile, SettingsStore};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+use ui::{ContextMenu, ListItem, PopoverMenu, Tooltip, prelude::*};
+use workspace::{
+    Workspace,
+    dock::{DockPosition, Panel, PanelEvent},
+};
+
+actions!(
+    code_quality,
+    [
+        /// Toggles the Code Quality panel.
+        ToggleFocus,
+    ]
+);
+
+pub(super) fn register(
+    workspace: &mut Workspace,
+    service: Entity<QualityService>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
+        workspace.toggle_panel_focus::<QualityPanel>(window, cx);
+    });
+    let panel = cx.new(|cx: &mut Context<QualityPanel>| {
+        cx.observe(&service, |this, _, cx| {
+            if this.active {
+                this.rebuild(cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        QualityPanel {
+            service,
+            focus: cx.focus_handle(),
+            active: false,
+            search: None,
+            current_only: false,
+            filters: Filters::default(),
+            collapsed: BTreeSet::new(),
+            results: Results::default(),
+            selection: None,
+            details: false,
+            scroll: UniformListScrollHandle::new(),
+        }
+    });
+    workspace.add_panel(panel, window, cx);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Filter {
+    Severity,
+    Rule,
+    Source,
+}
+
+impl Filter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Severity => "Severity",
+            Self::Rule => "Rule",
+            Self::Source => "Source",
+        }
+    }
+
+    fn value(self, issue: &Issue) -> &str {
+        match self {
+            Self::Severity => &issue.severity,
+            Self::Rule => &issue.rule,
+            Self::Source => issue
+                .rule
+                .split_once(':')
+                .map_or("Sonar", |(source, _)| source),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Filters {
+    query: String,
+    values: std::collections::BTreeMap<Filter, String>,
+}
+
+impl Filters {
+    fn active(&self) -> bool {
+        !self.query.is_empty() || !self.values.is_empty()
+    }
+
+    fn matches(&self, issue: &Issue, path_matches: bool) -> bool {
+        self.values
+            .iter()
+            .all(|(filter, value)| filter.value(issue) == value)
+            && (self.query.is_empty()
+                || path_matches
+                || [&issue.message, &issue.rule, &issue.name, &issue.kind]
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(&self.query)))
+    }
+}
+
+#[derive(Default)]
+struct Results {
+    rows: Vec<Row>,
+    files: usize,
+    total: usize,
+    visible: usize,
+}
+
+#[derive(Clone, PartialEq)]
+struct Row {
+    path: Arc<PathBuf>,
+    issue: Option<usize>,
+    stamp: u64,
+}
+
+struct QualityPanel {
+    service: Entity<QualityService>,
+    focus: FocusHandle,
+    active: bool,
+    search: Option<Entity<Editor>>,
+    current_only: bool,
+    filters: Filters,
+    collapsed: BTreeSet<PathBuf>,
+    results: Results,
+    selection: Option<usize>,
+    details: bool,
+    scroll: UniformListScrollHandle,
+}
+
+impl QualityPanel {
+    fn set_rule_enabled(&self, rule: String, enabled: bool, cx: &mut Context<Self>) {
+        let fs = self.service.read(cx).project.read(cx).fs().clone();
+        let written = settings::update_settings_file_with_completion(fs, cx, move |settings, _| {
+            update_rule(settings, rule, enabled);
+        });
+        cx.spawn(async move |panel, cx| {
+            if !matches!(written.await, Ok(Ok(())))
+                && let Some(panel) = panel.upgrade()
+            {
+                let service = panel.read_with(cx, |panel, _| panel.service.clone());
+                service.update(cx, |service, cx| {
+                    service.status = "Could not save rule. Check your user settings file.".into();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let service = self.service.read(cx);
+        let mut results = Results::default();
+        for (path, file) in &service.results {
+            if self.current_only && Some(path) != service.current.as_ref() {
+                continue;
+            }
+            results.files += 1;
+            results.total += file.issues.len();
+            let path_matches = !self.filters.query.is_empty()
+                && path
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&self.filters.query);
+            let path = Arc::new(path.clone());
+            let collapsed = self.collapsed.contains(path.as_ref());
+            let before = results.visible;
+            for (index, issue) in file.issues.iter().enumerate() {
+                if !self.filters.matches(issue, path_matches) {
+                    continue;
+                }
+                if before == results.visible {
+                    results.rows.push(Row {
+                        path: path.clone(),
+                        stamp: file.stamp,
+                        issue: None,
+                    });
+                }
+                results.visible += 1;
+                if !collapsed {
+                    results.rows.push(Row {
+                        path: path.clone(),
+                        stamp: file.stamp,
+                        issue: Some(index),
+                    });
+                }
+            }
+            if before == results.visible && file.degraded.is_some() && !self.filters.active() {
+                results.rows.push(Row {
+                    path,
+                    stamp: file.stamp,
+                    issue: None,
+                });
+            }
+        }
+        let previous = self
+            .selection
+            .and_then(|index| self.results.rows.get(index));
+        self.selection = previous.and_then(|row| results.rows.iter().position(|new| new == row));
+        if self.selection.is_none() {
+            self.details = false;
+            self.selection = results
+                .rows
+                .iter()
+                .position(|row| row.issue.is_some())
+                .or_else(|| (!results.rows.is_empty()).then_some(0));
+        }
+        self.results = results;
+        cx.notify();
+    }
+
+    fn refilter(&mut self, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        self.selection = None;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.rebuild(cx);
+    }
+
+    fn select(
+        &mut self,
+        index: usize,
+        activate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.results.rows.get(index) else {
+            return;
+        };
+        self.selection = Some(index);
+        self.details = row.issue.is_some();
+        window.focus(&self.focus, cx);
+        if activate {
+            let path = row.path.as_ref().clone();
+            if let Some(issue) = row.issue {
+                self.service.update(cx, |service, cx| {
+                    if let Some(issue) = service
+                        .results
+                        .get(&path)
+                        .and_then(|file| file.issues.get(issue))
+                    {
+                        service.reveal(path, issue.range, window, cx);
+                    }
+                });
+            } else {
+                if !self.collapsed.remove(&path) {
+                    self.collapsed.insert(path);
+                }
+                self.rebuild(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.details = false;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else if !self.focus.is_focused(window) {
+            return;
+        } else if key == "/" {
+            if let Some(search) = &self.search {
+                window.focus(&search.focus_handle(cx), cx);
+            }
+        } else if let Some(index) = self.selection {
+            let next = match key {
+                "up" => index.saturating_sub(1),
+                "down" => (index + 1).min(self.results.rows.len().saturating_sub(1)),
+                "space" | "enter" => index,
+                _ => return,
+            };
+            self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+            self.select(next, key == "enter", window, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+    }
+
+    fn filter_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = cx.weak_entity();
+        let count = self.filters.values.len();
+        let label = if count == 0 {
+            "Filter".to_string()
+        } else {
+            format!("Filter ({count})")
+        };
+        PopoverMenu::new("quality-filters")
+            .trigger(
+                Button::new("filter", label).tab_index(0_isize).start_icon(
+                    Icon::new(IconName::Filter)
+                        .size(IconSize::Small)
+                        .color(if count == 0 {
+                            Color::Muted
+                        } else {
+                            Color::Accent
+                        }),
+                ),
+            )
+            .menu(move |window, cx| {
+                Some(ContextMenu::build(window, cx, |mut menu, _, cx| {
+                    let Some(panel) = panel.upgrade() else {
+                        return menu;
+                    };
+                    for filter in [Filter::Severity, Filter::Rule, Filter::Source] {
+                        let current = panel.read(cx).filters.values.get(&filter).cloned();
+                        let label = current.as_ref().map_or_else(
+                            || filter.label().to_owned(),
+                            |value| format!("{} · {value}", filter.label()),
+                        );
+                        let panel = panel.clone();
+                        menu = menu.submenu(label, move |mut menu, _, cx| {
+                            let values = panel
+                                .read(cx)
+                                .service
+                                .read(cx)
+                                .results
+                                .values()
+                                .flat_map(|file| &file.issues)
+                                .map(|issue| filter.value(issue))
+                                .collect::<BTreeSet<_>>();
+                            for value in std::iter::once(None).chain(values.into_iter().map(Some)) {
+                                let panel = panel.clone();
+                                let label = value.unwrap_or("All").to_string();
+                                let checked = current.as_deref() == value;
+                                let value = value.map(str::to_owned);
+                                menu = menu.toggleable_entry(
+                                    label,
+                                    checked,
+                                    IconPosition::End,
+                                    None,
+                                    move |_, cx| {
+                                        panel.update(cx, |this, cx| {
+                                            if let Some(value) = &value {
+                                                this.filters.values.insert(filter, value.clone());
+                                            } else {
+                                                this.filters.values.remove(&filter);
+                                            }
+                                            this.refilter(cx);
+                                        });
+                                    },
+                                );
+                            }
+                            menu
+                        });
+                    }
+                    let disabled = disabled_rules(cx).map(str::to_owned).collect::<Vec<_>>();
+                    menu.when(!disabled.is_empty(), |menu| {
+                        menu.separator()
+                            .submenu("Enable Rule for User", move |mut menu, _, _| {
+                                for rule in &disabled {
+                                    let panel = panel.clone();
+                                    let rule = rule.clone();
+                                    menu = menu.entry(rule.clone(), None, move |_, cx| {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.set_rule_enabled(rule.clone(), true, cx);
+                                        });
+                                    });
+                                }
+                                menu
+                            })
+                    })
+                }))
+            })
+    }
+
+    fn scan_menu(&self) -> impl IntoElement {
+        let service = self.service.clone();
+        PopoverMenu::new("quality-scan")
+            .trigger(
+                Button::new("analyze", "Analyze")
+                    .tab_index(0_isize)
+                    .start_icon(
+                        Icon::new(IconName::PlayFilled)
+                            .size(IconSize::Small)
+                            .color(Color::Accent),
+                    )
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+            )
+            .menu(move |window, cx| {
+                Some(ContextMenu::build(window, cx, |menu, _, cx| {
+                    let directory = service
+                        .read(cx)
+                        .current
+                        .as_deref()
+                        .and_then(|path| path.parent())
+                        .map(|path| path.to_path_buf());
+                    let service = service.clone();
+                    let picker=service.downgrade();
+                    menu.action("Current File", Box::new(super::AnalyzeCurrentFile))
+                        .action("Open Files", Box::new(super::AnalyzeOpenFiles))
+                        .when_some(directory, |menu, directory| {
+                            menu.entry("Current File’s Directory", None, move |_, cx| {
+                                service.update(cx, |service, cx| {
+                                    service.scan(Scope::Directory(directory.clone()), cx)
+                                });
+                            })
+                        })
+                        .entry("Choose File or Folder…",None,move |_,cx|{
+                            let picker=picker.clone();
+                            let selection=cx.prompt_for_paths(gpui::PathPromptOptions{
+                                files:true,directories:true,multiple:false,prompt:Some("Analyze".into())
+                            });
+                            cx.spawn(async move|cx|{
+                                let selection=selection.await;
+                                if let Some(service)=picker.upgrade(){
+                                    service.update(cx,|service,cx|match selection {
+                                        Ok(Ok(Some(paths)))=>{
+                                            if let Some(path)=paths.into_iter().next(){
+                                                if service.project.read(cx).project_path_for_absolute_path(&path,cx).is_some(){
+                                                    service.scan(Scope::Directory(path),cx);
+                                                }else{
+                                                    service.status="Choose a file or directory in this project".into();
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }
+                                        Ok(Ok(None))=>{}
+                                        _=>{
+                                            service.status="Could not open the file picker".into();
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            }).detach();
+                        })
+                        .action("Workspace", Box::new(super::AnalyzeWorkspace))
+                        .separator()
+                        .action("Restart Analyzer", Box::new(super::RestartEngine))
+                }))
+            })
+    }
+
+    fn toolbar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
+        let running = self.service.read(cx).running;
+        h_flex()
+            .flex_shrink_0()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .when(!compact, |bar| bar.child(Label::new("Code Quality").mr_2()))
+            .children(
+                [
+                    (
+                        false,
+                        if compact {
+                            "Analyzed"
+                        } else {
+                            "Analyzed Files"
+                        },
+                    ),
+                    (true, "Current File"),
+                ]
+                .into_iter()
+                .map(|(current, title)| {
+                    Button::new(title, title)
+                        .toggle_state(current == self.current_only)
+                        .tab_index(0_isize)
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.current_only = current;
+                            this.refilter(cx);
+                        }))
+                }),
+            )
+            .child(div().flex_1())
+            .when(!running, |bar| bar.child(self.scan_menu()))
+            .when(running, |bar| {
+                bar.child(
+                    Button::new("cancel", "Cancel")
+                        .tab_index(0_isize)
+                        .start_icon(
+                            Icon::new(IconName::Stop)
+                                .size(IconSize::Small)
+                                .color(Color::Error),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.service.update(cx, |service, cx| service.cancel(cx));
+                        })),
+                )
+            })
+            .child(
+                IconButton::new("quality-settings", IconName::Settings)
+                    .tab_index(0_isize)
+                    .tooltip(Tooltip::text("Code Quality Settings"))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(
+                            Box::new(zed_actions::OpenSettingsAt {
+                                path: "code_quality.enabled".into(),
+                                target: Some(zed_actions::OpenSettingsAtTarget::User),
+                            }),
+                            cx,
+                        )
+                    }),
+            )
+    }
+
+    fn filter_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let summary = format!(
+            "{} / {} {} · {} {}",
+            self.results.visible,
+            self.results.total,
+            if self.results.total == 1 {
+                "issue"
+            } else {
+                "issues"
+            },
+            self.results.files,
+            if self.results.files == 1 {
+                "file"
+            } else {
+                "files"
+            },
+        );
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .child(
+                h_flex()
+                    .h_7()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1p5()
+                    .gap_1()
+                    .border_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .rounded_md()
+                    .bg(cx.theme().colors().editor_background)
+                    .child(
+                        Icon::new(IconName::MagnifyingGlass)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .children(self.search.clone()),
+            )
+            .child(self.filter_menu(cx))
+            .when(self.filters.active(), |bar| {
+                bar.child(
+                    IconButton::new("clear-quality-filters", IconName::Close)
+                        .tab_index(0_isize)
+                        .tooltip(Tooltip::text("Clear Search and Filters"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(editor) = &this.search {
+                                editor.update(cx, |editor, cx| editor.set_text("", window, cx));
+                            }
+                            this.filters = Filters::default();
+                            this.refilter(cx);
+                        })),
+                )
+            })
+            .child(
+                Label::new(summary)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+    }
+
+    fn draft(&mut self, row: &Row, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = row.issue {
+            let Some(position) = self.results.rows.iter().position(|current| current == row) else {
+                return;
+            };
+            self.selection = Some(position);
+            self.details = true;
+            cx.notify();
+            self.service.update(cx, |service, cx| {
+                service.draft(
+                    row.path.as_ref().clone(),
+                    row.stamp,
+                    index,
+                    intent,
+                    window,
+                    cx,
+                )
+            });
+        }
+    }
+
+    fn render_row(&self, index: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let row = self.results.rows.get(index)?;
+        let file = self.service.read(cx).results.get(row.path.as_ref())?;
+        let header = row.issue.is_none();
+        let target = row.clone();
+        let item = ListItem::new(("quality-row", index))
+            .toggle_state(self.selection == Some(index))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    if this.results.rows.get(index) == Some(&target) {
+                        this.select(index, header || event.click_count() >= 2, window, cx);
+                    }
+                }),
+            );
+        let path = self.service.read(cx).display_path(&row.path, cx);
+        Some(if let Some(issue) = row.issue {
+            let issue = file.issues.get(issue)?;
+            let color = match issue.severity.as_str() {
+                "BLOCKER" | "CRITICAL" => Color::Error,
+                "MAJOR" => Color::Warning,
+                _ => Color::Muted,
+            };
+            let message = issue.message.clone();
+            let can_use_agent = self.service.read(cx).agent_available(&row.path, cx);
+            let item = item
+                .indent_level(1)
+                .when(can_use_agent, |item| {
+                    let row = row.clone();
+                    item.end_slot_on_hover(
+                        IconButton::new(("quality-add-agent", index), IconName::Sparkle)
+                            .tooltip(Tooltip::text("Add issue and affected lines to Agent draft"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.draft(&row, Intent::Add, window, cx);
+                            })),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .child(
+                            Label::new(issue.severity.clone())
+                                .size(LabelSize::Small)
+                                .color(color)
+                                .flex_none(),
+                        )
+                        .child(Label::new(message.clone()).truncate().flex_1())
+                        .child(
+                            Label::new(issue.rule.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            Label::new(location(issue.range))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .flex_none(),
+                        ),
+                );
+            let row = row.clone();
+            let panel = cx.weak_entity();
+            let has_fix = !issue.fixes.is_empty();
+            ui::right_click_menu(("quality-context", index))
+                .trigger(move |active, _, _| {
+                    if active {
+                        item.toggle_state(true)
+                    } else {
+                        item.tooltip(move |_, cx| Tooltip::simple(message.clone(), cx))
+                    }
+                })
+                .maybe_menu(move |window, cx| {
+                    let panel = panel.upgrade()?;
+                    let row = row.clone();
+                    let issue = row.clone();
+                    let view = panel.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        let mut menu = menu.entry(
+                            if has_fix {
+                                "Review Quick Fix"
+                            } else {
+                                "Show Rule Details"
+                            },
+                            None,
+                            move |window, cx| {
+                                view.update(cx, |view, cx| {
+                                    if let Some(index) =
+                                        view.results.rows.iter().position(|item| item == &issue)
+                                    {
+                                        view.select(index, false, window, cx);
+                                    }
+                                })
+                            },
+                        );
+                        if can_use_agent {
+                            menu = menu.separator();
+                            for intent in [Intent::Add, Intent::Explain, Intent::Fix] {
+                                let panel = panel.clone();
+                                let row = row.clone();
+                                menu = menu.entry(intent.label(), None, move |window, cx| {
+                                    panel.update(cx, |view, cx| {
+                                        view.draft(&row, intent, window, cx)
+                                    });
+                                });
+                            }
+                        }
+                        menu
+                    }))
+                })
+                .into_any_element()
+        } else {
+            let collapsed = self.collapsed.contains(row.path.as_ref());
+            let tooltip = file
+                .degraded
+                .as_ref()
+                .map_or_else(|| path.clone(), |reason| format!("{path}\n{reason}"));
+            item.start_slot(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(IconSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(Label::new(path).truncate_start().flex_1())
+                    .when_some(file.degraded.clone(), |row, reason| {
+                        row.child(
+                            Label::new(reason)
+                                .color(Color::Warning)
+                                .size(LabelSize::Small)
+                                .truncate()
+                                .flex_1(),
+                        )
+                    })
+                    .child(
+                        Label::new(file.issues.len().to_string())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+            .tooltip(move |_, cx| Tooltip::simple(tooltip.clone(), cx))
+            .into_any_element()
+        })
+    }
+
+    fn issue_details(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let row = self.results.rows.get(self.selection?)?;
+        let index = row.issue?;
+        let path = row.path.as_ref();
+        let file = self.service.read(cx).results.get(path)?;
+        if row.stamp != file.stamp {
+            return None;
+        }
+        let issue = file.issues.get(index)?;
+        let rule = issue.rule.clone();
+        let disabled = disabled_rules(cx).any(|key| key == rule);
+        let mut details = v_flex()
+            .id(("quality-details", self.selection?))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p_2()
+            .gap_2()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .w_full()
+                    .child(
+                        IconButton::new("close-details", IconName::ArrowLeft)
+                            .tab_index(0_isize)
+                            .tooltip(Tooltip::text("Back to Issues"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.details = false;
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(Label::new(issue.rule.clone()).color(Color::Accent))
+                    .child(
+                        Label::new(format!("{} · {}", issue.severity, issue.kind))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate()
+                            .flex_1(),
+                    )
+                    .child(
+                        Button::new("open-location", format!("Go to {}", location(issue.range)))
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(index) = this.selection {
+                                    this.select(index, true, window, cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                Label::new(self.service.read(cx).display_path(&path, cx))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate_start(),
+            )
+            .child(Label::new(issue.message.clone()))
+            .when(self.service.read(cx).agent_available(path, cx), |details| {
+                details.child(
+                    h_flex().w_full().flex_wrap().gap_1().children(
+                        [Intent::Add, Intent::Explain, Intent::Fix]
+                            .into_iter()
+                            .map(|intent| {
+                                let row = row.clone();
+                                Button::new(intent.label(), intent.label())
+                                    .tab_index(0_isize)
+                                    .style(ButtonStyle::Outlined)
+                                    .when(intent == Intent::Add, |button| {
+                                        button.start_icon(
+                                            Icon::new(IconName::Sparkle)
+                                                .size(IconSize::Small)
+                                                .color(Color::Accent),
+                                        )
+                                    })
+                                    .tooltip(Tooltip::text(
+                                        "Append this issue and its code to a draft for review",
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.draft(&row, intent, window, cx)
+                                    }))
+                            }),
+                    ),
+                )
+            })
+            .child(
+                Button::new(
+                    "toggle-rule",
+                    if disabled {
+                        "Enable Rule for User"
+                    } else {
+                        "Disable Rule for User"
+                    },
+                )
+                .tab_index(0_isize)
+                .tooltip(Tooltip::text("Project settings can override user rules"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_rule_enabled(rule.clone(), disabled, cx);
+                })),
+            )
+            .when(!issue.impacts.is_empty(), |details| {
+                details.child(
+                    Label::new(issue.impacts.clone())
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                )
+            });
+        for (related_index, related) in issue.related.iter().enumerate() {
+            let path = path.clone();
+            let range = related.range;
+            details = details.child(
+                Button::new(
+                    ("related", related_index),
+                    format!("{} · {}", location(range), related.message),
+                )
+                .truncate(true)
+                .tab_index(0_isize)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.service.update(cx, |service, cx| {
+                        service.reveal(path.clone(), range, window, cx)
+                    });
+                })),
+            );
+        }
+        for (fix_index, fix) in issue.fixes.iter().enumerate() {
+            if fix.edits.is_empty() {
+                continue;
+            }
+            let path = path.clone();
+            let stamp = row.stamp;
+            details = details.child(
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(cx.theme().colors().editor_background)
+                    .child(Label::new(fix.message.clone()))
+                    .children(fix.edits.iter().map(|edit| {
+                        let [_, _, line, column] = edit.range;
+                        let replacement = if edit.text.is_empty() {
+                            "Delete"
+                        } else {
+                            &edit.text
+                        };
+                        Label::new(format!(
+                            "{}–{}:{} → {}",
+                            location(edit.range),
+                            line.saturating_add(1),
+                            column.saturating_add(1),
+                            replacement
+                        ))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                    }))
+                    .child(
+                        Button::new(("apply-fix", fix_index), "Apply Quick Fix")
+                            .tab_index(0_isize)
+                            .style(ButtonStyle::Outlined)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // A queued click must never apply a different fix after a rescan.
+                                if this
+                                    .service
+                                    .read(cx)
+                                    .results
+                                    .get(&path)
+                                    .is_some_and(|file| file.stamp == stamp)
+                                {
+                                    this.service.update(cx, |service, cx| {
+                                        service.apply_fix(
+                                            path.clone(),
+                                            index,
+                                            fix_index,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            })),
+                    ),
+            );
+        }
+        details = details
+            .child(
+                Label::new(if issue.name.is_empty() {
+                    "Rule Details".to_owned()
+                } else {
+                    issue.name.clone()
+                })
+                .weight(gpui::FontWeight::SEMIBOLD),
+            )
+            .child(if issue.description.is_empty() {
+                Label::new("No local description available.").color(Color::Muted)
+            } else {
+                Label::new(issue.description.clone()).render_code_spans()
+            });
+        Some(details.into_any_element())
+    }
+
+    fn content(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let service = self.service.read(cx);
+        let status = service.status.clone();
+        let failed = !service.running && service.last_error.is_some();
+        let empty = if failed && self.results.files == 0 {
+            "Analysis failed"
+        } else if let Some(reason) = service.blocked(cx) {
+            reason
+        } else if self.current_only && service.current.is_none() {
+            "No active file"
+        } else if self.results.files == 0 {
+            if service.running {
+                "Analyzing…"
+            } else if self.current_only {
+                "Current file has not been analyzed"
+            } else {
+                "No files analyzed yet"
+            }
+        } else if self.filters.active() {
+            "No matching issues"
+        } else {
+            "No issues in analyzed files"
+        };
+        let details = if self.details {
+            self.issue_details(cx)
+        } else {
+            None
+        };
+        let mut body = h_flex().w_full().flex_1().min_h_0();
+        if !compact || details.is_none() {
+            body = if self.results.rows.is_empty() {
+                body.justify_center()
+                    .child(Label::new(empty).color(Color::Muted))
+            } else {
+                body.child(
+                    uniform_list(
+                        "quality-results",
+                        self.results.rows.len(),
+                        cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .filter_map(|index| this.render_row(index, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.scroll)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full(),
+                )
+            };
+        }
+        v_flex()
+            .size_full()
+            .bg(cx.theme().colors().panel_background)
+            .child(self.toolbar(compact, cx))
+            .child(self.filter_bar(cx))
+            .child(body.children(details))
+            .child(
+                h_flex()
+                    .id("quality-status")
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(
+                        Label::new(status.clone())
+                            .size(LabelSize::Small)
+                            .color(if failed { Color::Error } else { Color::Muted })
+                            .truncate(),
+                    )
+                    .tooltip(move |_, cx| Tooltip::simple(status.clone(), cx)),
+            )
+    }
+}
+
+fn disabled_rules(cx: &App) -> impl Iterator<Item = &str> {
+    cx.global::<SettingsStore>()
+        .get_content_for_file(SettingsFile::User)
+        .and_then(|settings| settings.project.code_quality.as_ref()?.rules.as_ref())
+        .into_iter()
+        .flatten()
+        .filter(|(_, rule)| rule.enabled == Some(false))
+        .map(|(key, _)| key.as_str())
+}
+
+fn update_rule(settings: &mut SettingsContent, rule: String, enabled: bool) {
+    settings
+        .project
+        .code_quality
+        .get_or_insert_default()
+        .rules
+        .get_or_insert_default()
+        .entry(rule)
+        .or_default()
+        .enabled = Some(enabled);
+}
+
+fn location([line, column, _, _]: [u32; 4]) -> String {
+    format!("{}:{}", line.saturating_add(1), column.saturating_add(1))
+}
+
+impl Render for QualityPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = cx.entity();
+        div()
+            .key_context("CodeQualityPanel")
+            .track_focus(&self.focus)
+            .size_full()
+            .overflow_hidden()
+            .on_action(cx.listener(
+                |this, _: &zed_actions::agent::AddSelectionToThread, window, cx| {
+                    if let Some(row) = this
+                        .selection
+                        .and_then(|index| this.results.rows.get(index))
+                        .filter(|row| row.issue.is_some())
+                        .cloned()
+                    {
+                        this.draft(&row, Intent::Add, window, cx);
+                    }
+                    cx.stop_propagation();
+                },
+            ))
+            .on_key_down(cx.listener(Self::key_down))
+            .child(container_query(move |size, _, cx| {
+                panel.update(cx, |this, cx| this.content(size.width < px(760.), cx))
+            }))
+    }
+}
+
+impl EventEmitter<PanelEvent> for QualityPanel {}
+
+impl Focusable for QualityPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Panel for QualityPanel {
+    fn persistent_name() -> &'static str {
+        "CodeQualityPanel"
+    }
+    fn panel_key() -> &'static str {
+        Self::persistent_name()
+    }
+    fn position(&self, _: &Window, _: &App) -> DockPosition {
+        DockPosition::Bottom
+    }
+    fn position_is_valid(&self, position: DockPosition) -> bool {
+        position == DockPosition::Bottom
+    }
+    fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
+    fn default_size(&self, _: &Window, _: &App) -> Pixels {
+        px(340.)
+    }
+    fn min_size(&self, _: &Window, _: &App) -> Option<Pixels> {
+        Some(px(160.))
+    }
+    fn activation_priority(&self) -> u32 {
+        5
+    }
+    fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
+        Some(IconName::ListTodo)
+    }
+    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
+        Some("Code Quality")
+    }
+    fn icon_label(&self, _: &Window, cx: &App) -> Option<String> {
+        let service = self.service.read(cx);
+        if service.running {
+            return Some("…".into());
+        }
+        let count = service
+            .results
+            .values()
+            .map(|file| file.issues.len())
+            .sum::<usize>();
+        (count > 0).then(|| count.to_string())
+    }
+    fn toggle_action(&self) -> Box<dyn Action> {
+        Box::new(ToggleFocus)
+    }
+
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = active;
+        if !active {
+            return;
+        }
+        if self.search.is_none() {
+            let search = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text("Search issues, rules or files…", window, cx);
+                editor
+            });
+            cx.subscribe(&search, |this, editor, event, cx| {
+                if let EditorEvent::BufferEdited = event {
+                    this.filters.query = editor.read(cx).text(cx).trim().to_lowercase();
+                    this.refilter(cx);
+                }
+            })
+            .detach();
+            self.search = Some(search);
+        }
+        self.rebuild(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code_quality::{FileResult, Related};
+    use gpui::TestAppContext;
+    use project::{FakeFs, Project};
+    use workspace::MultiWorkspace;
+
+    #[test]
+    fn code_quality_rule_switch_preserves_parameters() -> anyhow::Result<()> {
+        let mut settings: SettingsContent = serde_json::from_str(
+            r#"{"code_quality":{"rules":{"python:S1":{"parameters":{"threshold":"2"}}}}}"#,
+        )?;
+        for enabled in [false, true] {
+            update_rule(&mut settings, "python:S1".into(), enabled);
+            let rule = settings
+                .project
+                .code_quality
+                .as_ref()
+                .and_then(|quality| quality.rules.as_ref()?.get("python:S1"))
+                .expect("configured rule");
+            assert_eq!(rule.enabled, Some(enabled));
+            assert_eq!(
+                rule.parameters
+                    .as_ref()
+                    .and_then(|parameters| parameters.get("threshold"))
+                    .map(String::as_str),
+                Some("2")
+            );
+        }
+        Ok(())
+    }
+
+    fn issue(rule: &str, severity: &str, message: &str) -> Issue {
+        Issue {
+            rule: rule.into(),
+            name: "Local rule".into(),
+            severity: severity.into(),
+            kind: "CODE_SMELL".into(),
+            message: message.into(),
+            description: "Local documentation".into(),
+            impacts: String::new(),
+            range: [0, 2, 0, 3],
+            fixes: Vec::new(),
+            related: vec![Related {
+                message: "See also".into(),
+                range: [1, 0, 1, 1],
+            }],
+        }
+    }
+
+    #[gpui::test]
+    async fn code_quality_fix_is_atomic_versioned_and_undoable(cx: &mut TestAppContext) {
+        use crate::code_quality::{Edit, Fix, fixes::Provider};
+        use editor::CodeActionProvider;
+        use gpui::UpdateGlobal as _;
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            crate::init(cx);
+            editor::init(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let original = "print('😀') # comment";
+        fs.insert_tree(
+            util::path!("/root"),
+            serde_json::json!({"check.py":original}),
+        )
+        .await;
+        let project = Project::test(fs, [util::path!("/root").as_ref()], cx).await;
+        let path = PathBuf::from(util::path!("/root/check.py"));
+        let buffer = project
+            .update(cx, |project, cx| {
+                let location = project.find_project_path(&path, cx).expect("project file");
+                project.open_buffer(location, cx)
+            })
+            .await
+            .expect("file");
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        cx.run_until_parked();
+        let panel = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.focus_panel::<QualityPanel>(window, cx)
+            })
+            .expect("panel");
+        let service = panel.read_with(&*cx, |panel, _| panel.service.clone());
+        let mut finding = issue("python:S139", "MINOR", "Move comment");
+        finding.range = [0, 12, 0, 21];
+        finding.related = vec![Related {
+            message: "Expression".into(),
+            range: [0, 0, 0, 5],
+        }];
+        finding.fixes.push(Fix {
+            message: "Move comment".into(),
+            edits: vec![
+                Edit {
+                    range: [0, 11, 0, 21],
+                    text: String::new(),
+                },
+                Edit {
+                    range: [0, 0, 0, 0],
+                    text: "# comment\n".into(),
+                },
+            ],
+        });
+        service.update(cx, |view, cx| {
+            view.publish(&path, std::slice::from_ref(&finding), cx)
+                .expect("diagnostic");
+            view.results.insert(
+                path.clone(),
+                FileResult {
+                    stamp: 42,
+                    buffer: Some((buffer.entity_id(), buffer.read(cx).version())),
+                    issues: vec![finding],
+                    ..Default::default()
+                },
+            );
+            let entries = buffer.read(cx).buffer_diagnostics(Some(view.server));
+            assert_eq!(entries.len(), 2);
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| entry.diagnostic.is_primary)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| !entry.diagnostic.is_primary)
+                    .count(),
+                1
+            );
+        });
+        let provider = Provider(service.downgrade());
+        let mut actions = cx
+            .update(|window, cx| {
+                let anchor = buffer.read(cx).anchor_before(0usize);
+                provider.code_actions(&buffer, anchor..anchor, window, cx)
+            })
+            .await
+            .expect("actions");
+        let action = actions.pop().expect("one action");
+        let apply = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                provider.apply_code_action(buffer.clone(), action.clone(), true, window, cx)
+            })
+        };
+        apply(cx).await.expect("valid fix");
+        buffer.update(cx, |buffer, cx| {
+            assert_eq!(buffer.text(), "# comment\nprint('😀')");
+            buffer.undo(cx).expect("one undo");
+            assert_eq!(buffer.text(), original);
+        });
+        assert!(
+            apply(cx).await.is_err(),
+            "undo cannot restore a stale action"
+        );
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .project
+                        .code_quality
+                        .get_or_insert_default()
+                        .enabled = Some(false)
+                });
+            })
+        });
+        cx.run_until_parked();
+        service.read_with(&*cx, |view, cx| {
+            assert_eq!(view.blocked(cx), Some("Disabled"));
+            assert!(view.results.is_empty());
+            assert!(
+                buffer
+                    .read(cx)
+                    .buffer_diagnostics(Some(view.server))
+                    .is_empty()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn code_quality_agent_uses_the_issue_file_and_refuses_stale_content(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::code_quality::set_quality_agent;
+        use gpui::UpdateGlobal as _;
+        use settings::Settings as _;
+        #[derive(Default)]
+        struct Drafts(Vec<(String, String)>);
+        impl gpui::Global for Drafts {}
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            crate::init(cx);
+            editor::init(cx);
+            if project::DisableAiSettings::try_get(cx).is_none() {
+                project::DisableAiSettings::register(cx);
+            }
+            cx.set_global(Drafts::default());
+            set_quality_agent(
+                |_, buffer, range, summary, _, cx| {
+                    let code = buffer
+                        .read(cx)
+                        .snapshot()
+                        .text_for_range(range)
+                        .collect::<String>();
+                    cx.global_mut::<Drafts>().0.push((summary, code));
+                    Ok(())
+                },
+                cx,
+            );
+        });
+        let fs = FakeFs::new(cx.executor());
+        let code = "const value = foo();\nif (value === value) show();\n";
+        fs.insert_tree(
+            util::path!("/root"),
+            serde_json::json!({"Main.java":"class Main {}","check.js":code}),
+        )
+        .await;
+        let project = Project::test(fs, [util::path!("/root").as_ref()], cx).await;
+        let path = PathBuf::from(util::path!("/root/check.js"));
+        let buffer = project
+            .update(cx, |project, cx| {
+                let location = project.find_project_path(&path, cx).expect("project file");
+                project.open_buffer(location, cx)
+            })
+            .await
+            .expect("file");
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        cx.run_until_parked();
+        let panel = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.focus_panel::<QualityPanel>(window, cx)
+            })
+            .expect("panel");
+        let service = panel.read_with(&*cx, |panel, _| panel.service.clone());
+        let mut finding = issue("javascript:S6679", "MINOR", "Use Number.isNaN");
+        finding.range = [1, 4, 1, 19];
+        service.update(cx, |view, cx| {
+            view.current = Some(util::path!("/root/Main.java").into());
+            view.results.insert(
+                path.clone(),
+                FileResult {
+                    stamp: 7,
+                    buffer: Some((buffer.entity_id(), buffer.read(cx).version())),
+                    digest: Some(ring::digest::digest(&ring::digest::SHA256, code.as_bytes())),
+                    issues: vec![finding],
+                    ..Default::default()
+                },
+            );
+        });
+        let draft = |cx: &mut gpui::VisualTestContext, stamp| {
+            service.update_in(cx, |view, window, cx| {
+                view.draft(path.clone(), stamp, 0, Intent::Fix, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        draft(cx, 7);
+        cx.update(|_, cx| {
+            let drafts = &cx.global::<Drafts>().0;
+            let (summary, snippet) = drafts.first().expect("attached issue");
+            assert!(summary.contains("javascript:S6679") && summary.contains("check.js:2:5"));
+            assert!(!summary.contains("Main.java"));
+            assert_eq!(snippet, "if (value === value) show();");
+        });
+        draft(cx, 6);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "// changed\n")], None, cx);
+        });
+        draft(cx, 7);
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.disable_ai = Some(true.into())
+                });
+            })
+        });
+        cx.run_until_parked();
+        service.read_with(&*cx, |service, cx| {
+            assert!(!service.agent_available(&path, cx));
+            assert_eq!(cx.global::<Drafts>().0.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn code_quality_scope_filters_and_details(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            crate::init(cx);
+            editor::init(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        cx.run_until_parked();
+        let panel = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.focus_panel::<QualityPanel>(window, cx)
+            })
+            .expect("Code Quality panel registered");
+        let service = panel.read_with(&*cx, |panel, _| panel.service.clone());
+        service.update(cx, |service, cx| {
+            let current = PathBuf::from(util::path!("/root/a.py"));
+            service.current = Some(current.clone());
+            service.results.insert(
+                current,
+                FileResult {
+                    issues: vec![
+                        issue("python:S1", "INFO", "Remove unused variable"),
+                        issue("python:S2", "MAJOR", "Repeated code"),
+                    ],
+                    ..Default::default()
+                },
+            );
+            service.results.insert(
+                PathBuf::from(util::path!("/other/a.py")),
+                FileResult {
+                    issues: vec![issue("other:S1", "INFO", "Remove unused variable")],
+                    ..Default::default()
+                },
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            assert_eq!((panel.results.files, panel.results.visible), (2, 3));
+            panel.current_only = true;
+            panel.refilter(cx);
+            assert_eq!((panel.results.files, panel.results.total), (1, 2));
+            panel.current_only = false;
+            panel.filters.values.insert(Filter::Source, "python".into());
+            panel.refilter(cx);
+            assert_eq!(panel.results.visible, 2);
+            panel.filters.values.insert(Filter::Severity, "INFO".into());
+            panel.refilter(cx);
+            assert_eq!(panel.results.visible, 1);
+            panel
+                .filters
+                .values
+                .insert(Filter::Rule, "python:S2".into());
+            panel.refilter(cx);
+            assert_eq!(panel.results.visible, 0);
+            panel
+                .filters
+                .values
+                .insert(Filter::Rule, "python:S1".into());
+            panel.refilter(cx);
+            assert_eq!((panel.results.visible, panel.results.total), (1, 3));
+            window.focus(&panel.focus, cx);
+        });
+        cx.simulate_keystrokes("space");
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.details);
+            assert!(panel.issue_details(cx).is_some());
+            assert_eq!(location([0, 2, 0, 3]), "1:3");
+            panel.select(0, true, window, cx);
+            assert_eq!(panel.results.rows.len(), 1);
+            assert_eq!(panel.results.visible, 1);
+            panel
+                .search
+                .as_ref()
+                .expect("search editor")
+                .update(cx, |editor, cx| {
+                    editor.set_text("REPEATED", window, cx);
+                });
+        });
+        cx.run_until_parked();
+        panel.read_with(&*cx, |panel, _| {
+            assert_eq!((panel.results.visible, panel.results.total), (0, 3));
+            assert!(!panel.details);
+        });
+    }
+}
