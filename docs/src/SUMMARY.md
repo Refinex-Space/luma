@@ -1,6 +1,6 @@
 # Summary
 
-# Welcome
+# Luma
 
 - [Getting Started](./getting-started.md)
 - [Installation](./installation.md)
@@ -49,7 +49,7 @@
 - [AI Quick Start](./ai/quick-start.md)
 - [AI by Company](./ai/by-company.md)
 - [Agents](./ai/agents.md)
-  - [Zed Agent](./ai/zed-agent.md)
+  - [Luma Agent](./ai/zed-agent.md)
   - [External Agents](./ai/external-agents.md)
   - [Terminal Threads](./ai/terminal-threads.md)
 - [Agent Panel](./ai/agent-panel.md)
@@ -72,7 +72,7 @@
 - [AI Privacy](./ai/privacy-and-security.md)
   - [Feedback and Training Data](./ai/ai-improvement.md)
 
-# Account & Billing
+# Zed Account & Billing
 
 - [Authenticate](./authentication.md)
 - [Plans & Pricing](./account/plans-and-pricing.md)
@@ -223,9 +223,9 @@
 - [All Actions](./all-actions.md)
 - [CLI Reference](./reference/cli.md)
 
-# Developing Zed
+# Developing Luma
 
-- [Developing Zed](./development.md)
+- [Developing Luma](./development.md)
   - [Database internals](./development/database.md)
   - [Code Quality internals](./development/code-quality.md)
   - [Build the Code Quality bundle](./development/code-quality-bundle.md)

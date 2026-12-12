@@ -1629,10 +1629,10 @@ impl Sidebar {
         let resolve_agent_icon = |agent_id: &AgentId| -> (IconName, Option<SharedString>) {
             let agent = Agent::from(agent_id.clone());
             let icon = match agent {
-                Agent::NativeAgent => IconName::ZedAgent,
+                Agent::NativeAgent => IconName::LumaAgent,
                 Agent::Custom { .. } => IconName::Terminal,
 
-                _ => IconName::ZedAgent,
+                _ => IconName::LumaAgent,
             };
             let icon_from_external_svg = agent_server_store
                 .as_ref()
@@ -7957,7 +7957,7 @@ impl Sidebar {
             "acp",
             ui::t("Looking for threads from external agents?"),
             ui::t(
-                "Import threads from agents like Claude Agent, Codex, and more, whether started in Zed or another client.",
+                "Import threads from agents like Claude Agent, Codex, and more, whether started in Luma or another client.",
             ),
             if verbose_labels {
                 ui::t("Import Threads from External Agents")

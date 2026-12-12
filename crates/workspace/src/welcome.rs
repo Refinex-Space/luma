@@ -352,7 +352,7 @@ impl WelcomePage {
                 h_flex()
                     .gap_1p5()
                     .child(
-                        Icon::new(IconName::ZedAssistant)
+                        Icon::new(IconName::LumaAssistant)
                             .color(Color::Muted)
                             .size(IconSize::Small),
                     )
@@ -453,9 +453,9 @@ impl Render for WelcomePage {
         };
 
         let welcome_label = if self.fallback_to_recent_projects {
-            ui::t("Welcome back to Zed")
+            ui::t("Welcome back to Luma")
         } else {
-            ui::t("Welcome to Zed")
+            ui::t("Welcome to Luma")
         };
 
         h_flex()
@@ -482,10 +482,10 @@ impl Render for WelcomePage {
                             .justify_center()
                             .mb_4()
                             .gap_4()
-                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(45_f32)))
+                            .child(Vector::square(VectorName::LumaLogo, rems_from_px(45_f32)))
                             .child(
                                 v_flex().child(Headline::new(welcome_label)).child(
-                                    Label::new(ui::t("The editor for what's next"))
+                                    Label::new(ui::t("AI-native developer workbench"))
                                         .size(LabelSize::Small)
                                         .color(Color::Muted)
                                         .italic(),

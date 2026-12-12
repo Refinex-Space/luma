@@ -1,15 +1,15 @@
 ---
-title: Building Zed for Windows
-description: "Guide to building zed for windows for Zed development."
+title: Building Luma for Windows
+description: Build and run Luma from source on Windows.
 ---
 
-# Building Zed for Windows
+# Building Luma for Windows
 
 > The following commands may be executed in any shell.
 
 ## Repository
 
-Clone the [Zed repository](https://github.com/zed-industries/zed).
+Clone [Refinex-Space/luma](https://github.com/Refinex-Space/luma) and run the commands below from the repository root.
 
 ## Dependencies
 
@@ -23,7 +23,7 @@ Clone the [Zed repository](https://github.com/zed-industries/zed).
 
 > Starting with Visual Studio 2026 (or MSVC 14.50), you need to install optional components `MSVC Build Tools for x64/x86 (Latest)` and `C++ Spectre-mitigated libraries for x64/x86 (Latest MSVC)`, since Microsoft has decoupled the MSVC version from the Visual Studio version. The traditional naming format `MSVC v*** - VS YYYY C++ x64/x86 ...` will no longer be applicable to newer MSVC toolchain. See [this blog](https://devblogs.microsoft.com/cppblog/new-release-cadence-and-support-lifecycle-for-msvc-build-tools/) for more details.
 
-If you cannot compile Zed, make sure a Visual Studio installation includes at least the following components:
+If you cannot compile Luma, make sure a Visual Studio installation includes at least the following components:
 
 ```json
 {
@@ -75,6 +75,8 @@ You can export this component list as follows:
 
 ### Notes
 
+The desktop editor does not need PostgreSQL. Skip to [Building from source](#building-from-source) for a desktop build.
+
 Update `pg_hba.conf` in the `data` directory to use `trust` instead of `scram-sha-256` for the `host` method. Otherwise, the connection fails with `password authentication failed`. The file is typically at `C:\Program Files\PostgreSQL\17\data\pg_hba.conf`. After the change, it should look like this:
 
 ```conf
@@ -95,18 +97,18 @@ After this, restart the `postgresql` service. Press `Win`+`R` to open the Run di
 
 ## Building from source
 
-Once you have the dependencies installed, you can build Zed using [Cargo](https://doc.rust-lang.org/cargo/).
+Once you have the dependencies installed, you can build Luma using [Cargo](https://doc.rust-lang.org/cargo/).
 
 For a debug build:
 
 ```sh
-cargo run
+cargo run --locked -p zed --bin zed
 ```
 
 For a release build:
 
 ```sh
-cargo run --release
+cargo run --locked --release -p zed --bin zed
 ```
 
 And to run the tests:
@@ -115,11 +117,11 @@ And to run the tests:
 cargo test --workspace
 ```
 
-> **Note:** Visual regression tests are currently macOS-only and require Screen Recording permission. See [Building Zed for macOS](./macos.md#visual-regression-tests) for details.
+> **Note:** Visual regression tests are currently macOS-only and require Screen Recording permission. See [Building Luma for macOS](./macos.md#visual-regression-tests) for details.
 
 ## Installing from msys2
 
-Zed does not support unofficial MSYS2 Zed packages built for Mingw-w64. Please report any issues you may have with [mingw-w64-zed](https://packages.msys2.org/base/mingw-w64-zed) to [msys2/MINGW-packages/issues](https://github.com/msys2/MINGW-packages/issues?q=is%3Aissue+is%3Aopen+zed).
+The unofficial MSYS2 package for Mingw-w64 installs upstream Zed. Please report any issues you may have with [mingw-w64-zed](https://packages.msys2.org/base/mingw-w64-zed) to [msys2/MINGW-packages/issues](https://github.com/msys2/MINGW-packages/issues?q=is%3Aissue+is%3Aopen+zed).
 
 Please refer to [MSYS2 documentation](https://www.msys2.org/docs/ides-editors/#zed) first.
 
@@ -127,7 +129,7 @@ Please refer to [MSYS2 documentation](https://www.msys2.org/docs/ides-editors/#z
 
 ### Setting `RUSTFLAGS` env var breaks builds
 
-If you set the `RUSTFLAGS` env var, it will override the `rustflags` settings in `.cargo/config.toml` which is required to properly build Zed.
+If you set the `RUSTFLAGS` env var, it will override the `rustflags` settings in `.cargo/config.toml` which is required to properly build Luma.
 
 Because these settings change over time, the resulting build errors may vary from linker failures to other hard-to-diagnose errors.
 
@@ -152,13 +154,13 @@ rustflags = [
 ]
 ```
 
-Or, create a new `.cargo/config.toml` in the parent directory of the Zed repo (see below). This is useful in CI because you do not need to edit the repo's original `.cargo/config.toml`.
+Or, create a new `.cargo/config.toml` in the parent directory of the Luma repo (see below). This is useful in CI because you do not need to edit the repo's original `.cargo/config.toml`.
 
 ```
 upper_dir
 ├── .cargo          // <-- Make this folder
 │   └── config.toml // <-- Make this file
-└── zed
+└── luma
     ├── .cargo
     │   └── config.toml
     └── crates
@@ -181,13 +183,13 @@ Try `cargo clean` and `cargo build`.
 
 This error can happen if you are using the "rust-lld.exe" linker. Consider trying a different linker.
 
-If you are using a global config, consider moving the Zed repository to a nested directory and add a `.cargo/config.toml` with a custom linker config in the parent directory.
+If you are using a global config, consider moving the Luma repository to a nested directory and add a `.cargo/config.toml` with a custom linker config in the parent directory.
 
 See this issue for more information [#12041](https://github.com/zed-industries/zed/issues/12041)
 
 ### Invalid RC path selected
 
-Sometimes, depending on the security rules applied to your laptop, you may get the following error while compiling Zed:
+Sometimes, depending on the security rules applied to your laptop, you may get the following error while compiling Luma:
 
 ```
 error: failed to run custom build command for `zed(C:\Users\USER\src\zed\crates\zed)`
@@ -245,20 +247,6 @@ For more information on this, please see [win32 docs](https://learn.microsoft.co
 
 ### Graphics issues
 
-#### Zed fails to launch
+#### Luma fails to launch
 
-Zed currently uses Vulkan as its graphics API on Windows. If Zed fails to launch, Vulkan is a common cause.
-
-You can check the Zed log at:
-`C:\Users\YOU\AppData\Local\Zed\logs\Zed.log`
-
-If you see messages like:
-
-- `Zed failed to open a window: NoSupportedDeviceFound`
-- `ERROR_INITIALIZATION_FAILED`
-- `GPU Crashed`
-- `ERROR_SURFACE_LOST_KHR`
-
-Vulkan may not be working correctly on your system. Updating GPU drivers often resolves this.
-
-If there's nothing Vulkan-related in the logs and you happen to have Bandicam installed, try uninstalling it. Zed is currently not compatible with Bandicam.
+Check `%LOCALAPPDATA%\Luma\logs\Luma.log` and follow the [Windows troubleshooting guide](../windows.md#troubleshooting).

@@ -58,6 +58,7 @@ if ($Help) {
 
 Push-Location -Path crates/zed
 $channel = Get-Content "RELEASE_CHANNEL"
+$appIconName = if ($channel -eq "stable") { "app-icon" } else { "app-icon-$channel" }
 $env:ZED_RELEASE_CHANNEL = $channel
 $env:RELEASE_CHANNEL = $channel
 Pop-Location
@@ -101,6 +102,8 @@ function PrepareForBundle {
     }
     New-Item -Path "$innoDir" -ItemType Directory -Force
     Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\windows\*" -Destination "$innoDir" -Recurse -Force
+    $license = [System.IO.File]::ReadAllText("$env:ZED_WORKSPACE\LICENSE-GPL")
+    [System.IO.File]::WriteAllText("$innoDir\LICENSE-GPL.txt", $license, [System.Text.Encoding]::UTF8)
     New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force
     New-Item -Path "$innoDir\appx" -ItemType Directory -Force
     New-Item -Path "$innoDir\bin" -ItemType Directory -Force
@@ -113,11 +116,11 @@ function GenerateLicenses {
     . $PSScriptRoot/generate-licenses.ps1
 }
 
-function BuildZedAndItsFriends {
-    Write-Output "Building Zed and its friends, for channel: $channel"
+function BuildLumaAndItsFriends {
+    Write-Output "Building Luma, for channel: $channel"
     # Build zed.exe, cli.exe and auto-update-helper.exe
     cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
-    Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
+    Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Luma.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
     # Build explorer_command_injector.dll
@@ -128,11 +131,15 @@ function BuildZedAndItsFriends {
         "preview" {
             cargo --config .cargo/bundle-config.toml build --release --features preview --no-default-features --package explorer_command_injector --target $target
         }
-        default {
-            cargo --config .cargo/bundle-config.toml build --release --package explorer_command_injector --target $target
+        "nightly" {
+            cargo --config .cargo/bundle-config.toml build --release --features nightly --no-default-features --package explorer_command_injector --target $target
         }
+        "dev" {
+            cargo --config .cargo/bundle-config.toml build --release --no-default-features --package explorer_command_injector --target $target
+        }
+        default { throw "Unsupported channel: $channel" }
     }
-    Copy-Item -Path ".\$CargoOutDir\explorer_command_injector.dll" -Destination "$innoDir\zed_explorer_command_injector.dll" -Force
+    Copy-Item -Path ".\$CargoOutDir\explorer_command_injector.dll" -Destination "$innoDir\luma_explorer_command_injector.dll" -Force
 }
 
 function BuildRemoteServer {
@@ -156,7 +163,7 @@ function BuildRemoteServer {
     Write-Output "Remote server compressed successfully"
 }
 
-function ZipZedAndItsFriendsDebug {
+function ZipLumaAndItsFriendsDebug {
     $items = @(
         ".\$CargoOutDir\zed.pdb",
         ".\$CargoOutDir\cli.pdb",
@@ -204,23 +211,45 @@ function MakeAppx {
         "preview" {
             $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Preview.xml"
         }
-        default {
+        "nightly" {
             $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Nightly.xml"
+        }
+        "dev" {
+            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Dev.xml"
         }
     }
     Copy-Item -Path "$manifestFile" -Destination "$innoDir\make_appx\AppxManifest.xml"
+    $resources = "$innoDir\make_appx\resources"
+    New-Item -Path $resources -ItemType Directory -Force
+    Add-Type -AssemblyName System.Drawing
+    $icon = [System.Drawing.Icon]::new("$innoDir\$appIconName.ico", 256, 256)
+    try {
+        $source = $icon.ToBitmap()
+        foreach ($size in 150, 44) {
+            $logo = [System.Drawing.Bitmap]::new($source, $size, $size)
+            try {
+                $logo.Save("$resources\logo_$($size)x$size.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            } finally {
+                $logo.Dispose()
+            }
+        }
+    } finally {
+        if ($source) { $source.Dispose() }
+        $icon.Dispose()
+    }
+
     # Add makeAppx.exe to Path
     $sdk = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64"
     $env:Path += ';' + $sdk
-    makeAppx.exe pack /d "$innoDir\make_appx" /p "$innoDir\zed_explorer_command_injector.appx" /nv
+    makeAppx.exe pack /d "$innoDir\make_appx" /p "$innoDir\luma_explorer_command_injector.appx" /nv
 }
 
-function SignZedAndItsFriends {
+function SignLumaAndItsFriends {
     if (-not $canCodeSign) {
         return
     }
 
-    $files = "$innoDir\Zed.exe,$innoDir\cli.exe,$innoDir\auto_update_helper.exe,$innoDir\zed_explorer_command_injector.dll,$innoDir\zed_explorer_command_injector.appx"
+    $files = "$innoDir\Luma.exe,$innoDir\cli.exe,$innoDir\auto_update_helper.exe,$innoDir\luma_explorer_command_injector.dll,$innoDir\luma_explorer_command_injector.appx"
     & "$innoDir\sign.ps1" $files
 }
 
@@ -232,10 +261,10 @@ function DownloadConpty {
 }
 
 function CollectFiles {
-    Move-Item -Path "$innoDir\zed_explorer_command_injector.appx" -Destination "$innoDir\appx\zed_explorer_command_injector.appx" -Force
-    Move-Item -Path "$innoDir\zed_explorer_command_injector.dll" -Destination "$innoDir\appx\zed_explorer_command_injector.dll" -Force
-    Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\zed.exe" -Force
-    Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\zed" -Force
+    Move-Item -Path "$innoDir\luma_explorer_command_injector.appx" -Destination "$innoDir\appx\luma_explorer_command_injector.appx" -Force
+    Move-Item -Path "$innoDir\luma_explorer_command_injector.dll" -Destination "$innoDir\appx\luma_explorer_command_injector.dll" -Force
+    Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\Luma.exe" -Force
+    Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\luma" -Force
     Move-Item -Path "$innoDir\auto_update_helper.exe" -Destination "$innoDir\tools\auto_update_helper.exe" -Force
     if($Architecture -eq "aarch64") {
         New-Item -Type Directory -Path "$innoDir\arm64" -Force
@@ -255,66 +284,41 @@ function BuildInstaller {
     $issFilePath = "$innoDir\zed.iss"
     switch ($channel) {
         "stable" {
-            $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
-            $appIconName = "app-icon"
-            $appName = "Zed"
-            $appDisplayName = "Zed"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Stable-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "Zed"
-            $appUserId = "ZedIndustries.Zed"
-            $appShellNameShort = "Z&ed"
-            $appAppxFullName = "ZedIndustries.Zed_1.0.0.0_neutral__japxn1gcva8rg"
+            $appId = "{{49F47883-A320-4E1B-961D-A58B09C29AC1}"
+            $appName = "Luma"
+            $appMutex = "Luma-Editor-Stable-Instance-Mutex"
+            $regValueName = "Luma"
+            $appUserId = "Refinex.Luma"
         }
         "preview" {
-            $appId = "{{F70E4811-D0E2-4D88-AC99-D63752799F95}"
-            $appIconName = "app-icon-preview"
-            $appName = "Zed Preview"
-            $appDisplayName = "Zed Preview"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Preview-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedPreview"
-            $appUserId = "ZedIndustries.Zed.Preview"
-            $appShellNameShort = "Z&ed Preview"
-            $appAppxFullName = "ZedIndustries.Zed.Preview_1.0.0.0_neutral__japxn1gcva8rg"
+            $appId = "{{49508439-ECC4-4078-8017-E2793DB4759C}"
+            $appName = "Luma Preview"
+            $appMutex = "Luma-Editor-Preview-Instance-Mutex"
+            $regValueName = "LumaPreview"
+            $appUserId = "Refinex.Luma.Preview"
         }
         "nightly" {
-            $appId = "{{1BDB21D3-14E7-433C-843C-9C97382B2FE0}"
-            $appIconName = "app-icon-nightly"
-            $appName = "Zed Nightly"
-            $appDisplayName = "Zed Nightly"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Nightly-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedNightly"
-            $appUserId = "ZedIndustries.Zed.Nightly"
-            $appShellNameShort = "Z&ed Editor Nightly"
-            $appAppxFullName = "ZedIndustries.Zed.Nightly_1.0.0.0_neutral__japxn1gcva8rg"
+            $appId = "{{4FC77E3C-A440-4417-865B-9E5EABA65578}"
+            $appName = "Luma Nightly"
+            $appMutex = "Luma-Editor-Nightly-Instance-Mutex"
+            $regValueName = "LumaNightly"
+            $appUserId = "Refinex.Luma.Nightly"
         }
         "dev" {
-            $appId = "{{8357632E-24A4-4F32-BA97-E575B4D1FE5D}"
-            $appIconName = "app-icon-dev"
-            $appName = "Zed Dev"
-            $appDisplayName = "Zed Dev"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Dev-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedDev"
-            $appUserId = "ZedIndustries.Zed.Dev"
-            $appShellNameShort = "Z&ed Dev"
-            $appAppxFullName = "ZedIndustries.Zed.Dev_1.0.0.0_neutral__japxn1gcva8rg"
+            $appId = "{{DBC46499-3334-49A0-85C6-69EFED32C01F}"
+            $appName = "Luma Dev"
+            $appMutex = "Luma-Editor-Dev-Instance-Mutex"
+            $regValueName = "LumaDev"
+            $appUserId = "Refinex.Luma.Dev"
         }
         default {
             Write-Error "can't bundle installer for $channel."
             exit 1
         }
     }
+
+    # The workflows still consume the upstream archive name.
+    $appSetupName = if ($env:CI) { "Zed-$Architecture" } else { "Luma-$Architecture" }
 
     # Windows runner 2022 default has iscc in PATH, https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md
     # Currently, we are using Windows 2022 runner.
@@ -327,16 +331,17 @@ function BuildInstaller {
         "OutputDir"      = "$env:ZED_WORKSPACE\target"
         "AppSetupName"   = $appSetupName
         "AppName"        = $appName
-        "AppDisplayName" = $appDisplayName
+        "AppDisplayName" = $appName
         "RegValueName"   = $regValueName
         "AppMutex"       = $appMutex
-        "AppExeName"     = $appExeName
+        "AppExeName"     = "Luma"
         "ResourcesDir"   = "$innoDir"
-        "ShellNameShort" = $appShellNameShort
+        "ShellNameShort" = $appName
         "AppUserId"      = $appUserId
         "Version"        = "$env:RELEASE_VERSION"
         "SourceDir"      = "$env:ZED_WORKSPACE"
-        "AppxFullName"   = $appAppxFullName
+        # The publisher ID suffix must change with the certificate subject in the Appx manifests.
+        "AppxFullName"   = "${appUserId}_1.0.0.0_neutral__xty4qzn8p42et"
     }
 
     $defs = @()
@@ -358,7 +363,10 @@ function BuildInstaller {
 
     if ($process.ExitCode -eq 0) {
         Write-Host "✅ Inno Setup successfully compiled the installer"
-        Write-Output "SETUP_PATH=target/$appSetupName.exe" >> $env:GITHUB_ENV
+        $script:setupPath = "target/$appSetupName.exe"
+        if ($env:GITHUB_ENV) {
+            Write-Output "SETUP_PATH=$script:setupPath" >> $env:GITHUB_ENV
+        }
         $script:buildSuccess = $true
     }
     else {
@@ -375,11 +383,11 @@ $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_REL
 CheckEnvironmentVariables
 PrepareForBundle
 GenerateLicenses
-BuildZedAndItsFriends
+BuildLumaAndItsFriends
 BuildRemoteServer
 MakeAppx
-SignZedAndItsFriends
-ZipZedAndItsFriendsDebug
+SignLumaAndItsFriends
+ZipLumaAndItsFriendsDebug
 DownloadConpty
 CollectFiles
 python "$PSScriptRoot\prepare-code-quality" --target $target --output "$innoDir\code-quality"
@@ -395,8 +403,8 @@ if($env:CI) {
 if ($buildSuccess) {
     Write-Output "Build successful"
     if ($Install) {
-        Write-Output "Installing Zed..."
-        Start-Process -FilePath "$env:ZED_WORKSPACE/target/ZedEditorUserSetup-x64-$env:RELEASE_VERSION.exe"
+        Write-Output "Installing Luma..."
+        Start-Process -FilePath "$env:ZED_WORKSPACE/$setupPath"
     }
     exit 0
 }

@@ -302,7 +302,7 @@ fn render_api_key_providers_item(
                         )
                         .child(
                             Label::new(if ui::is_chinese() { format!("也可设置环境变量 {env_var_name} 并重启应用使其生效。") } else { format!(
-                                "Or set the {env_var_name} env var and restart Zed for it to take effect."
+                                "Or set the {env_var_name} env var and restart Luma for it to take effect."
                             ) })
                             .size(LabelSize::XSmall)
                             .color(Color::Muted),

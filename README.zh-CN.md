@@ -1,3 +1,5 @@
+<img src="./assets/brand/fjord.svg" alt="" width="88">
+
 # Luma
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
@@ -10,7 +12,7 @@ Luma 是基于 [Zed](https://github.com/zed-industries/zed) 独立演进的 AI �
 
 [![编辑器许可证：GPL-3.0-or-later](https://img.shields.io/badge/editor-GPL--3.0--or--later-blue)](./LICENSE-GPL)
 
-当前源码继承了 Zed 的编辑器和下列工作流。桌面应用、可执行文件和打包产物仍沿用 Zed 的名称和标识。源码中的包名是 `zed`，版本为 `1.34.0`，发布渠道为 `dev`。[包清单](./crates/zed/Cargo.toml) · [渠道配置](./crates/zed/RELEASE_CHANNEL)
+Luma 使用 [Fjord 标识](./assets/brand/README.md)和独立的桌面应用标识符。开发构建仍生成名为 `zed` 的二进制文件。源码中的包名是 `zed`，版本为 `1.34.0`，发布渠道为 `dev`。[包清单](./crates/zed/Cargo.toml) · [渠道配置](./crates/zed/RELEASE_CHANNEL)
 
 ## 当前源码已有的能力
 
@@ -21,7 +23,7 @@ Luma 是基于 [Zed](https://github.com/zed-industries/zed) 独立演进的 AI �
 | 代码质量 | 在可信项目目录中自动运行本地 SonarLint Core 分析。在 Code Quality 面板查看规则、应用官方修复或把问题添加到 Agent 草稿。[使用与限制](./docs/src/code-quality.md#zh) · [构建离线组件](./docs/src/development/code-quality-bundle.md#zh) |
 | 数据库预览版 | 在原生面板浏览 SQL 对象、Redis 键和 Elasticsearch 索引，执行有界查询并审查变更。[使用说明与限制](./docs/src/database.md) |
 | Git | 暂存、提交、切换分支、与基准分支比较、审查 Diff、浏览提交图、解决冲突，以及管理关联的 Git Worktree。[Git 界面](./crates/git_ui) · [Worktree 操作](./crates/git_ui_core) |
-| 终端与智能体 | 基于 Alacritty 和 PTY 的终端、终端线程。Agent 面板支持内置的 Zed Agent 和兼容 Agent Client Protocol（ACP）的智能体。[终端](./crates/terminal) · [Agent 界面](./crates/agent_ui) · [ACP 线程](./crates/acp_thread) |
+| 终端与智能体 | 基于 Alacritty 和 PTY 的终端、终端线程。Agent 面板支持内置的 Luma Agent 和兼容 Agent Client Protocol（ACP）的智能体。[终端](./crates/terminal) · [Agent 界面](./crates/agent_ui) · [ACP 线程](./crates/acp_thread) |
 | 扩展 | Wasmtime 运行 WebAssembly 扩展。语言支持、主题和其他能力由各扩展提供。[扩展宿主](./crates/extension_host) · [扩展 API](./crates/extension_api) |
 
 ## 在终端运行编程智能体
@@ -93,7 +95,7 @@ cargo run --locked --release -p zed --bin zed -- --user-data-dir target/luma-dev
 
 要复用已有的 Luma 专用目录，先退出 Luma，再用 `--user-data-dir <目录>` 启动编辑器可执行文件。该目录下直接存放 `config/`、`db/` 和 `extensions/`。请勿指定 Zed 的数据目录。缓存和状态仍使用 Luma 的应用级路径。macOS 日志位于 `~/Library/Logs/Luma/Luma.log`，其他平台使用数据目录下的 `logs/Luma.log`。
 
-开发包仍沿用上游应用标识，请勿覆盖安装到 Zed 的位置。默认构建的 CLI 已排除上游卸载脚本，请勿使用 `script/uninstall.sh` 卸载 Luma。
+桌面更新入口打开 [Luma 发行版页面](https://github.com/Refinex-Space/luma/releases)。当前版本不自动下载或安装桌面更新。
 
 ## 编译与打包
 
@@ -106,20 +108,20 @@ cargo build --locked --release -p zed --bin zed
 
 使用 Cargo 默认输出目录和宿主架构时，产物为 `target/debug/zed` 和 `target/release/zed`，Windows 文件名带 `.exe`。指定 `--target` 后，输出路径会多一层目标三元组。桌面应用包和安装包还包含 CLI 等平台资源。
 
-以下脚本生成 **保留 Zed 品牌的开发产物**。脚本使用[打包专用的 Cargo 配置](./.cargo/bundle-config.toml)，生成第三方许可声明，并可能下载构建工具或随包分发的组件。继承的[打包工作流](./.github/workflows/run_bundling.yml)记录了构建目标和产物路径。
+以下脚本生成 **Luma 开发包**。脚本使用[打包专用的 Cargo 配置](./.cargo/bundle-config.toml)，生成第三方许可声明，并可能下载构建工具或随包分发的组件。继承的[打包工作流](./.github/workflows/run_bundling.yml)记录了构建目标和产物路径。
 
 ### macOS 应用与 DMG
 
-使用 Xcode 26 或更新版本、macOS SDK 26 或更新版本、CMake，以及带 `npm` 的 Node.js。[`script/bundle-mac`](./script/bundle-mac) 会按需安装上游维护的 `cargo-bundle` 分支，并用 `dmg-license` 为镜像添加许可协议。在仓库根目录按需选择架构。
+使用 Xcode 26 或更新版本、macOS SDK 26 或更新版本、CMake，以及带 `npm` 的 Node.js。[`script/bundle-mac`](./script/bundle-mac) 会按需安装上游维护的 `cargo-bundle` 分支，并在镜像中附上 GPL 许可证。在仓库根目录按需选择架构。
 
 ```bash
 env -u SENTRY_AUTH_TOKEN ./script/bundle-mac aarch64-apple-darwin
 env -u SENTRY_AUTH_TOKEN ./script/bundle-mac x86_64-apple-darwin
 ```
 
-按当前的 `dev` 渠道配置，应用暂存于 `target/<target-triple>/release/dmg/Zed Dev.app`，应用标识符为 `dev.zed.Zed-Dev`。镜像分别为 `target/aarch64-apple-darwin/release/Zed-aarch64.dmg` 和 `target/x86_64-apple-darwin/release/Zed-x86_64.dmg`。脚本每次只构建一种架构。执行 `-d` 构建后，脚本最后一步仍从 `release/` 读取远程服务端文件。本地调试可使用前面的 Cargo dev 命令。
+按当前的 `dev` 渠道配置，应用暂存于 `target/<target-triple>/release/dmg/Luma Dev.app`，应用标识符为 `com.refinex.luma-Dev`。镜像分别为 `target/aarch64-apple-darwin/release/Luma-aarch64.dmg` 和 `target/x86_64-apple-darwin/release/Luma-x86_64.dmg`。脚本每次只构建一种架构。执行 `-d` 构建后，脚本最后一步仍从 `release/` 读取远程服务端文件。本地调试可使用前面的 Cargo dev 命令。
 
-未配置签名凭据时，脚本默认使用权限受限的临时签名（ad hoc signing）。公证流程使用脚本配置的 Zed 签名身份和 provisioning profile，并需要证书、证书密码和 App Store Connect API 凭据。Luma 分发需要独立的应用标识、签名和公证配置。
+本地构建默认使用临时签名。正式分发需要配置 Luma 自己的签名证书、描述文件和公证凭据。
 
 ### Windows 安装包
 
@@ -133,7 +135,7 @@ $env:GITHUB_ENV = (New-TemporaryFile).FullName
 .\script\bundle-windows.ps1 -Architecture aarch64
 ```
 
-编辑器在 `target/<target-triple>/release/zed.exe`。安装包为 `target/Zed-x86_64.exe` 和 `target/Zed-aarch64.exe`。本地打包产物未签名。CI 使用 Azure Trusted Signing 凭据和已配置的证书配置文件签名。脚本的 `-Install` 参数仍指向旧文件名，手动验证时请打开实际生成的安装包。
+Cargo 构建产物为 `target/<target-triple>/release/zed.exe`。本地安装包为 `target/Luma-x86_64.exe` 或 `target/Luma-aarch64.exe`，安装后使用 `Luma.exe`。正式签名前需核对 Appx 发布者与证书。
 
 ### Linux 归档包
 
@@ -144,7 +146,7 @@ $env:GITHUB_ENV = (New-TemporaryFile).FullName
 ./script/bundle-linux --skip-sentry
 ```
 
-在对应架构的原生主机上，桌面归档包分别为 `target/release/zed-linux-x86_64.tar.gz` 和 `target/release/zed-linux-aarch64.tar.gz`。归档中含 CLI `bin/zed` 和编辑器 `libexec/zed-editor`。glibc、显卡驱动和桌面运行库由目标系统提供。仓库还保留上游的 [Flatpak](./script/flatpak/bundle-flatpak) 和 [Snap](./script/snap-build) 打包脚本。
+在对应架构的原生主机上，桌面归档包分别为 `target/release/luma-linux-x86_64.tar.gz` 和 `target/release/luma-linux-aarch64.tar.gz`。归档中含 CLI `bin/luma` 和编辑器 `libexec/luma-editor`。glibc、显卡驱动和桌面运行库由目标系统提供。仓库还保留上游的 [Flatpak](./script/flatpak/bundle-flatpak) 和 [Snap](./script/snap-build) 打包脚本。
 
 ## 项目结构
 
@@ -185,4 +187,4 @@ Luma 基于 [Zed](https://github.com/zed-industries/zed) 独立演进。感谢 Z
 
 编辑器采用 [GPL-3.0-or-later](./LICENSE-GPL)。标明 [Apache-2.0](./LICENSE-APACHE) 的组件以各自的清单为准，并保留上游版权声明。[主题](./assets/themes/LICENSES)、[图标](./assets/icons/LICENSES)等第三方资源附有各自的许可声明。打包时通过 [`cargo-about` 配置](./script/licenses/zed-licenses.toml)和[许可声明生成脚本](./script/generate-licenses)汇总资源声明和依赖许可证。
 
-仓库保留 Zed 的扩展 API 和运行时。Zed 扩展目录、ACP 注册表、托管 AI、协作和更新端点各有服务接入条件。Luma 的服务兼容性和访问授权尚未验证。[上游产品条款](./legal/zed-product-terms.md) · [第三方条款](./legal/third-party-terms.md)
+仓库保留 Zed 的扩展 API 和运行时。Zed 扩展目录、ACP 注册表、托管 AI、协作和远程开发服务各有服务接入条件。Luma 的服务兼容性和访问授权尚未验证。[上游产品条款](./legal/zed-product-terms.md) · [第三方条款](./legal/third-party-terms.md)

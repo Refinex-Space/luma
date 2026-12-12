@@ -24,7 +24,10 @@ pub(crate) fn write_ai_discovery_artifacts(
 ) -> Result<()> {
     copy_markdown_sources(destination, site_url, pages)?;
     write_llms_txt(destination, site_url, pages)?;
-    write_sitemap_xml(destination, site_url, pages)?;
+    // Sitemaps need an absolute origin. Local builds have only a path prefix.
+    if site_url.starts_with("https://") || site_url.starts_with("http://") {
+        write_sitemap_xml(destination, site_url, pages)?;
+    }
     Ok(())
 }
 
@@ -120,12 +123,9 @@ fn front_matter_comment_regex() -> &'static Regex {
 
 fn write_llms_txt(destination: &Path, site_url: &str, pages: &[DocsPage]) -> Result<()> {
     let mut contents = String::new();
-    contents.push_str("# Zed Docs\n\n");
+    contents.push_str("# Luma Docs\n\n");
     contents.push_str(
-        "> Official Zed documentation index with links to Markdown versions of each docs page.\n\n",
-    );
-    contents.push_str(
-        "Use these links for concise Markdown copies of Zed documentation pages. Each linked page mirrors the corresponding `/docs/*.html` page without site navigation or styling.\n\n",
+        "> Markdown pages for [Luma](https://github.com/Refinex-Space/luma), including references adapted from the upstream Zed documentation.\n\n",
     );
     let mut current_section = None;
     for page in pages {
@@ -141,7 +141,7 @@ fn write_llms_txt(destination: &Path, site_url: &str, pages: &[DocsPage]) -> Res
         contents.push_str("- [");
         contents.push_str(&markdown_text(&page.title));
         contents.push_str("](");
-        contents.push_str(&absolute_docs_url(site_url, &page.source_path));
+        contents.push_str(&docs_url(site_url, &page.source_path));
         contents.push(')');
         if let Some(description) = &page.description {
             contents.push_str(": ");
@@ -165,7 +165,7 @@ fn write_sitemap_xml(destination: &Path, site_url: &str, pages: &[DocsPage]) -> 
     contents.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
     for page in pages {
         contents.push_str("  <url><loc>");
-        contents.push_str(&xml_escape(&absolute_docs_url(
+        contents.push_str(&xml_escape(&docs_url(
             site_url,
             &page.source_path.with_extension("html"),
         )));
@@ -307,8 +307,10 @@ fn split_fragment(path: &str) -> (&str, &str) {
 
 pub(crate) fn rewrite_docs_links(contents: &str, site_url: &str) -> String {
     const STABLE_DOCS_PREFIX: &str = "https://zed.dev/docs/";
-    let channel_docs_prefix = absolute_docs_url(site_url, Path::new(""));
-    if channel_docs_prefix == STABLE_DOCS_PREFIX {
+    let channel_docs_prefix = docs_url(site_url, Path::new(""));
+    if !channel_docs_prefix.starts_with(STABLE_DOCS_PREFIX)
+        || channel_docs_prefix == STABLE_DOCS_PREFIX
+    {
         return contents.to_string();
     }
 
@@ -381,15 +383,6 @@ fn docs_url(site_url: &str, path: &Path) -> String {
     url
 }
 
-fn absolute_docs_url(site_url: &str, path: &Path) -> String {
-    let url = docs_url(site_url, path);
-    if url.starts_with("http://") || url.starts_with("https://") {
-        url
-    } else {
-        format!("https://zed.dev{}", url)
-    }
-}
-
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -428,10 +421,16 @@ mod tests {
 
     #[test]
     fn test_rewrite_docs_links_uses_channel_site_url() {
+        let upstream = "See [Zed](https://zed.dev/docs/configuring-languages).";
+        assert_eq!(rewrite_docs_links(upstream, "/docs/"), upstream);
+        assert_eq!(
+            rewrite_docs_links(upstream, "https://example.org/docs/"),
+            upstream
+        );
         assert_eq!(
             rewrite_docs_links(
                 "See [Code Actions](https://zed.dev/docs/configuring-languages#code-actions) and [Preview](https://zed.dev/docs/preview/ai/overview.html).",
-                "/docs/preview/"
+                "https://zed.dev/docs/preview/"
             ),
             "See [Code Actions](https://zed.dev/docs/preview/configuring-languages#code-actions) and [Preview](https://zed.dev/docs/preview/ai/overview.html)."
         );
@@ -496,11 +495,11 @@ mod tests {
             DocsPage {
                 section: "Docs".to_string(),
                 title: "Getting Started".to_string(),
-                description: Some("Start using Zed.".to_string()),
+                description: Some("Start using Luma.".to_string()),
                 source_path: PathBuf::from("getting-started.md"),
                 content: format!(
                     "{}\n# Getting Started\n",
-                    FRONT_MATTER_COMMENT.replace("{}", r#"{"description":"Start using Zed."}"#)
+                    FRONT_MATTER_COMMENT.replace("{}", r#"{"description":"Start using Luma."}"#)
                 ),
             },
             DocsPage {
@@ -519,20 +518,22 @@ mod tests {
         write_ai_discovery_artifacts(&pages, &destination, "/docs/")?;
 
         let llms_txt = std::fs::read_to_string(destination.join("llms.txt"))?;
+        assert!(llms_txt.starts_with("# Luma Docs\n"));
+        assert!(!llms_txt.contains("zed.dev"));
         assert!(llms_txt.contains("## Docs"));
-        assert!(llms_txt.contains(
-            "- [Getting Started](https://zed.dev/docs/getting-started.md): Start using Zed."
-        ));
-        assert!(llms_txt.contains("## AI"));
         assert!(
-            llms_txt.contains(
-                "- [MCP](https://zed.dev/docs/ai/mcp.md): Connect model context servers."
-            )
+            llms_txt.contains("- [Getting Started](/docs/getting-started.md): Start using Luma.")
         );
+        assert!(llms_txt.contains("## AI"));
+        assert!(llms_txt.contains("- [MCP](/docs/ai/mcp.md): Connect model context servers."));
 
-        let sitemap_xml = std::fs::read_to_string(destination.join("sitemap.xml"))?;
-        assert!(sitemap_xml.contains("<loc>https://zed.dev/docs/getting-started.html</loc>"));
-        assert!(sitemap_xml.contains("<loc>https://zed.dev/docs/ai/mcp.html</loc>"));
+        assert!(!destination.join("sitemap.xml").exists());
+
+        let hosted = destination.join("hosted");
+        write_ai_discovery_artifacts(&pages, &hosted, "https://example.org/docs/")?;
+        let sitemap_xml = std::fs::read_to_string(hosted.join("sitemap.xml"))?;
+        assert!(sitemap_xml.contains("<loc>https://example.org/docs/getting-started.html</loc>"));
+        assert!(sitemap_xml.contains("<loc>https://example.org/docs/ai/mcp.html</loc>"));
 
         let mcp_markdown = std::fs::read_to_string(destination.join("ai/mcp.md"))?;
         assert!(mcp_markdown.starts_with(

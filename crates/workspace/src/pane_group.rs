@@ -381,7 +381,7 @@ impl PaneLeaderDecorator for PaneRenderContext<'_> {
                         format!("{} 正在查看未共享的项目", leader.user.username)
                     } else {
                         format!(
-                            "{} is viewing an unshared Zed project",
+                            "{} is viewing an unshared Luma project",
                             leader.user.username
                         )
                     })),

@@ -473,9 +473,9 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> Component
                         ToggleButtonGroup::single_row(
                             "single_row_test_icon",
                             [
-                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("First", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiLuma, |_, _, _| {}),
                             ],
                         )
                         .selected_index(1)
@@ -504,14 +504,14 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> Component
                         ToggleButtonGroup::two_rows(
                             "multiple_row_test_icons",
                             [
-                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("First", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiLuma, |_, _, _| {}),
                             ],
                             [
-                                ToggleButtonWithIcon::new("Fourth", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Fifth", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Sixth", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Fourth", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Fifth", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Sixth", IconName::AiLuma, |_, _, _| {}),
                             ],
                         )
                         .selected_index(3)
@@ -572,9 +572,9 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> Component
                         ToggleButtonGroup::single_row(
                             "single_row_test_icon_outlined",
                             [
-                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("First", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiLuma, |_, _, _| {}),
                             ],
                         )
                         .selected_index(1)
@@ -605,14 +605,14 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> Component
                         ToggleButtonGroup::two_rows(
                             "multiple_row_test",
                             [
-                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("First", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiLuma, |_, _, _| {}),
                             ],
                             [
-                                ToggleButtonWithIcon::new("Fourth", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Fifth", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Sixth", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Fourth", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Fifth", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Sixth", IconName::AiLuma, |_, _, _| {}),
                             ],
                         )
                         .selected_index(3)
@@ -643,9 +643,9 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> Component
                         ToggleButtonGroup::single_row(
                             "single_row_test_icon_outlined",
                             [
-                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("First", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiLuma, |_, _, _| {}),
                             ],
                         )
                         .selected_index(1)
@@ -676,14 +676,14 @@ impl<T: ButtonBuilder, const COLS: usize, const ROWS: usize> Component
                         ToggleButtonGroup::two_rows(
                             "multiple_row_test",
                             [
-                                ToggleButtonWithIcon::new("First", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Second", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Third", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("First", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Second", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Third", IconName::AiLuma, |_, _, _| {}),
                             ],
                             [
-                                ToggleButtonWithIcon::new("Fourth", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Fifth", IconName::AiZed, |_, _, _| {}),
-                                ToggleButtonWithIcon::new("Sixth", IconName::AiZed, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Fourth", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Fifth", IconName::AiLuma, |_, _, _| {}),
+                                ToggleButtonWithIcon::new("Sixth", IconName::AiLuma, |_, _, _| {}),
                             ],
                         )
                         .selected_index(3)

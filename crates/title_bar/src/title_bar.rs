@@ -1279,14 +1279,14 @@ impl TitleBar {
                 let auto_updater = auto_update::AutoUpdater::get(cx);
                 let label = match auto_updater.map(|auto_update| auto_update.read(cx).status()) {
                     Some(AutoUpdateStatus::Updated { .. }) => {
-                        ui::t("Please restart Zed to Collaborate")
+                        ui::t("Please restart Luma to Collaborate")
                     }
                     Some(AutoUpdateStatus::Installing { .. })
                     | Some(AutoUpdateStatus::Downloading { .. })
                     | Some(AutoUpdateStatus::Checking) => ui::t("Updating..."),
                     Some(AutoUpdateStatus::Idle)
                     | Some(AutoUpdateStatus::Errored { .. })
-                    | None => ui::t("Please update Zed to Collaborate"),
+                    | None => ui::t("Please update Luma to Collaborate"),
                 };
 
                 Some(
@@ -1431,7 +1431,7 @@ impl TitleBar {
                                     .gap_1()
                                     .justify_between()
                                     .child(
-                                        Label::new(ui::t("Restart to update Zed"))
+                                        Label::new(ui::t("Restart to update Luma"))
                                             .color(Color::Accent),
                                     )
                                     .child(

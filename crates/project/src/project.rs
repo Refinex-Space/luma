@@ -1224,7 +1224,7 @@ pub enum PulledDiagnostics {
     },
 }
 
-/// Whether to disable all AI features in Zed.
+/// Whether to disable all AI features in Luma.
 ///
 /// Default: false
 #[derive(Copy, Clone, Debug, RegisterSetting)]

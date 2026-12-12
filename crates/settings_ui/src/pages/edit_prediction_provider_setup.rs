@@ -333,7 +333,7 @@ fn render_api_key_provider(
                                     )
                                 } else {
                                     format!(
-                                        "Or set the {} env var and restart Zed.",
+                                        "Or set the {} env var and restart Luma.",
                                         env_var_name.as_ref()
                                     )
                                 };
@@ -940,7 +940,7 @@ fn render_zed_provider(
         .gap_1p5()
         .child(
             SettingsSectionHeader::new(ui::t("Zed Predictions"))
-                .icon(IconName::ZedPredict)
+                .icon(IconName::LumaPredict)
                 .no_padding(true),
         )
         .child(div().px_neg_8().child(additional_fields))

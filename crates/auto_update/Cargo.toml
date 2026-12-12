@@ -36,6 +36,7 @@ zed_actions.workspace = true
 which.workspace = true
 
 [dev-dependencies]
+db = { workspace = true, features = ["test-support"] }
 ctor.workspace = true
 clock= { workspace = true, "features" = ["test-support"] }
 futures.workspace = true

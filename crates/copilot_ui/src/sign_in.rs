@@ -79,7 +79,7 @@ fn open_copilot_code_verification_window(copilot: &Entity<Copilot>, window: &Win
             is_resizable: false,
             is_movable: true,
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some(ui::t("Use GitHub Copilot in Zed").into()),
+                title: Some(ui::t("Use GitHub Copilot in Luma").into()),
                 appears_transparent: true,
                 ..Default::default()
             }),
@@ -309,7 +309,7 @@ impl CopilotCodeVerification {
             .items_center()
             .text_center()
             .child(
-                Headline::new(ui::t("Use GitHub Copilot Edit Predictions in Zed"))
+                Headline::new(ui::t("Use GitHub Copilot Edit Predictions in Luma"))
                     .size(HeadlineSize::Large),
             )
             .child(
@@ -532,7 +532,7 @@ impl Render for CopilotCodeVerification {
                 window.focus(&this.focus_handle, cx);
             }))
             .child(
-                Vector::new(VectorName::ZedXCopilot, rems(8.), rems(4.))
+                Vector::new(VectorName::LumaXCopilot, rems(8.), rems(4.))
                     .color(Color::Custom(cx.theme().colors().icon)),
             )
             .child(prompt)
@@ -645,7 +645,9 @@ impl CopilotChatCodeVerification {
             .gap_2p5()
             .items_center()
             .text_center()
-            .child(Headline::new(ui::t("Use GitHub Copilot Chat in Zed")).size(HeadlineSize::Large))
+            .child(
+                Headline::new(ui::t("Use GitHub Copilot Chat in Luma")).size(HeadlineSize::Large),
+            )
             .child(
                 Label::new(ui::t(
                     "Using Copilot Chat requires an active subscription on GitHub.",
@@ -772,7 +774,7 @@ impl Render for CopilotChatCodeVerification {
                 window.focus(&this.focus_handle, cx);
             }))
             .child(
-                Vector::new(VectorName::ZedXCopilot, rems(8.), rems(4.))
+                Vector::new(VectorName::LumaXCopilot, rems(8.), rems(4.))
                     .color(Color::Custom(cx.theme().colors().icon)),
             )
             .child(prompt)
@@ -1040,7 +1042,7 @@ impl ConfigurationView {
 
     fn render_for_chat(&self) -> impl IntoElement {
         let start_label = ui::t(
-            "To use Zed's agent with GitHub Copilot Chat, you need to be logged in to GitHub. Note that your GitHub account must have an active Copilot Chat subscription.",
+            "To use Luma's agent with GitHub Copilot Chat, you need to be logged in to GitHub. Note that your GitHub account must have an active Copilot Chat subscription.",
         );
         let no_status_label = ui::t(
             "Copilot Chat requires an active GitHub Copilot subscription. Please ensure Copilot Chat is configured and try again, or use a different LLM provider.",

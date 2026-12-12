@@ -1199,11 +1199,11 @@ impl EditPredictionStore {
                 edit_prediction_types::EditPredictionIconSet::new(IconName::Inception)
             }
             EditPredictionModel::Zeta => {
-                edit_prediction_types::EditPredictionIconSet::new(IconName::ZedPredict)
-                    .with_disabled(IconName::ZedPredictDisabled)
-                    .with_up(IconName::ZedPredictUp)
-                    .with_down(IconName::ZedPredictDown)
-                    .with_error(IconName::ZedPredictError)
+                edit_prediction_types::EditPredictionIconSet::new(IconName::LumaPredict)
+                    .with_disabled(IconName::LumaPredictDisabled)
+                    .with_up(IconName::LumaPredictUp)
+                    .with_down(IconName::LumaPredictDown)
+                    .with_error(IconName::LumaPredictError)
             }
             EditPredictionModel::Fim { .. } | EditPredictionModel::SweepPrompt => {
                 let settings = &all_language_settings(None, cx).edit_predictions;
@@ -3469,7 +3469,7 @@ fn merge_anchor_ranges(
 
 #[derive(Error, Debug)]
 #[error(
-    "You must update to Zed version {minimum_version} or higher to continue using edit predictions."
+    "The Zed edit prediction service requires a client compatible with version {minimum_version} or later."
 )]
 pub struct ZedUpdateRequiredError {
     minimum_version: Version,

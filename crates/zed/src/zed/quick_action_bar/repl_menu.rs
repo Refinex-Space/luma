@@ -378,9 +378,9 @@ impl QuickActionBar {
 
     pub fn render_repl_setup(&self, language: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let tooltip: SharedString = SharedString::from(if ui::is_chinese() {
-            format!("为 {} 配置 Zed REPL", language)
+            format!("为 {} 配置 Luma REPL", language)
         } else {
-            format!("Setup Zed REPL for {}", language)
+            format!("Setup Luma REPL for {}", language)
         });
         Some(
             h_flex()

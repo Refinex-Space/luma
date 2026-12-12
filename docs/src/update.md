@@ -1,26 +1,18 @@
 ---
-title: Update Zed
-description: "Zed is designed to keep itself up to date automatically. You can always update this behavior in your settings."
+title: Update Luma
+description: Find your installed version of Luma and check the project releases.
 ---
 
-# Update Zed
+# Update Luma
 
-Zed is designed to keep itself up to date automatically. You can always update this behavior in your settings.
-
-## Auto-updates
-
-By default, Zed checks for updates and installs them automatically the next time you restart the app. You’ll always be running the latest version with no extra steps.
-
-If an update is available, Zed will download it in the background and apply it on restart.
+Open [Luma Releases](https://github.com/Refinex-Space/luma/releases) to check published versions and release notes.
 
 ## How to check your current version
 
-To check which version of Zed you're using:
+Open the command palette with {#kb command_palette::Toggle} and run {#action zed::About}. Compare the version and commit with the release you want to use.
 
-Open the Command Palette (Cmd+Shift+P on macOS, Ctrl+Shift+P on Linux/Windows).
+## Auto-updates
 
-Type and select {#action zed::About}. A modal will appear with your version information.
+Luma does not download or install desktop updates automatically. The manual update check opens the project releases page. Changing the auto-update setting does not enable downloads.
 
-## How to control update behavior
-
-If you want to turn off auto-updates, open the Settings Editor (Cmd ,) and find `Auto Update` under General Settings.
+If you built Luma from source, [rebuild the editor](./installation.md#build-from-source) from the revision you want to use.

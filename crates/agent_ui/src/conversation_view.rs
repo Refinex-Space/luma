@@ -3494,7 +3494,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (heading_label, description_label) = (
-            format!("Upgrade {} to work with Zed", self.agent.agent_id()),
+            format!("Upgrade {} to work with Luma", self.agent.agent_id()),
             if version.is_empty() {
                 format!(
                     "Currently using {}, which does not report a valid --version",
@@ -4332,7 +4332,7 @@ impl Render for ConversationView {
                         .flex_wrap()
                         .when(unconfirmed, |this| this.child(
                             div().debug_selector(|| "saved-input-outcome-unknown".into())
-                                .child(Label::new(ui::t("Some messages were not confirmed. The agent may already have acted on them. Zed has not sent them again.")).size(LabelSize::Small))
+                                .child(Label::new(ui::t("Some messages were not confirmed. The agent may already have acted on them. Luma has not sent them again.")).size(LabelSize::Small))
                         ))
                         .child(self.copy_saved_input_button(cx))
                         .when(
@@ -11563,7 +11563,7 @@ pub(crate) mod tests {
         C: 'static + AgentConnection + Send + Clone,
     {
         fn logo(&self) -> ui::IconName {
-            ui::IconName::ZedAgent
+            ui::IconName::LumaAgent
         }
 
         fn agent_id(&self) -> AgentId {
@@ -11639,7 +11639,7 @@ pub(crate) mod tests {
 
     impl AgentServer for FlakyAgentServer {
         fn logo(&self) -> ui::IconName {
-            ui::IconName::ZedAgent
+            ui::IconName::LumaAgent
         }
 
         fn agent_id(&self) -> AgentId {
@@ -11786,7 +11786,7 @@ pub(crate) mod tests {
 
     impl AgentServer for SessionCreationRequestElicitationServer {
         fn logo(&self) -> ui::IconName {
-            ui::IconName::ZedAgent
+            ui::IconName::LumaAgent
         }
 
         fn agent_id(&self) -> AgentId {
@@ -11918,7 +11918,7 @@ pub(crate) mod tests {
 
     impl AgentServer for ReleaseRequestElicitationServer {
         fn logo(&self) -> ui::IconName {
-            ui::IconName::ZedAgent
+            ui::IconName::LumaAgent
         }
 
         fn agent_id(&self) -> AgentId {
@@ -12496,7 +12496,7 @@ pub(crate) mod tests {
             editor::init(cx);
             agent_panel::init(cx);
             release_channel::init(semver::Version::new(0, 0, 0), cx);
-            cx.set_app_identity("dev.zed.Zed", "Zed");
+            cx.set_app_identity("com.refinex.luma", "Luma");
         });
     }
 

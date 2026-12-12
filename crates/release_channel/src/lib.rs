@@ -1,4 +1,4 @@
-//! Provides constructs for the Zed app version and release channel.
+//! Provides constructs for the Luma app version and release channel.
 
 #![deny(missing_docs)]
 
@@ -6,6 +6,11 @@ use std::{env, str::FromStr, sync::LazyLock};
 
 use gpui::{App, Global};
 use semver::Version;
+
+/// Luma's source repository and issue tracker.
+pub const REPOSITORY_URL: &str = "https://github.com/Refinex-Space/luma";
+/// Release notes for all Luma channels.
+pub const RELEASES_URL: &str = "https://github.com/Refinex-Space/luma/releases";
 
 const ZED_DOCS_URL: &str = "https://zed.dev/docs";
 
@@ -51,7 +56,7 @@ pub fn app_identifier() -> &'static str {
     }
 }
 
-/// The Git commit SHA that Zed was built at.
+/// The Git commit SHA that Luma was built at.
 #[derive(Clone, Eq, Debug, PartialEq)]
 pub struct AppCommitSha(String);
 
@@ -91,7 +96,7 @@ struct GlobalAppVersion(Version);
 
 impl Global for GlobalAppVersion {}
 
-/// The version of Zed.
+/// The version of Luma.
 pub struct AppVersion;
 
 impl AppVersion {
@@ -134,12 +139,12 @@ impl AppVersion {
     }
 }
 
-/// A Zed release channel.
+/// A Luma release channel.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub enum ReleaseChannel {
     /// The development release channel.
     ///
-    /// Used for local debug builds of Zed.
+    /// Used for local debug builds of Luma.
     #[default]
     Dev,
 
@@ -199,16 +204,18 @@ impl ReleaseChannel {
 
     /// Returns whether we want to poll for updates for this [`ReleaseChannel`]
     pub fn poll_for_updates(&self) -> bool {
-        !matches!(self, ReleaseChannel::Dev)
+        // The upstream desktop packages would replace Luma with Zed.
+        // Leave polling off until Luma has its own update source.
+        false
     }
 
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
         match self {
-            ReleaseChannel::Dev => "Zed Dev",
-            ReleaseChannel::Nightly => "Zed Nightly",
-            ReleaseChannel::Preview => "Zed Preview",
-            ReleaseChannel::Stable => "Zed",
+            ReleaseChannel::Dev => "Luma Dev",
+            ReleaseChannel::Nightly => "Luma Nightly",
+            ReleaseChannel::Preview => "Luma Preview",
+            ReleaseChannel::Stable => "Luma",
         }
     }
 
@@ -227,19 +234,19 @@ impl ReleaseChannel {
         if cfg!(target_os = "windows") {
             // Must match the AppUserModelID on the Windows installer's shortcuts.
             match self {
-                ReleaseChannel::Dev => "ZedIndustries.Zed.Dev",
-                ReleaseChannel::Nightly => "ZedIndustries.Zed.Nightly",
-                ReleaseChannel::Preview => "ZedIndustries.Zed.Preview",
-                ReleaseChannel::Stable => "ZedIndustries.Zed",
+                ReleaseChannel::Dev => "Refinex.Luma.Dev",
+                ReleaseChannel::Nightly => "Refinex.Luma.Nightly",
+                ReleaseChannel::Preview => "Refinex.Luma.Preview",
+                ReleaseChannel::Stable => "Refinex.Luma",
             }
         } else {
             // Used as the Wayland application ID and X11 WM_CLASS.
             // Must also match the macOS bundle identifier.
             match self {
-                ReleaseChannel::Dev => "dev.zed.Zed-Dev",
-                ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",
-                ReleaseChannel::Preview => "dev.zed.Zed-Preview",
-                ReleaseChannel::Stable => "dev.zed.Zed",
+                ReleaseChannel::Dev => "com.refinex.luma-Dev",
+                ReleaseChannel::Nightly => "com.refinex.luma-Nightly",
+                ReleaseChannel::Preview => "com.refinex.luma-Preview",
+                ReleaseChannel::Stable => "com.refinex.luma",
             }
         }
     }
@@ -293,6 +300,47 @@ impl FromStr for ReleaseChannel {
 #[cfg(test)]
 mod tests {
     use super::ReleaseChannel;
+
+    #[test]
+    fn luma_channels_have_distinct_desktop_identities() {
+        for (channel, name, windows_id, bundle_id) in [
+            (
+                ReleaseChannel::Dev,
+                "Luma Dev",
+                "Refinex.Luma.Dev",
+                "com.refinex.luma-Dev",
+            ),
+            (
+                ReleaseChannel::Nightly,
+                "Luma Nightly",
+                "Refinex.Luma.Nightly",
+                "com.refinex.luma-Nightly",
+            ),
+            (
+                ReleaseChannel::Preview,
+                "Luma Preview",
+                "Refinex.Luma.Preview",
+                "com.refinex.luma-Preview",
+            ),
+            (
+                ReleaseChannel::Stable,
+                "Luma",
+                "Refinex.Luma",
+                "com.refinex.luma",
+            ),
+        ] {
+            assert_eq!(channel.display_name(), name);
+            assert_eq!(
+                channel.app_id(),
+                if cfg!(target_os = "windows") {
+                    windows_id
+                } else {
+                    bundle_id
+                }
+            );
+            assert!(!channel.poll_for_updates());
+        }
+    }
 
     #[test]
     fn test_docs_url_for_release_channel() {

@@ -422,7 +422,7 @@ fn render_conflict_buttons(
                 Button::new("resolve-with-agent", ui::t("Resolve with Agent"))
                     .label_size(LabelSize::Small)
                     .start_icon(
-                        Icon::new(IconName::ZedAssistant)
+                        Icon::new(IconName::LumaAssistant)
                             .size(IconSize::Small)
                             .color(Color::Muted),
                     )

@@ -4,7 +4,7 @@ $5 of GPT Luna	5 美元的 GPT Luna 额度
 $5 of tokens in Zed agent	Zed 智能体中价值 5 美元的词元额度
 (Current Plan)	（当前套餐）
 (Linux only) choose how window control buttons are laid out in the titlebar.	仅限 Linux。选择标题栏中窗口控制按钮的布局。
-(Linux only) whether Zed or your compositor should draw window decorations.	仅限 Linux。选择由应用还是系统合成器绘制窗口装饰。
+(Linux only) whether Luma or your compositor should draw window decorations.	仅限 Linux。选择由应用还是系统合成器绘制窗口装饰。
 (binary file not shown)	（未显示二进制文件）
 (low precedence)	（低优先级）
 (macOS only) render windows using the Display P3 color space.	仅限 macOS。使用 Display P3 色彩空间渲染窗口。
@@ -28,7 +28,7 @@ A SQL query is required	请输入 SQL 查询
 A client secret is required to connect this server	连接此服务器需要客户端密钥
 A custom endpoint is configured.	已配置自定义端点。
 A mapping from languages to files and file extensions that should be treated as that language.	将文件名和扩展名关联到相应的编程语言。
-A newer version of Zed changed the database.	更新版本的应用更改了数据库。
+A newer version of Luma changed the database.	更新版本的应用更改了数据库。
 A pattern with that name already exists in this rule list.	此规则列表中已存在同名模式。
 A unique name used to identify this provider.	用于标识此提供商的唯一名称。
 A worktree creation is already in progress	正在创建工作树
@@ -36,6 +36,7 @@ A worktree with this name already exists	已存在同名工作树
 ACP Docs	ACP 文档
 ACP Registry	ACP 注册表
 AI	AI
+AI-native developer workbench	AI 原生开发工作台
 API Error	API 错误
 API Key	API 密钥
 API Key Configured	已配置 API 密钥
@@ -46,7 +47,7 @@ API URL	API 地址
 API URL cannot be empty	API 地址不能为空
 API key	API 密钥
 API key configured	已配置 API 密钥
-About Zed	关于 Zed
+About Luma	关于 Luma
 Absolute	绝对
 Accept	接受
 Accept Terms of Service	接受服务条款
@@ -278,10 +279,11 @@ Automate Setup	自动配置
 Automate Worktree Setup	自动配置工作树
 Automatic Analysis	自动分析
 Automatic name	自动命名
+Automatic updates are unavailable in this build. Open Luma Releases for downloads.	此版本暂不支持自动更新。请前往 Luma 发行版页面下载。
 Automatically close files that have been deleted.	自动关闭已删除的文件。
 Automatically compact the agent's context when it grows too large, summarizing earlier messages to free up room in the model's context window.	智能体上下文过长时自动压缩，将较早的消息汇总为摘要，腾出模型上下文空间。
 Automatically fetch the default branch's remote and the current branch's upstream remote.	自动从默认分支的远程仓库和当前分支的上游远程仓库获取更新。
-Automatically mark all new projects as trusted to unlock all Zed's features	自动将所有新项目标记为可信，启用 Zed 的全部功能
+Automatically mark all new projects as trusted to unlock all Luma's features	自动将所有新项目标记为可信，启用 Luma 的全部功能
 Automatically open menus in the titlebar on hover.	鼠标悬停在标题栏菜单上时自动打开菜单。
 Automatically pull your settings from other editors	自动从其他编辑器导入设置
 Automatically show a signature help pop-up.	自动弹出签名帮助。
@@ -298,7 +300,7 @@ Bar	竖线
 Base	基础
 Base Keymap	基础键位方案
 Based off the current branch	基于当前分支
-Basedpyright (Python language server) support is built-in to Zed!	Zed 已内置 Basedpyright（Python 语言服务器）支持！
+Basedpyright (Python language server) support is built-in to Luma!	Luma 已内置 Basedpyright（Python 语言服务器）支持！
 Basedpyright is now the only default language server for Python	Python 的默认语言服务器已改为仅使用 Basedpyright
 Bedrock API Key	Bedrock API 密钥
 Bedrock Console	Bedrock 控制台
@@ -344,8 +346,8 @@ Bullet List	无序列表
 Busy	忙碌
 But first, to access models on AWS, you need to:	要访问 AWS 模型，请先完成以下步骤。
 Button Layout	按钮布局
-C support is built-in to Zed!	Zed 已内置 C 语言支持！
-C++ support is built-in to Zed!	Zed 已内置 C++ 支持！
+C support is built-in to Luma!	Luma 已内置 C 语言支持！
+C++ support is built-in to Luma!	Luma 已内置 C++ 支持！
 CLI Default Open Behavior	命令行默认打开方式
 Call Diagnostics	通话诊断
 Call failed	通话失败
@@ -435,7 +437,7 @@ Choose whether to use the selected light or dark theme or to follow your OS appe
 Class	类
 Class Diagram	类图
 Classic	经典
-Claude Agent support is built-in to Zed!	Zed 已内置 Claude Agent 支持！
+Claude Agent support is built-in to Luma!	Luma 已内置 Claude Agent 支持！
 Clear	清除
 Clear All	全部清除
 Clear All Breakpoints	清除所有断点
@@ -453,15 +455,15 @@ Clear Search and Filters	清空搜索和筛选条件
 Clear all	全部清除
 Clear all outputs	清空所有输出
 Clear query history	清除查询历史
-Click 'Connect' below to start using Ollama in Zed	点击下方的“连接”，在 Zed 中使用 Ollama
-Click 'Connect' below to start using llama.cpp in Zed	点击下方的“连接”，在 Zed 中使用 llama.cpp
+Click 'Connect' below to start using Ollama in Luma	点击下方的“连接”，在 Luma 中使用 Ollama
+Click 'Connect' below to start using llama.cpp in Luma	点击下方的“连接”，在 Luma 中使用 llama.cpp
 Click to Close	点击关闭
 Click to Collapse	点击折叠
 Click to Follow	点击跟随
 Click to Preview	点击预览
 Click to Resolve with Agent	点击以使用智能体解决
 Click to close	点击关闭
-Click to open by running Zed CLI	点击以通过 Zed 命令行工具打开
+Click to open by running Luma CLI	点击以通过 Luma 命令行工具打开
 Client	客户端
 Clipboard does not contain text	剪贴板中没有文本
 Clone Repository	克隆仓库
@@ -505,7 +507,7 @@ Code Quality Settings	代码质量设置
 Code Quality components missing. Repair the installation	缺少代码质量组件，请修复安装
 Code Quality engine unavailable	代码质量引擎不可用
 Code Quality timed out	代码质量分析超时
-Codex CLI support is built-in to Zed!	Zed 已内置 Codex CLI 支持！
+Codex CLI support is built-in to Luma!	Luma 已内置 Codex CLI 支持！
 Codex on Windows	Windows 上的 Codex
 Collab Panel	协作面板
 Collaborate with Agents	与智能体协作
@@ -540,7 +542,7 @@ Command Palette	命令面板
 Command Palette...	命令面板…
 Command completed	命令已完成
 Command is required.	请输入命令。
-Command to automatically run when Zed creates a Terminal Thread shell in the agent panel. Runs in your configured shell.	在智能体面板中创建终端会话时自动运行的命令。命令在配置的 Shell 中执行。
+Command to automatically run when Luma creates a Terminal Thread shell in the agent panel. Runs in your configured shell.	在智能体面板中创建终端会话时自动运行的命令。命令在配置的 Shell 中执行。
 Commands	命令
 Commands executed in the terminal	在终端中执行的命令
 Commit	提交
@@ -585,7 +587,7 @@ Configure SuperGrok	配置 SuperGrok
 Configure a Provider	配置服务商
 Configure a provider to get started	先配置服务商以开始使用
 Configure an LLM provider to generate commit messages.	配置大语言模型提供商以生成提交信息。
-Configure authentication in settings or enter static credentials. Zed lists inference profiles in your Region. If AWS listing is unavailable, Zed keeps earlier results or offers models from models.dev. A custom endpoint uses the models.dev list and your settings.	请在设置中配置身份验证，或输入静态凭据。Zed 会列出当前区域的推理配置。如果无法从 AWS 获取列表，Zed 将保留之前的结果或提供 models.dev 中的模型。自定义端点使用 models.dev 列表和你的设置。
+Configure authentication in settings or enter static credentials. Luma lists inference profiles in your Region. If AWS listing is unavailable, Luma keeps earlier results or offers models from models.dev. A custom endpoint uses the models.dev list and your settings.	请在设置中配置身份验证，或输入静态凭据。Luma 会列出当前区域的推理配置。如果无法从 AWS 获取列表，Luma 将保留之前的结果或提供 models.dev 中的模型。自定义端点使用 models.dev 列表和你的设置。
 Configure natively-included model providers.	配置内置的模型提供商。
 Configure unicode confusables warning	配置 Unicode 易混淆字符警告
 Configured Servers	已配置的服务器
@@ -704,6 +706,7 @@ Could not confirm cancellation	未能确认取消结果
 Could not determine default branch	无法确定默认分支
 Could not export query results	无法导出查询结果
 Could not find workspace to import from.	未找到可供导入的工作区。
+Could not install the Luma CLI	无法安装 Luma 命令行工具
 Could not open file	无法打开文件
 Could not open the file picker	无法打开文件选择器
 Could not save rule. Check your user settings file.	无法保存规则，请检查用户设置文件。
@@ -940,7 +943,7 @@ Disable Rule for User	为当前用户禁用规则
 Disable Suggestions	禁用建议
 Disable Thinking Mode	禁用思考模式
 Disable a breakpoint without removing it from the list	禁用断点并保留在列表中
-Disable all Git integration features in Zed.	禁用所有 Git 集成功能。
+Disable all Git integration features in Luma.	禁用所有 Git 集成功能。
 Disable edit predictions in these language scopes, such as "comment" and "string". Use "..." to add scopes without repeating the inherited list.	在指定的语言作用域（例如 "comment" 和 "string"）中禁用编辑预测。使用 "..." 可在不重复列出继承项的情况下添加作用域。
 Disable in Language Scopes	在指定语言作用域中禁用
 Disable model invocation	禁止模型调用
@@ -1253,7 +1256,7 @@ Failed to load extensions. Showing installed extensions only.	加载扩展失败
 Failed to load the agent registry. Please check your connection and try again.	无法加载智能体注册表。请检查网络连接并重试。
 Failed to load the database file.	加载数据库文件失败。
 Failed to load your settings. Some values may be incorrect and changes may be lost.	无法加载设置。部分值可能不正确，更改可能会丢失。
-Failed to move Zed to Applications	无法将 Zed 移至“应用程序”
+Failed to move Luma to Applications	无法将 Luma 移至“应用程序”
 Failed to move channel	无法移动频道
 Failed to move channel down	无法下移频道
 Failed to move channel up	无法上移频道
@@ -1330,8 +1333,8 @@ File patterns to exclude from analysis.	用匹配模式指定不参与分析的�
 Files	文件
 Files & Directories	文件和目录
 Files First	文件优先
-Files or globs of files that will be excluded by Zed entirely. They will be skipped during file scans, file searches, and not be displayed in the project file tree. Takes precedence over "File Scan Inclusions"	按文件名或通配符完全排除文件。扫描和搜索时将跳过这些文件，项目文件树也不显示它们。此项优先于“扫描时包含的文件”。
-Files or globs of files that will be included by Zed, even when ignored by git. This is useful for files that are not tracked by git, but are still important to your project. Note that globs that are overly broad can slow down Zed's file scanning. "File Scan Exclusions" takes precedence over these inclusions	指定要包含的文件名或通配符，即使 Git 已忽略这些文件。例如，项目需要但未纳入 Git 跟踪的文件。通配符匹配范围过大可能拖慢扫描速度。“扫描时排除的文件”优先于此项。
+Files or globs of files that will be excluded by Luma entirely. They will be skipped during file scans, file searches, and not be displayed in the project file tree. Takes precedence over "File Scan Inclusions"	按文件名或通配符完全排除文件。扫描和搜索时将跳过这些文件，项目文件树也不显示它们。此项优先于“扫描时包含的文件”。
+Files or globs of files that will be included by Luma, even when ignored by git. This is useful for files that are not tracked by git, but are still important to your project. Note that globs that are overly broad can slow down Luma's file scanning. "File Scan Exclusions" takes precedence over these inclusions	指定要包含的文件名或通配符，即使 Git 已忽略这些文件。例如，项目需要但未纳入 Git 跟踪的文件。通配符匹配范围过大可能拖慢扫描速度。“扫描时排除的文件”优先于此项。
 Filter	筛选
 Filter Branches	筛选分支
 Filter Sort	筛选排序
@@ -1413,6 +1416,7 @@ Footnote	脚注
 For Bedrock API Keys: Generate an API key from the	使用 Bedrock API 密钥时，请在此生成密钥：
 For access keys: Create an IAM user in the AWS console with programmatic access	使用访问密钥时，请在 AWS 控制台中创建具备编程访问权限的 IAM 用户
 For best performance, run Codex in Windows Subsystem for Linux (WSL2)	为获得最佳性能，请在适用于 Linux 的 Windows 子系统 (WSL2) 中运行 Codex
+For local installs, add ~/.local/bin to your PATH. For other packages, check your package manager's CLI path.	本地安装请将 ~/.local/bin 加入 PATH。其他安装方式请查看包管理器提供的命令行路径。
 Force Delete	强制删除
 Force Delete Branch	强制删除分支
 Force Delete Worktree	强制删除工作树
@@ -1446,7 +1450,7 @@ Function	函数
 GNOME-style layout string such as "close:minimize,maximize".	采用 GNOME 风格的布局字符串，例如 "close:minimize,maximize"。
 GPUI Inspector	GPUI 检查器
 Gantt Chart	甘特图
-Gemini CLI support is built-in to Zed!	Zed 已内置 Gemini CLI 支持！
+Gemini CLI support is built-in to Luma!	Luma 已内置 Gemini CLI 支持！
 General	常规
 General Settings	常规设置
 Generate Commit Message	生成提交信息
@@ -1489,7 +1493,7 @@ Go To Definition Fallback	转到定义的后备方式
 Go To Definition Scroll Strategy	转到定义时的滚动策略
 Go To Memory	转到内存
 Go To Selected Address	转到所选地址
-Go support is built-in to Zed!	Zed 已内置 Go 支持！
+Go support is built-in to Luma!	Luma 已内置 Go 支持！
 Go to Copilot Settings	前往 Copilot 设置
 Go to Declaration	转到声明
 Go to Definition	转到定义
@@ -1535,8 +1539,6 @@ Heading Font Weight	标题字重
 Healthy	正常
 Helix Mode	Helix 模式
 Help	帮助
-Help fix Zed by sending crash reports so we can fix critical issues fast	发送崩溃报告，帮助我们尽快修复严重问题
-Help improve Zed by sending anonymous usage data	发送匿名使用数据，帮助改进 Zed
 Helpful Response	回复有帮助
 Here's what you get:	你可享以下权益：
 Hidden	隐藏
@@ -1550,13 +1552,13 @@ Hide Commit Editor	隐藏提交编辑器
 Hide Commit Message	隐藏提交信息
 Hide Hidden	不显示隐藏项
 Hide In Full Screen	全屏时隐藏
+Hide Luma	隐藏 Luma
 Hide Mouse	隐藏鼠标指针
 Hide Others	隐藏其他
 Hide Root	隐藏根目录
 Hide Symbols	隐藏符号
 Hide Symbols in Multi-Buffers	在多缓冲区中隐藏符号
 Hide Thread History	隐藏会话历史
-Hide Zed	隐藏 Zed
 Hide details	隐藏详情
 Hide the values of variables in private files.	隐藏私密文件中的变量值。
 Hide this skill from the model's catalog. It can still be invoked via slash command.	从模型的技能目录中隐藏此技能。仍可通过斜杠命令调用。
@@ -1642,7 +1644,7 @@ Import requires a SQL data source	导入需要 SQL 数据源
 Import requires a regular SQLite table without conflict overrides	仅可导入未设置冲突覆盖策略的普通 SQLite 表
 Import requires an InnoDB table	仅可导入 InnoDB 表
 Import statement exceeds 16 KiB	导入语句超过 16 KiB
-Import threads from agents like Claude Agent, Codex, and more, whether started in Zed or another client.	导入 Claude Agent、Codex 等智能体在此处或其他客户端创建的会话。
+Import threads from agents like Claude Agent, Codex, and more, whether started in Luma or another client.	导入 Claude Agent、Codex 等智能体在此处或其他客户端创建的会话。
 Important	重要
 Imported 1 thread from other channels.	已从其他渠道导入 1 个会话。
 Imported 1 thread.	已导入 1 个会话。
@@ -1710,7 +1712,8 @@ Install from Registry	从注册表安装
 Install llama.cpp from	安装 llama.cpp，下载地址：
 Install your favorite agents and start your first thread.	安装常用智能体并开启第一次会话。
 Installed	已安装
-Installing Zed…	正在安装 Zed…
+Installed the Luma CLI at {}	已将 Luma 命令行工具安装到 {}
+Installing Luma…	正在安装 Luma…
 Instruction	指令
 Instrumentation	性能监测
 Interface	接口
@@ -1853,6 +1856,7 @@ Line Width	线宽
 Line height for editor text.	编辑器文本的行高。
 Line height for terminal text.	终端文本的行高。
 Link	链接
+Link Contents/MacOS/cli inside the Luma app to a directory on your PATH.	请在 PATH 包含的目录中创建指向 Luma 应用内 Contents/MacOS/cli 的符号链接。
 Link copied to clipboard	链接已复制到剪贴板
 Link original file	链接到原始文件
 Linked Edits	联动编辑
@@ -1892,6 +1896,15 @@ Looking for threads from external agents?	在找其他智能体的会话？
 Lost	已丢失
 Low	低
 Lower	小写
+Luma CLI	Luma 命令行工具
+Luma Releases	Luma 发行版
+Luma Repository	Luma 仓库
+Luma can only allow services like language servers, project settings, and MCP servers to run after you mark a new project as trusted.	只有将新项目标记为可信后，Luma 才会启用语言服务器、项目设置和 MCP 服务器等功能。
+Luma comes with basic Git support—more features are coming in the future.	Luma 已支持 Git 基本功能，后续将提供更多功能。
+Luma is running from a temporary location. Move it to Applications to finish installing it.	Luma 正在临时位置运行。移至“应用程序”以完成安装。
+Luma supports linking to a source line on GitHub and others.	Luma 支持链接到 GitHub 等平台上的源代码行。
+Luma will reopen when installation is complete.	安装完成后，Luma 将重新打开。
+Luma — Settings	Luma — 设置
 MCP Server Commands	MCP 服务器命令
 MCP Server Timeout	MCP 服务器超时
 MCP Server integrations from installing	安装 MCP 服务器集成
@@ -2008,16 +2021,16 @@ Move Column Right	右移列
 Move Down	下移
 Move Line Down	向下移动行
 Move Line Up	向上移动行
+Move Luma to Applications?	将 Luma 移至“应用程序”？
 Move Path	移动路径
 Move Row Down	下移行
 Move Row Up	上移行
 Move Tab to New Window	将标签页移至新窗口
 Move Up	上移
-Move Zed to Applications?	将 Zed 移至“应用程序”？
 Move cell down	下移单元格
 Move cell up	上移单元格
 Move this channel	移动此频道
-Moving Zed to Applications	正在将 Zed 移至“应用程序”
+Moving Luma to Applications	正在将 Luma 移至“应用程序”
 Multi Buffer	多缓冲区
 Multi Cursor Modifier	多光标修饰键
 Multibuffer	多缓冲区
@@ -2205,7 +2218,7 @@ Not attached to an editor	未关联到编辑器
 Not authenticated	未验证身份
 Not supported on this platform	当前平台不支持
 Note	说明
-Note: custom tool permissions only apply to the Zed native agent and don’t extend to external agents connected through the Agent Client Protocol (ACP).	自定义工具权限仅适用于内置智能体，不适用于通过智能体客户端协议（ACP）连接的外部智能体。
+Note: custom tool permissions only apply to the Luma native agent and don’t extend to external agents connected through the Agent Client Protocol (ACP).	自定义工具权限仅适用于内置智能体，不适用于通过智能体客户端协议（ACP）连接的外部智能体。
 Nothing configured	尚未配置
 Nothing running	没有正在运行的任务
 Nothing staged	尚未暂存任何更改
@@ -2273,6 +2286,7 @@ Open Keymap File	打开键位映射文件
 Open Links In Mouse Mode	在鼠标模式下打开链接
 Open Local Folders	打开本地文件夹
 Open Log	打开日志
+Open Luma Log	打开 Luma 日志
 Open Markdown Files in Preview	以预览模式打开 Markdown 文件
 Open Markdown Preview	打开 Markdown 预览
 Open Menus on Hover	悬停时打开菜单
@@ -2304,7 +2318,6 @@ Open Thread as Markdown	以 Markdown 打开会话
 Open Threads Sidebar	打开会话侧栏
 Open WebUI	打开 WebUI
 Open Worktrees	打开工作树
-Open Zed Log	打开 Zed 日志
 Open a directory first	请先打开目录
 Open a project to load a thread	请先打开项目以加载会话
 Open an Agent thread to add this issue. Terminal sessions do not support drafts.	请打开智能体会话以添加此问题。终端会话不支持草稿。
@@ -2330,7 +2343,7 @@ OpenAI Compatible API	兼容 OpenAI 的 API
 OpenCode Console	OpenCode 控制台
 Open…	打开…
 Operator	运算符
-Optimize Zed's interface for assistive technology such as screen readers. When enabled, otherwise-collapsed controls stay expanded and keyboard-reachable.	针对屏幕阅读器等辅助技术优化界面。开启后，通常会折叠的控件将保持展开，可通过键盘访问。
+Optimize Luma's interface for assistive technology such as screen readers. When enabled, otherwise-collapsed controls stay expanded and keyboard-reachable.	针对屏幕阅读器等辅助技术优化界面。开启后，通常会折叠的控件将保持展开，可通过键盘访问。
 Option As Meta	将 Option 用作 Meta
 Optional OAuth client ID	可选的 OAuth 客户端 ID
 Optional OAuth client ID used to authenticate with the server.	可选。用于向服务器验证身份的 OAuth 客户端 ID。
@@ -2369,7 +2382,7 @@ Past Week	上周
 Paste	粘贴
 Paste Text	粘贴文本
 Paste a GitHub .md URL	请粘贴 GitHub 上的 .md 文件链接
-Paste a GitHub .md URL to fetch it and fill out the form. For private files, Zed retries using GITHUB_TOKEN, if set.	粘贴 GitHub 上的 .md 文件链接即可自动填充表单。对于私有文件，如已设置 GITHUB_TOKEN，应用将使用该令牌重试。
+Paste a GitHub .md URL to fetch it and fill out the form. For private files, Luma retries using GITHUB_TOKEN, if set.	粘贴 GitHub 上的 .md 文件链接即可自动填充表单。对于私有文件，如已设置 GITHUB_TOKEN，应用将使用该令牌重试。
 Paste a GitHub URL that points to a .md file	请粘贴指向 .md 文件的 GitHub 链接
 Paste a GitHub blob URL that points to a .md file	请粘贴指向 .md 文件的 GitHub blob 链接
 Paste a URL to open.	粘贴要打开的 URL。
@@ -2409,9 +2422,9 @@ Plain text	纯文本
 Plan	计划
 Platform Default	系统默认
 Play Sound When Agent Done	智能体完成时播放提示音
-Please restart Zed to Collaborate	请重启 Zed 以进行协作
+Please restart Luma to Collaborate	请重启 Luma 以进行协作
 Please sign in to continue.	请先登录。
-Please update Zed to Collaborate	请更新 Zed 以进行协作
+Please update Luma to Collaborate	请更新 Luma 以进行协作
 Plugins	插件
 Poor	较差
 Pop	弹出
@@ -2467,6 +2480,7 @@ Program	程序
 Project	项目
 Project Diagnostics	项目诊断
 Project Diff	项目差异
+Project Feedback…	项目反馈…
 Project Panel	项目面板
 Project Panel Button	项目面板按钮
 Project Panel Default Width	项目面板默认宽度
@@ -2512,7 +2526,7 @@ Push in Progress…	正在推送…
 Push rejected: fetch and integrate remote changes before pushing again	推送被拒绝。请先获取并整合远程更改，再重新推送。
 Push: Everything is up-to-date	推送完成，已是最新版本
 Python Environments	Python 环境
-Python support is built-in to Zed!	Zed 已内置 Python 支持！
+Python support is built-in to Luma!	Luma 已内置 Python 支持！
 Query Console	查询控制台
 Query cancelled before execution	查询在执行前已取消
 Query history	查询历史
@@ -2525,7 +2539,7 @@ Quick Actions	快捷操作
 Quick Look	快速查看
 Quit	退出
 Quit App	退出应用
-Quit Zed	退出 Zed
+Quit Luma	退出 Luma
 REC	录制
 REPL Menu	REPL 菜单
 REPL Output	REPL 输出
@@ -2542,7 +2556,7 @@ Rating the thread sends all of your current conversation to the Zed team.	评价
 Raw Input:	原始输入：
 Re-enable a breakpoint	重新启用断点
 Re-publish branch to remote	将分支重新发布到远程仓库
-React support is built-in to Zed!	Zed 已内置 React 支持！
+React support is built-in to Luma!	Luma 已内置 React 支持！
 Read	读取
 Read-Only Tab	只读标签页
 Read-only	只读
@@ -2693,7 +2707,7 @@ Restart Kernel	重启内核
 Restart Luma to apply the new display language.	重启 Luma 后，新的界面语言才会生效。
 Restart Server	重启服务器
 Restart Stack Frame	重新启动堆栈帧
-Restart to update Zed	重启以更新 Zed
+Restart to update Luma	重启以更新 Luma
 Restarting	正在重启
 Restore	还原
 Restore All	全部还原
@@ -2756,7 +2770,7 @@ Row actions	行操作
 Row changed or cannot be edited. Refresh and try again	数据已更改或该行不可编辑，请刷新后重试
 Row changed. Refresh before editing again.	此行已更改，请刷新后重新编辑。
 Rows imported	已导入行数
-Ruff (linter for Python) support is built-in to Zed!	Zed 已内置 Ruff（Python 代码检查工具）支持！
+Ruff (linter for Python) support is built-in to Luma!	Luma 已内置 Ruff（Python 代码检查工具）支持！
 Rule	规则
 Rule Details	规则详情
 Rule Overrides	规则覆盖
@@ -2788,7 +2802,7 @@ Running	正在运行
 Running...	正在运行…
 Runs without the OS sandbox	在操作系统沙箱外运行
 Rust Style	Rust 样式
-Rust support is built-in to Zed!	Zed 已内置 Rust 支持！
+Rust support is built-in to Luma!	Luma 已内置 Rust 支持！
 SEARCH	搜索
 SQL dialect unavailable	此数据源不支持 SQL 方言
 SQL statement too complex	SQL 语句过于复杂
@@ -2962,7 +2976,9 @@ Send Immediately	立即发送
 Send Message	发送消息
 Send Now	立即发送
 Send all review comments to the Agent panel	将所有审查评论发送到智能体面板
-Send anonymized usage data like what languages you're using Zed with.	发送匿名使用数据，例如使用的编程语言。
+Send anonymized usage data like what languages you're using Luma with.	发送匿名使用数据，例如使用的编程语言。
+Send anonymous usage data to Zed	向 Zed 发送匿名使用数据
+Send crash reports to Zed	向 Zed 发送崩溃报告
 Send debug information like crash reports.	发送崩溃报告等调试信息。
 Send this diff for your last agent to review.	将差异发送给上次使用的智能体进行审查。
 Sending…	正在发送…
@@ -3009,7 +3025,7 @@ Share Project	共享项目
 Share access in the Database panel first	请先在数据库面板中授权
 Share this sample	仅共享本次样本
 Shell	Shell
-Shell support is built-in to Zed!	Zed 已内置 Shell 支持！
+Shell support is built-in to Luma!	Luma 已内置 Shell 支持！
 Shift-click to Suppress	按住 Shift 点击以停止显示
 Shortcuts defined using some characters have been remapped so that shortcuts can be typed without holding option.	部分含特殊字符的快捷键已重新映射，无需按住 Option 键即可输入。
 Should the name or path be displayed first in the git view.	选择 Git 视图优先显示文件名还是路径。
@@ -3219,7 +3235,7 @@ Snippet Sort Order	代码片段排序
 Snippets	代码片段
 Soft Wrap	软换行
 Soft Wrap Indent	软换行缩进
-Some messages were not confirmed. The agent may already have acted on them. Zed has not sent them again.	部分消息未经确认。智能体可能已处理这些消息，Zed 未再次发送。
+Some messages were not confirmed. The agent may already have acted on them. Luma has not sent them again.	部分消息未经确认。智能体可能已处理这些消息，Luma 未再次发送。
 Some tools are disabled. Click to review trust settings.	部分工具已禁用。点击查看信任设置。
 Sort By	排序依据
 Sort Mode	排序方式
@@ -3395,7 +3411,7 @@ Table metadata is incomplete	表元数据不完整
 Table of Contents	目录
 Tag name	标签名
 Tags	标签
-Tailwind CSS support is built-in to Zed!	Zed 已内置 Tailwind CSS 支持！
+Tailwind CSS support is built-in to Luma!	Luma 已内置 Tailwind CSS 支持！
 Target	目标
 Task List	任务列表
 Tasks	任务
@@ -3440,7 +3456,7 @@ The arguments to pass to the shell program.	传给 Shell 程序的参数。
 The base URL for the compatible API.	兼容 API 的基础 URL。
 The base URL of your Ollama server.	Ollama 服务器的基础 URL。
 The column at which to soft-wrap lines, for buffers where soft-wrap is enabled.	启用软换行的缓冲区在此列换行。
-The custom set of icons Zed will associate with files and directories.	用于显示文件和目录的自定义图标集。
+The custom set of icons Luma will associate with files and directories.	用于显示文件和目录的自定义图标集。
 The data source or external draft changed. Preview again.	数据源或外部会话草稿已更改，请重新预览。
 The debounce delay before querying highlights from the language.	向语言服务器查询高亮信息前的防抖延迟。
 The debug session is no longer paused here	调试会话已不在此处暂停
@@ -3449,7 +3465,6 @@ The delay after which the inline blame information is shown.	显示行内追溯�
 The delay in milliseconds to show inline diagnostics after the last diagnostic update.	诊断上次更新后，延迟多少毫秒显示行内诊断。
 The directory path to use (will be shell expanded).	要使用的目录路径，将由 Shell 展开。
 The dock position of the debug panel.	调试器面板的停靠位置。
-The editor for what's next	为未来而生的编辑器
 The editor has no text, syntax, or semantic token highlights	编辑器没有文本、语法或语义标记高亮
 The font fallbacks to use for rendering in text buffers.	渲染文本缓冲区时使用的备用字体。
 The font fallbacks to use for rendering in the UI.	渲染界面时使用的备用字体。
@@ -3530,7 +3545,7 @@ This prompt was pre-filled by an external link. Read it carefully before you sub
 This provider will use an Anthropic Messages-compatible API.	此提供商将使用兼容 Anthropic Messages 的 API。
 This provider will use an OpenAI-compatible API.	此提供商将使用兼容 OpenAI 的 API。
 This tab is read-only	此标签页为只读
-This view lets you determine the current context stack for creating custom key bindings in Zed. When a keyboard shortcut is triggered, it also shows all the possible contexts it could have triggered in, and which one matched.	此视图显示当前上下文栈，可用于自定义 Zed 快捷键。触发快捷键时，还会列出所有可能的上下文以及实际匹配的上下文。
+This view lets you determine the current context stack for creating custom key bindings in Luma. When a keyboard shortcut is triggered, it also shows all the possible contexts it could have triggered in, and which one matched.	此视图显示当前上下文栈，可用于自定义 Luma 快捷键。触发快捷键时，还会列出所有可能的上下文以及实际匹配的上下文。
 This will make this tab editable	允许编辑此标签页
 This will update your most recent commit.	此操作会更新最近一次提交。
 Thread copied to clipboard (base64 encoded)	会话已复制到剪贴板（Base64 编码）
@@ -3570,10 +3585,10 @@ To make a channel public, its parent channel must be public.	公开频道的父�
 To run code in a Jupyter kernel, select some code and use the 'repl::Run' command.	选中代码并使用“repl::Run”命令即可在 Jupyter 内核中运行。
 To start interactively running code in your editor, you need to install and configure Jupyter kernels.	请先安装并配置 Jupyter 内核，以便在编辑器中交互式运行代码。
 To use Copilot for edit predictions, you need to be logged in to GitHub. Note that your GitHub account must have an active Copilot subscription.	要使用 Copilot 编辑预测，请登录 GitHub，确保账号具有有效的 Copilot 订阅。
-To use OpenCode models in Zed, you need an API key.	在 Zed 中使用 OpenCode 模型需要 API 密钥。
-To use OpenCode models in Zed, you need an API key:	在 Zed 中使用 OpenCode 模型需要 API 密钥：
-To use Zed's agent with Bedrock, you can set a custom authentication strategy through your settings file or use static credentials.	要在 Zed 智能体中使用 Bedrock，可在设置文件中配置自定义身份验证策略或使用静态凭据。
-To use Zed's agent with GitHub Copilot Chat, you need to be logged in to GitHub. Note that your GitHub account must have an active Copilot Chat subscription.	要在 Zed 智能体中使用 GitHub Copilot Chat，请登录 GitHub，确保账号具有有效的 Copilot Chat 订阅。
+To use Luma's agent with Bedrock, you can set a custom authentication strategy through your settings file or use static credentials.	要在 Luma 智能体中使用 Bedrock，可在设置文件中配置自定义身份验证策略或使用静态凭据。
+To use Luma's agent with GitHub Copilot Chat, you need to be logged in to GitHub. Note that your GitHub account must have an active Copilot Chat subscription.	要在 Luma 智能体中使用 GitHub Copilot Chat，请登录 GitHub，确保账号具有有效的 Copilot Chat 订阅。
+To use OpenCode models in Luma, you need an API key.	在 Luma 中使用 OpenCode 模型需要 API 密钥。
+To use OpenCode models in Luma, you need an API key:	在 Luma 中使用 OpenCode 模型需要 API 密钥：
 To use a local llama.cpp server:	使用本地 llama.cpp 服务器的步骤如下。
 To use local Ollama:	使用本地 Ollama 的步骤如下。
 Today	今天
@@ -3646,7 +3661,7 @@ Trust and Continue	信任并继续
 Try assigning a language or switching to a different buffer	请指定语言或切换到其他缓冲区
 Try to restart the agent	尝试重启智能体
 Turn Into	转换为
-Ty (Python language server) support is built-in to Zed!	Zed 已内置 Ty（Python 语言服务器）支持！
+Ty (Python language server) support is built-in to Luma!	Luma 已内置 Ty（Python 语言服务器）支持！
 Type Parameter	类型参数
 Type a path…	输入路径…
 Type an action name	输入操作名称
@@ -3654,7 +3669,7 @@ Type anything to edit	输入内容以编辑
 Type here and press Enter	在此输入并按回车键
 Type to Send	输入以发送
 Types	类型
-Typescript support is built-in to Zed!	Zed 已内置 TypeScript 支持！
+Typescript support is built-in to Luma!	Luma 已内置 TypeScript 支持！
 Typography	排版
 UI Font	界面字体
 UI Font Family	界面字体系列
@@ -3732,7 +3747,7 @@ Untrusted projects are opened in Restricted Mode to protect your system.	为保�
 Unwrap Content	取消自动换行
 Up	上
 Update Debounce	更新防抖时间
-Update Zed to restore your workspace; until then, nothing is saved.	请更新应用以恢复工作区。在此之前，任何更改都不会保存。
+Update Luma to restore your workspace; until then, nothing is saved.	请更新应用以恢复工作区。在此之前，任何更改都不会保存。
 Updating...	正在更新…
 Upgrade	升级
 Upgrade to Pro	升级到 Pro
@@ -3747,11 +3762,11 @@ Use Auto Surround	自动包裹选区
 Use Autoclose	启用自动闭合
 Use Both	保留双方
 Use Command History	使用命令历史记录
-Use GitHub Copilot Chat in Zed	在 Zed 中使用 GitHub Copilot Chat
-Use GitHub Copilot Edit Predictions in Zed	在 Zed 中使用 GitHub Copilot 编辑预测
-Use GitHub Copilot in Zed	在 Zed 中使用 GitHub Copilot
+Use GitHub Copilot Chat in Luma	在 Luma 中使用 GitHub Copilot Chat
+Use GitHub Copilot Edit Predictions in Luma	在 Luma 中使用 GitHub Copilot 编辑预测
+Use GitHub Copilot in Luma	在 Luma 中使用 GitHub Copilot
 Use JSON double quotes for Redis strings	请用 JSON 双引号包裹 Redis 字符串
-Use LSP tasks over Zed language extension tasks.	优先使用 LSP 提供的任务，其次使用语言扩展提供的任务。
+Use LSP tasks over Luma language extension tasks.	优先使用 LSP 提供的任务，其次使用语言扩展提供的任务。
 Use Modifier To Send	使用修饰键发送
 Use On Type Format	输入时格式化
 Use Regular Expressions	使用正则表达式
@@ -3836,7 +3851,7 @@ View, add, and remove agents connected through the Agent Client Protocol.	查看
 View, add, configure, and remove Model Context Protocol servers.	查看、添加、配置和移除模型上下文协议（MCP）服务器。
 Vim	Vim
 Vim Mode	Vim 模式
-Vim support is built-in to Zed!	Zed 已内置 Vim 支持！
+Vim support is built-in to Luma!	Luma 已内置 Vim 支持！
 Vim/Emacs Modeline Support	支持 Vim 和 Emacs 模式行
 Visibility	可见性
 Visible character used to render space characters when show_whitespaces is enabled (default: "•")	启用 show_whitespaces 时表示空格的可见字符（默认为“•”）。
@@ -3866,8 +3881,8 @@ Web Search	网页搜索
 Web Search Failed	网络搜索失败
 Web search queries	网页搜索请求
 Welcome	欢迎
-Welcome back to Zed	欢迎回到 Luma
-Welcome to Zed	欢迎使用 Luma
+Welcome back to Luma	欢迎回到 Luma
+Welcome to Luma	欢迎使用 Luma
 Welcome to Zed AI	欢迎使用 Zed AI
 Welcome to Zed Business	欢迎使用 Zed 企业版
 Welcome to Zed Pro	欢迎使用 Zed Pro
@@ -3879,7 +3894,7 @@ What to do after closing the current tab.	选择关闭当前标签页后的操�
 What to do when multibuffer is double-clicked in some of its excerpts.	选择在多缓冲区内双击代码片段时执行的操作。
 What to do when the last window is closed.	选择关闭最后一个窗口后的操作。
 What to do when using the 'close active item' action with no tabs.	没有标签页时执行“关闭当前项”操作的行为。
-What to restore from the previous session when opening Zed.	选择启动时要从上次会话恢复的内容。
+What to restore from the previous session when opening Luma.	选择启动时要从上次会话恢复的内容。
 What to show for directories in the git panel.	选择如何在 Git 面板中标记目录。
 What to show for directories in the outline panel.	选择如何在大纲面板中标记目录。
 What to show for directories in the project panel.	选择如何在项目面板中标记目录。
@@ -3896,7 +3911,7 @@ When enabled, use the language server's document symbols for outlines and breadc
 When false, forcefully disables the horizontal scrollbar.	关闭后强制禁用水平滚动条。
 When false, forcefully disables the vertical scrollbar.	关闭后强制禁用垂直滚动条。
 When fetching LSP completions, determines how long to wait for a response of a particular server (set to 0 to wait indefinitely).	获取 LSP 补全项时等待单个服务器响应的时长。设为 0 表示无限等待。
-When opening Zed, avoid Restricted Mode by auto-trusting all projects, enabling use of all features without having to give permission to each new project.	启动时自动信任所有项目，跳过受限模式。无需逐个授权，新项目即可使用全部功能。
+When opening Luma, avoid Restricted Mode by auto-trusting all projects, enabling use of all features without having to give permission to each new project.	启动时自动信任所有项目，跳过受限模式。无需逐个授权，新项目即可使用全部功能。
 When to auto save buffer changes.	选择何时自动保存缓冲区中的更改。
 When to hide the mouse cursor.	选择何时隐藏鼠标指针。
 When to play a sound when the agent has either completed its response, or needs user input.	选择智能体完成回复或需要用户输入时何时播放提示音。
@@ -3922,7 +3937,7 @@ Where to show the minimap in the editor.	选择缩略图在编辑器中的显示
 Where would you like to initialize this git repository?	要在哪里初始化此 Git 仓库？
 Whether alternate scroll mode is active by default (converts mouse scroll to arrow keys in apps like Vim).	默认开启替代滚动模式，在 Vim 等应用中将鼠标滚动转换为方向键输入。
 Whether and how to display code lenses from language servers.	选择是否显示语言服务器提供的代码透镜以及如何显示。
-Whether breakpoints should be reused across Zed sessions.	在不同会话之间保留断点。
+Whether breakpoints should be reused across Luma sessions.	在不同会话之间保留断点。
 Whether clicking the stop button on a running terminal tool should also cancel the agent's generation. Note that this only applies to the stop button, not to ctrl+c inside the terminal.	点击正在运行的终端工具的停止按钮时，同时取消智能体生成。仅适用于停止按钮，不影响终端内的 Ctrl+C。
 Whether cmd-click (ctrl-click on Linux and Windows) opens hyperlinks even when the terminal application has enabled mouse reporting. When disabled, these clicks are forwarded to the application; links can still be opened with shift-cmd-click.	即使终端应用启用了鼠标事件上报，也允许按住 Cmd 单击打开超链接（Linux 和 Windows 上按住 Ctrl）。关闭后，点击事件将传给应用，仍可按住 Shift+Cmd 单击打开链接。
 Whether edit predictions are shown in normal mode. By default, edit predictions are only shown in insert and replace modes.	在普通模式下显示编辑预测。默认仅在插入和替换模式下显示。
@@ -3964,20 +3979,20 @@ Whether to allow horizontal scrolling in the project panel. When disabled, the v
 Whether to always use cmd-enter (or ctrl-enter on Linux or Windows) to send messages.	始终使用 Cmd+Enter 发送消息，在 Linux 或 Windows 上使用 Ctrl+Enter。
 Whether to automatically close JSX tags.	自动补齐 JSX 闭合标签。
 Whether to automatically enable case-sensitive search based on the search query.	根据搜索词自动决定是否区分大小写。
-Whether to automatically generate a title for Zed Agent threads using the summary model. When disabled, titles are only created when manually requested.	使用摘要模型为内置智能体会话自动生成标题。关闭后仅在手动请求时生成标题。
+Whether to automatically generate a title for Luma Agent threads using the summary model. When disabled, titles are only created when manually requested.	使用摘要模型为内置智能体会话自动生成标题。关闭后仅在手动请求时生成标题。
 Whether to automatically open Markdown files in the preview.	自动以预览模式打开 Markdown 文件。
 Whether to automatically open files after pasting or duplicating them.	粘贴文件或创建副本后自动打开文件。
 Whether to automatically open files dropped from external sources.	自动打开从外部拖入的文件。
 Whether to automatically open newly created files in the editor.	在编辑器中自动打开新建的文件。
-Whether to automatically surround text with characters for you. For example, when you select text and type '(', Zed will automatically surround text with ().	自动在选中文本两侧添加配对字符。例如选中文本后输入左括号 (，文本两侧会自动加上括号。
-Whether to automatically type closing characters for you. For example, when you type '(', Zed will automatically add a closing ')' at the correct position.	自动补齐闭合字符。例如输入左括号 ( 后，在相应位置自动添加右括号 )。
+Whether to automatically surround text with characters for you. For example, when you select text and type '(', Luma will automatically surround text with ().	自动在选中文本两侧添加配对字符。例如选中文本后输入左括号 (，文本两侧会自动加上括号。
+Whether to automatically type closing characters for you. For example, when you type '(', Luma will automatically add a closing ')' at the correct position.	自动补齐闭合字符。例如输入左括号 ( 后，在相应位置自动添加右括号 )。
 Whether to center the current match in the editor	在编辑器中居中显示当前匹配项。
 Whether to change focus to a pane when the mouse hovers over it.	鼠标悬停在窗格上时将焦点移到该窗格。
 Whether to collapse untracked files in the diff panel.	在差异面板中折叠未跟踪的文件。
 Whether to colorize brackets in the editor.	在编辑器中为括号着色。
 Whether to constrain the agent panel content to a maximum width, centering it when the panel is wider, for optimal readability.	限制智能体面板内容的最大宽度，面板较宽时将内容居中，方便阅读。
 Whether to constrain the markdown preview content to a maximum width, centering it when the pane is wider, for optimal readability.	限制 Markdown 预览内容的最大宽度，窗格较宽时将内容居中，方便阅读。
-Whether to disable all AI features in Zed.	禁用所有 AI 功能。
+Whether to disable all AI features in Luma.	禁用所有 AI 功能。
 Whether to display inline and alongside documentation for items in the completions menu.	在补全菜单内和菜单旁显示补全项的文档。
 Whether to enable automatic language detection in unsaved buffers.	自动检测未保存缓冲区使用的语言。
 Whether to enable drag-and-drop operations in the project panel.	在项目面板中启用拖放操作。
@@ -3997,7 +4012,7 @@ Whether to indent lines using tab characters, as opposed to multiple spaces.	使
 Whether to keep tabs in preview mode when code navigation is used to navigate away from them. If `enable_preview_file_from_code_navigation` or `enable_preview_multibuffer_from_code_navigation` is also true, the new tab may replace the existing one.	通过代码导航离开标签页时，使其保持预览模式。如果还启用了 `enable_preview_file_from_code_navigation` 或 `enable_preview_multibuffer_from_code_navigation`，新标签页可能会替换当前标签页。
 Whether to keep the system awake while agent threads are running.	智能体会话运行期间保持系统唤醒。
 Whether to keep the text selection after copying it to the clipboard.	将文本复制到剪贴板后保留选区。
-Whether to log messages between active debug adapters and Zed.	记录应用与活动调试适配器之间的消息。
+Whether to log messages between active debug adapters and Luma.	记录应用与活动调试适配器之间的消息。
 Whether to open tabs in preview mode when code navigation is used to open a multibuffer.	使用代码导航打开多缓冲区时使用预览标签页。
 Whether to open tabs in preview mode when code navigation is used to open a single file.	使用代码导航打开单个文件时使用预览标签页。
 Whether to open tabs in preview mode when opened from a multibuffer.	从多缓冲区打开文件时使用预览标签页。
@@ -4037,7 +4052,7 @@ Which diagnostic indicators to show in the scrollbar.	选择在滚动条中显�
 Which files containing diagnostic errors/warnings to mark in the project panel.	选择在项目面板中标出哪些包含诊断错误或警告的文件。
 Which files containing diagnostic errors/warnings to mark in the tabs.	选择在标签页中标出哪些包含诊断错误或警告的文件。
 Which level to use to filter out diagnostics displayed in the editor.	选择用于筛选编辑器中所显示诊断的严重程度。
-Which settings should be activated only in Preview build of Zed.	仅在预览版中生效的设置。
+Which settings should be activated only in Preview build of Luma.	仅在预览版中生效的设置。
 Which side of the window the Threads Sidebar appears on.	选择会话侧边栏显示在窗口的哪一侧。
 Which-key Menu	Which-key 菜单
 Whitespace	空白字符
@@ -4064,7 +4079,7 @@ Worktree creation is not supported in collaborative projects	协作项目不支�
 Worktree creation was canceled	已取消创建工作树
 Wrap Content	自动换行
 Wrap Guides	换行参考线
-Wrap agent-run terminal commands in an OS-level sandbox. When off, commands run with Zed's own permissions.	在操作系统级沙箱中运行智能体的终端命令。关闭后，命令将以应用自身的权限运行。
+Wrap agent-run terminal commands in an OS-level sandbox. When off, commands run with Luma's own permissions.	在操作系统级沙箱中运行智能体的终端命令。关闭后，命令将以应用自身的权限运行。
 Wrapped	换行
 Wrapping	换行
 Writable Paths	可写路径
@@ -4116,13 +4131,6 @@ Your saved model is unavailable. Choose another model in the Agent panel.	已保
 Your settings are out of date, and need to be updated.	设置已过期，需要更新。
 Your settings file is out of date, automatic migration failed	设置文件已过期，自动迁移失败
 Zed Predictions	Zed 预测
-Zed Repository	Zed 仓库
-Zed Twitter	Zed 的 Twitter
-Zed can only allow services like language servers, project settings, and MCP servers to run after you mark a new project as trusted.	只有将新项目标记为可信后，Zed 才会启用语言服务器、项目设置和 MCP 服务器等功能。
-Zed comes with basic Git support—more features are coming in the future.	Zed 已支持 Git 基本功能，后续将提供更多功能。
-Zed supports linking to a source line on GitHub and others.	Zed 支持链接到 GitHub 等平台上的源代码行。
-Zed will reopen when installation is complete.	安装完成后，Zed 将重新打开。
-Zed — Settings	Zed — 设置
 Zed's edit predictions not included in the Free plan.	免费套餐不包含 Zed 编辑预测。
 Zed's hosted models are disabled by your organization's configuration.	你的组织已禁用 Zed 托管模型。
 Zoom	缩放

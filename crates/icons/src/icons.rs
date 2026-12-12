@@ -28,7 +28,8 @@ pub enum IconName {
     AiOpenRouter,
     AiVercel,
     AiXAi,
-    AiZed,
+    #[serde(alias = "AiZed")]
+    AiLuma,
     Archive,
     ArrowCircle,
     ArrowDown,
@@ -291,16 +292,26 @@ pub enum IconName {
     WholeWord,
     XCircle,
     XCircleFilled,
-    ZedAgent,
-    ZedAgentTwo,
-    ZedAssistant,
-    ZedPredict,
-    ZedPredictDisabled,
-    ZedPredictDown,
-    ZedPredictError,
-    ZedPredictUp,
-    ZedSrcCustom,
-    ZedSrcExtension,
+    #[serde(alias = "ZedAgent")]
+    LumaAgent,
+    #[serde(alias = "ZedAgentTwo")]
+    LumaAgentTwo,
+    #[serde(alias = "ZedAssistant")]
+    LumaAssistant,
+    #[serde(alias = "ZedPredict")]
+    LumaPredict,
+    #[serde(alias = "ZedPredictDisabled")]
+    LumaPredictDisabled,
+    #[serde(alias = "ZedPredictDown")]
+    LumaPredictDown,
+    #[serde(alias = "ZedPredictError")]
+    LumaPredictError,
+    #[serde(alias = "ZedPredictUp")]
+    LumaPredictUp,
+    #[serde(alias = "ZedSrcCustom")]
+    LumaSrcCustom,
+    #[serde(alias = "ZedSrcExtension")]
+    LumaSrcExtension,
 }
 
 impl IconName {

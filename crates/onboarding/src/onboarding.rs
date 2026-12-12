@@ -348,15 +348,15 @@ impl Render for Onboarding {
                             .child(
                                 h_flex()
                                     .gap_4()
-                                    .child(Vector::square(VectorName::ZedLogo, rems(2.5)))
+                                    .child(Vector::square(VectorName::LumaLogo, rems(2.5)))
                                     .child(
                                         v_flex()
                                             .child(
-                                                Headline::new(ui::t("Welcome to Zed"))
+                                                Headline::new(ui::t("Welcome to Luma"))
                                                     .size(HeadlineSize::Small),
                                             )
                                             .child(
-                                                Label::new(ui::t("The editor for what's next"))
+                                                Label::new(ui::t("AI-native developer workbench"))
                                                     .color(Color::Muted)
                                                     .size(LabelSize::Small)
                                                     .italic(),

@@ -395,7 +395,7 @@ impl Render for ResourceApprovalNotification {
                                     if ui::is_chinese() {
                                         format!("{}任何请求方通过 Luma {operations}，不受这些软件包、参数或具体 Node/npm 可执行文件的限制。", ui::t(label))
                                     } else {
-                                        format!("{label} all {operations} through Zed, from any requester. Not limited to these packages or arguments, or to a specific Node/npm executable.")
+                                        format!("{label} all {operations} through Luma, from any requester. Not limited to these packages or arguments, or to a specific Node/npm executable.")
                                     }
                                 }
                             };
@@ -1760,7 +1760,7 @@ pub mod simple_message_notification {
             });
 
             let with_primary_action = cx.new(|cx| {
-                MessageNotification::new("A new version of Zed is available for download.", cx)
+                MessageNotification::new("A new version of Luma is available for download.", cx)
                     .with_title("Update Available")
                     .primary_message("Restart Now")
                     .primary_icon(IconName::ArrowCircle)
@@ -1863,7 +1863,7 @@ pub mod simple_message_notification {
                     "Linux desktop portal initialization failed.".into()
                 }
                 fn secondary_message(&self) -> Option<SharedString> {
-                    Some("Zed needs an xdg-desktop-portal implementation to open files.".into())
+                    Some("Luma needs an xdg-desktop-portal implementation to open files.".into())
                 }
                 fn severity(&self) -> ErrorSeverity {
                     ErrorSeverity::Critical
@@ -1887,7 +1887,7 @@ pub mod simple_message_notification {
                     ErrorSeverity::Critical
                 }
                 fn primary_action(&self) -> ErrorAction {
-                    ErrorAction::link("Update Zed", "https://zed.dev/releases")
+                    ErrorAction::link(ui::t("Luma Releases"), release_channel::RELEASES_URL)
                 }
                 fn secondary_action(&self) -> Option<ErrorAction> {
                     Some(ErrorAction::dismiss())

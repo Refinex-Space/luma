@@ -834,7 +834,7 @@ impl State {
         } else if self.uses_public_catalog() {
             let reason = error.unwrap_or(ui::t("A custom endpoint is configured."));
             Some((
-                format!("Zed shows the models that models.dev lists for your Region. {reason}"),
+                format!("Luma shows the models that models.dev lists for your Region. {reason}"),
                 error.is_some(),
             ))
         } else {
@@ -1177,7 +1177,7 @@ impl LanguageModelProvider for BedrockLanguageModelProvider {
                     .into()
             })
             .description(InlineDescription::Text(
-                ui::t("Configure authentication in settings or enter static credentials. Zed lists inference profiles in your Region. If AWS listing is unavailable, Zed keeps earlier results or offers models from models.dev. A custom endpoint uses the models.dev list and your settings.").into(),
+                ui::t("Configure authentication in settings or enter static credentials. Luma lists inference profiles in your Region. If AWS listing is unavailable, Luma keeps earlier results or offers models from models.dev. A custom endpoint uses the models.dev list and your settings.").into(),
             )),
         ))
     }
@@ -3460,7 +3460,7 @@ impl Render for ConfigurationView {
             .child(Headline::new("Amazon Bedrock").size(HeadlineSize::Small))
             .child(
                 Label::new(
-                    ui::t("To use Zed's agent with Bedrock, you can set a custom authentication strategy through your settings file or use static credentials."),
+                    ui::t("To use Luma's agent with Bedrock, you can set a custom authentication strategy through your settings file or use static credentials."),
                 )
                 .color(Color::Muted),
             )
@@ -3587,7 +3587,7 @@ impl ConfigurationView {
             )
             .child(
                 Label::new(format!(
-                    "You can also set the {}, {} and {} environment variables (or {} for Bedrock API Key authentication) and restart Zed.",
+                    "You can also set the {}, {} and {} environment variables (or {} for Bedrock API Key authentication) and restart Luma.",
                     ZED_BEDROCK_ACCESS_KEY_ID_VAR.name,
                     ZED_BEDROCK_SECRET_ACCESS_KEY_VAR.name,
                     ZED_BEDROCK_REGION_VAR.name,

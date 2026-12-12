@@ -889,6 +889,15 @@ impl PickerDelegate for CommandPaletteDelegate {
 }
 
 pub fn humanize_action_name(name: &str) -> String {
+    // Keep the registered names stable for keymaps and automation.
+    let name = match name {
+        "auto_update::ViewReleaseNotesLocally" => "auto_update::LumaReleases",
+        "feedback::EmailZed" => "feedback::ProjectFeedback",
+        "zed::OpenZedRepo" => "zed::OpenLumaRepository",
+        "zed::OpenZedUrl" => "zed::OpenLumaUrl",
+        "install_cli::RegisterZedScheme" => "install_cli::RegisterLumaScheme",
+        _ => name,
+    };
     let chars = name.chars().collect::<Vec<_>>();
     let capacity = name.len() + chars.iter().filter(|c| c.is_uppercase()).count();
     let mut result = String::with_capacity(capacity);
@@ -952,6 +961,9 @@ pub fn humanize_action_name(name: &str) -> String {
         }
     }
 
+    if let Some(command) = result.strip_prefix("zed: ") {
+        return format!("luma: {command}");
+    }
     result
 }
 
@@ -979,6 +991,7 @@ mod tests {
     #[test]
     fn bilingual_actions_retain_the_english_search_term() {
         let english = SharedString::from(humanize_action_name("zed::OpenSettings"));
+        assert_eq!(english.as_ref(), "luma: open settings");
         let bilingual = bilingual_command_name("zed::OpenSettings", &english);
         assert!(bilingual.contains("打开设置"));
         assert!(bilingual.ends_with(english.as_ref()));

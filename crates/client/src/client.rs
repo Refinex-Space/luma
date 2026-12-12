@@ -1914,8 +1914,13 @@ impl ProtoClient for Client {
     }
 }
 
-/// prefix for the zed:// url scheme
-pub const ZED_URL_SCHEME: &str = "zed";
+/// Only register Luma's scheme with the OS. Existing Zed links remain valid inputs.
+pub const LUMA_URL_SCHEME: &str = "luma";
+
+pub fn desktop_link_path(link: &str) -> Option<&str> {
+    let (scheme, path) = link.split_once("://")?;
+    matches!(scheme, LUMA_URL_SCHEME | "zed").then_some(path)
+}
 
 /// A parsed Zed link that can be handled internally by the application.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1939,10 +1944,7 @@ pub fn parse_zed_link(link: &str, cx: &App) -> Option<ZedLink> {
     let path = link
         .strip_prefix(server_url)
         .and_then(|result| result.strip_prefix('/'))
-        .or_else(|| {
-            link.strip_prefix(ZED_URL_SCHEME)
-                .and_then(|result| result.strip_prefix("://"))
-        })?;
+        .or_else(|| desktop_link_path(link))?;
 
     let mut parts = path.split('/');
 
