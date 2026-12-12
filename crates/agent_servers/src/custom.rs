@@ -1,8 +1,8 @@
-use crate::{AgentServer, AgentServerDelegate, load_proxy_env};
+use crate::{AgentServer, AgentServerDelegate};
 use acp_thread::AgentConnection;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Context as _, Result};
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use fs::Fs;
 use gpui::{App, AppContext as _, Entity, Task};
 use language_model::{ApiKey, EnvVar, GOOGLE_AI_API_URL};
@@ -227,7 +227,7 @@ impl AgentServer for CustomAgentServer {
             }
         }
 
-        let mut extra_env = load_proxy_env(cx);
+        let mut extra_env = HashMap::default();
         if delegate.store.read(cx).no_browser() {
             extra_env.insert("NO_BROWSER".to_owned(), "1".to_owned());
         }

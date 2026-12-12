@@ -1,15 +1,15 @@
 ---
-title: Building Zed for FreeBSD
-description: "Guide to building zed for freebsd for Zed development."
+title: Building Luma for FreeBSD
+description: Build and run Luma from source on FreeBSD.
 ---
 
-# Building Zed for FreeBSD
+# Building Luma for FreeBSD
 
 FreeBSD is not currently a supported platform, so this guide is a work in progress.
 
 ## Repository
 
-Clone the [Zed repository](https://github.com/zed-industries/zed).
+Clone [Refinex-Space/luma](https://github.com/Refinex-Space/luma) and run the commands below from the repository root.
 
 ## Dependencies
 
@@ -19,16 +19,16 @@ Clone the [Zed repository](https://github.com/zed-industries/zed).
   script/freebsd
   ```
 
-  If preferred, you can inspect [`script/freebsd`](https://github.com/zed-industries/zed/blob/main/script/freebsd) and perform the steps manually.
+  If preferred, you can inspect [`script/freebsd`](https://github.com/Refinex-Space/luma/blob/HEAD/script/freebsd) and perform the steps manually.
 
 ## Building from source
 
-Once the dependencies are installed, you can build Zed using [Cargo](https://doc.rust-lang.org/cargo/).
+Once the dependencies are installed, you can build Luma using [Cargo](https://doc.rust-lang.org/cargo/).
 
 For a debug build of the editor:
 
 ```sh
-cargo run
+cargo run --locked -p zed --bin zed
 ```
 
 And to run the tests:

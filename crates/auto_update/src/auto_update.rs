@@ -1,3 +1,5 @@
+mod github;
+
 use anyhow::{Context as _, Result};
 use client::Client;
 use db::kvp::KeyValueStore;
@@ -12,6 +14,7 @@ use release_channel::{AppCommitSha, ReleaseChannel};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use settings::{RegisterSetting, Settings, SettingsStore};
+use sha2::{Digest as _, Sha256};
 use smol::fs::File;
 use smol::{
     fs,
@@ -19,12 +22,8 @@ use smol::{
 };
 use std::mem;
 use std::{
-    env::{
-        self,
-        consts::{ARCH, OS},
-    },
+    env::{self, consts::OS},
     ffi::OsStr,
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -178,13 +177,14 @@ pub enum AutoUpdateEvent {
 }
 
 pub struct AutoUpdater {
+    desktop_updates: bool,
     status: AutoUpdateStatus,
     current_version: Version,
     client: Arc<Client>,
     pending_poll: Option<Task<Option<()>>>,
     quit_subscription: Option<gpui::Subscription>,
     update_check_type: UpdateCheckType,
-    _wake_subscription: gpui::Subscription,
+    _wake_subscription: Option<gpui::Subscription>,
     dismissed_status: Option<AutoUpdateStatus>,
 }
 
@@ -275,16 +275,13 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
 
     let version = release_channel::AppVersion::global(cx);
     let auto_updater = cx.new(|cx| {
-        let updater = AutoUpdater::new(version, client, cx);
+        let desktop_updates = (cfg!(test) || option_env!("LUMA_AUTO_UPDATE") == Some("true"))
+            && ReleaseChannel::try_global(cx).is_some_and(|channel| channel.poll_for_updates())
+            && option_env!("ZED_UPDATE_EXPLANATION").is_none()
+            && env::var("ZED_UPDATE_EXPLANATION").is_err();
+        let updater = AutoUpdater::new(version, client, desktop_updates, cx);
 
-        let poll_for_updates = ReleaseChannel::try_global(cx)
-            .map(|channel| channel.poll_for_updates())
-            .unwrap_or(false);
-
-        if option_env!("ZED_UPDATE_EXPLANATION").is_none()
-            && env::var("ZED_UPDATE_EXPLANATION").is_err()
-            && poll_for_updates
-        {
+        if desktop_updates {
             let mut update_subscription = AutoUpdateSetting::get_global(cx)
                 .0
                 .then(|| updater.start_polling(cx));
@@ -306,70 +303,22 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
     cx.set_global(GlobalAutoUpdate(Some(auto_updater)));
 }
 
-pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
-    if let Some(message) = option_env!("ZED_UPDATE_EXPLANATION")
-        .map(ToOwned::to_owned)
-        .or_else(|| env::var("ZED_UPDATE_EXPLANATION").ok())
+pub fn check(_: &Check, _window: &mut Window, cx: &mut App) {
+    if let Some(updater) = AutoUpdater::get(cx)
+        && updater.read(cx).desktop_updates
     {
-        drop(window.prompt(
-            gpui::PromptLevel::Info,
-            "Zed was installed via a package manager.",
-            Some(&message),
-            &["OK"],
-            cx,
-        ));
-        return;
-    }
-
-    if !ReleaseChannel::try_global(cx)
-        .map(|channel| channel.poll_for_updates())
-        .unwrap_or(false)
-    {
-        return;
-    }
-
-    if let Some(updater) = AutoUpdater::get(cx) {
         updater.update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx));
     } else {
-        drop(window.prompt(
-            gpui::PromptLevel::Info,
-            "Could not check for updates",
-            Some("Auto-updates disabled for non-bundled app."),
-            &["OK"],
-            cx,
-        ));
+        cx.open_url(release_channel::RELEASES_URL);
     }
 }
 
-pub fn release_notes_url(cx: &mut App) -> Option<String> {
-    let release_channel = ReleaseChannel::try_global(cx)?;
-    let url = match release_channel {
-        ReleaseChannel::Stable | ReleaseChannel::Preview => {
-            let auto_updater = AutoUpdater::get(cx)?;
-            let auto_updater = auto_updater.read(cx);
-            let mut current_version = auto_updater.current_version.clone();
-            current_version.pre = semver::Prerelease::EMPTY;
-            current_version.build = semver::BuildMetadata::EMPTY;
-            let release_channel = release_channel.dev_name();
-            let path = format!("/releases/{release_channel}/{current_version}");
-            auto_updater.client.http_client().build_url(&path)
-        }
-        ReleaseChannel::Nightly => {
-            "https://github.com/zed-industries/zed/commits/nightly/".to_string()
-        }
-        ReleaseChannel::Dev => "https://github.com/zed-industries/zed/commits/main/".to_string(),
-    };
-    Some(url)
-}
-
-pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
-    let url = release_notes_url(cx)?;
-    cx.open_url(&url);
-    None
+pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) {
+    cx.open_url(release_channel::RELEASES_URL);
 }
 
 #[cfg(not(target_os = "windows"))]
-const INSTALLER_DIR_PREFIX: &str = "zed-auto-update";
+const INSTALLER_DIR_PREFIX: &str = "luma-auto-update";
 
 #[cfg(not(target_os = "windows"))]
 struct InstallerDir(tempfile::TempDir);
@@ -397,7 +346,7 @@ impl InstallerDir {
     async fn new() -> Result<Self> {
         let installer_dir = std::env::current_exe()?
             .parent()
-            .context("No parent dir for Zed.exe")?
+            .context("No parent dir for Luma.exe")?
             .join("updates");
         if smol::fs::metadata(&installer_dir).await.is_ok() {
             smol::fs::remove_dir_all(&installer_dir).await?;
@@ -430,35 +379,39 @@ impl AutoUpdater {
         cx.default_global::<GlobalAutoUpdate>().0.clone()
     }
 
-    fn new(current_version: Version, client: Arc<Client>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        current_version: Version,
+        client: Arc<Client>,
+        desktop_updates: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // On windows, executable files cannot be overwritten while they are
         // running, so we must wait to overwrite the application until quitting
         // or restarting. When quitting the app, we spawn the auto update helper
-        // to finish the auto update process after Zed exits. When restarting
+        // to finish the auto update process after Luma exits. When restarting
         // the app after an update, we use `set_restart_path` to run the auto
         // update helper instead of the app, so that it can overwrite the app
         // and then spawn the new binary.
-        #[cfg(target_os = "windows")]
-        let quit_subscription = Some(cx.on_app_quit(|_, _| finalize_auto_update_on_quit()));
-        #[cfg(not(target_os = "windows"))]
-        let quit_subscription = None;
-
-        cx.on_app_restart(|this, _| {
-            this.quit_subscription.take();
-        })
-        .detach();
+        let quit_subscription = (desktop_updates && cfg!(target_os = "windows")).then(|| {
+            cx.on_app_restart(|this, _| {
+                this.quit_subscription.take();
+            })
+            .detach();
+            cx.on_app_quit(|_, _| finalize_auto_update_on_quit())
+        });
 
         // A download or check that was in flight when the machine went to sleep
         // is almost certainly riding a TCP connection that silently died during
         // suspend, so it would otherwise appear to stall indefinitely.
-        let wake_subscription = cx.on_system_wake({
+        let wake_subscription = desktop_updates.then(|| {
             let this = cx.entity().downgrade();
-            move |cx| {
+            cx.on_system_wake(move |cx| {
                 this.update(cx, |this, cx| this.restart_after_wake(cx)).ok();
-            }
+            })
         });
 
         Self {
+            desktop_updates,
             status: AutoUpdateStatus::Idle,
             current_version,
             client,
@@ -486,7 +439,7 @@ impl AutoUpdater {
         self.poll(check_type, cx);
     }
 
-    pub fn start_polling(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
+    fn start_polling(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
         let poll_interval =
             ReleaseChannel::try_global(cx).map_or(POLL_INTERVAL, |channel| match channel {
                 ReleaseChannel::Nightly => NIGHTLY_POLL_INTERVAL,
@@ -517,9 +470,13 @@ impl AutoUpdater {
         self.update_check_type
     }
 
-    pub fn poll(&mut self, check_type: UpdateCheckType, cx: &mut Context<Self>) {
+    fn poll(&mut self, check_type: UpdateCheckType, cx: &mut Context<Self>) {
         if check_type.is_manual() {
             self.dismissed_status = None;
+        }
+        if self.status.is_updated() {
+            cx.notify();
+            return;
         }
         if self.pending_poll.is_some() {
             if self.update_check_type == UpdateCheckType::Automatic {
@@ -539,7 +496,7 @@ impl AutoUpdater {
                 if let Err(error) = result {
                     let is_missing_dependency =
                         error.downcast_ref::<MissingDependencyError>().is_some();
-                    this.status = match check_type {
+                    this.status = match this.update_check_type {
                         UpdateCheckType::Automatic if is_missing_dependency => {
                             log::warn!("auto-update: {}", error);
                             AutoUpdateStatus::Errored {
@@ -592,7 +549,7 @@ impl AutoUpdater {
         true
     }
 
-    // If you are packaging Zed and need to override the place it downloads SSH remotes from,
+    // If you are packaging Luma and need to override the place it downloads SSH remotes from,
     // you can override this function. You should also update get_remote_server_release_url to return
     // Ok(None).
     pub async fn download_remote_server_release(
@@ -755,9 +712,8 @@ impl AutoUpdater {
             cx.notify();
         });
 
-        let fetched_release_data =
-            Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
-        let fetched_version = fetched_release_data.clone().version;
+        let fetched_release_data = github::latest(client.as_ref()).await?;
+        let fetched_version = fetched_release_data.version.clone();
         let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
         let newer_version = Self::check_if_fetched_version_is_newer(
             release_channel,
@@ -921,9 +877,9 @@ impl AutoUpdater {
 
     async fn target_path(installer_dir: &InstallerDir) -> Result<PathBuf> {
         let filename = match OS {
-            "macos" => anyhow::Ok("Zed.dmg"),
-            "linux" => Ok("zed.tar.gz"),
-            "windows" => Ok("Zed.exe"),
+            "macos" => anyhow::Ok("Luma.dmg"),
+            "linux" => Ok("luma.tar.gz"),
+            "windows" => Ok("Luma.exe"),
             unsupported_os => anyhow::bail!("not supported: {unsupported_os}"),
         }?;
 
@@ -1074,37 +1030,43 @@ async fn cleanup_remote_server_cache(
 
 async fn download_release(
     target_path: &Path,
-    release: ReleaseAsset,
+    release: github::Installer,
     client: Arc<HttpClientWithUrl>,
     mut on_progress: impl FnMut(Option<f32>),
 ) -> Result<()> {
     let mut target_file = File::create(&target_path).await?;
 
-    let mut response = client.get(&release.url, Default::default(), true).await?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "failed to download update: {:?}",
-        response.status()
-    );
-
+    let mut response = github::download(client.as_ref(), &release.url).await?;
+    let mut hasher = Sha256::new();
     let total_bytes = response
         .headers()
         .get(http_client::http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|total_bytes| *total_bytes > 0);
+        .map(|value| value.to_str()?.parse::<u64>().map_err(anyhow::Error::from))
+        .transpose()?;
+    anyhow::ensure!(
+        total_bytes.is_none_or(|total| total == release.size),
+        "Installer size mismatch"
+    );
 
     let mut downloaded_bytes: u64 = 0;
     let mut last_reported_percent: Option<u8> = None;
     let mut buffer = [0u8; 8192];
     let body = response.body_mut();
     loop {
-        let bytes_read = body.read(&mut buffer).await?;
+        let bytes_read = body
+            .read(&mut buffer)
+            .await
+            .map_err(|_| anyhow::anyhow!("Installer download interrupted"))?;
         if bytes_read == 0 {
             break;
         }
-        target_file.write_all(&buffer[..bytes_read]).await?;
         downloaded_bytes += bytes_read as u64;
+        anyhow::ensure!(
+            downloaded_bytes <= release.size,
+            "Installer exceeds expected size"
+        );
+        hasher.update(&buffer[..bytes_read]);
+        target_file.write_all(&buffer[..bytes_read]).await?;
 
         if let Some(total_bytes) = total_bytes {
             let fraction = (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
@@ -1116,6 +1078,11 @@ async fn download_release(
             }
         }
     }
+    anyhow::ensure!(downloaded_bytes == release.size, "Incomplete installer");
+    anyhow::ensure!(
+        format!("sha256:{:x}", hasher.finalize()).eq_ignore_ascii_case(&release.digest),
+        "Installer SHA-256 mismatch"
+    );
     target_file.flush().await?;
     if total_bytes.is_some() && last_reported_percent != Some(100) {
         on_progress(Some(1.0));
@@ -1125,15 +1092,76 @@ async fn download_release(
     Ok(())
 }
 
+fn linux_install_root<'a>(path: &'a Path, folder: &str) -> Result<&'a Path> {
+    let expected = Path::new(folder).join("libexec/luma-editor");
+    anyhow::ensure!(
+        path.is_absolute() && path.ends_with(expected),
+        "Unknown Luma installation path"
+    );
+    path.ancestors().nth(3).context("Missing installation root")
+}
+
+async fn replace_bundle(source: &Path, installed: &Path, executable: &str) -> Result<()> {
+    let parent = installed
+        .parent()
+        .context("Missing installation directory")?;
+    let name = installed.file_name().context("Missing application name")?;
+    anyhow::ensure!(
+        !installed.is_symlink()
+            && installed.join(executable).is_file()
+            && source.file_name() == Some(name)
+            && !source.is_symlink()
+            && source.join(executable).is_file(),
+        "Unexpected Luma bundle layout"
+    );
+    // Stage on the installation volume so a failed copy never changes the running app.
+    let staging = tempfile::Builder::new()
+        .prefix(".luma-update-")
+        .tempdir_in(parent)?;
+    let staged = staging.path().join(name);
+    let output = new_command("rsync")
+        .arg("-a")
+        .arg(source)
+        .arg(staging.path())
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success() && staged.join(executable).is_file(),
+        "Could not stage Luma update: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    #[cfg(target_os = "macos")]
+    if name == "Luma.app" {
+        let status = new_command("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&staged)
+            .status()
+            .await?;
+        anyhow::ensure!(status.success(), "Invalid Luma app signature");
+    }
+    let previous = staging.path().join("previous");
+    std::fs::rename(installed, &previous)
+        .context("Could not move the previous Luma installation")?;
+    if let Err(error) = std::fs::rename(&staged, installed) {
+        if let Err(rollback_error) = std::fs::rename(&previous, installed) {
+            let backup = staging.keep().join("previous");
+            anyhow::bail!(
+                "Install failed ({error}). Restore {} manually ({rollback_error})",
+                backup.display()
+            );
+        }
+        return Err(error).context("Restored the previous Luma installation");
+    }
+    Ok(())
+}
+
 async fn install_release_linux(
     temp_dir: &InstallerDir,
     downloaded_tar_gz: &Path,
     channel: &str,
     running_app_path: PathBuf,
 ) -> Result<Option<PathBuf>> {
-    let home_dir = PathBuf::from(env::var("HOME").context("no HOME env var set")?);
-
-    let extracted = temp_dir.path().join("zed");
+    let extracted = temp_dir.path().join("luma");
     fs::create_dir_all(&extracted)
         .await
         .context("failed to create directory into which to extract update")?;
@@ -1161,36 +1189,13 @@ async fn install_release_linux(
     } else {
         String::default()
     };
-    let app_folder_name = format!("zed{}.app", suffix);
+    let app_folder_name = format!("luma{}.app", suffix);
 
     let from = extracted.join(&app_folder_name);
-    let mut to = home_dir.join(".local");
+    let to = linux_install_root(&running_app_path, &app_folder_name)?;
+    replace_bundle(&from, &to.join(&app_folder_name), "libexec/luma-editor").await?;
 
-    let expected_suffix = format!("{}/libexec/zed-editor", app_folder_name);
-
-    if let Some(prefix) = running_app_path
-        .to_str()
-        .and_then(|str| str.strip_suffix(&expected_suffix))
-    {
-        to = PathBuf::from(prefix);
-    }
-
-    let mut cmd = new_command("rsync");
-    cmd.args(["-av", "--delete"]).arg(&from).arg(&to);
-    let output = cmd
-        .output()
-        .await
-        .with_context(|| "failed to rsync: {cmd}")?;
-
-    anyhow::ensure!(
-        output.status.success(),
-        "failed to copy Zed update from {:?} to {:?}: {:?}",
-        from,
-        to,
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    Ok(Some(to.join(expected_suffix)))
+    Ok(Some(running_app_path))
 }
 
 async fn install_release_macos(
@@ -1203,15 +1208,17 @@ async fn install_release_macos(
         .file_name()
         .with_context(|| format!("invalid running app path {running_app_path:?}"))?;
 
-    let mount_path = temp_dir.path().join("Zed");
-    let mut mounted_app_path: OsString = mount_path.join(running_app_filename).into();
-
-    mounted_app_path.push("/");
+    anyhow::ensure!(
+        running_app_filename == "Luma.app",
+        "Unknown Luma app bundle"
+    );
+    let mount_path = temp_dir.path().join("Luma");
+    let mounted_app_path = mount_path.join(running_app_filename);
     let mut cmd = new_command("hdiutil");
-    cmd.args(["attach", "-nobrowse"])
+    cmd.args(["attach", "-nobrowse", "-readonly"])
         .arg(&downloaded_dmg)
-        .arg("-mountroot")
-        .arg(temp_dir.path());
+        .arg("-mountpoint")
+        .arg(&mount_path);
     let output = cmd
         .output()
         .await
@@ -1228,24 +1235,9 @@ async fn install_release_macos(
         background_executor,
     };
 
-    let mut cmd = new_command("rsync");
-    cmd.args(["-av", "--delete", "--exclude", "Icon?"])
-        .arg(&mounted_app_path)
-        .arg(&running_app_path);
-    let rsync_output = cmd.output().await;
-
-    // Await the unmount (even if rsync failed) so that the installer temp dir
-    // can be deleted once this function returns.
+    let result = replace_bundle(&mounted_app_path, &running_app_path, "Contents/MacOS/zed").await;
     unmounter.unmount().await;
-
-    let output = rsync_output.with_context(|| "failed to rsync: {cmd}")?;
-
-    anyhow::ensure!(
-        output.status.success(),
-        "failed to copy app: {:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+    result?;
     Ok(None)
 }
 
@@ -1273,7 +1265,7 @@ async fn cleanup_stale_installer_dirs() {
             continue;
         }
         // Leave recent dirs alone, as they may belong to an update currently
-        // in progress in another Zed instance.
+        // in progress in another Luma instance.
         let is_stale = entry.metadata().await.ok().is_some_and(|metadata| {
             metadata.is_dir()
                 && metadata.modified().ok().is_some_and(|modified| {
@@ -1298,7 +1290,7 @@ async fn cleanup_stale_installer_dirs() {
 async fn cleanup_windows() -> Result<()> {
     let parent = std::env::current_exe()?
         .parent()
-        .context("No parent dir for Zed.exe")?
+        .context("No parent dir for Luma.exe")?
         .to_owned();
 
     // keep in sync with crates/auto_update_helper/src/updater.rs
@@ -1310,6 +1302,15 @@ async fn cleanup_windows() -> Result<()> {
 }
 
 async fn install_release_windows(downloaded_installer: &Path) -> Result<Option<PathBuf>> {
+    let executable = std::env::current_exe()?;
+    let helper_path = executable
+        .parent()
+        .context("No Luma installation directory")?
+        .join("tools/auto_update_helper.exe");
+    anyhow::ensure!(
+        executable.ends_with("Luma.exe") && helper_path.is_file(),
+        "Unknown Luma installation"
+    );
     let mut cmd = new_command(downloaded_installer);
     cmd.arg("/verysilent")
         .arg("/update=true")
@@ -1323,15 +1324,10 @@ async fn install_release_windows(downloaded_installer: &Path) -> Result<Option<P
     // We return the path to the update helper program, because it will
     // perform the final steps of the update process, copying the new binary,
     // deleting the old one, and launching the new binary.
-    let helper_path = std::env::current_exe()?
-        .parent()
-        .context("No parent dir for Zed.exe")?
-        .join("tools")
-        .join("auto_update_helper.exe");
     Ok(Some(helper_path))
 }
 
-pub async fn finalize_auto_update_on_quit() {
+async fn finalize_auto_update_on_quit() {
     let Some(installer_path) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|p| p.join("updates")))
@@ -1360,7 +1356,7 @@ mod tests {
     use client::Client;
     use clock::FakeSystemClock;
     use futures::channel::oneshot;
-    use gpui::TestAppContext;
+    use gpui::{BorrowAppContext as _, TestAppContext};
     use http_client::{FakeHttpClient, Response};
     use settings::default_settings;
     use std::{
@@ -1397,8 +1393,306 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn bundle_replacement_keeps_previous_copy_on_invalid_input() -> Result<()> {
+        let root = tempdir()?;
+        let installed = root.path().join("luma.app");
+        let source = root.path().join("staging/luma.app");
+        let binary = "libexec/luma-editor";
+        for path in [&installed, &source] {
+            std::fs::create_dir_all(path.join("libexec"))?;
+        }
+        std::fs::write(installed.join(binary), b"old")?;
+        assert!(smol::block_on(replace_bundle(&source, &installed, binary)).is_err());
+        assert_eq!(std::fs::read(installed.join(binary))?, b"old");
+        std::fs::write(source.join(binary), b"new")?;
+        smol::block_on(replace_bundle(&source, &installed, binary))?;
+        assert_eq!(std::fs::read(installed.join(binary))?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn linux_only_updates_the_running_installation() {
+        let root = std::env::temp_dir();
+        let binary = root.join("luma.app/libexec/luma-editor");
+        assert_eq!(
+            linux_install_root(&binary, "luma.app").expect("installation root"),
+            root
+        );
+        for path in [
+            "other-luma.app/libexec/luma-editor",
+            "bin/luma",
+            "luma-dev.app/libexec/luma-editor",
+        ] {
+            assert!(linux_install_root(&root.join(path), "luma.app").is_err());
+        }
+    }
+
+    #[gpui::test]
+    async fn disabled_polling_still_allows_manual_checks(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let calls = Arc::new(atomic::AtomicUsize::new(0));
+        cx.update(|_, cx| {
+            settings::init(cx);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{"auto_update":false}"#, cx)
+                    .expect("settings");
+            });
+            release_channel::init_test(Version::new(1, 0, 0), ReleaseChannel::Stable, cx);
+            let calls = calls.clone();
+            let http = FakeHttpClient::create(move |request| {
+                assert_eq!(request.uri().to_string(), github::LATEST);
+                calls.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    Ok(Response::builder().status(200).body(
+                        github::tests::fixture("1.0.0", b"installer")
+                            .to_string()
+                            .into(),
+                    )?)
+                }
+            });
+            let client = Client::new(Arc::new(FakeSystemClock::new()), http, cx);
+            crate::init(client, cx);
+        });
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(calls.load(atomic::Ordering::SeqCst), 0);
+        cx.update(|window, cx| check(&Check, window, cx));
+        cx.run_until_parked();
+        assert_eq!(calls.load(atomic::Ordering::SeqCst), 1);
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{"auto_update":true}"#, cx)
+                    .expect("settings");
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(calls.load(atomic::Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
+    async fn corrupt_download_never_reaches_installation(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        cx.update(|cx| {
+            settings::init(cx);
+            release_channel::init_test(Version::new(1, 0, 0), ReleaseChannel::Stable, cx);
+            cx.set_global(InstallOverride(Rc::new(|_, _| {
+                panic!("unverified installer")
+            })));
+            let http = FakeHttpClient::create(move |request| async move {
+                let body = if request.uri().to_string() == github::LATEST {
+                    github::tests::fixture("1.0.1", b"good").to_string()
+                } else {
+                    "evil".to_string()
+                };
+                Ok(Response::builder().status(200).body(body.into())?)
+            });
+            let client = Client::new(Arc::new(FakeSystemClock::new()), http, cx);
+            crate::init(client, cx);
+            AutoUpdater::get(cx)
+                .expect("updater")
+                .update(cx, |updater, cx| {
+                    updater.poll(UpdateCheckType::Manual, cx);
+                });
+        });
+        let updater = cx.update(|cx| AutoUpdater::get(cx).expect("updater"));
+        cx.run_until_parked();
+        while updater.read_with(cx, |updater, _| updater.pending_poll.is_some()) {
+            cx.background_executor.timer(Duration::from_millis(1)).await;
+            cx.run_until_parked();
+        }
+        let status = updater.read_with(cx, |updater, _| updater.status());
+        assert!(
+            matches!(status, AutoUpdateStatus::Errored { error } if format!("{error:#}").contains("SHA-256"))
+        );
+    }
+
+    #[gpui::test]
+    async fn download_checks_redirects_and_actual_size(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let temp = tempdir().expect("test directory");
+        for (location, body, valid) in [
+            (
+                "https://release-assets.githubusercontent.com/file",
+                "good",
+                true,
+            ),
+            (
+                "https://release-assets.githubusercontent.com/file",
+                "goo",
+                false,
+            ),
+            (
+                "https://release-assets.githubusercontent.com/file",
+                "good!",
+                false,
+            ),
+            ("http://objects.githubusercontent.com/file", "good", false),
+            (
+                "https://objects.githubusercontent.com.example.com/file",
+                "good",
+                false,
+            ),
+        ] {
+            let client = FakeHttpClient::create(move |request| async move {
+                if request.uri().host() == Some("github.com") {
+                    Ok(Response::builder()
+                        .status(302)
+                        .header("Location", location)
+                        .body("".into())?)
+                } else {
+                    assert!(location.starts_with("https://release-assets.githubusercontent.com/"));
+                    Ok(Response::builder().status(200).body(body.into())?)
+                }
+            });
+            let installer = github::Installer {
+                version: "1.2.3".into(),
+                url: "https://github.com/Refinex-Space/luma/releases/download/v1.2.3/Luma-aarch64.dmg".into(),
+                size: 4,
+                digest: format!("sha256:{:x}", Sha256::digest(b"good")),
+            };
+            let result =
+                download_release(&temp.path().join("download"), installer, client, |_| {}).await;
+            assert_eq!(result.is_ok(), valid, "{location} {body} {result:?}");
+        }
+    }
+
+    #[gpui::test]
+    async fn manual_check_takes_over_pending_automatic_failure(cx: &mut TestAppContext) {
+        cx.update(settings::init);
+        let cx = cx.add_empty_window();
+        let (sender, receiver) = oneshot::channel::<()>();
+        let receiver = Arc::new(parking_lot::Mutex::new(Some(receiver)));
+        cx.update(|_, cx| {
+            release_channel::init_test(Version::new(1, 0, 0), ReleaseChannel::Stable, cx);
+            let http = FakeHttpClient::create(move |_| {
+                let receiver = receiver.lock().take().expect("one check in flight");
+                async move {
+                    receiver.await?;
+                    Ok(Response::builder().status(503).body("".into())?)
+                }
+            });
+            let client = Client::new(Arc::new(FakeSystemClock::new()), http, cx);
+            crate::init(client, cx);
+            AutoUpdater::get(cx)
+                .expect("updater")
+                .update(cx, |updater, cx| {
+                    updater.poll(UpdateCheckType::Automatic, cx);
+                });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| check(&Check, window, cx));
+        sender.send(()).expect("request pending");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let updater = AutoUpdater::get(cx).expect("updater");
+            assert!(matches!(
+                updater.read(cx).status(),
+                AutoUpdateStatus::Errored { .. }
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn non_stable_channels_only_open_luma_releases(cx: &mut TestAppContext) {
+        cx.update(settings::init);
+        let cx = cx.add_empty_window();
+        for channel in ReleaseChannel::ALL
+            .into_iter()
+            .filter(|channel| *channel != ReleaseChannel::Stable)
+        {
+            let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            cx.update(|_, cx| {
+                release_channel::init_test(Version::new(1, 0, 0), channel, cx);
+                let requests = requests.clone();
+                let http = FakeHttpClient::create(move |request| {
+                    requests.lock().push(request.uri().clone());
+                    async move {
+                        Ok(Response::builder().status(200).body(
+                            r#"{"version":"1.0.0","url":"https://example.com/remote-server"}"#
+                                .into(),
+                        )?)
+                    }
+                });
+                let client = Client::new(Arc::new(FakeSystemClock::new()), http, cx);
+                crate::init(client, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let updater = AutoUpdater::get(cx).expect("remote server support");
+                let updater = updater.read(cx);
+                assert!(updater.quit_subscription.is_none());
+                assert!(updater._wake_subscription.is_none());
+            });
+
+            for enabled in [false, true] {
+                cx.update(|_, cx| {
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        store
+                            .set_user_settings(&format!(r#"{{"auto_update":{enabled}}}"#), cx)
+                            .expect("valid auto-update settings");
+                    });
+                    assert_eq!(AutoUpdateSetting::get_global(cx).0, enabled);
+                });
+                cx.run_until_parked();
+                cx.background_executor.advance_clock(POLL_INTERVAL);
+                cx.run_until_parked();
+            }
+
+            cx.update(|window, cx| {
+                cx.open_url("about:blank");
+                check(&Check, window, cx);
+            });
+            assert_eq!(
+                cx.opened_url().as_deref(),
+                Some("https://github.com/Refinex-Space/luma/releases")
+            );
+            cx.update(|_, cx| {
+                cx.open_url("about:blank");
+                view_release_notes(&ViewReleaseNotes, cx);
+            });
+            assert_eq!(
+                cx.opened_url().as_deref(),
+                Some("https://github.com/Refinex-Space/luma/releases")
+            );
+            cx.run_until_parked();
+            assert!(
+                requests.lock().is_empty(),
+                "{channel:?} sent a desktop request"
+            );
+
+            let remote = AutoUpdater::get_remote_server_release_url(
+                channel,
+                Some(Version::new(1, 0, 0)),
+                "linux",
+                "x86_64",
+                &mut cx.to_async(),
+            )
+            .await
+            .expect("remote server lookup");
+            assert_eq!(remote.as_deref(), Some("https://example.com/remote-server"));
+            let requests = requests.lock();
+            assert_eq!(requests.len(), 1);
+            let request = requests.first().expect("remote request");
+            assert_eq!(
+                request.path(),
+                format!("/releases/{}/1.0.0/asset", channel.dev_name())
+            );
+            assert!(request.query().is_some_and(|query| {
+                query
+                    .split('&')
+                    .any(|pair| pair == "asset=zed-remote-server")
+            }));
+        }
+    }
+
     #[gpui::test]
     async fn test_auto_update_downloads(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
         cx.background_executor.allow_parking();
         zlog::init_test();
         let release_available = Arc::new(AtomicBool::new(false));
@@ -1418,23 +1712,31 @@ mod tests {
                 let release_available = release_available.load(atomic::Ordering::Relaxed);
                 let dmg_rx = dmg_rx.clone();
                 async move {
-                if req.uri().path() == "/releases/stable/latest/asset" {
-                    if release_available {
+                    if req.uri().to_string() == github::LATEST {
+                        let version = if release_available {
+                            "0.100.1"
+                        } else {
+                            "0.100.0"
+                        };
                         return Ok(Response::builder().status(200).body(
-                            r#"{"version":"0.100.1","url":"https://test.example/new-download"}"#.into()
-                        ).unwrap());
-                    } else {
-                        return Ok(Response::builder().status(200).body(
-                            r#"{"version":"0.100.0","url":"https://test.example/old-download"}"#.into()
-                        ).unwrap());
+                            github::tests::fixture(version, b"<fake-zed-update>")
+                                .to_string()
+                                .into(),
+                        )?);
+                    } else if req
+                        .uri()
+                        .path()
+                        .starts_with("/Refinex-Space/luma/releases/download/v0.100.1/")
+                    {
+                        return Ok(Response::builder()
+                            .status(200)
+                            .body({
+                                let dmg_rx = dmg_rx.lock().take().unwrap();
+                                dmg_rx.await.unwrap().into()
+                            })
+                            .unwrap());
                     }
-                } else if req.uri().path() == "/new-download" {
-                    return Ok(Response::builder().status(200).body({
-                        let dmg_rx = dmg_rx.lock().take().unwrap();
-                        dmg_rx.await.unwrap().into()
-                    }).unwrap());
-                }
-                Ok(Response::builder().status(404).body("".into()).unwrap())
+                    Ok(Response::builder().status(404).body("".into()).unwrap())
                 }
             });
             let client = Client::new(clock, fake_client_http, cx);
@@ -1532,9 +1834,11 @@ mod tests {
 
         let temp_dir = tempdir().unwrap();
         let target_path = temp_dir.path().join("zed-download");
-        let release = ReleaseAsset {
+        let release = github::Installer {
             version: "1.0.0".to_string(),
             url: "https://test.example/download".to_string(),
+            size: content_length as u64,
+            digest: format!("sha256:{:x}", Sha256::digest(vec![0u8; content_length])),
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
@@ -1592,9 +1896,11 @@ mod tests {
 
         let temp_dir = tempdir().unwrap();
         let target_path = temp_dir.path().join("zed-download");
-        let release = ReleaseAsset {
+        let release = github::Installer {
             version: "1.0.0".to_string(),
             url: "https://test.example/download".to_string(),
+            size: content_length as u64,
+            digest: format!("sha256:{:x}", Sha256::digest(vec![0u8; content_length])),
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));

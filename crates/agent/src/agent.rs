@@ -3232,6 +3232,8 @@ fn model_id_to_selection(model_id: &AgentModelId, cx: &App) -> LanguageModelSele
     agent_settings::language_model_to_selection(&resolved, current_user_selection.as_ref())
 }
 
+// Thread metadata and external clients persist the original identifier.
+pub const NATIVE_AGENT_NAME: &str = "Luma Agent";
 pub static ZED_AGENT_ID: LazyLock<AgentId> = LazyLock::new(|| AgentId::new("Zed Agent"));
 
 pub fn available_native_agent(cx: &App) -> AvailableAgent {
@@ -3258,7 +3260,7 @@ pub fn available_native_agent(cx: &App) -> AvailableAgent {
 
     AvailableAgent {
         id: ZED_AGENT_ID.to_string(),
-        name: ZED_AGENT_ID.0.clone(),
+        name: NATIVE_AGENT_NAME.into(),
         is_native: true,
         models,
     }
@@ -8667,7 +8669,7 @@ mod internal_tests {
                     name: "Fake".into(),
                     description: None,
                     icon: Some(acp_thread::AgentModelIcon::Named(
-                        ui::IconName::ZedAssistant
+                        ui::IconName::LumaAssistant
                     )),
                     is_latest: false,
                     disabled: None,

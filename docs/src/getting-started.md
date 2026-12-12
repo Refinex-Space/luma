@@ -1,46 +1,43 @@
 ---
-title: Getting Started with Zed
-description: Get started with Zed, the fast open-source code editor. Essential commands, environment setup, and navigation basics.
+title: Getting Started with Luma
+description: Get started with Luma, the open-source code editor. Essential commands, environment setup, and navigation basics.
 ---
 
-# Getting Started
+# Getting Started with Luma
 
-Zed is an open-source code editor with built-in collaboration and AI tools.
+[Install Luma](./installation.md), open a project, and configure your editor.
 
-This guide covers the essential commands, environment setup, and navigation basics.
+Luma is a fork of [Zed](https://github.com/zed-industries/zed). Some reference pages describe upstream Zed features and hosted services. Luma keeps your application data separate and reads project settings from `.zed/settings.json`.
 
 ## Quick Start
 
 ### Welcome Page
 
-When you open Zed without a folder, you see the welcome page in the main editor area. The welcome page offers quick actions to open a folder, clone a repository, or view documentation. Once you open a folder or file, the welcome page disappears. If you split the editor into multiple panes, the welcome page appears only in the center pane when empty—other panes show a standard empty state.
+When you open Luma without a folder, you see the welcome page in the main editor area. The welcome page offers quick actions to open a folder, clone a repository, or view documentation. Once you open a folder or file, the welcome page disappears. If you split the editor into multiple panes, the welcome page appears only in the center pane when empty—other panes show a standard empty state.
 
 To reopen the welcome page, close all items in the center pane or use the command palette to search for "Welcome".
 
 ### 1. Open a Project
 
-Open a folder from the command line:
+Press {#kb workspace::Open} to open a folder. If the Luma CLI is on your path, you can also run the following command in a terminal.
 
 ```sh
-zed ~/projects/my-app
+luma ~/projects/my-app
 ```
 
-Or use `Cmd+O` (macOS) / `Ctrl+O` (Linux/Windows) to open a folder from within Zed.
-
-By default, new projects open in your current window's threads sidebar. To open in a new window instead, use `zed -n ~/projects/my-app` or press `Cmd+Enter` when selecting from Open Recent. See [Windows & Projects](./windows-and-projects.md) for more details.
+By default, new projects open in your current window's threads sidebar. To open in a new window instead, use `luma -n ~/projects/my-app`. See [Windows & Projects](./windows-and-projects.md) for more details.
 
 ### 2. Learn the Essential Commands
 
-| Action          | macOS         | Linux/Windows  |
-| --------------- | ------------- | -------------- |
-| Command palette | `Cmd+Shift+P` | `Ctrl+Shift+P` |
-| Go to file      | `Cmd+P`       | `Ctrl+P`       |
-| Go to symbol    | `Cmd+Shift+O` | `Ctrl+Shift+O` |
-| Find in project | `Cmd+Shift+F` | `Ctrl+Shift+F` |
-| Toggle terminal | `` Ctrl+` ``  | `` Ctrl+` ``   |
-| Open settings   | `Cmd+,`       | `Ctrl+,`       |
+| Action                                  | Shortcut                      |
+| --------------------------------------- | ----------------------------- |
+| [Command palette](./command-palette.md) | {#kb command_palette::Toggle} |
+| Go to file                              | {#kb file_finder::Toggle}     |
+| Go to symbol                            | {#kb outline::Toggle}         |
+| Find in project                         | {#kb pane::DeploySearch}      |
+| Open settings                           | {#kb zed::OpenSettings}       |
 
-The [command palette](./command-palette.md) (`Cmd+Shift+P`) is your gateway to every action in Zed. If you forget a shortcut, search for it there.
+If you forget a shortcut, search for the action in the command palette. For example, run {#action terminal_panel::Toggle} to show or hide the [terminal](./terminal.md).
 
 ### Panel Layout
 
@@ -48,19 +45,19 @@ Use **Panel Layout > Agentic** from the user menu in the title bar (or the {#act
 
 ### 3. Configure Your Editor
 
-Open the Settings Editor with `Cmd+,` (macOS) or `Ctrl+,` (Linux/Windows). Search for any setting and change it directly.
+Open the Settings Editor with {#kb zed::OpenSettings}. Search for any setting and change it directly.
 
 Common first changes:
 
-- **Theme**: Press `Cmd+K Cmd+T` (macOS) or `Ctrl+K Ctrl+T` (Linux/Windows) to open the theme selector
+- **Theme**: Press {#kb theme_selector::Toggle} to open the theme selector
 - **Font**: Search for [`buffer_font_family`](./reference/all-settings.md#buffer-font-family) in Settings
 - **Format on save**: Search for `format_on_save` and set to `on`
 
 ### 4. Set Up Your Language
 
-Zed includes built-in support for many languages. For others, install the extension:
+Luma includes built-in support for many languages. For others, install the extension:
 
-1. Open Extensions with `Cmd+Shift+X` (macOS) or `Ctrl+Shift+X` (Linux/Windows)
+1. Open Extensions with {#kb zed::Extensions}
 2. Search for your language
 3. Click Install
 
@@ -68,7 +65,7 @@ See [Languages](./languages.md) for language-specific setup instructions.
 
 ### 5. Try AI Features
 
-Zed includes built-in AI assistance. Open the Agent Panel with `Cmd+Shift+A` (macOS) or `Ctrl+Shift+A` (Linux/Windows) to start a conversation.
+Luma includes built-in AI assistance. Open the Agent Panel with {#kb agent::ToggleFocus} to start a conversation.
 
 See [AI Overview](./ai/overview.md) to configure providers and learn what's possible.
 
@@ -77,10 +74,10 @@ See [AI Overview](./ai/overview.md) to configure providers and learn what's poss
 We have dedicated guides for switching from other editors:
 
 - [VS Code](./migrate/vs-code.md) — Import settings, map keybindings, find equivalent features
-- [IntelliJ IDEA](./migrate/intellij.md) — Adapt to Zed's approach to navigation and refactoring
-- [PyCharm](./migrate/pycharm.md) — Set up Python development in Zed
+- [IntelliJ IDEA](./migrate/intellij.md) — Adapt to Luma's approach to navigation and refactoring
+- [PyCharm](./migrate/pycharm.md) — Set up Python development in Luma
 - [WebStorm](./migrate/webstorm.md) — Configure JavaScript/TypeScript workflows
-- [RustRover](./migrate/rustrover.md) — Rust development in Zed
+- [RustRover](./migrate/rustrover.md) — Rust development in Luma
 
 You can also enable familiar keybindings:
 
@@ -89,8 +86,4 @@ You can also enable familiar keybindings:
 
 ## Join the Community
 
-Zed is open source. Join us on GitHub or in Discord to contribute code, report bugs, or suggest features.
-
-- [Discord](https://discord.com/invite/zedindustries)
-- [GitHub Discussions](https://github.com/zed-industries/zed/discussions)
-- [Zed Reddit](https://www.reddit.com/r/ZedEditor)
+Visit [Refinex-Space/luma](https://github.com/Refinex-Space/luma) to explore the source code. [Report a bug or suggest a feature](https://github.com/Refinex-Space/luma/issues) in the Luma issue tracker.

@@ -170,6 +170,7 @@ impl Project {
                         let to_run =
                             (!activation_script.is_empty()).then(|| format_to_run(&spawn_task));
                         env.extend(spawn_task.env);
+                        client::LocalProxy::apply_to_env(!is_via_remote, &mut env, cx);
                         match remote_client {
                             Some(remote_client) => match activation_script.clone() {
                                 activation_script if !activation_script.is_empty() => {
@@ -439,7 +440,10 @@ impl Project {
                                 };
                                 create_remote_shell(spawn_command, env, path, remote_client, cx)?
                             }
-                            None => (settings.shell, env),
+                            None => {
+                                client::LocalProxy::apply_to_env(true, &mut env, cx);
+                                (settings.shell, env)
+                            }
                         }
                     };
                     anyhow::Ok(TerminalBuilder::new(
@@ -595,6 +599,7 @@ impl Project {
                         Ok(command)
                     }
                     None => {
+                        client::LocalProxy::apply_to_env(true, &mut env, cx);
                         let mut command = new_std_command(command);
                         command.args(args);
                         command.envs(env);
@@ -855,6 +860,10 @@ mod tests {
         let project = cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
+            cx.set_global(client::LocalProxy {
+                https: Some("http://proxy.test:8080".parse().expect("test proxy")),
+                ..Default::default()
+            });
             let client = client::Client::new(
                 Arc::new(clock::FakeSystemClock::new()),
                 http_client::FakeHttpClient::with_404_response(),
@@ -882,6 +891,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exec_command.get_program(), "mock");
+        assert!(
+            !exec_command.get_envs().any(|(_, value)| {
+                value.is_some_and(|value| value == "http://proxy.test:8080/")
+            })
+        );
         assert_eq!(
             exec_command
                 .get_args()

@@ -1,7 +1,7 @@
 //! Proxied connections for the collaboration WebSocket.
 //!
 //! Proxy URLs come from settings or the environment (see
-//! `ProxySettings::proxy_url`); this module dials the proxy, wraps the
+//! `ProxySettings::resolve_proxy`); this module dials the proxy, wraps the
 //! connection in TLS when an `https://` proxy asks for it, and tunnels
 //! through it with `proxy_handshake`.
 
@@ -23,8 +23,13 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> A
 /// matching the exclusions the HTTP client already applies to its own
 /// requests.
 pub(crate) fn excluded_from_proxy(host: &str) -> bool {
-    http_client::read_no_proxy_from_env()
-        .is_some_and(|no_proxy| proxy_handshake::no_proxy_matches(&no_proxy, host))
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        || http_client::read_no_proxy_from_env()
+            .is_some_and(|no_proxy| proxy_handshake::no_proxy_matches(&no_proxy, host))
 }
 
 pub(crate) async fn connect_proxy_stream(

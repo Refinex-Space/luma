@@ -480,6 +480,7 @@ pub struct SettingsContent {
     #[serde(default)]
     pub experimental: ExperimentalSettingsContent,
 
+    /// Proxy URL for network requests and local processes. Leave empty to detect automatically.
     pub proxy: Option<String>,
 
     /// Whether to reduce non-essential motion in the UI, such as loading
@@ -813,7 +814,7 @@ pub struct TelemetrySettingsContent {
     ///
     /// Default: true
     pub diagnostics: Option<bool>,
-    /// Send anonymized usage data like what languages you're using Zed with.
+    /// Send anonymized usage data like what languages you're using Luma with.
     ///
     /// Default: true
     pub metrics: Option<bool>,

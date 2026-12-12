@@ -944,7 +944,7 @@ pub(crate) fn render_send_review_to_agent_button(
         },
     )
     .start_icon(
-        Icon::new(IconName::ZedAssistant)
+        Icon::new(IconName::LumaAssistant)
             .size(IconSize::Small)
             .color(Color::Muted),
     )

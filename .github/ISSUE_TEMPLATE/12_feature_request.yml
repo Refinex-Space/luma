@@ -1,0 +1,13 @@
+name: Request a feature
+description: Suggest an improvement to Luma.
+body:
+  - type: textarea
+    attributes:
+      label: What would you like to do?
+      description: Describe your workflow and what gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: How could Luma help?
+      description: Include any workarounds or alternatives you have tried.

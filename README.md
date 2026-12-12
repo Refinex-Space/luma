@@ -1,6 +1,8 @@
 > [!IMPORTANT]
 > Remove this line to confirm you've reviewed this PR before submitting.
 
+<img src="./assets/brand/fjord.svg" alt="" width="88">
+
 # Luma
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
@@ -13,7 +15,7 @@ Luma is an independent, AI-native developer workbench built on [Zed](https://git
 
 [![Editor license: GPL-3.0-or-later](https://img.shields.io/badge/editor-GPL--3.0--or--later-blue)](./LICENSE-GPL)
 
-The current checkout inherits the Zed editor and workflows below. The desktop app, binary, and packaging still use Zed names and identifiers. The source package is `zed` version `1.34.0`, on the `dev` channel. [Package manifest](./crates/zed/Cargo.toml) · [Channel file](./crates/zed/RELEASE_CHANNEL)
+Luma uses the [Fjord mark](./assets/brand/README.md) and its own desktop application identifiers. The Cargo package and development binary retain the name `zed`. The source package is `zed` version `1.34.0`, on the `dev` channel. [Package manifest](./crates/zed/Cargo.toml) · [Channel file](./crates/zed/RELEASE_CHANNEL)
 
 ## What works in the current source tree
 
@@ -24,7 +26,7 @@ The current checkout inherits the Zed editor and workflows below. The desktop ap
 | Code Quality | Local SonarLint Core checks run automatically in trusted project folders. Use the Code Quality panel for rule details, supported fixes and optional Agent drafts. [Usage and limits](./docs/src/code-quality.md) · [Build the offline bundle](./docs/src/development/code-quality-bundle.md) |
 | Database preview | Explore SQL objects, Redis keys and Elasticsearch indices in a native panel. Run bounded queries and review changes. [Usage and limits](./docs/src/database.md) |
 | Git | Stage changes, commit, switch branches, compare a branch against its base, review diffs, browse the commit graph, resolve conflicts, and manage linked worktrees. [Git UI](./crates/git_ui) · [Worktree operations](./crates/git_ui_core) |
-| Terminal and agents | An Alacritty-based terminal backed by a PTY, Terminal Threads, and an Agent Panel for the built-in Zed Agent and compatible Agent Client Protocol (ACP) agents. [Terminal](./crates/terminal) · [Agent UI](./crates/agent_ui) · [ACP threads](./crates/acp_thread) |
+| Terminal and agents | An Alacritty-based terminal backed by a PTY, Terminal Threads, and an Agent Panel for the built-in Luma Agent and compatible Agent Client Protocol (ACP) agents. [Terminal](./crates/terminal) · [Agent UI](./crates/agent_ui) · [ACP threads](./crates/acp_thread) |
 | Extensions | A Wasmtime host runs WebAssembly extensions. Language support, themes, and other contributions depend on what each extension provides. [Extension host](./crates/extension_host) · [Extension API](./crates/extension_api) |
 
 ## Run your coding agent
@@ -96,7 +98,13 @@ Without `--user-data-dir`, Luma starts with its own profile. It does not import 
 
 To reuse a dedicated Luma profile, close Luma and start the editor binary with `--user-data-dir <directory>`. The directory contains `config/`, `db/`, and `extensions/`. Avoid pointing it at Zed's data. Cache and state paths remain application-wide. Logs use `~/Library/Logs/Luma/Luma.log` on macOS and `logs/Luma.log` under the data directory elsewhere.
 
-Development packages still use upstream application identifiers. Do not install them over Zed or run the upstream `script/uninstall.sh` to remove Luma. Default CLI builds exclude that script.
+## Updates and proxy settings
+
+Official stable builds check [Luma releases](https://github.com/Refinex-Space/luma/releases) at startup and hourly. Luma verifies the package size and SHA-256 before installing. Restart when prompted. Turn off **Auto Update** to check manually. Development and package-managed builds open the releases page instead.
+
+In **Settings → Network → Proxy**, leave the field empty for automatic detection or enter a URL such as `http://127.0.0.1:7890`. Restart Luma. Updates, agents and local terminals use this setting. Use `NO_PROXY` for exceptions.
+
+Maintainers can run [Luma Release](./.github/workflows/luma-release.yml) on `main` with the Cargo version prefixed by `v`. The publish job needs `contents: write` via the built-in GitHub token. No store account or personal token is required. The macOS package has an ad hoc signature without notarization and the Windows installer is unsigned. Both systems may block the first launch.
 
 ## Build binaries and packages
 
@@ -109,20 +117,20 @@ cargo build --locked --release -p zed --bin zed
 
 With Cargo's default target directory and the host architecture, these commands produce `target/debug/zed` and `target/release/zed`. Windows adds `.exe`. Supplying `--target` adds the target triple to the output path. These are editor binaries. Desktop bundles and installers also contain the CLI and other platform resources.
 
-The scripts below produce **Zed-branded development artifacts**. They use [bundle-specific Cargo settings](./.cargo/bundle-config.toml), generate third-party notices, and may download build tools or bundled components. The inherited [bundling workflow](./.github/workflows/run_bundling.yml) records the target and artifact paths.
+The scripts below produce **Luma development artifacts**. They use [bundle-specific Cargo settings](./.cargo/bundle-config.toml), generate third-party notices, and may download build tools or bundled components. The inherited [bundling workflow](./.github/workflows/run_bundling.yml) records the target and artifact paths.
 
 ### macOS app and DMG
 
-Use Xcode 26 or newer with macOS SDK 26 or newer, CMake, and Node.js with `npm`. [`script/bundle-mac`](./script/bundle-mac) installs the upstream `cargo-bundle` fork if needed and uses `dmg-license` to add the disk image license. From the repository root, choose a target.
+Use Xcode 26 or newer with macOS SDK 26 or newer, CMake, and Node.js with `npm`. [`script/bundle-mac`](./script/bundle-mac) installs the upstream `cargo-bundle` fork if needed and includes the GPL license in the disk image. From the repository root, choose a target.
 
 ```bash
 env -u SENTRY_AUTH_TOKEN ./script/bundle-mac aarch64-apple-darwin
 env -u SENTRY_AUTH_TOKEN ./script/bundle-mac x86_64-apple-darwin
 ```
 
-For the checked-in `dev` channel, the app is staged at `target/<target-triple>/release/dmg/Zed Dev.app` with bundle ID `dev.zed.Zed-Dev`. The disk images are `target/aarch64-apple-darwin/release/Zed-aarch64.dmg` and `target/x86_64-apple-darwin/release/Zed-x86_64.dmg`. The script builds one architecture per invocation. Its final remote-server step still reads from `release/` after a `-d` build, so use the Cargo dev command for local debugging.
+For the checked-in `dev` channel, the app is staged at `target/<target-triple>/release/dmg/Luma Dev.app` with bundle ID `com.refinex.luma-Dev`. The disk images are `target/aarch64-apple-darwin/release/Luma-aarch64.dmg` and `target/x86_64-apple-darwin/release/Luma-x86_64.dmg`. The script builds one architecture per invocation. Its final remote-server step still reads from `release/` after a `-d` build, so use the Cargo dev command for local debugging.
 
-Without signing credentials, the script defaults to ad hoc signing with reduced entitlements. Notarization uses the configured Zed signing identity and provisioning profile, a certificate and its password, and App Store Connect API credentials. Luma distribution requires its own app identity, signing setup, and notarization configuration.
+Local builds use ad hoc signing by default. Distribution requires a Luma signing identity, provisioning profile and notarization credentials.
 
 ### Windows installer
 
@@ -136,7 +144,7 @@ $env:GITHUB_ENV = (New-TemporaryFile).FullName
 .\script\bundle-windows.ps1 -Architecture aarch64
 ```
 
-The editor binaries are under `target/<target-triple>/release/zed.exe`. The installer outputs are `target/Zed-x86_64.exe` and `target/Zed-aarch64.exe`. Local packaging leaves them unsigned. CI signing uses Azure Trusted Signing credentials and a configured certificate profile. The script's `-Install` switch still points to an older filename. Use the emitted installer for manual testing.
+The Cargo output is `target/<target-triple>/release/zed.exe`. The local installer is `target/Luma-x86_64.exe` or `target/Luma-aarch64.exe`. It installs `Luma.exe`. Match the Appx publisher to the distribution certificate before signing.
 
 ### Linux archives
 
@@ -147,7 +155,7 @@ Install the system dependencies above. Bundling uses Clang, LLD 12 or newer, LLV
 ./script/bundle-linux --skip-sentry
 ```
 
-On the corresponding native hosts, the desktop archives are `target/release/zed-linux-x86_64.tar.gz` and `target/release/zed-linux-aarch64.tar.gz`. The archive contains a CLI under `bin/zed` and the editor under `libexec/zed-editor`. The target system supplies glibc, graphics drivers, and desktop libraries. The repository also carries upstream [Flatpak](./script/flatpak/bundle-flatpak) and [Snap](./script/snap-build) packaging scripts.
+On the corresponding native hosts, the desktop archives are `target/release/luma-linux-x86_64.tar.gz` and `target/release/luma-linux-aarch64.tar.gz`. The archive contains a CLI under `bin/luma` and the editor under `libexec/luma-editor`. The target system supplies glibc, graphics drivers, and desktop libraries. The repository also carries upstream [Flatpak](./script/flatpak/bundle-flatpak) and [Snap](./script/snap-build) packaging scripts.
 
 ## Repository layout
 
@@ -188,4 +196,4 @@ Luma evolves independently from [Zed](https://github.com/zed-industries/zed). Th
 
 The editor is licensed under [GPL-3.0-or-later](./LICENSE-GPL). Components marked [Apache-2.0](./LICENSE-APACHE) follow their own manifests and retain their upstream copyright notices. Third-party assets carry separate notices, including [themes](./assets/themes/LICENSES) and [icons](./assets/icons/LICENSES). Packaging uses [`cargo-about` configuration](./script/licenses/zed-licenses.toml) and the [license generation script](./script/generate-licenses) to collect these notices and dependency licenses.
 
-The source includes the Zed extension API and runtime. The Zed extension catalog, ACP registry, hosted AI, collaboration, and update endpoints each have their own access requirements. Service compatibility and access for Luma remain unverified. [Upstream product terms](./legal/zed-product-terms.md) · [Third-party terms](./legal/third-party-terms.md)
+The source includes the Zed extension API and runtime. The Zed extension catalog, ACP registry, hosted AI, collaboration, and remote development services each have their own access requirements. Service compatibility and access for Luma remain unverified. [Upstream product terms](./legal/zed-product-terms.md) · [Third-party terms](./legal/third-party-terms.md)

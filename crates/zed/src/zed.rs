@@ -106,13 +106,12 @@ use workspace::{
 use workspace::{CloseProject, CloseWindow, RestoreBanner, with_active_or_new_workspace};
 use workspace::{Pane, notifications::DetachAndPromptErr};
 use zed_actions::{
-    About, GetMerch, OpenAccountSettings, OpenBrowser, OpenDocs, OpenProjectTasks,
-    OpenServerSettings, OpenSettingsFile, OpenStatusPage, OpenZedUrl, Quit,
+    About, OpenAccountSettings, OpenBrowser, OpenDocs, OpenProjectTasks, OpenServerSettings,
+    OpenSettingsFile, OpenStatusPage, OpenZedUrl, Quit,
 };
 
-const DOCS_URL: &str = "https://zed.dev/docs/";
+const DOCS_URL: &str = "https://github.com/Refinex-Space/luma/tree/develop/docs/src";
 const STATUS_URL: &str = "https://status.zed.dev";
-const MERCH_URL: &str = "https://merch.zed.dev/";
 
 pub struct CrashHandler(pub Arc<crashes::Client>);
 
@@ -742,7 +741,7 @@ fn show_software_emulation_warning_if_needed(
         };
         let message = format!(
             db::indoc! {r#"
-            Zed uses {} for rendering and requires a compatible GPU.
+            Luma uses {} for rendering and requires a compatible GPU.
 
             Currently you are using a software emulated GPU ({}) which
             will result in awful performance.
@@ -918,7 +917,6 @@ fn register_actions(
     workspace
         .register_action(|_, _: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
         .register_action(|_, _: &OpenStatusPage, _, cx| cx.open_url(STATUS_URL))
-        .register_action(|_, _: &GetMerch, _, cx| cx.open_url(MERCH_URL))
         .register_action(
             |workspace: &mut Workspace,
              _: &input_latency_ui::DumpInputLatencyHistogram,
@@ -1290,7 +1288,7 @@ fn register_actions(
                         Toast::new(
                             NotificationId::unique::<RegisterZedScheme>(),
                             format!(
-                                "zed:// links will now open in {}.",
+                                "luma:// links will now open in {}.",
                                 ReleaseChannel::global(cx).display_name()
                             ),
                         ),
@@ -1300,7 +1298,7 @@ fn register_actions(
                 Ok(())
             })
             .detach_and_prompt_err(
-                "Error registering zed:// scheme",
+                "Error registering luma:// scheme",
                 window,
                 cx,
                 |_, _, _| None,
@@ -1541,7 +1539,7 @@ struct PendingAboutWindow;
 impl gpui::Global for PendingAboutWindow {}
 
 fn open_about_window(cx: &mut App) {
-    fn about_window_icon(release_channel: ReleaseChannel) -> Arc<Image> {
+    fn about_window_icon(release_channel: ReleaseChannel) -> Image {
         let bytes = match release_channel {
             ReleaseChannel::Dev => include_bytes!("../resources/app-icon-dev.png").as_slice(),
             ReleaseChannel::Nightly => {
@@ -1553,32 +1551,32 @@ fn open_about_window(cx: &mut App) {
             ReleaseChannel::Stable => include_bytes!("../resources/app-icon.png").as_slice(),
         };
 
-        Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
+        Image::from_bytes(ImageFormat::Png, bytes.to_vec())
     }
 
     struct AboutWindow {
         focus_handle: FocusHandle,
         ok_entry: NavigableEntry,
         copy_entry: NavigableEntry,
-        app_icon: Arc<Image>,
-        message: SharedString,
+        app_icon: Option<Arc<gpui::RenderImage>>,
+        name: &'static str,
+        version: SharedString,
         commit: Option<SharedString>,
         full_version: SharedString,
     }
 
     impl AboutWindow {
-        fn new(cx: &mut Context<Self>) -> Self {
+        fn new(app_icon: Option<Arc<gpui::RenderImage>>, cx: &mut Context<Self>) -> Self {
             let release_channel = ReleaseChannel::global(cx);
-            let release_channel_name = release_channel.display_name();
-            let full_version: SharedString = AppVersion::global(cx).to_string().into();
-            let version = env!("CARGO_PKG_VERSION");
-
-            let debug = if cfg!(debug_assertions) {
-                "(debug)"
+            let mut version = AppVersion::global(cx);
+            // The build metadata already includes the channel and commit shown separately.
+            let full_version = version.to_string().into();
+            version.build = semver::BuildMetadata::EMPTY;
+            let version = if cfg!(debug_assertions) {
+                format!("{version} (debug)").into()
             } else {
-                ""
+                version.to_string().into()
             };
-            let message: SharedString = format!("{release_channel_name} {version} {debug}").into();
             let commit = AppCommitSha::try_global(cx)
                 .map(|sha| sha.full())
                 .filter(|commit| !commit.is_empty())
@@ -1588,8 +1586,9 @@ fn open_about_window(cx: &mut App) {
                 focus_handle: cx.focus_handle(),
                 ok_entry: NavigableEntry::focusable(cx),
                 copy_entry: NavigableEntry::focusable(cx),
-                app_icon: about_window_icon(release_channel),
-                message,
+                app_icon,
+                name: release_channel.display_name(),
+                version,
                 commit,
                 full_version,
             }
@@ -1600,10 +1599,10 @@ fn open_about_window(cx: &mut App) {
                 Some(commit) => {
                     format!(
                         "{}\nCommit: {}\nVersion: {}",
-                        self.message, commit, self.full_version
+                        self.name, commit, self.full_version
                     )
                 }
-                None => format!("{}\nVersion: {}", self.message, self.full_version),
+                None => format!("{}\nVersion: {}", self.name, self.full_version),
             };
             cx.write_to_clipboard(ClipboardItem::new_string(content));
             window.remove_window();
@@ -1636,22 +1635,40 @@ fn open_about_window(cx: &mut App) {
                             .w_full()
                             .gap_2()
                             .items_center()
-                            .child(img(self.app_icon.clone()).size_16().flex_none())
-                            .child(Headline::new(self.message.clone()))
+                            .child(match &self.app_icon {
+                                Some(icon) => {
+                                    img(icon.clone()).size_20().flex_none().into_any_element()
+                                }
+                                None => {
+                                    ui::Vector::square(ui::VectorName::LumaLogo, gpui::rems(5.))
+                                        .into_any_element()
+                                }
+                            })
+                            .child(Headline::new(self.name))
+                            .child(
+                                Label::new(format!("{} {}", ui::t("Version"), self.version))
+                                    .color(Color::Muted)
+                                    .size(LabelSize::Small),
+                            )
                             .when_some(self.commit.clone(), |this, commit| {
                                 this.child(
-                                    Label::new(ui::t("Commit"))
-                                        .color(Color::Muted)
-                                        .size(LabelSize::XSmall),
-                                )
-                                .child(Label::new(commit).size(LabelSize::Small))
-                            })
-                            .child(
-                                Label::new(ui::t("Version"))
+                                    Label::new(format!(
+                                        "{} {}",
+                                        ui::t("Commit"),
+                                        commit.get(..12).unwrap_or(&commit)
+                                    ))
                                     .color(Color::Muted)
                                     .size(LabelSize::XSmall),
-                            )
-                            .child(Label::new(self.full_version.clone()).size(LabelSize::Small)),
+                                )
+                            })
+                            .child(
+                                Button::new("repository", "Refinex-Space/luma")
+                                    .start_icon(Icon::new(IconName::Github).size(IconSize::Small))
+                                    .color(Color::Accent)
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url(release_channel::REPOSITORY_URL)
+                                    }),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -1730,35 +1747,40 @@ fn open_about_window(cx: &mut App) {
 
     let window_size = Size {
         width: px(440.),
-        height: px(300.),
+        height: px(332.),
     };
     let display_id = cx.active_display().map(|display| display.id());
 
-    let open_window = cx.open_window(
-        WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some("About Zed".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(12.), px(12.))),
-            }),
-            window_bounds: Some(WindowBounds::centered(display_id, window_size, cx)),
-            display_id,
-            is_resizable: false,
-            is_minimizable: false,
-            kind: WindowKind::Floating,
-            app_id: Some(ReleaseChannel::global(cx).app_id().to_owned()),
-            ..Default::default()
-        },
-        |window, cx| {
-            let about_window = cx.new(AboutWindow::new);
-            let focus_handle = about_window.read(cx).ok_entry.focus_handle.clone();
-            window.activate_window();
-            focus_handle.focus(window, cx);
-            about_window
-        },
-    );
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(ui::t("About Luma").into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.), px(12.))),
+        }),
+        window_bounds: Some(WindowBounds::centered(display_id, window_size, cx)),
+        display_id,
+        is_resizable: false,
+        is_minimizable: false,
+        kind: WindowKind::Floating,
+        app_id: Some(ReleaseChannel::global(cx).app_id().to_owned()),
+        ..Default::default()
+    };
+    // A static floating window may never repaint after the first asynchronous image load.
+    let renderer = cx.svg_renderer();
+    let channel = ReleaseChannel::global(cx);
+    let icon =
+        cx.background_spawn(async move { about_window_icon(channel).to_image_data(renderer) });
     cx.spawn(async move |cx| {
-        let result = open_window.await;
+        let icon = icon.await.log_err();
+        let result = cx
+            .open_window(options, move |window, cx| {
+                let about_window = cx.new(|cx| AboutWindow::new(icon, cx));
+                let focus_handle = about_window.read(cx).ok_entry.focus_handle.clone();
+                window.activate_window();
+                focus_handle.focus(window, cx);
+                about_window
+            })
+            .await;
         cx.update(|cx| {
             cx.remove_global::<PendingAboutWindow>();
         });
@@ -6813,6 +6835,24 @@ mod tests {
             new_content_str.contains("UNIQUEVALUE"),
             "BUG FOUND: Project settings were overwritten when opening via command - original custom content was lost"
         );
+    }
+
+    #[gpui::test]
+    fn test_luma_about_window_deduplicates_while_decoding(cx: &mut TestAppContext) {
+        let _state = init_test(cx);
+        cx.update(|cx| {
+            open_about_window(cx);
+            open_about_window(cx);
+            assert!(cx.has_global::<PendingAboutWindow>());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!cx.has_global::<PendingAboutWindow>());
+            assert_eq!(cx.windows().len(), 1);
+            open_about_window(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| cx.windows().len()), 1);
     }
 
     #[gpui::test]

@@ -61,7 +61,7 @@ pub enum OpenRequestKind {
         external_source_prompt: Option<ExternalSourcePrompt>,
     },
     InstallSkill {
-        /// Full `SKILL.md` contents embedded in a `zed://skill` share link.
+        /// Full `SKILL.md` contents embedded in a `luma://skill` share link.
         content: String,
     },
     DockMenuAction {
@@ -155,42 +155,44 @@ impl OpenRequest {
         }
 
         for url in request.urls {
+            let desktop_path = client::desktop_link_path(&url);
+            let strip_action =
+                |prefix: &str| desktop_path.and_then(|path| path.strip_prefix(prefix));
             if let Some(server_name) = url.strip_prefix("zed-cli://") {
                 this.kind = Some(OpenRequestKind::CliConnection(connect_to_cli(server_name)?));
             } else if let Some(action_index) = url.strip_prefix("zed-dock-action://") {
                 this.kind = Some(OpenRequestKind::DockMenuAction {
                     index: action_index.parse()?,
                 });
-            } else if let Some(file) = url.strip_prefix("file://") {
+            } else if let Some(file) = url.strip_prefix("file://").or_else(|| strip_action("file"))
+            {
                 this.parse_local_file_path(file)
-            } else if let Some(file) = url.strip_prefix("zed://file") {
-                this.parse_local_file_path(file)
-            } else if let Some(file) = url.strip_prefix("zed://ssh") {
+            } else if let Some(file) = strip_action("ssh") {
                 let ssh_url = "ssh:/".to_string() + file;
                 this.parse_ssh_file_path(&ssh_url, cx)?
-            } else if let Some(extension_id) = url.strip_prefix("zed://extension/") {
+            } else if let Some(extension_id) = strip_action("extension/") {
                 this.kind = Some(OpenRequestKind::Extension {
                     extension_id: extension_id.to_string(),
                 });
-            } else if url.starts_with(agent_skills::SKILL_SHARE_LINK_PREFIX) {
+            } else if strip_action("skill").is_some() {
                 this.parse_skill_install_url(&url)?
-            } else if let Some(agent_path) = url.strip_prefix("zed://agent") {
+            } else if let Some(agent_path) = strip_action("agent") {
                 this.parse_agent_url(agent_path)
-            } else if url == "zed://" || url == "zed://open" || url == "zed://open/" {
+            } else if matches!(desktop_path, Some("" | "open" | "open/")) {
                 this.kind = Some(OpenRequestKind::FocusApp);
-            } else if let Some(schema_path) = url.strip_prefix("zed://schemas/") {
+            } else if let Some(schema_path) = strip_action("schemas/") {
                 this.kind = Some(OpenRequestKind::BuiltinJsonSchema {
                     schema_path: schema_path.to_string(),
                 });
-            } else if url == "zed://settings" || url == "zed://settings/" {
+            } else if matches!(desktop_path, Some("settings" | "settings/")) {
                 this.kind = Some(OpenRequestKind::Setting { setting_path: None });
-            } else if let Some(setting_path) = url.strip_prefix("zed://settings/") {
+            } else if let Some(setting_path) = strip_action("settings/") {
                 this.kind = Some(OpenRequestKind::Setting {
                     setting_path: Some(setting_path.to_string()),
                 });
-            } else if let Some(clone_path) = url.strip_prefix("zed://git/clone") {
+            } else if let Some(clone_path) = strip_action("git/clone") {
                 this.parse_git_clone_url(clone_path)?
-            } else if let Some(commit_path) = url.strip_prefix("zed://git/commit/") {
+            } else if let Some(commit_path) = strip_action("git/commit/") {
                 this.parse_git_commit_url(commit_path)?
             } else if url.starts_with("ssh://") {
                 this.parse_ssh_file_path(&url, cx)?
@@ -241,7 +243,7 @@ impl OpenRequest {
     }
 
     fn parse_skill_install_url(&mut self, url: &str) -> Result<()> {
-        // Format: zed://skill?data=<base64url of SKILL.md contents>
+        // Format: luma://skill?data=<base64url of SKILL.md contents>
         let content = agent_skills::decode_skill_share_link(url)?;
         self.kind = Some(OpenRequestKind::InstallSkill { content });
         Ok(())
@@ -1606,6 +1608,38 @@ mod tests {
             workspace::WorkspaceMatching::MatchExact
         );
         assert!(options.add_dirs_to_sidebar);
+    }
+
+    #[gpui::test]
+    fn test_desktop_url_schemes(cx: &mut TestAppContext) {
+        let _app_state = init_test(cx);
+        for scheme in ["luma", "zed"] {
+            cx.update(|cx| {
+                let parse = |path: &str| {
+                    let url = format!("{scheme}://{path}");
+                    let argument = crate::parse_url_arg(&url, cx);
+                    assert_eq!(argument, url);
+                    OpenRequest::parse(
+                        RawOpenRequest {
+                            urls: vec![argument],
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                    .expect("valid desktop link")
+                };
+                assert_eq!(parse("file/tmp/a%20b:2:7").open_paths, ["/tmp/a b:2:7"]);
+                assert!(matches!(
+                    parse("settings").kind,
+                    Some(OpenRequestKind::Setting { setting_path: None })
+                ));
+                assert!(matches!(
+                    parse("settings/theme").kind,
+                    Some(OpenRequestKind::Setting { setting_path: Some(path) }) if path == "theme"
+                ));
+                assert_eq!(parse("channel/test-42").join_channel, Some(42));
+            });
+        }
     }
 
     #[gpui::test]

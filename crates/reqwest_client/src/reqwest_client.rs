@@ -1,4 +1,3 @@
-use std::error::Error;
 use std::sync::{LazyLock, OnceLock};
 use std::{borrow::Cow, mem, pin::Pin, task::Poll, time::Duration};
 
@@ -85,36 +84,51 @@ impl ReqwestClient {
         user_agent: &str,
         read_timeout: Option<Duration>,
     ) -> anyhow::Result<Self> {
-        let user_agent = HeaderValue::from_str(user_agent)?;
+        Self::with_proxies(proxy.clone(), proxy, user_agent, read_timeout)
+    }
 
+    pub fn with_proxies(
+        http_proxy: Option<Url>,
+        https_proxy: Option<Url>,
+        user_agent: &str,
+        read_timeout: Option<Duration>,
+    ) -> anyhow::Result<Self> {
+        let user_agent = HeaderValue::from_str(user_agent)?;
         let mut map = HeaderMap::new();
         map.insert(http::header::USER_AGENT, user_agent.clone());
         let mut client = Self::builder(read_timeout).default_headers(map);
-        let client_has_proxy;
-
-        if let Some(proxy) = proxy.as_ref().and_then(|proxy_url| {
-            reqwest::Proxy::all(proxy_url.clone())
-                .inspect_err(|e| {
-                    log::error!(
-                        "Failed to parse proxy URL '{}': {}",
-                        proxy_url,
-                        e.source().unwrap_or(&e as &_)
-                    )
-                })
-                .ok()
-        }) {
-            // Respect NO_PROXY env var
-            client = client.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));
-            client_has_proxy = true;
-        } else {
-            client_has_proxy = false;
-        };
+        let mut proxy = None;
+        if http_proxy.is_some() || https_proxy.is_some() {
+            let mut exclusions = http_client::read_no_proxy_from_env().unwrap_or_default();
+            if !exclusions.is_empty() {
+                exclusions.push(',');
+            }
+            exclusions.push_str("localhost,127.0.0.0/8,::1");
+            for (url, secure) in [(http_proxy, false), (https_proxy, true)] {
+                let Some(url) = url else { continue };
+                let parsed = if secure {
+                    reqwest::Proxy::https(url.clone())
+                } else {
+                    reqwest::Proxy::http(url.clone())
+                };
+                match parsed {
+                    Ok(parsed) => {
+                        client = client
+                            .proxy(parsed.no_proxy(reqwest::NoProxy::from_string(&exclusions)));
+                        if secure {
+                            proxy = Some(url);
+                        }
+                    }
+                    Err(_) => log::warn!("Invalid proxy URL"),
+                }
+            }
+        }
 
         let client = client
             .use_preconfigured_tls(http_client_tls::tls_config())
             .build()?;
         let mut client: ReqwestClient = client.into();
-        client.proxy = client_has_proxy.then_some(proxy).flatten();
+        client.proxy = proxy;
         client.user_agent = Some(user_agent);
         Ok(client)
     }
@@ -460,6 +474,30 @@ mod tests {
         );
         drop(response);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_bypasses_loopback() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let client =
+            ReqwestClient::proxy_and_user_agent(Some(Url::parse("http://127.0.0.1:0")?), "test")?;
+        let request = HttpRequest::builder()
+            .uri(format!("http://{address}/"))
+            .body(AsyncBody::empty())?;
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line)? > 0 && line != "\r\n" {
+                line.clear();
+            }
+            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        });
+        let response = futures::executor::block_on(client.send(request))?;
+        assert_eq!(response.status(), 204);
+        server.join().expect("server thread")?;
+        Ok(())
     }
 
     #[test]

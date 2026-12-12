@@ -1,13 +1,13 @@
 ---
-title: Building Zed for macOS
-description: "Guide to building zed for macos for Zed development."
+title: Building Luma for macOS
+description: Build and run Luma from source on macOS.
 ---
 
-# Building Zed for macOS
+# Building Luma for macOS
 
 ## Repository
 
-Clone the [Zed repository](https://github.com/zed-industries/zed).
+Clone [Refinex-Space/luma](https://github.com/Refinex-Space/luma) and run the commands below from the repository root.
 
 ## Dependencies
 
@@ -39,20 +39,20 @@ Clone the [Zed repository](https://github.com/zed-industries/zed).
 Release bundling with `script/bundle-mac` requires the macOS 26 SDK or newer, provided by Xcode 26 or newer.
 The bundled app requires macOS 12.0 (Monterey) or later.
 
-## Building Zed from Source
+## Building Luma from Source
 
-Once you have the dependencies installed, you can build Zed using [Cargo](https://doc.rust-lang.org/cargo/).
+Once you have the dependencies installed, you can build Luma using [Cargo](https://doc.rust-lang.org/cargo/).
 
 For a debug build:
 
 ```sh
-cargo run
+cargo run --locked -p zed --bin zed
 ```
 
 For a release build:
 
 ```sh
-cargo run --release
+cargo run --locked --release -p zed --bin zed
 ```
 
 And to run the tests:
@@ -63,7 +63,7 @@ cargo test --workspace
 
 ## Visual Regression Tests
 
-Zed includes visual regression tests that capture screenshots of real Zed windows and compare them against baseline images. These tests require macOS with Screen Recording permission.
+Luma includes visual regression tests that capture screenshots of real Luma windows and compare them against baseline images. These tests require macOS with Screen Recording permission.
 
 ### Prerequisites
 
@@ -111,22 +111,22 @@ UPDATE_BASELINE=1 cargo run -p zed --bin zed-visual-test-runner --features visua
 
 ## Sampling released builds
 
-How to get a symbolicated CPU profile from a released (non-dev) Zed instance.
-Use this when Zed is using a lot of CPU.
+How to get a symbolicated CPU profile from a released (non-dev) Luma instance.
+Use this when Luma is using a lot of CPU.
 
 Released macOS binaries are stripped of local symbols, so `sample` and Instruments show raw addresses for most frames.
-The debug symbols for every release are archived: `script/bundle-mac` uploads `zed.dwarf` to Sentry before stripping.
+If you have matching debug symbols, use them to resolve the addresses in the profile.
 
 ### During the incident
 
-- Run `sample Zed 10 -f zed-sample.txt` (adjust the process name for Preview or Nightly).
+- Run `sample <pid> 10 -f luma-sample.txt` (use the process ID for the Luma channel you are profiling).
 - Get the exact build: type {#action zed::About} in the command palette and copy the version and commit.
 
-The `zed-sample.txt` file can be sent to Zed together with the exact version.
+Keep `luma-sample.txt` alongside the exact version and commit.
 
 ### Later
 
-This can be done by Zed staff.
+You need matching debug symbols for this step.
 
 - Find the binary UUID in the `Binary Images` section at the bottom of the sample output.
 - Download the matching `zed.dwarf` from the Sentry project's Debug Files page by searching for that UUID.
@@ -198,7 +198,7 @@ Then clean and rebuild the project:
 
 ```sh
 cargo clean
-cargo run
+cargo run --locked -p zed --bin zed
 ```
 
 ### Tests failing due to `Too many open files (os error 24)`
@@ -212,18 +212,18 @@ This error seems to be caused by OS resource constraints. Installing and running
 
 ### Avoiding continual rebuilds
 
-If Zed continually rebuilds root crates, you may be opening the Zed codebase itself in your development build.
+If Luma continually rebuilds root crates, you may be opening the Luma codebase itself in your development build.
 
 This causes problems because `cargo run` exports a bunch of environment
 variables which are picked up by the `rust-analyzer` that runs in the development
-build of Zed. These environment variables are in turn passed to `cargo check`, which
+build of Luma. These environment variables are in turn passed to `cargo check`, which
 invalidates the build cache of some of the crates we depend on.
 
 To avoid this, run the built binary against a different project, for example `cargo run ~/path/to/other/project`.
 
 ### Speeding up verification
 
-If you build Zed frequently, macOS may keep verifying new builds, which can add a few seconds to each iteration.
+If you build Luma frequently, macOS may keep verifying new builds, which can add a few seconds to each iteration.
 
 To fix this, you can:
 

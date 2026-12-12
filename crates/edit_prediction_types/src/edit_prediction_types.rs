@@ -42,10 +42,10 @@ impl EditPredictionIconSet {
     pub fn new(base: IconName) -> Self {
         Self {
             base,
-            disabled: IconName::ZedPredictDisabled,
-            up: IconName::ZedPredictUp,
-            down: IconName::ZedPredictDown,
-            error: IconName::ZedPredictError,
+            disabled: IconName::LumaPredictDisabled,
+            up: IconName::LumaPredictUp,
+            down: IconName::LumaPredictDown,
+            error: IconName::LumaPredictError,
         }
     }
 

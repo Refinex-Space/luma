@@ -1,26 +1,22 @@
 ---
-title: Update Zed
-description: "Zed is designed to keep itself up to date automatically. You can always update this behavior in your settings."
+title: Update Luma
+description: Find your installed version of Luma and check the project releases.
 ---
 
-# Update Zed
+# Update Luma
 
-Zed is designed to keep itself up to date automatically. You can always update this behavior in your settings.
-
-## Auto-updates
-
-By default, Zed checks for updates and installs them automatically the next time you restart the app. You’ll always be running the latest version with no extra steps.
-
-If an update is available, Zed will download it in the background and apply it on restart.
+Open [Luma Releases](https://github.com/Refinex-Space/luma/releases) to check published versions and release notes.
 
 ## How to check your current version
 
-To check which version of Zed you're using:
+Open the command palette with {#kb command_palette::Toggle} and run {#action zed::About}. Compare the version and commit with the release you want to use.
 
-Open the Command Palette (Cmd+Shift+P on macOS, Ctrl+Shift+P on Linux/Windows).
+## Auto-updates
 
-Type and select {#action zed::About}. A modal will appear with your version information.
+Official stable builds check GitHub at startup and once an hour. Luma downloads a newer stable release for your platform, checks its size and SHA-256, and installs it. Restart when prompted.
 
-## How to control update behavior
+To check on demand, turn off **Auto Update** in Settings and run {#action auto_update::Check} from the command palette. A manual check also downloads and installs an available update. Development builds and builds with self-updates disabled open the releases page.
 
-If you want to turn off auto-updates, open the Settings Editor (Cmd ,) and find `Auto Update` under General Settings.
+If the download fails, check [Network Proxy](./reference/all-settings.md#network-proxy) and retry. If Luma cannot replace the app, check that the installation directory is writable or download the package manually.
+
+If you built Luma from source, [rebuild the editor](./installation.md#build-from-source) from the revision you want to use.

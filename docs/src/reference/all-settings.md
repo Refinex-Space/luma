@@ -534,7 +534,7 @@ Note that a save will be triggered when an unsaved tab is closed, even if this i
 
 ## Auto Update
 
-- Description: Whether or not to automatically check for updates.
+- Description: Automatically download and install [updates](../update.md) in official stable Luma builds.
 - Setting: `auto_update`
 - Default: `true`
 
@@ -4339,13 +4339,13 @@ Positive `integer` values, or `0` to disable modeline parsing
 
 ## Network Proxy
 
-- Description: Configure a network proxy for Zed.
+- Description: Configure a network proxy for Luma.
 - Setting: `proxy`
-- Default: `null`
+- Default: `""` (automatic detection)
 
 **Options**
 
-The proxy setting must contain a URL to the proxy.
+Open **Settings → Network → Proxy**. Enter a full proxy URL or clear the field to restore automatic detection. Restart Luma after changing it. Updates and built-in network requests use this configuration. Local terminals and local external agents inherit proxy variables unless they define their own. Configure remote processes on the remote host.
 
 The following URI schemes are supported:
 
@@ -4356,9 +4356,7 @@ The following URI schemes are supported:
 - `socks5` - SOCKS5 proxy with local DNS
 - `socks5h` - SOCKS5 proxy with remote DNS
 
-`http` will be used when no scheme is specified.
-
-By default no proxy will be used, or Zed will attempt to retrieve proxy settings from environment variables, such as `http_proxy`, `HTTP_PROXY`, `https_proxy`, `HTTPS_PROXY`, `all_proxy`, `ALL_PROXY`, `no_proxy` and `NO_PROXY`.
+Automatic detection checks `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` (including lowercase names), then static system settings on macOS, Windows and GNOME. Luma does not execute proxy configuration scripts or scan local ports.
 
 For example, to set an `http` proxy, add the following to your settings:
 

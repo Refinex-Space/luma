@@ -254,7 +254,7 @@ fn render_telemetry_section(tab_index: &mut isize, cx: &App) -> impl IntoElement
             SwitchField::new(
                 "onboarding-telemetry-metrics",
                 None::<&str>,
-                Some(ui::t("Help improve Zed by sending anonymous usage data").into()),
+                Some(ui::t("Send anonymous usage data to Zed").into()),
                 if TelemetrySettings::get_global(cx).metrics {
                     ui::ToggleState::Selected
                 } else {
@@ -293,12 +293,7 @@ fn render_telemetry_section(tab_index: &mut isize, cx: &App) -> impl IntoElement
             SwitchField::new(
                 "onboarding-telemetry-crash-reports",
                 None::<&str>,
-                Some(
-                    ui::t(
-                        "Help fix Zed by sending crash reports so we can fix critical issues fast",
-                    )
-                    .into(),
-                ),
+                Some(ui::t("Send crash reports to Zed").into()),
                 if TelemetrySettings::get_global(cx).diagnostics {
                     ui::ToggleState::Selected
                 } else {
@@ -355,7 +350,7 @@ fn render_base_keymap_section(tab_index: &mut isize, cx: &mut App) -> impl IntoE
             ToggleButtonGroup::two_rows(
                 "base_keymap_selection",
                 [
-                    ToggleButtonWithIcon::new("Zed", IconName::AiZed, |_, _, cx| {
+                    ToggleButtonWithIcon::new("Luma", IconName::AiLuma, |_, _, cx| {
                         write_keymap_base(BaseKeymap::Zed, cx);
                     }),
                     ToggleButtonWithIcon::new("VS Code", IconName::EditorVsCode, |_, _, cx| {
@@ -457,14 +452,14 @@ fn render_worktree_auto_trust_switch(tab_index: &mut isize, cx: &mut App) -> imp
     };
 
     let tooltip_description = ui::t(
-        "Zed can only allow services like language servers, project settings, and MCP servers to run after you mark a new project as trusted.",
+        "Luma can only allow services like language servers, project settings, and MCP servers to run after you mark a new project as trusted.",
     );
 
     SwitchField::new(
         "onboarding-auto-trust-worktrees",
         Some(ui::t("Trust All Projects By Default")),
         Some(
-            ui::t("Automatically mark all new projects as trusted to unlock all Zed's features")
+            ui::t("Automatically mark all new projects as trusted to unlock all Luma's features")
                 .into(),
         ),
         toggle_state,
@@ -668,11 +663,11 @@ fn render_zed_agent_button(user_store: &Entity<UserStore>, cx: &mut App) -> impl
 
     AgentSetupButton::new("zed-agent-onboarding")
         .icon(
-            Icon::new(IconName::ZedAgent)
+            Icon::new(IconName::LumaAgent)
                 .size(IconSize::XSmall)
                 .color(Color::Muted),
         )
-        .name("Zed Agent")
+        .name("Luma Agent")
         .state(state_element)
         .disabled(is_trial || is_pro)
         .map(|this| {

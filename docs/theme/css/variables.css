@@ -3,8 +3,6 @@
 :root {
   --color-scheme: light;
 
-  --logo-brightness: brightness(1);
-
   --sidebar-width: 280px;
   --sidebar-resize-indicator-width: 0px;
   --sidebar-resize-indicator-space: 2px;
@@ -115,8 +113,6 @@
 
 .dark {
   --color-scheme: dark;
-
-  --logo-brightness: brightness(2);
 
   --noise-opacity: 0.012;
   --bg: hsl(220, 13%, 7.5%);

@@ -1238,7 +1238,7 @@ impl ConfigurationView {
                     )
                     .child(
                         ListBulletItem::new(ui::t(
-                            "Click 'Connect' below to start using llama.cpp in Zed",
+                            "Click 'Connect' below to start using llama.cpp in Luma",
                         ))
                         .label_color(Color::Muted),
                     ),
@@ -1282,7 +1282,7 @@ impl ConfigurationView {
             .mb_2()
             .child(
                 Label::new(format!(
-                    "You can also set the {API_KEY_ENV_VAR_NAME} environment variable and restart Zed."
+                    "You can also set the {API_KEY_ENV_VAR_NAME} environment variable and restart Luma."
                 ))
                 .size(LabelSize::Small)
                 .color(Color::Muted),

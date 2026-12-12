@@ -1,75 +1,55 @@
 ---
-title: Install Zed - macOS, Linux, Windows
-description: Download and install Zed on macOS, Linux, or Windows. Includes Homebrew, direct download, and package manager options.
+title: Build Luma for macOS, Linux, and Windows
+description: Get the Luma source code, install build dependencies, and start the editor.
 ---
 
-# Installing Zed
+# Installing Luma
 
-## Download Zed
+Use [Refinex-Space/luma](https://github.com/Refinex-Space/luma) for the desktop editor. The Zed installer and Zed packages install the upstream editor.
 
-### macOS
+## Build from source {#build-from-source}
 
-Get the latest stable builds via [the download page](https://zed.dev/download). If you want to download our preview build, you can find it on its [releases page](https://zed.dev/releases/preview). After the first manual installation, Zed will periodically check for install updates.
-
-You can also install Zed stable via Homebrew:
+Clone the repository and open the project folder.
 
 ```sh
-brew install --cask zed
+git clone https://github.com/Refinex-Space/luma.git
+cd luma
 ```
 
-As well as Zed preview:
+Install the dependencies for your platform.
+
+- [macOS](./development/macos.md#dependencies)
+- [Windows](./development/windows.md#dependencies)
+- [Linux](./development/linux.md#dependencies)
+
+Build and run Luma from the project folder. Cargo uses the original package and executable name, `zed`.
 
 ```sh
-brew install --cask zed@preview
+cargo build --locked -p zed --bin zed
+cargo run --locked -p zed --bin zed
 ```
 
-### Windows
+## Releases and updates {#releases-and-updates}
 
-Get the latest stable builds via [the download page](https://zed.dev/download). If you want to download our preview build, you can find it on its [releases page](https://zed.dev/releases/preview). After the first manual installation, Zed will periodically check for install updates.
+Download the package for your platform from [Luma Releases](https://github.com/Refinex-Space/luma/releases). Choose `aarch64` for Apple Silicon or ARM64 and `x86_64` for Intel or AMD PCs and Intel Macs. Compare its SHA-256 with the entry in `SHA256SUMS`.
 
-Additionally, you can install Zed using winget:
+- On macOS, open the DMG and drag Luma to Applications.
+- On Windows, run the EXE installer.
+- On Linux, extract the archive into a writable directory and start `luma.app/bin/luma`. Keep the folder structure intact and install `rsync` for updates.
 
-```sh
-winget install -e --id ZedIndustries.Zed
-```
+The macOS build uses an ad hoc signature without Apple notarization. The Windows installer is unsigned. Your system may block installation. You can also build from source using the steps above.
 
-### Linux
-
-For most Linux users, the easiest way to install Zed is through our installation script:
-
-```sh
-curl -f https://zed.dev/install.sh | sh
-```
-
-You can now optionally specify a **version** of Zed to install using the `ZED_VERSION` environment variable:
-
-```sh
-# Install the latest stable version (default)
-curl -f https://zed.dev/install.sh | sh
-
-# Install a specific version
-curl -f https://zed.dev/install.sh | ZED_VERSION=0.216.0 sh
-```
-
-To install the preview build, which receives updates about a week ahead of stable:
-
-```sh
-curl -f https://zed.dev/install.sh | ZED_CHANNEL=preview sh
-```
-
-This script supports `x86_64` and `AArch64`, as well as common Linux distributions: Ubuntu, Arch, Debian, RedHat, CentOS, Fedora, and more.
-
-If Zed is installed using this installation script, it can be uninstalled at any time by running the shell command `zed --uninstall`. The shell will then prompt you whether you'd like to keep your preferences or delete them. After making a choice, you should see a message that Zed was successfully uninstalled.
-
-If this script is insufficient for your use case, you run into problems running Zed, or there are errors in uninstalling Zed, please see our [Linux-specific documentation](./linux.md).
+Official stable builds support [automatic updates](./update.md).
 
 ## System Requirements
 
+These requirements come from the upstream editor. Platform support varies by build.
+
 ### macOS
 
-Zed requires macOS 12.0 (Monterey) or later.
+Luma requires macOS 12.0 (Monterey) or later.
 
-| Version            | Codename    | Apple Status   | Zed Status          |
+| Version            | Codename    | Apple Status   | Upstream Status     |
 | ------------------ | ----------- | -------------- | ------------------- |
 | macOS 27.x         | Golden Gate | Supported      | Supported           |
 | macOS 26.x         | Tahoe       | Supported      | Supported           |
@@ -86,7 +66,7 @@ Apple support status and EOL dates are from [endoflife.date](https://endoflife.d
 
 #### Mac Hardware
 
-Zed supports machines with Intel (x86_64) or Apple (aarch64) processors that meet the above macOS requirements:
+Luma supports machines with Intel (x86_64) or Apple (aarch64) processors that meet the above macOS requirements:
 
 - MacBook Pro (Early 2015 and newer)
 - MacBook Air (Early 2015 and newer)
@@ -99,9 +79,9 @@ Zed supports machines with Intel (x86_64) or Apple (aarch64) processors that mee
 
 ### Linux
 
-Zed supports 64-bit Intel/AMD (x86_64) and 64-bit Arm (aarch64) processors.
+Luma supports 64-bit Intel/AMD (x86_64) and 64-bit Arm (aarch64) processors.
 
-Zed requires a Vulkan 1.3 driver and the following desktop portals:
+Luma requires a Vulkan 1.3 driver and the following desktop portals:
 
 - `org.freedesktop.portal.FileChooser`
 - `org.freedesktop.portal.OpenURI`
@@ -109,17 +89,18 @@ Zed requires a Vulkan 1.3 driver and the following desktop portals:
 
 ### Windows
 
-Zed supports the following Windows releases:
-| Version | Zed Status |
-| ------------------------- | ------------------- |
-| Windows 11, version 22H2 and later | Supported |
-| Windows 10, version 1903 and later | Supported |
+The Windows build targets the following systems.
 
-A 64-bit operating system is required to run Zed.
+| Version                            | Upstream Status |
+| ---------------------------------- | --------------- |
+| Windows 11, version 22H2 and later | Supported       |
+| Windows 10, version 1903 and later | Supported       |
+
+A 64-bit operating system is required to run Luma.
 
 #### Windows Hardware
 
-Zed supports machines with x64 (Intel, AMD) or Arm64 (Qualcomm) processors that meet the following requirements:
+Luma supports machines with x64 (Intel, AMD) or Arm64 (Qualcomm) processors that meet the following requirements:
 
 - Graphics: A GPU that supports DirectX 11 (most PCs from 2012+).
 - Driver: Current NVIDIA/AMD/Intel/Qualcomm driver (not the Microsoft Basic Display Adapter).
@@ -130,4 +111,4 @@ Not yet available as an official download. Can be built [from source](./developm
 
 ### Web
 
-Not supported at this time. See our [Platform Support issue](https://github.com/zed-industries/zed/issues/5391).
+Not supported at this time. See the [upstream platform support issue](https://github.com/zed-industries/zed/issues/5391).

@@ -3,21 +3,19 @@ use anyhow::Result;
 use gpui::{AppContext as _, AsyncApp, Context, PromptLevel, Window, actions};
 use release_channel::ReleaseChannel;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use util::ResultExt;
 use workspace::notifications::simple_message_notification::MessageNotification;
 use workspace::notifications::{DetachAndPromptErr, NotificationId};
-use workspace::{Toast, Workspace};
+use workspace::{Toast, Workspace, ui};
 
 actions!(
     cli,
     [
-        /// Installs the Zed CLI tool to the system PATH.
+        /// Installs the Luma CLI tool to the system PATH.
         InstallCliBinary,
     ]
 );
-
-const CANT_INSTALL_DOCS_URL: &str = "https://zed.dev/docs/macos#cant-install-cli";
 
 /// Attempts to install the CLI symlink. Returns the installed path on success,
 /// or `None` if the user dismissed the macOS administrator authentication
@@ -25,45 +23,51 @@ const CANT_INSTALL_DOCS_URL: &str = "https://zed.dev/docs/macos#cant-install-cli
 /// commonly because the user is not an admin.
 async fn install_script(cx: &AsyncApp) -> Result<Option<PathBuf>> {
     let cli_path = cx.update(|cx| cx.path_for_auxiliary_executable("cli"))?;
-    let link_path = Path::new("/usr/local/bin/zed");
-    let bin_dir_path = link_path.parent().unwrap();
+    let channel = cx.update(|cx| ReleaseChannel::global(cx));
+    let command = match channel {
+        ReleaseChannel::Stable => "luma".to_string(),
+        _ => format!("luma-{}", channel.dev_name()),
+    };
+    let link_path = PathBuf::from("/usr/local/bin").join(command);
 
-    // Don't re-create symlink if it points to the same CLI binary.
-    if smol::fs::read_link(link_path).await.ok().as_ref() == Some(&cli_path) {
-        return Ok(Some(link_path.into()));
+    match smol::fs::symlink_metadata(&link_path).await {
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.is_symlink(),
+                "{} already exists",
+                link_path.display()
+            );
+            if smol::fs::read_link(&link_path).await? == cli_path {
+                return Ok(Some(link_path));
+            }
+            smol::fs::remove_file(&link_path).await.log_err();
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
 
-    // If the symlink is not there or is outdated, first try replacing it
-    // without escalating.
-    smol::fs::remove_file(link_path).await.log_err();
-    if smol::fs::unix::symlink(&cli_path, link_path)
+    if smol::fs::unix::symlink(&cli_path, &link_path)
         .await
         .log_err()
         .is_some()
     {
-        return Ok(Some(link_path.into()));
+        return Ok(Some(link_path));
     }
 
-    // The symlink could not be created without escalating, so use osascript
-    // with admin privileges to create it.
+    // Let AppleScript quote paths from the bundle before passing them to a privileged shell.
     let output = smol::process::Command::new("/usr/bin/osascript")
         .args([
-            "-e",
-            &format!(
-                "do shell script \" \
-                    mkdir -p \'{}\' && \
-                    ln -sf \'{}\' \'{}\' \
-                \" with administrator privileges",
-                bin_dir_path.to_string_lossy(),
-                cli_path.to_string_lossy(),
-                link_path.to_string_lossy(),
-            ),
+            "-e", "on run argv",
+            "-e", r#"do shell script "mkdir -p /usr/local/bin && ln -sfn " & quoted form of item 1 of argv & " " & quoted form of item 2 of argv with administrator privileges"#,
+            "-e", "end run",
         ])
+        .arg(cli_path)
+        .arg(&link_path)
         .output()
         .await?;
 
     if output.status.success() {
-        return Ok(Some(link_path.into()));
+        return Ok(Some(link_path));
     }
 
     // osascript reports "User canceled." (error -128) when the administrator
@@ -80,15 +84,13 @@ async fn install_script(cx: &AsyncApp) -> Result<Option<PathBuf>> {
 }
 
 pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
-    const LINUX_PROMPT_DETAIL: &str = "If you installed Zed from our official release add ~/.local/bin to your PATH.\n\nIf you installed Zed from a different source like your package manager, then you may need to create an alias/symlink manually.\n\nDepending on your package manager, the CLI might be named zeditor, zedit, zed-editor or something else.";
-
     cx.spawn_in(window, async move |workspace, cx| {
         if cfg!(any(target_os = "linux", target_os = "freebsd")) {
             let prompt = cx.prompt(
                 PromptLevel::Warning,
-                "CLI should already be installed",
-                Some(LINUX_PROMPT_DETAIL),
-                &["OK"],
+                ui::t("Luma CLI"),
+                Some(ui::t("For local installs, add ~/.local/bin to your PATH. For other packages, check your package manager's CLI path.")),
+                &[ui::t("OK")],
             );
             cx.background_spawn(prompt).detach();
             return Ok(());
@@ -98,7 +100,7 @@ pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
             // The user dismissed the administrator prompt; nothing to do.
             Ok(None) => return Ok(()),
             Err(error) => {
-                log::error!("failed to install zed CLI: {error:#}");
+                log::error!("failed to install Luma CLI: {error:#}");
                 workspace.update(cx, |workspace, cx| {
                     struct CliInstallFailed;
 
@@ -108,12 +110,10 @@ pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
                         |cx| {
                             cx.new(|cx| {
                                 MessageNotification::new(
-                                    "You can add `zed` to your PATH manually.",
+                                    ui::t("Link Contents/MacOS/cli inside the Luma app to a directory on your PATH."),
                                     cx,
                                 )
-                                .with_title("Couldn't install the Zed CLI")
-                                .more_info_message("Show me how")
-                                .more_info_url(CANT_INSTALL_DOCS_URL)
+                                .with_title(ui::t("Could not install the Luma CLI"))
                             })
                         },
                     );
@@ -123,16 +123,12 @@ pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
         };
 
         workspace.update_in(cx, |workspace, _, cx| {
-            struct InstalledZedCli;
+            struct InstalledLumaCli;
 
             workspace.show_toast(
                 Toast::new(
-                    NotificationId::unique::<InstalledZedCli>(),
-                    format!(
-                        "Installed `zed` to {}. You can launch {} from your terminal.",
-                        path.to_string_lossy(),
-                        ReleaseChannel::global(cx).display_name()
-                    ),
+                    NotificationId::unique::<InstalledLumaCli>(),
+                    ui::t("Installed the Luma CLI at {}").replace("{}", &path.to_string_lossy()),
                 ),
                 cx,
             )
@@ -140,5 +136,5 @@ pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
         register_zed_scheme(cx).await.log_err();
         Ok(())
     })
-    .detach_and_prompt_err("Cannot install the Zed CLI", window, cx, |_, _, _| None);
+    .detach_and_prompt_err(ui::t("Could not install the Luma CLI"), window, cx, |_, _, _| None);
 }

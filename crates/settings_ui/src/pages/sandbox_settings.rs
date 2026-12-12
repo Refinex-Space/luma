@@ -63,7 +63,7 @@ pub(crate) fn render_sandbox_settings_page(
                 "sandbox-enabled",
                 Some(ui::t("Enable Sandbox")),
                 Some(
-                    ui::t("Wrap agent-run terminal commands in an OS-level sandbox. When off, commands run with Zed's own permissions.")
+                    ui::t("Wrap agent-run terminal commands in an OS-level sandbox. When off, commands run with Luma's own permissions.")
                         .into(),
                 ),
                 sandbox_enabled,

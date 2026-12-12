@@ -281,7 +281,7 @@ pub fn init(cx: &mut App) {
                     "#};
 
                     let message = if ui::is_chinese() {
-                        "无法在 WSL 中打开指定路径。Zed 暂不支持在 WSL 中打开网络共享文件夹。"
+                        "无法在 WSL 中打开指定路径。Luma 暂不支持在 WSL 中打开网络共享文件夹。"
                     } else {
                         message
                     };

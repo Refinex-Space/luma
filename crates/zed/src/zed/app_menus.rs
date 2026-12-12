@@ -80,10 +80,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
 
     vec![
         Menu {
-            name: "Zed".into(),
+            name: "Luma".into(),
             disabled: false,
             items: vec![
-                MenuItem::action(ui::t("About Zed"), zed_actions::About),
+                MenuItem::action(ui::t("About Luma"), zed_actions::About),
                 MenuItem::action(ui::t("Check for Updates"), auto_update::Check),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new(ui::t("Settings")).items([
@@ -124,13 +124,13 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action(ui::t("Install CLI"), install_cli::InstallCliBinary),
                 MenuItem::separator(),
                 #[cfg(target_os = "macos")]
-                MenuItem::action(ui::t("Hide Zed"), super::Hide),
+                MenuItem::action(ui::t("Hide Luma"), super::Hide),
                 #[cfg(target_os = "macos")]
                 MenuItem::action(ui::t("Hide Others"), super::HideOthers),
                 #[cfg(target_os = "macos")]
                 MenuItem::action(ui::t("Show All"), super::ShowAll),
                 MenuItem::separator(),
-                MenuItem::action(ui::t("Quit Zed"), Quit),
+                MenuItem::action(ui::t("Quit Luma"), Quit),
             ],
         },
         Menu {
@@ -372,7 +372,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action(
-                    ui::t("View Release Notes Locally"),
+                    ui::t("Luma Releases"),
                     auto_update_ui::ViewReleaseNotesLocally,
                 ),
                 MenuItem::action(ui::t("View Telemetry"), zed_actions::OpenTelemetryLog),
@@ -387,27 +387,15 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     ui::t("Request Feature..."),
                     zed_actions::feedback::RequestFeature,
                 ),
-                MenuItem::action(ui::t("Email Us..."), zed_actions::feedback::EmailZed),
+                MenuItem::action(ui::t("Project Feedback…"), zed_actions::feedback::EmailZed),
                 MenuItem::separator(),
                 MenuItem::action(
                     ui::t("Documentation"),
                     super::OpenBrowser {
-                        url: "https://zed.dev/docs".into(),
+                        url: super::DOCS_URL.into(),
                     },
                 ),
-                MenuItem::action(ui::t("Zed Repository"), feedback::OpenZedRepo),
-                MenuItem::action(
-                    ui::t("Zed Twitter"),
-                    super::OpenBrowser {
-                        url: "https://twitter.com/zeddotdev".into(),
-                    },
-                ),
-                MenuItem::action(
-                    ui::t("Join the Team"),
-                    super::OpenBrowser {
-                        url: "https://zed.dev/jobs".into(),
-                    },
-                ),
+                MenuItem::action(ui::t("Luma Repository"), feedback::OpenZedRepo),
             ],
         },
     ]

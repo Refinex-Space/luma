@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Validate and publish Luma desktop builds from the main workflow."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tomllib
+
+
+REPOSITORY = "Refinex-Space/luma"
+EXPECTED = {
+    filename
+    for arch in ("aarch64", "x86_64")
+    for filename in (f"Luma-{arch}.dmg", f"Luma-{arch}.exe", f"luma-linux-{arch}.tar.gz")
+}
+
+
+def api(path, method="GET", **body):
+    command = ["gh", "api", f"repos/{REPOSITORY}/{path}", "--method", method]
+    if body:
+        command.extend(["--input", "-"])
+    return json.loads(subprocess.check_output(command, input=json.dumps(body).encode() if body else None))
+
+
+def validate(tag, commit):
+    if (os.environ["GITHUB_REPOSITORY"] != REPOSITORY or
+            os.environ["GITHUB_REF"] != "refs/heads/main" or
+            subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != commit):
+        raise SystemExit("Expected a pinned main checkout")
+    with Path("crates/zed/Cargo.toml").open("rb") as manifest:
+        version = tomllib.load(manifest)["package"]["version"]
+    if not re.fullmatch(r"v(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}", tag) or tag != f"v{version}":
+        raise SystemExit(f"Expected stable tag v{version}")
+    if any(ref["ref"] == f"refs/tags/{tag}" for ref in api(f"git/matching-refs/tags/{tag}")):
+        raise SystemExit(f"Tag {tag} already exists")
+    page = 1
+    while releases := api(f"releases?per_page=100&page={page}"):
+        if any(release["tag_name"] == tag for release in releases):
+            raise SystemExit(f"Release or draft {tag} already exists")
+        if len(releases) < 100:
+            break
+        page += 1
+    return version
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def prepare_assets(directory):
+    if {path.name for path in directory.iterdir()} != EXPECTED:
+        raise SystemExit(f"Expected exactly {sorted(EXPECTED)}")
+    assets = {}
+    for name in sorted(EXPECTED):
+        path = directory / name
+        if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size < 2**31:
+            raise SystemExit(f"Invalid installer {name}")
+        assets[name] = (path.stat().st_size, digest(path))
+    checksums = directory / "SHA256SUMS"
+    checksums.write_text("".join(f"{sha}  {name}\n" for name, (_, sha) in assets.items()))
+    print(checksums.read_text(), flush=True)
+    assets[checksums.name] = (checksums.stat().st_size, digest(checksums))
+    return assets
+
+
+def publish(tag, commit, directory):
+    assets = prepare_assets(directory)
+    run_url = f"https://github.com/{REPOSITORY}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+    notes = (
+        f"## Luma {tag}\n\n"
+        "选择与你的系统和处理器匹配的安装包。Apple Silicon 和 ARM64 设备使用 "
+        "`aarch64`，Intel Mac、Intel 和 AMD 电脑使用 `x86_64`。\n\n"
+        "- macOS · 打开 DMG，把 Luma 拖到应用程序文件夹。\n"
+        "- Windows · 运行 EXE 安装程序。\n"
+        "- Linux · 解压到可写目录，用 `luma.app/bin/luma` 启动。更新需要 `rsync`。\n\n"
+        "稳定版默认自动更新。可在设置的“网络 → 代理”中填写代理地址，留空自动检测。\n\n"
+        "macOS 使用 ad hoc 签名，未经 Apple 公证。Windows 安装包无发布者签名。"
+        "操作系统可能阻止安装。请使用 SHA256SUMS 核对下载文件。\n\n"
+        f"Commit {commit} · [GitHub Actions]({run_url}) · @{os.environ['GITHUB_ACTOR']}"
+    )
+    draft = api("releases", "POST", tag_name=tag, target_commitish=commit,
+                name=f"Luma {tag}", body=notes, draft=True, prerelease=False)
+    path = f"releases/{draft['id']}"
+    subprocess.run(["gh", "release", "upload", tag, "--repo", REPOSITORY,
+                    *(str(directory / name) for name in assets)], check=True)
+    uploaded = api(path)
+    expected = {name: (size, f"sha256:{sha}", "uploaded") for name, (size, sha) in assets.items()}
+    actual = {item["name"]: (item["size"], item["digest"], item["state"]) for item in uploaded["assets"]}
+    if (not uploaded["draft"] or uploaded["prerelease"] or uploaded["tag_name"] != tag
+            or uploaded["target_commitish"] != commit or len(uploaded["assets"]) != len(expected)
+            or actual != expected):
+        raise SystemExit("Draft or uploaded asset mismatch. Review the draft before retrying.")
+    ref = api("git/refs", "POST", ref=f"refs/tags/{tag}", sha=commit)
+    if ref["object"]["sha"] != commit:
+        raise SystemExit("Unexpected tag target")
+    release = api(path, "PATCH", draft=False, make_latest="true")
+    if release["draft"] or api("releases/latest")["id"] != draft["id"]:
+        raise SystemExit("Release did not become latest")
+    print(release["html_url"])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("validate", "publish"))
+    args = parser.parse_args()
+    tag = os.environ["RELEASE_TAG"]
+    commit = os.environ["GITHUB_SHA"]
+    version = validate(tag, commit)
+    if args.command == "validate":
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"version={version}", file=output)
+    else:
+        publish(tag, commit, Path("dist"))

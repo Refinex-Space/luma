@@ -85,7 +85,7 @@ which_key	Which-key
 window	窗口
 workspace	工作区
 worktree_picker	工作树选择器
-zed	Zed
+zed	Luma
 zed_predict_onboarding	Zed 编辑预测引导
 zeta	Zeta
 About	关于
@@ -315,7 +315,7 @@ EditLogBreakpoint	编辑日志断点
 EditPredictionContextGoBack	返回上一个编辑预测上下文
 EditPredictionContextGoForward	前往下一个编辑预测上下文
 EditVariable	编辑变量
-EmailZed	给 Zed 发邮件
+EmailZed	提交项目反馈
 EnableBreakpoint	启用断点
 EnterCommandMode	进入命令模式
 EnterEditMode	进入编辑模式
@@ -406,7 +406,6 @@ Format	格式化
 FormatAndSave	格式化并保存
 FormatSelections	格式化选区
 GenerateCommitMessage	生成提交信息
-GetMerch	获取周边商品
 GoBack	后退
 GoForward	前进
 GoToDeclaration	转到声明
@@ -616,7 +615,7 @@ OpenSettingsFile	打开设置文件
 OpenSkillCreator	打开技能创建器
 OpenSplitHorizontal	在水平拆分窗格中打开
 OpenSplitVertical	在垂直拆分窗格中打开
-OpenStatusPage	打开状态页
+OpenStatusPage	打开 Zed 服务状态页
 OpenSvgPreview	打开 SVG 预览
 OpenSyntaxTreeView	打开语法树视图
 OpenTasks	打开任务
@@ -629,7 +628,7 @@ OpenWithSystem	使用系统默认应用打开
 OpenWithoutDismiss	打开并保持当前视图
 OpenWorktreeSetupTasks	打开工作树初始化任务
 OpenZedPredictOnboarding	打开 Zed 编辑预测引导
-OpenZedRepo	打开 Zed 仓库
+OpenZedRepo	打开 Luma 仓库
 OrganizeImports	整理导入
 Outdent	减少缩进
 PageDown	向下翻页
@@ -660,7 +659,7 @@ Reconnect	重新连接
 Redo	重做
 RedoSelection	重做选择
 RefreshKernelspecs	刷新内核规格
-RegisterZedScheme	注册 Zed 协议
+RegisterZedScheme	注册 Luma 协议
 Reinstall	重新安装
 Reject	拒绝
 RejectAll	全部拒绝
@@ -1059,7 +1058,7 @@ ViewBookmarks	查看书签
 ViewCommit	查看提交
 ViewFile	查看文件
 ViewReleaseNotes	查看发行说明
-ViewReleaseNotesLocally	在本地查看发行说明
+ViewReleaseNotesLocally	查看 Luma 发行版
 ViewStagedChanges	查看已暂存的更改
 ViewStash	查看储藏
 ViewUncommittedChanges	查看未提交的更改
@@ -1114,7 +1113,7 @@ OpenTerminal	打开终端
 OpenWorktreeInNewWindow	在新窗口中打开工作树
 OpenWsl	打开 WSL
 OpenWslPath	打开 WSL 路径
-OpenZedUrl	打开 Zed URL
+OpenZedUrl	打开 Luma URL
 PreviewAction	预览操作
 RebuildDevExtension	重新构建开发版扩展
 RenameBranch	重命名分支
