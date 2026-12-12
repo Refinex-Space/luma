@@ -860,6 +860,15 @@ pub struct ConversationView {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(PartialEq, Eq)]
+pub struct ExternalDatabaseDraft {
+    workspace: gpui::EntityId,
+    thread: gpui::EntityId,
+    editor: gpui::EntityId,
+    edit_count: usize,
+    agent: AgentId,
+}
+
 impl ConversationView {
     fn agent_display_name(&self, connection: &dyn AgentConnection, cx: &App) -> SharedString {
         let id = self.agent.agent_id();
@@ -3910,6 +3919,110 @@ impl ConversationView {
         }
     }
 
+    pub fn external_database_draft(
+        &self,
+        workspace: &Entity<Workspace>,
+        cx: &App,
+    ) -> Option<ExternalDatabaseDraft> {
+        let Agent::Custom { id } = self.agent_key() else {
+            return None;
+        };
+        let project = self.project.read(cx);
+        if self.workspace.entity_id() != workspace.entity_id()
+            || workspace.read(cx).project() != &self.project
+            || !project.is_local()
+            || project.is_shared()
+            || project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
+                &project.worktree_store(),
+                cx,
+            )
+            || self.as_native_connection(cx).is_some()
+            || self.has_saved_input()
+            || self.has_pending_selections()
+        {
+            return None;
+        }
+        let state = self.as_connected()?;
+        if !state.auth_state.is_ok() || state.active_id != self.root_session_id {
+            return None;
+        }
+        let thread = state.active_view()?.read(cx);
+        let session = thread.thread.read(cx);
+        let draft = thread.message_editor.read(cx).editor();
+        if thread.is_submitting_draft()
+            || thread.has_queued_messages()
+            || thread.editing_message.is_some()
+            || session.is_observation_closed()
+            || !session.is_idle_for_retention()
+            || draft.read(cx).read_only(cx)
+        {
+            return None;
+        }
+        Some(ExternalDatabaseDraft {
+            workspace: workspace.entity_id(),
+            thread: thread.thread.entity_id(),
+            editor: draft.entity_id(),
+            edit_count: draft.read(cx).buffer().read(cx).read(cx).edit_count(),
+            agent: id.clone(),
+        })
+    }
+
+    pub fn append_external_database_schema(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        target: ExternalDatabaseDraft,
+        schema: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        // The preview can outlive a connection, thread switch, or an edit to the draft.
+        anyhow::ensure!(
+            self.external_database_draft(workspace, cx).as_ref() == Some(&target),
+            "External draft changed"
+        );
+        let editor = self
+            .active_thread()
+            .context("No active thread")?
+            .read(cx)
+            .message_editor
+            .clone();
+        editor.update(cx, |editor, cx| {
+            let end = editor.editor().read(cx).buffer().read(cx).len(cx).0;
+            editor.set_cursor_offset(end, window, cx);
+            editor.insert_text(schema, window, cx);
+        });
+        editor.focus_handle(cx).focus(window, cx);
+        Ok(())
+    }
+
+    pub fn insert_database_reference(
+        &mut self,
+        reference: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.as_native_thread(cx).is_some(),
+            "Native thread required"
+        );
+        let thread = self
+            .as_connected()
+            .filter(|state| state.auth_state.is_ok() && state.active_id == self.root_session_id)
+            .and_then(ConnectedServerState::active_view)
+            .context("No active thread")?;
+        let thread = thread.read(cx);
+        let editor = thread.message_editor.clone();
+        anyhow::ensure!(
+            !thread.is_submitting_draft()
+                && thread.editing_message.is_none()
+                && !editor.read(cx).editor().read(cx).read_only(cx),
+            "Draft unavailable"
+        );
+        editor.update(cx, |editor, cx| editor.insert_text(reference, window, cx));
+        editor.focus_handle(cx).focus(window, cx);
+        Ok(())
+    }
+
     pub(crate) fn insert_quality_context(
         &mut self,
         context: QualityContext,
@@ -5372,6 +5485,53 @@ pub(crate) mod tests {
 
         store.update(cx, |store, cx| store.clear(cx));
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn external_database_draft_requires_an_unchanged_idle_editor(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let workspace = conversation
+            .read_with(cx, |view, _| view.workspace.upgrade())
+            .expect("workspace");
+        let editor = message_editor(&conversation, cx);
+        let capture = |cx: &mut VisualTestContext| {
+            conversation.read_with(cx, |view, cx| view.external_database_draft(&workspace, cx))
+        };
+        let original = capture(cx).expect("idle draft");
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("My draft", window, cx);
+            editor.set_cursor_offset(0, window, cx);
+        });
+        let schema = "\n{\"table\":\"books\"}";
+        let append = |draft, cx: &mut VisualTestContext| {
+            conversation.update_in(cx, |view, window, cx| {
+                view.append_external_database_schema(&workspace, draft, schema, window, cx)
+            })
+        };
+        assert!(append(original, cx).is_err());
+        append(capture(cx).expect("updated draft"), cx).expect("append schema");
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            format!("My draft{schema}")
+        );
+        active_thread(&conversation, cx).read_with(cx, |thread, cx| {
+            assert!(thread.thread.read(cx).entries().is_empty());
+            assert!(!thread.has_queued_messages());
+        });
+        editor.update(cx, |editor, cx| editor.set_read_only(true, cx));
+        assert!(capture(cx).is_none());
+    }
+
+    #[gpui::test]
+    async fn external_database_draft_excludes_native_threads(cx: &mut TestAppContext) {
+        let (conversation, _, _, cx) = setup_native_thread(cx).await;
+        conversation.read_with(cx, |view, cx| {
+            let workspace = view.workspace.upgrade().expect("workspace");
+            assert!(view.external_database_draft(&workspace, cx).is_none());
+        });
     }
 
     #[gpui::test]

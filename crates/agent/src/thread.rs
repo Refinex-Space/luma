@@ -2330,6 +2330,12 @@ impl Thread {
         let update_agent_location = self.parent_thread_id().is_none();
 
         let language_registry = self.project.read(cx).languages().clone();
+        if self.parent_thread_id().is_none() && self.project.read(cx).is_local() {
+            self.add_tool(crate::DatabaseTool {
+                project: self.project.clone(),
+                thread: cx.entity_id(),
+            });
+        }
         self.add_tool(CopyPathTool::new(self.project.clone()));
         self.add_tool(CreateDirectoryTool::new(self.project.clone()));
         self.add_tool(DeletePathTool::new(

@@ -1108,6 +1108,11 @@
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
   },
+  "database_panel": {
+    "button": true,
+    "dock": "left",
+    "default_width": 310,
+  },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.
     "date_style": "relative",
@@ -1344,6 +1349,7 @@
           "fetch": true,
           "find_path": true,
           "find_references": true,
+          "database": true,
           "get_code_actions": true,
           "go_to_definition": true,
           "grep": true,
@@ -1370,6 +1376,7 @@
           "fetch": true,
           "find_path": true,
           "find_references": true,
+          "database": true,
           "get_code_actions": true,
           "go_to_definition": true,
           "grep": true,

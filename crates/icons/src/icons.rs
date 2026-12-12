@@ -85,6 +85,7 @@ pub enum IconName {
     Crosshair,
     CursorIBeam,
     Dash,
+    Database,
     Debug,
     DebugBreakpoint,
     DebugContinue,

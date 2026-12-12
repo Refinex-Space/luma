@@ -24,6 +24,7 @@ $5 of tokens in Zed agent	Zed 智能体中价值 5 美元的词元额度
 <no branch>	<无分支>
 <no commit message>	<无提交信息>
 <no name>	<无姓名>
+A SQL query is required	请输入 SQL 查询
 A client secret is required to connect this server	连接此服务器需要客户端密钥
 A custom endpoint is configured.	已配置自定义端点。
 A mapping from languages to files and file extensions that should be treated as that language.	将文件名和扩展名关联到相应的编程语言。
@@ -50,6 +51,7 @@ Absolute	绝对
 Accept	接受
 Accept Terms of Service	接受服务条款
 Accept invite	接受邀请
+Access	访问权限
 Access Key ID	访问密钥 ID
 Accessible Mode	无障碍模式
 Action	操作
@@ -109,8 +111,12 @@ Add domain (e.g. github.com or *.npmjs.org)…	添加域名（如 github.com 或
 Add issue and affected lines to Agent draft	将问题和相关代码行添加到智能体草稿
 Add markdown block	添加 Markdown 块
 Add markdown cell	添加 Markdown 单元格
+Add object to Agent	将对象添加到智能体
+Add query to Agent	将查询添加到智能体
 Add regex pattern…	添加正则表达式…
 Add repo to project	将仓库添加到项目
+Add results to Agent	将结果添加到智能体
+Add schema to draft	将表结构添加到草稿
 Add skill content…	添加技能内容…
 Add to .git/info/exclude	添加到 .git/info/exclude
 Add to .gitignore	添加到 .gitignore
@@ -118,6 +124,7 @@ Add to Agent	添加到智能体
 Add to Agent Thread	添加到智能体会话
 Add to Favorites	添加到收藏
 Add to Watch	添加到监视
+Add to draft	添加到草稿
 Add your feedback…	填写反馈…
 Add your own keys to use AI without signing in.	添加自己的密钥，无需登录即可使用 AI。
 Additional code actions to run when formatting.	格式化时额外执行的代码操作。
@@ -143,6 +150,8 @@ Agent Review	智能体审阅
 Agent Servers	智能体服务器
 Agent Setup	配置智能体
 Agent Update Available	智能体有可用更新
+Agent access · Includes data	智能体权限 · 包含业务数据
+Agent access · Metadata only	智能体权限 · 仅元数据
 Agent connection lost. Reconnect to restore the conversation.	与智能体的连接已断开。请重新连接以恢复对话。
 Agent name is required.	请输入智能体名称。
 Agent refused to respond to this request	智能体拒绝响应此请求
@@ -165,9 +174,12 @@ All Files	所有文件
 All Options	所有选项
 All Servers Operational	所有服务器运行正常
 All conflicts marked as resolved	所有冲突均已标记为已解决
+All data sources	所有数据源
 All domains (unrestricted)	所有域名（无限制）
 All highlights are filtered out	已筛除所有高亮项
+All native Agent threads in this workspace can use this source until disconnect. Metadata or sampled data can be sent to your model provider. Changes require separate approval.	此工作区的所有内置智能体会话都可使用该数据源，直至断开。元数据或抽样数据可能发送给模型服务商。每次变更均需单独审批。
 All paths except protected Git metadata	受保护的 Git 元数据以外的所有路径
+All pending changes will be committed.	将提交该事务中所有未提交的变更。
 Allow	允许
 Allow All Domains	允许访问所有域名
 Allow All File System Writes	允许写入整个文件系统
@@ -189,6 +201,7 @@ Always Expanded	始终展开
 Always Home	始终使用主目录
 Always Treat Brackets As Autoclosed	始终将括号视为自动闭合
 Always for selected commands	始终允许所选命令
+Ambiguous column	列名不明确
 Amend	修订提交
 Amend Tracked	修订已跟踪的更改
 Amount of data lost during transfer	传输过程中丢失的数据量
@@ -216,6 +229,7 @@ Append this issue and its code to a draft for review	将此问题及其代码附
 Application menu	应用菜单
 Apply	应用
 Apply Quick Fix	应用快速修复
+Apply once	仅执行本次
 Archive Thread	归档会话
 Are you sure you want to quit?	确定要退出吗？
 Are you sure you want to restart?	确定要重启吗？
@@ -236,6 +250,7 @@ Authenticate to connect this server	连接此服务器需要身份验证
 Authenticating…	正在验证身份…
 Authentication Failed	身份验证失败
 Authentication Required	需要验证身份
+Authentication failed. Check user and credentials	身份验证失败，请检查用户名和凭据
 Authentication method is configured in settings. Edit settings.json to change.	已在设置中配置身份验证方式。请编辑 settings.json 进行更改。
 Author	作者
 Authorized	已授权
@@ -262,6 +277,7 @@ Autoclose	自动闭合
 Automate Setup	自动配置
 Automate Worktree Setup	自动配置工作树
 Automatic Analysis	自动分析
+Automatic name	自动命名
 Automatically close files that have been deleted.	自动关闭已删除的文件。
 Automatically compact the agent's context when it grows too large, summarizing earlier messages to free up room in the model's context window.	智能体上下文过长时自动压缩，将较早的消息汇总为摘要，腾出模型上下文空间。
 Automatically fetch the default branch's remote and the current branch's upstream remote.	自动从默认分支的远程仓库和当前分支的上游远程仓库获取更新。
@@ -287,6 +303,7 @@ Basedpyright is now the only default language server for Python	Python 的默认
 Bedrock API Key	Bedrock API 密钥
 Bedrock Console	Bedrock 控制台
 Bedrock Model Catalog	Bedrock 模型目录
+Begin	开启事务
 Behavior Settings	行为设置
 Behind remote	落后于远程分支
 Binary	二进制
@@ -317,6 +334,7 @@ Branches or tags…	分支或标签…
 Breadcrumbs	面包屑导航
 Breakpoints	断点
 Browse GGUF Models	浏览 GGUF 模型
+Browse data	浏览数据
 Buffer Diagnostics	缓冲区诊断
 Buffer Font	编辑器字体
 Buffer Font Family	编辑器字体系列
@@ -340,15 +358,30 @@ Cancel Commit Message Generation	取消生成提交信息
 Cancel Generation On Terminal Stop	停止终端时取消生成
 Cancel Restore	取消恢复
 Cancel invite	取消邀请
+Cancel request not accepted	取消请求未被接受
 Cancelled	已取消
+Cancelling…	正在取消…
+Cannot clear query history	无法清除查询历史
 Cannot create a named worktree in a project with multiple repositories	包含多个仓库的项目无法创建命名工作树
 Cannot create worktree: remote connection is not active	无法创建工作树，远程连接未激活
 Cannot drop files on a remote project	无法将文件拖放到远程项目
 Cannot drop local files on a remote SSH/Docker project	无法将本地文件拖放到远程 SSH 或 Docker 项目
+Cannot load saved data sources	无法加载已保存的数据源
 Cannot load the issue file	无法加载问题所在的文件
 Cannot open Dev Container from remote project	无法从远程项目打开开发容器
+Cannot open database. Check the database name or file	无法打开数据库，请检查数据库名或文件
 Cannot open file for analysis	无法打开文件进行分析
+Cannot open import file	无法打开导入文件
+Cannot read system credentials	无法读取系统凭据
+Cannot safely format this SQL statement	无法安全地格式化该 SQL 语句
+Cannot save data sources	无法保存数据源
+Cannot secure the SSH socket directory	无法创建受保护的 SSH 套接字目录
 Cannot start Code Quality runtime	无法启动代码质量运行环境
+Cannot start OpenSSH	无法启动 OpenSSH
+Cannot start database transaction	无法启动数据库事务
+Cannot store system credentials	无法保存系统凭据
+Cannot verify import target. Refresh and preview again	无法确认导入目标，请刷新后重新预览
+Cannot write database audit log	无法写入数据库审计日志
 Caps lock is on.	大写锁定已开启。
 Case Sensitive	区分大小写
 Categories	分类
@@ -365,6 +398,7 @@ Change Profile	更改配置
 Change Scope	更改范围
 Change Thinking Effort	更改思考强度
 Change code language	更改代码语言
+Change not approved	变更未获批准
 Changes	更改
 Channel Notes	频道笔记
 Channels	频道
@@ -377,8 +411,10 @@ Check for Updates	检查更新
 Check your payment status or contact us at billing-support@zed.dev to continue using this feature.	请检查付款状态或联系 billing-support@zed.dev 以继续使用此功能。
 Cherry-Pick	拣选
 Chevron	箭头
+Choose CSV or JSON	选择 CSV 或 JSON
 Choose File or Folder…	选择文件或文件夹…
 Choose Which Changes to Show	选择要显示的更改
+Choose a CSV or JSON file	请选择 CSV 或 JSON 文件
 Choose a Plan	选择套餐
 Choose a different model or configure other providers to get started	选择其他模型或配置其他服务商以开始使用
 Choose a file or directory in this project	选择此项目中的文件或目录
@@ -386,10 +422,12 @@ Choose a folder name supported on both macOS and Windows.	请选择 macOS 和 Wi
 Choose a static, fixed theme or dynamically select themes based on appearance and light/dark modes.	选择固定主题，或根据外观和明暗模式动态切换主题。
 Choose a supported image file.	请选择支持的图片文件。
 Choose an existing image file	请选择已有的图片文件
+Choose an existing local database file	请选择已有的本地数据库文件
 Choose an image directory inside the document folder without symlinks or junctions	请选择文档目录中不含符号链接或联接点的图片目录
 Choose an image on the same volume as the document	请选择与文档位于同一卷的图片
 Choose an image on the same volume or choose an image folder to copy it	请选择与文档位于同一卷的图片，或指定用于复制图片的文件夹
 Choose an option	选择选项
+Choose database file	选择数据库文件
 Choose from Local Folders	从本地文件夹中选择
 Choose one of the following authentication options:	选择以下身份验证方式之一：
 Choose whether to use the selected light or dark icon theme or to follow your OS appearance configuration.	使用选定的浅色或深色图标主题，或跟随系统外观。
@@ -414,6 +452,7 @@ Clear Search	清空搜索
 Clear Search and Filters	清空搜索和筛选条件
 Clear all	全部清除
 Clear all outputs	清空所有输出
+Clear query history	清除查询历史
 Click 'Connect' below to start using Ollama in Zed	点击下方的“连接”，在 Zed 中使用 Ollama
 Click 'Connect' below to start using llama.cpp in Zed	点击下方的“连接”，在 Zed 中使用 llama.cpp
 Click to Close	点击关闭
@@ -452,7 +491,9 @@ Close Without Saving	不保存并关闭
 Close Worktree	关闭工作树
 Close on File Delete	删除文件时关闭
 Close output area	关闭输出区域
+Close value viewer	关闭值查看器
 Close window and hang up	关闭窗口并挂断
+Cluster	集群
 Cmd Or Ctrl	Cmd 或 Ctrl
 Code Actions	代码操作
 Code Actions On Format	格式化时的代码操作
@@ -489,6 +530,7 @@ Coloring	着色
 Colorize Brackets	彩色括号
 Column Git Blame	侧栏 Git 追溯
 Column actions	列操作
+Column count changed	列数已变化
 Columns	列
 Combined	合并
 Comfortable	宽松
@@ -496,6 +538,7 @@ Coming from Neovim? Use our first-class implementation of Vim Mode	习惯使用 
 Command	命令
 Command Palette	命令面板
 Command Palette...	命令面板…
+Command completed	命令已完成
 Command is required.	请输入命令。
 Command to automatically run when Zed creates a Terminal Thread shell in the agent panel. Runs in your configured shell.	在智能体面板中创建终端会话时自动运行的命令。命令在配置的 Shell 中执行。
 Commands	命令
@@ -507,6 +550,7 @@ Commit SHA Copied!	已复制提交 SHA
 Commit Title Max Length	提交标题长度上限
 Commit Tracked	提交已跟踪的更改
 Commit in progress	正在提交
+Commit transaction?	提交事务？
 Committing…	正在提交…
 Compact	紧凑
 Compacting Context…	正在压缩上下文…
@@ -515,6 +559,7 @@ Compaction Failed	压缩失败
 Compare	比较
 Compare Against Base	与基准分支比较
 Compare Marked Files	比较标记的文件
+Compare schemas	比较数据库结构
 Compare with Current Branch	与当前分支比较
 Compatible APIs	兼容的 API
 Completion Detail Alignment	补全详情对齐方式
@@ -553,13 +598,18 @@ Conflicts marked as resolved	冲突已标记为已解决
 Connect	连接
 Connect Dev Container	连接开发容器
 Connect SSH Server	连接 SSH 服务器
+Connect another SQL data source first	请先连接另一个 SQL 数据源
+Connect or refresh	连接或刷新
+Connect the data source first	请先连接数据源
 Connect to GitHub	连接到 GitHub
 Connected	已连接
 Connecting Server…	正在连接服务器…
 Connecting to kernel...	正在连接内核…
 Connecting…	正在连接…
 Connection Interrupted	连接已中断
+Connection failed. Check host and port	连接失败，请检查主机和端口
 Connection lost	连接已断开
+Connection successful	连接成功
 Console	控制台
 Constant	常量
 Constructor	构造函数
@@ -575,6 +625,7 @@ Continue	继续
 Continue Iterating	继续迭代
 Continue Program	继续运行程序
 Continue Thread	继续执行线程
+Control characters are not supported in imports	导入数据不能包含控制字符
 Control when to show the active encoding in the status bar.	选择何时在状态栏中显示当前编码。
 Control whether Git status is shown in the editor's gutter.	在编辑器行号栏中显示 Git 状态。
 Controls automatic indentation behavior when typing.	设置输入时的自动缩进方式。
@@ -641,11 +692,17 @@ Copy Value	复制值
 Copy and Trim	复制并去除首尾空白
 Copy as Expression	复制为表达式
 Copy as Markdown	复制为 Markdown
+Copy differences	复制差异
 Copy into an empty composer. The saved submission is kept until discarded.	复制到空白输入框。提交记录将保留，直到手动丢弃。
+Copy name	复制名称
+Copy qualified name	复制限定名
+Copy selection	复制选区
 Copy text	复制文本
 Copy the original content and receipt evidence as JSON	将原始内容和回执证据复制为 JSON
 Cost	费用
+Could not confirm cancellation	未能确认取消结果
 Could not determine default branch	无法确定默认分支
+Could not export query results	无法导出查询结果
 Could not find workspace to import from.	未找到可供导入的工作区。
 Could not open file	无法打开文件
 Could not open the file picker	无法打开文件选择器
@@ -668,6 +725,7 @@ Create Remote Repository	创建远程仓库
 Create Skill	创建技能
 Create Tag…	创建标签…
 Create a Skill	创建技能
+Create a data source	创建数据源
 Create and Switch	创建并切换
 Create file 	创建文件
 Creating Dev Container	正在创建开发容器
@@ -686,6 +744,7 @@ Current Thread	当前会话
 Current branch or HEAD changed. Reopen the menu.	当前分支或 HEAD 已变化，请重新打开菜单。
 Current editor has no associated language	当前编辑器未关联语言
 Current file has not been analyzed	尚未分析当前文件
+Current workspace	当前工作区
 Current:	当前：
 Cursor	光标
 Cursor Animation	光标动画
@@ -729,6 +788,24 @@ Dark	深色
 Dark Icon Theme	深色图标主题
 Dark Theme	深色主题
 Data Collection	数据收集
+Data change	数据变更
+Data source	数据源
+Data source changed or disconnected	数据源已更改或断开
+Data source changed. Reopen the console	数据源已更改，请重新打开控制台
+Data source options	数据源选项
+Data sources	数据源
+Database	数据库
+Database access for Agent	智能体数据库访问权限
+Database access not granted	尚未授权访问数据库
+Database confirmed query cancellation	数据库已确认取消查询
+Database console is busy	数据库控制台正忙
+Database file	数据库文件
+Database number	数据库编号
+Database operation failed. Check object, permissions and syntax	数据库操作失败，请检查对象、权限和语法
+Database operation outcome unknown	数据库操作结果未知
+Database permission denied	数据库拒绝访问
+Database session closed	数据库会话已关闭
+Database timed out. Server work may continue	数据库请求超时，服务端可能仍在执行
 Date	日期
 Date Format	日期格式
 Date Style	日期样式
@@ -784,6 +861,8 @@ Default width when the terminal is docked to the left or right (in pixels).	终�
 Default: Discovered from the server	默认从服务器发现
 Default: Model specific	默认值由模型决定
 Defined in your settings:	设置中定义的权限：
+Definition changed. Find references again.	定义已更改，请重新查找引用。
+Definition unavailable	无法获取定义
 Definitions	定义
 Delay	延迟
 Delay (milliseconds)	延迟（毫秒）
@@ -808,12 +887,16 @@ Delete Skill	删除技能
 Delete Thread	删除会话
 Delete Worktree	删除工作树
 Delete cell	删除单元格
+Delete document…	删除文档…
 Delete from Recent Tasks	从最近任务中删除
+Delete key…	删除键…
+Delete row…	删除行…
 Deleting…	正在删除…
 Demote to Guest	降为访客
 Demote to Member	降为成员
 Deny	拒绝
 Deny all pending requests	拒绝所有待处理请求
+Describe object	查看对象结构
 Description	描述
 Detach	分离
 Details	详情
@@ -827,15 +910,18 @@ Dev Container	开发容器
 Dev Containers	开发容器
 Dev-only: Rendering Mode	仅限开发环境的渲染模式
 Developer	开发者
+Development · This change may be irreversible.	开发环境 · 此变更可能无法撤销。
 Diagnostic Badges	诊断徽标
 Diagnostics	诊断
 Diagnostics Button	诊断按钮
 Diagram	图表
 Did not find any workspaces to import from.	未找到可供导入的工作区。
+Did you mean	可能是
 Diff Against Default Branch	与默认分支比较
 Diff Base	差异比较基准
 Diff Stats	差异统计
 Diff View Style	差异视图样式
+Differences	差异
 Direction to split horizontally.	选择水平拆分时的方向。
 Direction to split vertically.	选择垂直拆分时的方向。
 Directories First	目录优先
@@ -872,8 +958,10 @@ Discard Tracked Changes	放弃已跟踪文件的更改
 Discard all	全部放弃
 Discard and Trash	放弃更改并移到回收站
 Discard changes to these files?	放弃这些文件的更改吗？
+Discard changes to this data source?	放弃对该数据源的更改？
 Discard draft	丢弃草稿
 Discard local copies only; does not cancel agent work	仅丢弃本地副本，不会取消智能体的工作
+Disconnect	断开连接
 Disconnected	已断开连接
 Disconnected from SSH host	与 SSH 主机的连接已断开
 Disconnected from remote project	与远程项目的连接已断开
@@ -919,15 +1007,19 @@ Download and install Ollama from	下载并安装 Ollama，下载地址：
 Download...	下载…
 Drag And Drop Selection	拖放选区
 Drag and Drop	拖放
+Driver	驱动
 Drop	删除
 Drop Size Target	拖放目标区域大小
 Drop Stash	删除贮藏
 Duplicate	创建副本
 Duplicate Column	复制列
+Duplicate JSON key	JSON 键重复
 Duplicate Row	复制行
 Duplicate Selection	重复选区
+Duplicate data source	复制数据源
 Duration in milliseconds to highlight yanked text in Vim mode.	在 Vim 模式下高亮已复制文本的时长，单位为毫秒。
 Dynamic	动态
+ER Diagram	实体关系图
 Each entry is an exact domain (github.com) or a leading-*. subdomain wildcard (*.npmjs.org). IP addresses and local domains are not allowed.	每项可以是一个完整域名（如 github.com），或以 *. 开头的子域名通配符（如 *.npmjs.org）。不允许 IP 地址和本地域名。
 Each entry must be an absolute path and grants write access to the whole subtree, except protected Git metadata.	每项必须为绝对路径。授权范围包括该路径下的所有子目录和文件，但受保护的 Git 元数据除外。
 Eager	立即
@@ -957,8 +1049,11 @@ Edit Thread Title	编辑会话标题
 Edit Value	编辑值
 Edit Zoom	编辑缩放比例
 Edit and save files directly in the results multibuffer!	可直接在多缓冲区搜索结果中编辑和保存文件。
+Edit cell	编辑单元格
+Edit data source	编辑数据源
 Edit debug.json	编辑 debug.json
 Edit debug.json…	编辑 debug.json…
+Edit document…	编辑文档…
 Edit formula	编辑公式
 Edit in JSON	在 JSON 中编辑
 Edit in debug.json	在 debug.json 中编辑
@@ -976,6 +1071,7 @@ Editor Layout	编辑器布局
 Editor Width	编辑器宽度
 Edits	编辑
 Edits Available	有可用的编辑
+Elasticsearch request is too long	Elasticsearch 请求过长
 Element ID	元素 ID
 Email Copied!	已复制邮箱地址
 Email Us...	联系我们…
@@ -1021,18 +1117,25 @@ Enable to Use	启用以使用
 Enable to show entries in tree view list, disable to show in flat view list.	开启后以树形列表显示条目，关闭后以平铺列表显示。
 Enabled	已启用
 Enables or disables formatting with Prettier for a given language.	为指定语言启用或禁用 Prettier 格式化。
+End the transaction before running a schema change	请先结束事务，再执行结构变更
 Enforce Crlf	强制 CRLF
 Enforce Lf	强制 LF
 Enlarge diagram	放大图表
 Ensure Final Newline On Save	保存时确保文件以换行符结尾
 Enter WSL distro name	输入 WSL 发行版名称
+Enter a Redis database number	请输入 Redis 数据库编号
+Enter a data source name	请输入数据源名称
+Enter a database and user name	请输入数据库名和用户名
 Enter a folder to trust	输入要信任的文件夹
+Enter a host name and port	请输入主机名和端口
 Enter a name for this remote…	输入远程仓库名称…
+Enter a query	请输入查询语句
 Enter a tool input to test your rules…	输入工具参数以测试规则…
 Enter a valid GitHub URL	请输入有效的 GitHub URL
 Enter an absolute folder path	请输入文件夹的绝对路径
 Enter bookmark label (Optional)	输入书签标签（可选）
 Enter client secret (leave empty for public clients)	输入客户端密钥（公共客户端请留空）
+Enter cluster nodes as host:port	请按主机名和端口填写集群节点
 Enter commit message	输入提交信息
 Enter either access keys OR a Bedrock API Key below (not both)	请在下方输入访问密钥或 Bedrock API 密钥，只能选择其中一种
 Enter git ref...	输入 Git 引用…
@@ -1056,6 +1159,7 @@ Evaluate	求值
 Evaluate Selection	计算所选表达式
 Evaluate an expression	计算表达式
 Event	事件
+Every row must have the same columns	每行必须包含相同的列
 Everything below this line was sent as output from this subagent to the main agent.	下方所有内容均已作为此子智能体的输出发送给主智能体。
 Excellent	极佳
 Exception Breakpoints cannot be removed from the breakpoint list	无法从列表中移除异常断点
@@ -1091,12 +1195,19 @@ Expand Terminal Card	展开终端卡片
 Expand document pane	展开文档窗格
 Expand image	放大图片
 Expanded	展开
+Expected METHOD /path followed by optional JSON on the next line	请输入请求方法和路径，下一行可填写 JSON
 Expected Patch	预期补丁
+Expected a JSON array of objects with distinct keys	应为对象组成的 JSON 数组，且每个对象的键不能重复
+Expected a JSON object	请输入 JSON 对象
+Expected a JSON string	请输入 JSON 字符串
+Expected a UTF-8 file	请选择 UTF-8 文件
 Experiment	实验
+Explain query	查看执行计划
 Explain what's bad about it before reporting it	请先说明问题再提交
 Explain with Agent	让智能体解释
 Explore Extensions	浏览扩展
 Export as JSON	导出为 JSON
+Export this page as JSON	导出当前页为 JSON
 Extend Comment On Newline	换行时延续注释
 Extension	扩展名
 Extensions	扩展
@@ -1225,7 +1336,9 @@ Filter	筛选
 Filter Branches	筛选分支
 Filter Sort	筛选排序
 Filter action names…	筛选操作名称…
+Filter data sources	筛选数据源
 Filter events...	筛选事件…
+Filter objects	筛选对象
 Filters	筛选
 Find	查找
 Find All References	查找所有引用
@@ -1239,8 +1352,10 @@ Find heading	查找标题
 Find in Folder…	在文件夹中查找…
 Find in Project	在项目中查找
 Find in Results	在结果中查找
+Find references	查找引用
 Finding files…	正在查找文件…
 Finish Setup	完成设置
+Finish the current transaction first	请先结束当前事务
 Finished running tools	工具运行完毕
 First Project Directory	首个项目目录
 Fit to View	适应窗口
@@ -1309,9 +1424,11 @@ Fork Thread	派生会话
 Format Buffer	格式化文档
 Format DAP Log Messages	格式化 DAP 日志消息
 Format On Save	保存时格式化
+Format SQL	格式化 SQL
 Format Selections	格式化选区
 Format Text	文本格式
 Format absolute dates using locale, iso (YYYY-MM-DD HH:MM), or a strftime format such as %Y-%m-%d %H:%M.	绝对日期可使用本地格式、ISO 格式（YYYY-MM-DD HH:MM）或 strftime 格式（例如 %Y-%m-%d %H:%M）。
+Format one SQL statement at a time	请每次格式化一条 SQL 语句
 Formatter	格式化工具
 Formatting	格式化
 Forward	前进
@@ -1398,6 +1515,7 @@ Grant Write Access	授予写入权限
 Grant permissions to the strategy you'll use according to the:	按以下说明为将使用的策略授予权限：
 Graph	提交图
 Grayscale	灰度
+Group	分组
 Group By	分组依据
 Guest	访客
 Guides	参考线
@@ -1461,6 +1579,7 @@ Horizontal Scroll	水平滚动
 Horizontal Scroll Margin	水平滚动边距
 Horizontal Scrollbar	水平滚动条
 Horizontal Split Direction	水平拆分方向
+Host	主机
 Hover	悬停时
 Hover Popover	悬浮提示
 How Git hunks are displayed visually in the editor.	选择在编辑器中显示 Git 差异块的方式。
@@ -1509,12 +1628,20 @@ Image failed to load. Open `zed: log` for more details.	图片加载失败。请
 Image folder must be relative to the document	图片文件夹必须相对于文档
 Implementations	实现
 Import	导入
+Import 1–100 rows with up to 64 columns	每次可导入 1 至 100 行，最多 64 列
 Import External Agent Threads	导入外部智能体会话
 Import Settings	导入设置
 Import Threads	导入会话
 Import Threads from External Agents	从外部智能体导入会话
 Import Threads from Other Channels	从其他渠道导入会话
+Import data	导入数据
 Import from URL	从 URL 导入
+Import is disabled for tables with triggers	包含触发器的表不可导入
+Import preview	导入预览
+Import requires a SQL data source	导入需要 SQL 数据源
+Import requires a regular SQLite table without conflict overrides	仅可导入未设置冲突覆盖策略的普通 SQLite 表
+Import requires an InnoDB table	仅可导入 InnoDB 表
+Import statement exceeds 16 KiB	导入语句超过 16 KiB
 Import threads from agents like Claude Agent, Codex, and more, whether started in Zed or another client.	导入 Claude Agent、Codex 等智能体在此处或其他客户端创建的会话。
 Important	重要
 Imported 1 thread from other channels.	已从其他渠道导入 1 个会话。
@@ -1529,6 +1656,7 @@ Include Ignored	包含已忽略的文件
 Include Ignored Files	包含已忽略的文件
 Include Ignored in Search	搜索已忽略的文件
 Include Warnings	包含警告
+Include data	包含业务数据
 Include ignored files in search results by default.	搜索结果默认包含已忽略的文件。
 Include/exclude specific paths	包含或排除指定路径
 Include: e.g. src/**/*.rs	包含，如 src/**/*.rs
@@ -1539,6 +1667,7 @@ Indent Aware	按缩进
 Indent Guides	缩进参考线
 Indent Size	缩进大小
 Indentation	缩进
+Index (optional)	索引（可选）
 Indexed	已索引
 Indexed Docs Providers	文档索引提供方
 Infer	推断
@@ -1588,16 +1717,37 @@ Interface	接口
 Interface Density (Preview)	界面密度（预览）
 Interrupt	中断
 Interrupt Kernel	中断内核
+Interrupted	已中断
 Interrupted Edit	编辑已中断
+Invalid CSV header	CSV 表头无效
+Invalid CSV row	CSV 行无效
+Invalid Elasticsearch document ID	Elasticsearch 文档 ID 无效
+Invalid Elasticsearch index	Elasticsearch 索引无效
+Invalid JSON body	JSON 请求体无效
 Invalid Patterns	无效模式
+Invalid SQL syntax	SQL 语法错误
+Invalid SQL tokens	SQL 词法错误
+Invalid SSH port	SSH 端口无效
+Invalid SSH server or user	SSH 服务器或用户名无效
 Invalid URL in settings.	设置中的 URL 无效。
+Invalid cluster node or missing TLS	集群节点无效或未启用 TLS
+Invalid cluster port	集群端口无效
+Invalid credential encoding	凭据编码无效
+Invalid database object name	数据库对象名无效
 Invalid document path	文档路径无效
 Invalid fix position	修复位置无效
+Invalid group	分组无效
 Invalid image filename	图片文件名无效
 Invalid image folder	图片文件夹无效
 Invalid image path	图片路径无效
+Invalid import statement	导入语句无效
 Invalid issue location	问题位置无效
+Invalid or oversized SQL script	SQL 脚本无效或过大
+Invalid or oversized request	请求无效或过大
+Invalid or unsupported SQL syntax	SQL 语法无效或暂不支持
 Invalid path	路径无效
+Invalid port	端口无效
+Invalid routine name	存储过程或函数名无效
 Investigate Issues	问题排查
 Invite Members	邀请成员
 Invite new contacts	邀请新联系人
@@ -1630,6 +1780,7 @@ Kernel shutdown	内核已关闭
 Kernel shutting down...	正在关闭内核…
 Key	键
 Key Equivalents	等效按键
+Key-value and search	键值与搜索
 Key-value pairs to add to the terminal's environment.	要添加到终端环境的键值对。
 Keybinding Context	快捷键上下文
 Keybindings	快捷键
@@ -1675,6 +1826,7 @@ Learn more about sandboxing	了解沙箱机制
 Leave	离开
 Leave Call	离开通话
 Leave Channel	离开频道
+Leave blank to reuse credentials for the same target	留空可复用同一目标的凭据
 Leaving this call will unshare your current project.	离开此通话将停止共享当前项目。
 Left	左侧
 Left Aligned	左对齐
@@ -1705,6 +1857,7 @@ Link copied to clipboard	链接已复制到剪贴板
 Link original file	链接到原始文件
 Linked Edits	联动编辑
 List	列表
+List the other Redis primary nodes	请列出其余 Redis 主节点
 Lists all active breakpoints set in the code	列出代码中的所有活动断点
 Lists all source files currently loaded and used by the debugger	列出调试器当前加载和使用的所有源文件
 Load File Snapshot	加载文件快照
@@ -1721,6 +1874,7 @@ Loading credentials...	正在加载凭据…
 Loading credentials…	正在加载凭据…
 Loading extensions…	正在加载扩展…
 Loading models…	正在加载模型…
+Loading objects…	正在加载对象…
 Loading or resuming sessions is not supported by this agent.	此智能体不支持加载或恢复会话。
 Loading project…	正在加载项目…
 Loading registry...	正在加载注册表…
@@ -1751,6 +1905,7 @@ Make Tab Read-Only	设为只读
 Manage Members	管理成员
 Manage Subscription	管理订阅
 Manage Trust	管理信任
+Manage data sources	管理数据源
 Manage servers connected directly or via extensions.	管理直接连接或通过扩展连接的服务器。
 Mark this project as trusted and unlock all features	将此项目标记为可信并启用所有功能
 Markdown	Markdown
@@ -1801,6 +1956,7 @@ Message between sessions	会话间消息
 Message only	仅修改提交信息
 Message to log when a breakpoint is hit. Expressions within {} are interpolated.	命中断点时记录的消息。{} 中的表达式会替换为求值结果。
 Messages	消息
+Metadata only	仅元数据
 Method	方法
 Mic only	仅麦克风
 Middle Click Paste	中键粘贴
@@ -1824,6 +1980,8 @@ Miscellaneous	其他
 Missing API key for Codestral	缺少 Codestral API 密钥
 Missing API key for Mercury	缺少 Mercury API 密钥
 Missing Code Quality bundle. Repair the installation	缺少代码质量组件包，请修复安装
+Missing Redis command	缺少 Redis 命令
+Missing Redis key	缺少 Redis 键
 Missing commit metadata	缺少提交元数据
 Missing document name	缺少文档名称
 Missing registry entry.	缺少注册表条目。
@@ -1871,6 +2029,7 @@ Name	名称
 Native	原生
 Negative Feedback	负面反馈
 Neighbour	相邻项
+Nested JSON objects are not supported for imports	不支持导入嵌套 JSON 对象
 Network	网络
 Network Access	网络访问权限
 Network access	网络访问权限
@@ -1889,6 +2048,7 @@ New Thread In…	在此新建会话…
 New Version Available	有新版本可用
 New Window	新建窗口
 New branch name	新分支名
+New data source	新建数据源
 New message	新消息
 New…	新建…
 Next Diagnostic	下一条诊断
@@ -1896,8 +2056,11 @@ Next Hunk	下一个差异块
 Next Match	下一个匹配项
 Next Problem	下一个问题
 Next Signature	下一个签名
+Next columns	下一组列
 Next in Queue	下一条排队消息
+Next page	下一页
 Next request	下一个请求
+Next result	下一个结果集
 No	否
 No Action	无操作
 No Breakpoints Set	尚未设置断点
@@ -1940,6 +2103,7 @@ No conflicting keybinds found	未找到冲突快捷键
 No conflicting keybinds found that match the provided query	未找到与查询匹配的冲突快捷键
 No credit card required	无需信用卡
 No data captured.	未采集数据。
+No data rows	没有数据行
 No data to display	没有可显示的数据
 No default branch found. Pick a base branch.	未找到默认分支，请选择基准分支。
 No dev extensions are installed.	尚未安装开发中的扩展。
@@ -1968,9 +2132,13 @@ No local description available.	暂无本地说明。
 No matches	无匹配项
 No matches for query	无匹配结果
 No matches found for the provided query	没有匹配的结果
+No matches on this page	本页无匹配项
 No matching commands	没有匹配的命令
+No matching data sources	没有匹配的数据源
 No matching headings	没有匹配的标题
 No matching issues	没有匹配的问题
+No matching objects	没有匹配的对象
+No matching references	没有找到匹配的引用
 No matching refs	没有匹配的引用
 No matching remote projects.	没有匹配的远程项目。
 No messages recorded yet	尚未记录任何消息
@@ -1993,19 +2161,25 @@ No profiles.	暂无配置。
 No project skills found.	未找到项目技能。
 No provider set	未设置提供商
 No recent projects found	未找到最近的项目
+No recent queries	暂无查询历史
+No references in open consoles	已打开的控制台内没有引用
 No regex matches, using the default action.	未匹配正则表达式，使用默认操作。
 No remote available to push to. Add a remote to be able to publish changes.	没有可推送的远程仓库。请先添加远程仓库再发布更改。
 No remote configured for repository	仓库未配置远程地址
 No repository found	未找到仓库
 No results found in this project for the provided query	未在此项目中找到匹配的结果
 No retrieval runs yet	暂无检索记录
+No rows	无数据行
+No schema differences	未发现结构差异
 No server selected	未选择服务器
+No shareable columns found	未找到可共享的列
 No skills available for this context.	当前环境没有可用的技能。
 No staged changes	没有已暂存的更改
 No staged changes yet	尚无已暂存的更改
 No stashes found	没有找到贮藏
 No subscriptions enabled. Enable at least one subscription to use OpenCode.	尚未启用订阅。请至少启用一项订阅以使用 OpenCode。
 No such file or directory	文件或目录不存在
+No tables found	没有找到表
 No tabs	没有标签页
 No text preview available	无可用的文本预览
 No threads	暂无会话
@@ -2040,6 +2214,7 @@ Number of lines to search for modelines (set to 0 to disable).	查找模式行�
 Numbered List	有序列表
 OAuth Client ID	OAuth 客户端 ID
 OK	确定
+Object list truncated	对象列表已截断
 Off	关
 Off: Do not request semantic tokens from language servers.\nCombined: Use LSP semantic tokens together with tree-sitter highlighting.\nFull: Use LSP semantic tokens exclusively, replacing tree-sitter highlighting.	关闭：不向语言服务器请求语义标记。\n组合：同时使用 LSP 语义标记和 tree-sitter 高亮。\n完整：仅使用 LSP 语义标记，取代 tree-sitter 高亮。
 Offline	离线
@@ -2058,6 +2233,10 @@ One Match Per Line	每行仅匹配一次
 One Page	一页
 Online	在线
 Only Search Open Files	仅搜索已打开的文件
+Only a user SQL console can use this session	此会话仅限用户 SQL 控制台使用
+Only if this row is unchanged	仅在以下原始行未变化时执行
+Only simple field mappings are supported	仅支持简单的字段映射
+Only this schema snapshot will be added to the local draft. Sending it may share it with the external Agent and its model provider. No database access is granted.	仅将此结构快照添加到本地草稿。发送后，外部智能体和模型服务商可能看到内容。不会授予数据库访问权限。
 Only this time	仅此一次
 Opacity of inactive panels (0.0 - 1.0).	非活动面板的不透明度（0.0–1.0）。
 Open	打开
@@ -2113,6 +2292,7 @@ Open Recent…	打开最近的项目…
 Open Remote Folder	打开远程文件夹
 Open Remote…	打开远程项目…
 Open Repository	打开仓库
+Open SQLite file…	打开 SQLite 文件…
 Open SVG Preview	打开 SVG 预览
 Open Selection in Editor	在编辑器中打开选区
 Open Session	打开会话
@@ -2129,6 +2309,8 @@ Open a directory first	请先打开目录
 Open a project to load a thread	请先打开项目以加载会话
 Open an Agent thread to add this issue. Terminal sessions do not support drafts.	请打开智能体会话以添加此问题。终端会话不支持草稿。
 Open an editable Agent draft to add this issue.	请打开可编辑的智能体草稿以添加此问题。
+Open an editable native Agent thread first	请先打开可编辑的内置智能体会话
+Open an idle, editable external ACP conversation in this trusted workspace first	请先在受信任的工作区中打开空闲且可编辑的外部 ACP 会话
 Open and reanalyze the file before applying this fix	请先打开并重新分析文件，再应用此修复
 Open as Tab	在标签页中打开
 Open devcontainer.json	打开 devcontainer.json
@@ -2156,6 +2338,7 @@ Optional credit packs for additional usage	可选购额外用量包
 Optionally provide a stash message	输入贮藏说明（可选）
 Options	选项
 Organization	组织
+Other primaries	其他主节点
 Outline Panel	大纲面板
 Outline Panel Button	大纲面板按钮
 Outline Panel Default Width	大纲面板默认宽度
@@ -2179,6 +2362,9 @@ Panel unavailable	面板不可用
 Panels	面板
 Paragraph	正文
 Parser	解析器
+Partial results	部分结果
+Password	密码
+Password or API key (no username)	密码或 API 密钥（密钥无需用户名）
 Past Week	上周
 Paste	粘贴
 Paste Text	粘贴文本
@@ -2230,6 +2416,7 @@ Plugins	插件
 Poor	较差
 Pop	弹出
 Pop Stash	弹出贮藏
+Port	端口
 Position of the close button in a tab.	标签页上关闭按钮的位置。
 Positive Feedback	正面反馈
 Powered by Codestral	由 Codestral 提供支持
@@ -2256,16 +2443,24 @@ Preview Below	在下方预览
 Preview Channel	预览通道
 Preview Tabs	预览标签页
 Preview Tabs Enabled	启用预览标签页
+Preview context for your model provider	预览将发送给模型服务商的上下文
+Preview schema for external Agent	预览要分享给外部智能体的表结构
 Preview to the Right	在右侧预览
 Previous Hunk	上一个差异块
 Previous Match	上一个匹配项
 Previous Problem	上一个问题
 Previous Signature	上一个签名
+Previous columns	上一组列
+Previous page	上一页
 Previous request	上一个请求
+Previous result	上一个结果集
 Primary Click Behavior	单击行为
 Privacy	隐私
 Private Files	私密文件
 Pro Trial	Pro 试用版
+Problems	问题
+Procedures and functions	存储过程与函数
+Production	生产环境
 Profile name	配置名称
 Profiles	配置
 Program	程序
@@ -2318,6 +2513,10 @@ Push rejected: fetch and integrate remote changes before pushing again	推送被
 Push: Everything is up-to-date	推送完成，已是最新版本
 Python Environments	Python 环境
 Python support is built-in to Zed!	Zed 已内置 Python 支持！
+Query Console	查询控制台
+Query cancelled before execution	查询在执行前已取消
+Query history	查询历史
+Query history · literals omitted	查询历史 · 已隐去字面量
 Querying features...	正在查询功能…
 Querying template registry...	正在查询模板仓库…
 Queue and Send	加入队列并发送
@@ -2346,6 +2545,7 @@ Re-publish branch to remote	将分支重新发布到远程仓库
 React support is built-in to Zed!	Zed 已内置 React 支持！
 Read	读取
 Read-Only Tab	只读标签页
+Read-only	只读
 Read/Write	读写
 Reading	阅读
 Readme	README
@@ -2361,11 +2561,16 @@ Recommended	推荐
 Reconnect	重新连接
 Recorded Events & Input	已记录的事件和输入
 Redact Private Values	隐藏私密值
+Redis Cluster	Redis 集群
+Redis Cluster requires database 0	Redis 集群要求使用 0 号数据库
+Redis command is too long	Redis 命令过长
+Redis pattern is too long	Redis 匹配模式过长
 Redo	重做
 Redo Failed	重做失败
 Reduce Motion	减少动态效果
 Reference	引用
 References	引用
+Refresh	刷新
 Refresh Diagnostics	刷新诊断
 Refresh Models	刷新模型
 Refs	引用
@@ -2378,6 +2583,7 @@ Reinstall Copilot and Sign in	重新安装 Copilot 并登录
 Reinstall and Sign in	重新安装并登录
 Reject	拒绝
 Reject All	全部拒绝
+Relational databases	关系型数据库
 Relative	相对
 Relative Line Numbers	相对行号
 Relative size of the drop target in the editor that will open dropped file as a split pane.	将文件拖入编辑器并在拆分窗格中打开时，拖放目标区域的相对大小。
@@ -2386,6 +2592,7 @@ Remote Branches	远程分支
 Remote Project	远程项目
 Remote Servers	远程服务器
 Remote connection was cancelled	已取消远程连接
+Remote connections require verified TLS	远程连接须启用 TLS 证书校验
 Remote name can't be empty	远程仓库名称不能为空
 Remote status unknown	远程状态未知
 Remote up to date	已与远程同步
@@ -2412,18 +2619,23 @@ Remove Worktree from Window	从窗口中移除工作树
 Remove breakpoint from a breakpoint list	从断点列表中移除断点
 Remove co-authored-by	移除共同作者
 Remove data breakpoint from a breakpoint list	从断点列表中移除数据断点
+Remove data source	移除数据源
+Remove expiration…	移除过期时间…
 Remove from Channel	从频道中移除
 Remove from Command History	从命令历史记录中移除
 Remove from Favorites	从收藏中移除
 Remove from Project	从项目中移除
 Remove from Recent Projects	从最近的项目中移除
 Remove from Window	从窗口中移除
+Remove the local configuration, query history and saved credential? The database will be kept.	移除本地配置、查询历史和已保存的凭据？数据库将保留。
+Remove the old credential from your system keychain	请从系统钥匙串中移除旧凭据
 Rename	重命名
 Rename Branch	重命名分支
 Rename Branch…	重命名分支…
 Rename Symbol	重命名符号
 Rename Thread	重命名会话
 Rename Title	重命名标题
+Rename key…	重命名键…
 Rendering diagram…	正在绘制图表…
 Reopen with encoding...	使用指定编码重新打开…
 Replace	替换
@@ -2441,6 +2653,7 @@ Request Failed	请求失败
 Request Feature...	请求功能…
 Request Refused	请求被拒绝
 Request Stop (Activity Unconfirmed)	请求停止（活动状态未确认）
+Request exceeds the 16 KiB limit	请求超出 16 KiB 限制
 Requests	请求
 Required. A unique name used to identify this MCP server.	必填。用于标识此 MCP 服务器的唯一名称。
 Required. A unique name used to identify this agent.	必填。用于标识此智能体的唯一名称。
@@ -2449,6 +2662,7 @@ Required. Path to the executable that launches the server.	必填。启动服务
 Required. The base URL of the remote MCP server.	必填。远程 MCP 服务器的基础 URL。
 Requires a Git repository in the project	项目中需要有 Git 仓库
 Requires a local repository	需要本地仓库
+Requires a trusted host key and a database on the SSH server’s loopback interface.	需要已信任的主机密钥，数据库须监听 SSH 服务器的本地回环地址。
 Requires a trusted repository	需要受信任的仓库
 Requires a writable local project	需要可写的本地项目
 Requires an active GitHub Copilot subscription.	需要有效的 GitHub Copilot 订阅。
@@ -2466,6 +2680,7 @@ Reset Zoom	重置缩放
 Reset style	重置样式
 Reset to Default	重置为默认值
 Reset to Defaults	恢复默认设置
+Reset zoom	重置缩放
 Resolve with Agent	用智能体解决
 Response Speed: Fast	响应速度：快速
 Response Speed: Standard	响应速度：标准
@@ -2498,6 +2713,7 @@ Restricted Mode	受限模式
 Restricted Mode prevents:	受限模式会阻止以下操作：
 Restricted Mode · Trust the project to analyze	受限模式 · 信任此项目后即可分析
 Result:	结果
+Results	结果
 Resumed Session	已恢复会话
 Retry	重试
 Retry Generation	重新生成
@@ -2518,6 +2734,10 @@ Review Diff	审查差异
 Review Quick Fix	审查快速修复
 Review Staged Changes	审查已暂存的更改
 Review and change the elevated terminal sandbox permissions that are always allowed without prompting.	查看和修改终端沙箱中无需提示即可始终授予的提升权限。
+Review change…	审查变更…
+Review database change	审查数据库变更
+Review import	审查导入
+Revoke	撤销授权
 Revoke Access	撤销访问权限
 Right	右侧
 Right Aligned	右对齐
@@ -2526,9 +2746,16 @@ Right dock	右侧停靠区
 Right padding for centered layout.	居中布局的右侧内边距。
 Right-Click to Copy Path	右键点击复制路径
 Right-click for more options	右键点击查看更多选项
+Roll back	回滚
 Room ID copied to clipboard	房间 ID 已复制到剪贴板
 Rounded Selection	圆角选区
+Routine definition is unavailable or incomplete	存储过程或函数定义不可用或不完整
+Routine source is available only in the local editor	存储过程和函数源码仅可在本地编辑器中查看
+Routines are not supported by this data source	此数据源不支持存储过程和函数
 Row actions	行操作
+Row changed or cannot be edited. Refresh and try again	数据已更改或该行不可编辑，请刷新后重试
+Row changed. Refresh before editing again.	此行已更改，请刷新后重新编辑。
+Rows imported	已导入行数
 Ruff (linter for Python) support is built-in to Zed!	Zed 已内置 Ruff（Python 代码检查工具）支持！
 Rule	规则
 Rule Details	规则详情
@@ -2542,13 +2769,19 @@ Run Line	运行当前行
 Run Selection	运行选中内容
 Run `git fetch --unshallow` to download the full history	运行 `git fetch --unshallow` 下载完整历史记录
 Run `git fetch --unshallow` to download the full history, then show this commit's changes.	运行 `git fetch --unshallow` 下载完整历史记录，然后显示此提交的更改。
+Run at most 16 statements at once	一次最多执行 16 条语句
 Run local LLMs like Llama, Phi, and Qwen with LM Studio.	使用 LM Studio 运行 Llama、Phi 和 Qwen 等本地大模型。
 Run local LLMs like Llama, Phi, and Qwen.	运行 Llama、Phi 和 Qwen 等本地大模型。
 Run local Sonar analyzers in trusted workspaces.	在受信任的工作区中运行本地 Sonar 分析器。
 Run local models on your machine with LlamaCpp.	使用 llama.cpp 在本机运行模型。
 Run local models on your machine with Ollama.	使用 Ollama 在本机运行模型。
 Run multiple threads at once, mix and match any ACP-compatible agent, and keep work conflict-free with worktrees.	同时运行多个会话，搭配使用兼容 ACP 的智能体，并通过工作树避免更改冲突。
+Run one Redis command at a time	请每次执行一条 Redis 命令
+Run one statement at a time	请每次执行一条语句
 Run predefined task	运行预定义任务
+Run script	执行脚本
+Run selection or current statement	执行选区或当前语句
+Run selection or entire query	执行所选内容或整条查询
 Run to Cursor	运行到光标处
 Run to cursor	运行到光标处
 Running	正在运行
@@ -2557,6 +2790,13 @@ Runs without the OS sandbox	在操作系统沙箱外运行
 Rust Style	Rust 样式
 Rust support is built-in to Zed!	Zed 已内置 Rust 支持！
 SEARCH	搜索
+SQL dialect unavailable	此数据源不支持 SQL 方言
+SQL statement too complex	SQL 语句过于复杂
+SSH host	SSH 主机
+SSH is unavailable for this platform or data source	此平台或数据源不支持 SSH 隧道
+SSH requires a database on the SSH server's loopback interface	数据库须监听 SSH 服务器的本地回环地址
+SSH tunnel	SSH 隧道
+SSH user	SSH 用户
 Same	相同
 Sandbox	沙箱
 Sandboxing	沙箱
@@ -2574,11 +2814,17 @@ Save as Default	保存为默认设置
 Save inserted images relative to the document. Missing folders are created automatically.	相对于文档保存插入的图片。自动创建缺少的文件夹。
 Save the document before importing images	请先保存文档再导入图片
 Save the document locally to choose an image.	请先将文档保存到本地，再选择图片。
+Saved credential missing. Edit the data source	未找到已保存的凭据，请编辑数据源
 Saving…	正在保存…
 Scan Symbolic Links	扫描符号链接
+Schema change	结构变更
+Schema difference exceeds the preview limit	结构差异超过预览限制
+Schema view supports up to 1,500 columns	结构视图最多支持 1,500 列
+Schema view supports up to 64 tables	结构视图最多支持 64 张表
 Scope	范围
 Scoped Settings	按范围设置
 Screen	屏幕
+Script stopped before the next statement	脚本已停止，后续语句未执行
 Scroll	滚动
 Scroll Bar	滚动条
 Scroll Beyond Last Line	允许滚动到末行之后
@@ -2637,6 +2883,7 @@ Search settings…	搜索设置…
 Search theme…	搜索主题…
 Search this thread…	搜索此会话…
 Search threads…	搜索会话…
+Searching routines…	正在查找存储过程与函数…
 Searching:	正在搜索：
 Searching…	正在搜索…
 Search…	搜索…
@@ -2675,21 +2922,27 @@ Select a Debug Session	选择调试会话
 Select a Model	选择模型
 Select a base keymap...	选择基础键位方案…
 Select a branch…	选择分支…
+Select a database identifier	请选择数据库标识符
 Select a kernel...	选择内核…
 Select a language server command…	选择语言服务器命令…
 Select a language…	选择语言…
 Select a line ending…	选择行尾符…
 Select a model from the model picker below to get started.	从下方模型选择器中选择模型以开始使用。
 Select a model…	选择模型…
+Select a regular file up to 16 KiB	请选择不超过 16 KiB 的普通文件
 Select a repository...	选择仓库…
 Select a settings profile...	选择设置配置文件…
 Select a stash…	选择贮藏…
 Select an option…	选择选项…
+Select another connected data source	选择另一个已连接的数据源
 Select as Repository Destination	选择为仓库目标位置
 Select extension version...	选择扩展版本…
 Select input audio device	选择音频输入设备。
+Select one statement to explain	请选择一条语句查看执行计划
+Select one statement to run	请选择一条语句执行
 Select output audio device	选择音频输出设备。
 Select snippet scope...	选择代码片段范围…
+Select table	选择表
 Select the models you would like access to:	选择要访问的模型：
 Select the process you want to attach the debugger to	选择要附加调试器的进程
 Select which provider to use for edit predictions.	选择提供编辑预测的服务商。
@@ -2713,6 +2966,7 @@ Send anonymized usage data like what languages you're using Zed with.	发送匿�
 Send debug information like crash reports.	发送崩溃报告等调试信息。
 Send this diff for your last agent to review.	将差异发送给上次使用的智能体进行审查。
 Sending…	正在发送…
+Separate Redis arguments with spaces	请用空格分隔 Redis 参数
 Sequence Diagram	时序图
 Server	服务器
 Server Info	服务器信息
@@ -2736,6 +2990,7 @@ Set Hit Condition Breakpoint	设置命中次数断点
 Set Log Breakpoint	设置日志断点
 Set Log Message	设置日志消息
 Set condition to evaluate when a breakpoint is hit. Program execution will stop only when the condition is met.	设置命中断点时要判断的条件。程序仅在满足条件时暂停。
+Set expiration…	设置过期时间…
 Set expression that controls how many hits of the breakpoint are ignored.	设置控制断点忽略命中次数的表达式。
 Set log message to display (instead of stopping) when a breakpoint is hit.	设置命中断点时要显示的日志消息，程序将继续运行。
 Set up different edit prediction providers in complement to Zed's built-in Zeta model.	除内置 Zeta 模型外，配置其他编辑预测提供商。
@@ -2751,6 +3006,8 @@ Severity	严重程度
 Shallow clone boundary: earlier history is missing, so these lines may come from an older commit.	此处是浅克隆的边界。由于缺少更早的历史记录，这些行可能来自更早的提交。
 Share On Join	加入时共享
 Share Project	共享项目
+Share access in the Database panel first	请先在数据库面板中授权
+Share this sample	仅共享本次样本
 Shell	Shell
 Shell support is built-in to Zed!	Zed 已内置 Shell 支持！
 Shift-click to Suppress	按住 Shift 点击以停止显示
@@ -2979,6 +3236,8 @@ Spawn Oneshot Without History	运行一次且不记录历史
 Spawn Task	运行任务
 Spawn Without History	运行且不记录历史
 Spawning Agent…	正在启动智能体…
+Specify an index path	请指定索引路径
+Specify one allowed Elasticsearch index	请指定一个允许访问的 Elasticsearch 索引
 Speed	速度
 Split	拆分
 Split Down	向下拆分
@@ -3000,6 +3259,7 @@ Staged & Unstaged	已暂存和未暂存
 Staged Changes	已暂存的更改
 Staged Hollow	已暂存为空心
 Staging	暂存
+Stale column metadata	列元数据已过期
 Standard	标准
 Start	启动
 Start Debug Session	启动调试会话
@@ -3013,6 +3273,7 @@ Start Recording	开始录制
 Start Searching	开始搜索
 Start Testing	开始测试
 Start a free trial with $5 of GPT Luna and unlimited edit predictions for 14 days from trial start.	开始 14 天免费试用，包含 5 美元的 GPT Luna 额度和无限次编辑预测。
+Start a manual transaction	开启手动事务
 Start a predefined debug scenario	启动预定义调试方案
 Start in Writing Mode	以写作模式启动
 Start inspector pick mode	开始选取元素
@@ -3050,6 +3311,7 @@ Step Over	单步跳过
 Stepping Granularity	单步执行粒度
 Sticky	保持显示
 Sticky Scroll	粘性滚动
+Stop	停止
 Stop All Servers	停止所有服务器
 Stop Auto Watching Screens	停止自动观看屏幕
 Stop Diagnostics Update	停止更新诊断
@@ -3062,7 +3324,9 @@ Stop Testing	停止测试
 Stop This Command	停止此命令
 Stop Tool Call	停止工具调用
 Stop on Entry	在入口处暂停
+Stop waiting for the server	停止等待服务端
 Stopped	已停止
+Stopped waiting. The server may still finish this operation.	已停止等待，服务端仍可能完成此操作。
 Stored in the system keychain, not in settings.json.	保存在系统钥匙串中，不会写入 settings.json。
 Strikethrough	删除线
 String substituted for `${separator}` in the window title format. Include any surrounding whitespace in the value.	替换窗口标题格式中 `${separator}` 的字符串。需要的前后空格也应写入此值。
@@ -3115,8 +3379,10 @@ Synchronized with remotes	已与远程仓库同步
 Syntax Aware	按语法
 Syntax Tokens	语法标记
 Syntax Tree	语法树
+Syntax error. Check the database dialect	语法错误，请检查数据库方言
 System	系统
 System Default	系统默认
+TLS validation failed. Check host and certificate	TLS 校验失败，请检查主机和证书
 Tab Bar	标签栏
 Tab Close Position	关闭按钮位置
 Tab Settings	标签页设置
@@ -3125,6 +3391,7 @@ Tab Size	制表符宽度
 Tab Whitespace Indicator	制表符标记
 Table	表格
 Table Settings	表格设置
+Table metadata is incomplete	表元数据不完整
 Table of Contents	目录
 Tag name	标签名
 Tags	标签
@@ -3147,7 +3414,9 @@ Terminate All Threads	终止所有线程
 Terminate Thread	终止线程
 Test Audio	测试音频
 Test Your Rules	测试规则
+Test connection	测试连接
 Test your microphone and speaker setup	测试麦克风和扬声器设置。
+Testing connection…	正在测试连接…
 Text Alignment	文本对齐
 Text Highlights	文本高亮
 Text Rendering	文本渲染
@@ -3172,6 +3441,7 @@ The base URL for the compatible API.	兼容 API 的基础 URL。
 The base URL of your Ollama server.	Ollama 服务器的基础 URL。
 The column at which to soft-wrap lines, for buffers where soft-wrap is enabled.	启用软换行的缓冲区在此列换行。
 The custom set of icons Zed will associate with files and directories.	用于显示文件和目录的自定义图标集。
+The data source or external draft changed. Preview again.	数据源或外部会话草稿已更改，请重新预览。
 The debounce delay before querying highlights from the language.	向语言服务器查询高亮信息前的防抖延迟。
 The debug session is no longer paused here	调试会话已不在此处暂停
 The default mode when Vim starts.	启动 Vim 时使用的默认模式。
@@ -3202,6 +3472,7 @@ The name of your selected icon theme.	所选图标主题的名称。
 The name of your selected theme.	所选主题的名称。
 The number of characters to keep on either side when scrolling with the mouse.	使用鼠标滚动时在两侧保留的字符数。
 The number of lines to keep above/below the cursor when auto-scrolling.	自动滚动时在光标上方和下方保留的行数。
+The object catalog is incomplete	对象目录不完整
 The prompt format to use when requesting predictions. Set to Infer to have the format inferred based on the model name.	请求预测时使用的提示词格式。选择“推断”可根据模型名称自动判断格式。
 The proxy to use for network requests.	网络请求使用的代理。
 The session is attached, but the agent has not reported its activity. You can send manually; automatic sends wait for confirmed Idle.	会话已连接，但智能体尚未报告活动状态。你可手动发送，自动发送会等到确认空闲后再进行。
@@ -3242,6 +3513,7 @@ This binding is overridden.	此快捷键已被覆盖。
 This buffer contains unsaved edits. Do you want to save it?	此缓冲区包含未保存的编辑。要保存吗？
 This cannot be undone.	此操作无法撤销。
 This commit is at the boundary of a shallow clone.	此提交位于浅克隆的边界。
+This data source is read-only	此数据源为只读
 This file has been deleted on disk since you started editing it. Do you want to recreate it?	开始编辑后，此文件已从磁盘删除。要重新创建它吗？
 This file has changed on disk since you started editing it. Do you want to overwrite it?	开始编辑后，此文件在磁盘上发生了变化。要覆盖它吗？
 This file is excluded.	此文件已被排除。
@@ -3333,6 +3605,11 @@ Toggle Tree View	切换树形视图
 Toggle relative line numbers in Vim mode.	在 Vim 模式下切换相对行号。
 Toggles inlay hints (hides or shows) when the user presses the modifiers specified.	按下指定的修饰键时切换内嵌提示的显示状态。
 Tokens in the Zed agent	Zed 智能体词元额度
+Too many Redis arguments	Redis 参数过多
+Too many active database requests	正在执行的数据库请求过多
+Too many active transactions	活动事务过多
+Too many cluster nodes	集群节点过多
+Too many data sources	数据源过多
 Tool Permissions	工具权限
 Tool Windows	工具窗口
 Toolbar	工具栏
@@ -3346,6 +3623,11 @@ Tracked & Untracked	已跟踪和未跟踪
 Tracked Files	已跟踪文件
 Trailing	行尾
 Training Data Collection	训练数据收集
+Transaction	事务
+Transaction already open	已有活动事务
+Transaction connection timed out	事务连接超时
+Transaction outcome unknown. Check the database before retrying	事务结果未知，重试前请先检查数据库
+Transaction unavailable. End this session before running another query	事务不可用，请先结束此会话再执行其他查询
 Trash	移到回收站
 Trash File	将文件移到回收站
 Trash Folder	将文件夹移到回收站
@@ -3354,6 +3636,7 @@ Trash these files?	将这些文件移到回收站吗？
 Tree	树形
 Tree View	树形视图
 Troubleshoot and Quit	查看排障说明并退出
+Truncated	已截断
 Trust All Projects By Default	默认信任所有项目
 Trust Directory	信任目录
 Trust all projects in	信任以下位置中的所有项目
@@ -3389,6 +3672,7 @@ Uncommitted Changes	未提交的更改
 Underline	下划线
 Undo	撤销
 Undo Failed	撤销失败
+Unexpected row count. Check the table before retrying	实际行数与预期不一致，重试前请检查数据表
 Unfavorite	取消收藏
 Unfold	展开
 Unfold Directory	展开目录
@@ -3400,8 +3684,12 @@ Unit	单元
 Unknown	未知
 Unknown Session	未知会话
 Unknown buffer	未知缓冲区
+Unknown column	列不存在
+Unknown or duplicate import column	导入列不存在或重复
 Unknown permission subject	未知权限主体
 Unknown status	状态未知
+Unknown table alias	表别名不存在
+Unknown table or view	表或视图不存在
 Unknown worktree	未知工作树
 Unlimited edit predictions	无限次编辑预测
 Unlimited prompts with your AI API keys	使用自己的 AI API 密钥，无限次发送提示
@@ -3413,6 +3701,7 @@ Unpin Outline	取消固定大纲
 Unpin Tab	取消固定标签页
 Unrecognized Project	未知项目
 Unresolved conflicts	存在未解决的冲突
+Unsafe or unsupported SQL expression	SQL 表达式不安全或暂不支持
 Unsandboxed execution is allowed for the rest of this thread.	本次会话余下的操作允许在沙箱外执行。
 Unset Breakpoint	移除断点
 Unset breakpoint	移除断点
@@ -3429,8 +3718,14 @@ Unstaged	未暂存
 Unstaged Changes	未暂存的更改
 Unstaged Hollow	未暂存为空心
 Unsupported Code Quality bundle version	不支持此代码质量组件版本
+Unsupported Elasticsearch operation. Updates and deletes require the document version	不支持此 Elasticsearch 操作，更新和删除需要文档版本
 Unsupported GPU	不支持此 GPU
+Unsupported Redis command or range. Use SCAN or a bounded read	不支持此 Redis 命令或范围，请用 SCAN 或有界读取
 Unsupported media type	不支持的媒体类型
+Unsupported operation. Use WHERE for UPDATE and DELETE	不支持该操作，UPDATE 和 DELETE 需要 WHERE 条件
+Unsupported search option, query or page size	不支持此搜索选项、查询或分页大小
+Unsupported transaction target	不支持该事务目标
+Unterminated or invalid SQL token	SQL 词法错误或标记未闭合
 Untitled	未命名
 Untracked	未跟踪
 Untrusted projects are opened in Restricted Mode to protect your system.	为保护系统，未受信任的项目将在受限模式下打开。
@@ -3455,10 +3750,12 @@ Use Command History	使用命令历史记录
 Use GitHub Copilot Chat in Zed	在 Zed 中使用 GitHub Copilot Chat
 Use GitHub Copilot Edit Predictions in Zed	在 Zed 中使用 GitHub Copilot 编辑预测
 Use GitHub Copilot in Zed	在 Zed 中使用 GitHub Copilot
+Use JSON double quotes for Redis strings	请用 JSON 双引号包裹 Redis 字符串
 Use LSP tasks over Zed language extension tasks.	优先使用 LSP 提供的任务，其次使用语言扩展提供的任务。
 Use Modifier To Send	使用修饰键发送
 Use On Type Format	输入时格式化
 Use Regular Expressions	使用正则表达式
+Use SSH agent	使用 SSH 代理认证
 Use Smartcase Find	智能匹配大小写
 Use Smartcase Search	智能大小写搜索
 Use System Clipboard	使用系统剪贴板
@@ -3470,10 +3767,14 @@ Use debug to log analysis times or warn for warnings and errors.	选择 debug �
 Use gitignored files when searching.	搜索时包含 Git 忽略的文件。
 Use native OS dialogs for 'Open' and 'Save As'.	使用系统原生对话框打开文件和另存为。
 Use native OS dialogs for confirmations.	使用系统原生对话框确认操作。
+Use one SQL statement without comments or escape sequences	请使用一条不带注释或转义序列的 SQL 语句
 Use regex search by default in Vim search.	在 Vim 中默认使用正则表达式搜索。
 Use regex search by default.	默认使用正则表达式搜索。
+Use separate connection fields without URLs	请分别填写连接信息，不要粘贴完整 URL
+Use simple table and column names for imports	导入仅支持简单表名和列名
 User	用户
 User menu	用户菜单
+Username	用户名
 Uses max_tokens for output limit	使用 max_tokens 限制输出
 Using Bedrock API Key	正在使用 Bedrock API 密钥
 Using Copilot Chat requires an active subscription on GitHub.	使用 Copilot Chat 需要有效的 GitHub 订阅。
@@ -3487,6 +3788,7 @@ Variable	变量
 Variables	变量
 Variance or fluctuation in latency	延迟的变化或波动
 Verbose	详细
+Verified TLS	TLS 证书校验
 Version	版本
 Version Control	版本控制
 Vertical Scroll Margin	垂直滚动边距
@@ -3526,6 +3828,7 @@ View Telemetry	查看遥测数据
 View Theme Docs	查看主题文档
 View Working Tree Changes	查看工作树更改
 View and manage agent skills installed globally or in project worktrees.	查看和管理全局安装或安装在项目工作树中的智能体技能。
+View cell value	查看单元格值
 View commit failed	查看提交失败
 View conflicts	查看冲突
 View docs	查看文档
@@ -3769,6 +4072,8 @@ Write	写入
 Write Access	写入权限
 Write File	写入文件
 Write Path	写入路径
+Write outcome unknown	写入结果未知
+Write outcome unknown. Refresh before retrying	写入结果未知，重试前请先刷新
 Write to Selected Memory Range	写入选定的内存范围
 Yes	是
 Yes, Join Channel	加入频道
@@ -3855,6 +4160,10 @@ other npm subcommands	执行其他 npm 子命令
 process exiting unexpectedly	进程意外退出
 project	项目
 right-click for more options	右键点击查看更多选项
+row	行
+row affected	行受影响
+rows	行
+rows affected	行受影响
 the kernel is restarting	内核正在重启
 the kernel is shut down	内核已关闭
 the kernel is still starting	内核仍在启动

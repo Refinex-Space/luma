@@ -27,6 +27,7 @@
   - [Tasks](./tasks.md)
   - [Debugger](./debugger.md)
   - [REPL](./repl.md)
+- [Database](./database.md)
 - [Git](./git.md)
 - [Modelines](./modelines.md)
 
@@ -225,6 +226,7 @@
 # Developing Zed
 
 - [Developing Zed](./development.md)
+  - [Database internals](./development/database.md)
   - [Code Quality internals](./development/code-quality.md)
   - [Build the Code Quality bundle](./development/code-quality-bundle.md)
   - [macOS](./development/macos.md)

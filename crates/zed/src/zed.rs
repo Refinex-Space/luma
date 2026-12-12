@@ -774,6 +774,7 @@ fn show_software_emulation_warning_if_needed(
 fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<anyhow::Result<()>> {
     cx.spawn_in(window, async move |workspace_handle, cx| {
         workspace_handle.update_in(cx, git_ui::add_git_log_panel)?;
+        workspace_handle.update_in(cx, database_ui::add_to_workspace)?;
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
@@ -6812,6 +6813,21 @@ mod tests {
             new_content_str.contains("UNIQUEVALUE"),
             "BUG FOUND: Project settings were overwritten when opening via command - original custom content was lost"
         );
+    }
+
+    #[gpui::test]
+    async fn test_database_panel_coexists_with_outline(cx: &mut gpui::TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(init);
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |multi, cx| {
+            let workspace = multi.workspace().read(cx);
+            assert!(workspace.panel::<database_ui::DatabasePanel>(cx).is_some());
+            assert!(workspace.panel::<OutlinePanel>(cx).is_some());
+        });
     }
 
     #[gpui::test]

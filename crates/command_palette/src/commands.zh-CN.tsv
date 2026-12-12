@@ -18,6 +18,7 @@ command_palette	命令面板
 console	控制台
 context_server	上下文服务器
 copilot_edit_predictions	Copilot 编辑预测
+database	数据库
 debug_panel	调试器面板
 debugger	调试器
 dev	开发者
@@ -519,6 +520,7 @@ MoveToStartOfParagraph	移到段落开头
 MoveUp	上移
 MultiSelectNext	多选下一项
 Mute	静音
+NewDataSource	新建数据源
 NewDirectory	新建目录
 NewFile	新建文件
 NewFileSplitHorizontal	在水平拆分窗格中新建文件
@@ -720,6 +722,9 @@ RunAll	全部运行
 RunAndAdvance	运行并前进
 RunFlycheck	运行即时检查
 RunInPlace	原地运行
+RunScript	执行脚本
+FindReferences	查找引用
+RunQuery	执行查询
 RunToCursor	运行到光标处
 Save	保存
 SaveAll	全部保存
@@ -889,6 +894,7 @@ StepOut	单步跳出
 StepOver	单步跳过
 Stop	停止
 StopLanguageServer	停止语言服务器
+StopQuery	停止查询
 StopRecording	停止录制
 SubmitDiffReviewComment	提交差异审阅评论
 SuppressNotification	不再显示此通知

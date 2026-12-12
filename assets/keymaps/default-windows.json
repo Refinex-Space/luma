@@ -632,9 +632,21 @@
     },
   },
   {
+    "context": "DatabaseConsole > Editor",
+    "bindings": {
+      "ctrl-shift-enter": "database::RunScript",
+      "f12": "database::GoToDefinition",
+      "shift-f12": "database::FindReferences",
+      "ctrl-space": "editor::ShowCompletions",
+      "ctrl-enter": "database::RunQuery",
+      "ctrl-.": "database::StopQuery"
+    }
+  },
+  {
     "context": "Workspace",
     "use_key_equivalents": true,
     "bindings": {
+      "ctrl-k d": "database::ToggleFocus",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's

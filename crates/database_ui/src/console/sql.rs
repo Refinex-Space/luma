@@ -1,0 +1,907 @@
+use super::completion::SqlProvider;
+use super::*;
+use database_core::{
+    SqlAnalysis, SqlDiagnostic, SqlProblem, SqlSymbols, analyze_sql, check_sql_symbols,
+    format_sql_script, sql_symbols,
+};
+use editor::{EditorEvent, HighlightKey};
+use gpui::{HighlightStyle, Subscription};
+use std::{collections::BTreeMap, time::Duration};
+
+pub(super) struct SqlEditor {
+    _subscriptions: Subscription,
+    analysis: Option<Task<()>>,
+    formatting: Option<Task<()>>,
+    diagnostic: Option<SqlDiagnostic>,
+    revision: Option<(uuid::Uuid, uuid::Uuid)>,
+}
+
+impl SqlEditor {
+    pub(super) fn new(
+        editor: &Entity<Editor>,
+        panel: &Entity<DatabasePanel>,
+        window: &mut Window,
+        cx: &mut Context<Console>,
+    ) -> Self {
+        let edits = cx.subscribe_in(editor, window, |console, _, event, window, cx| {
+            if matches!(event, EditorEvent::BufferEdited | EditorEvent::Reparsed(_)) {
+                console.refresh_sql(window, cx);
+            }
+        });
+        let theme = cx.observe_global_in::<theme::GlobalTheme>(window, |console, window, cx| {
+            console.refresh_sql(window, cx)
+        });
+        let metadata = cx.observe_in(panel, window, |console, _, window, cx| {
+            let revision = SqlProvider::new(console).revision(cx);
+            if console
+                .sql
+                .as_ref()
+                .is_some_and(|sql| sql.revision != revision)
+            {
+                console.refresh_sql(window, cx);
+            }
+        });
+        Self {
+            _subscriptions: Subscription::join(Subscription::join(edits, theme), metadata),
+            analysis: None,
+            formatting: None,
+            diagnostic: None,
+            revision: None,
+        }
+    }
+}
+
+struct Input {
+    text: String,
+    revision: usize,
+}
+
+impl Input {
+    fn new(editor: &Editor, cx: &App) -> Option<Self> {
+        let snapshot = editor.buffer().read(cx).read(cx);
+        if snapshot.len().0 > MAX_CELL {
+            return None;
+        }
+        Some(Self {
+            text: snapshot.text(),
+            revision: snapshot.edit_count(),
+        })
+    }
+
+    fn current(&self, editor: &Editor, cx: &App) -> bool {
+        let snapshot = editor.buffer().read(cx).read(cx);
+        snapshot.edit_count() == self.revision
+            && snapshot.len().0 == self.text.len()
+            && snapshot.text() == self.text
+    }
+}
+
+fn marker(text: &str, range: Range<usize>) -> Option<Range<usize>> {
+    text.get(range.clone())?;
+    if !range.is_empty() {
+        return Some(range);
+    }
+    if let Some(next) = text.get(range.start..)?.chars().next() {
+        return Some(range.start..range.start + next.len_utf8());
+    }
+    let (previous, _) = text.char_indices().next_back()?;
+    Some(previous..text.len())
+}
+
+fn clear(editor: &mut Editor, cx: &mut Context<Editor>) {
+    editor.clear_highlights_with(
+        &mut |key| matches!(key, HighlightKey::ConsoleAnsiHighlight(_)),
+        cx,
+    );
+}
+
+fn decorate(editor: &mut Editor, text: &str, result: &SqlAnalysis, cx: &mut Context<Editor>) {
+    clear(editor, cx);
+    let snapshot = editor.buffer().read(cx).snapshot(cx);
+    let anchors = |range: Range<usize>| {
+        snapshot.anchor_after(MultiBufferOffset(range.start))
+            ..snapshot.anchor_before(MultiBufferOffset(range.end))
+    };
+    // A loaded SQL grammar owns token styling. The dialect parser still supplies diagnostics.
+    if !editor
+        .language_at(MultiBufferOffset(0), cx)
+        .is_some_and(|language| language.grammar().is_some())
+    {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for (range, name) in &result.highlights {
+            if !range.is_empty() && text.get(range.clone()).is_some() {
+                groups
+                    .entry(*name)
+                    .or_default()
+                    .push(anchors(range.clone()));
+            }
+        }
+        for (index, (name, spans)) in groups.into_iter().enumerate() {
+            let style = cx.theme().syntax().style_for_name(name).unwrap_or_else(|| {
+                let color = match name {
+                    "keyword" | "function" | "type" => Color::Accent,
+                    "string" => Color::Success,
+                    "number" | "boolean" => Color::Warning,
+                    "comment" => Color::Muted,
+                    _ => Color::Default,
+                };
+                HighlightStyle {
+                    color: Some(color.color(cx)),
+                    ..Default::default()
+                }
+            });
+            editor.highlight_text(
+                HighlightKey::ConsoleAnsiHighlight(index + 1),
+                spans,
+                style,
+                cx,
+            );
+        }
+    }
+}
+
+impl Console {
+    pub(super) fn refresh_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = SqlProvider::new(self);
+        let revision = provider.revision(cx);
+        let definition = self.is_definition();
+        let Some(sql) = &mut self.sql else {
+            return;
+        };
+        sql.revision = revision;
+        sql.analysis = None;
+        sql.diagnostic = None;
+        self.navigation.symbols = SqlSymbols::default();
+        self.navigation.clear_references();
+        self.navigation.issues.clear();
+        self.navigation.fix_input = None;
+        let engine = self.source.engine;
+        let Some(input) = Input::new(self.editor.read(cx), cx) else {
+            self.editor.update(cx, clear);
+            self.issues(
+                vec![SqlProblem {
+                    message: "Request exceeds the 16 KiB limit",
+                    range: 0..0,
+                    name: String::new(),
+                    suggestion: None,
+                }],
+                true,
+                cx,
+            );
+            return;
+        };
+        if input.text.trim().is_empty() {
+            self.editor.update(cx, clear);
+            self.issues(Vec::new(), true, cx);
+            return;
+        }
+        let delay = cx.background_executor().timer(Duration::from_millis(140));
+        sql.analysis = Some(cx.spawn_in(window, async move |this, cx| {
+            delay.await;
+            let (input, result, mut symbols) = cx
+                .background_spawn(async move {
+                    let result = analyze_sql(engine, &input.text);
+                    let symbols = sql_symbols(engine, &input.text);
+                    (input, result, symbols)
+                })
+                .await;
+            let ready = this
+                .update(cx, |this, cx| {
+                    if !input.current(this.editor.read(cx), cx) || provider.revision(cx) != revision
+                    {
+                        return false;
+                    }
+                    this.editor
+                        .update(cx, |editor, cx| decorate(editor, &input.text, &result, cx));
+                    let diagnostic = result.diagnostic.filter(|_| !definition);
+                    let issues = diagnostic
+                        .iter()
+                        .map(|error| SqlProblem {
+                            message: error.message,
+                            range: marker(&input.text, error.range.clone())
+                                .unwrap_or(error.range.clone()),
+                            name: String::new(),
+                            suggestion: None,
+                        })
+                        .collect();
+                    if let Some(sql) = &mut this.sql {
+                        sql.diagnostic = diagnostic;
+                    }
+                    this.navigation.symbols = symbols.clone();
+                    this.issues(issues, true, cx);
+                    !definition && revision.is_some() && !symbols.tables.is_empty()
+                })
+                .log_err()
+                .unwrap_or(false);
+            if !ready {
+                return;
+            }
+            let Some(catalog) = provider.catalog(revision, cx).await.log_err() else {
+                return;
+            };
+            let Some(columns) = provider
+                .columns(revision, &catalog.tables, symbols.tables.clone(), cx)
+                .await
+                .log_err()
+            else {
+                return;
+            };
+            let (symbols, problems) = cx
+                .background_spawn(async move {
+                    let problems = check_sql_symbols(
+                        engine,
+                        &mut symbols,
+                        &catalog.tables,
+                        catalog.complete,
+                        &columns,
+                    );
+                    (symbols, problems)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if input.current(this.editor.read(cx), cx) && provider.revision(cx) == revision {
+                    this.navigation.symbols = symbols;
+                    this.issues(problems, false, cx);
+                }
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sql) = &mut self.sql else {
+            return;
+        };
+        let Some(input) = Input::new(self.editor.read(cx), cx) else {
+            return;
+        };
+        let engine = self.source.engine;
+        let task = cx.background_spawn(async move {
+            let formatted = format_sql_script(engine, &input.text);
+            (input, formatted)
+        });
+        sql.formatting = Some(cx.spawn_in(window, async move |this, cx| {
+            let (input, formatted) = task.await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(sql) = &mut this.sql else {
+                    return;
+                };
+                sql.formatting = None;
+                cx.notify();
+                if !input.current(this.editor.read(cx), cx) {
+                    return;
+                }
+                match formatted {
+                    Ok(formatted) => {
+                        if formatted != input.text {
+                            this.editor.update(cx, |editor, cx| {
+                                editor.finalize_last_transaction(cx);
+                                // A whole-buffer replacement moves the top anchor to EOF.
+                                let position = editor.scroll_position(cx);
+                                editor.set_text(formatted, window, cx);
+                                editor.set_scroll_position(position, window, cx);
+                                editor.request_autoscroll(editor::scroll::Autoscroll::fit(), cx);
+                                editor.finalize_last_transaction(cx);
+                            });
+                        }
+                        this.editor.focus_handle(cx).focus(window, cx);
+                    }
+                    Err(diagnostic) => {
+                        sql.analysis = None;
+                        let issue = SqlProblem {
+                            message: diagnostic.message,
+                            range: diagnostic.range.clone(),
+                            name: String::new(),
+                            suggestion: None,
+                        };
+                        sql.diagnostic = Some(diagnostic);
+                        this.issues(vec![issue], true, cx);
+                    }
+                }
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn sql_tools(&self, cx: &Context<Self>) -> impl IntoElement {
+        let busy = self.running.is_some() || self.edit.is_some();
+        h_flex().gap_1().child(
+            tool("format-sql", IconName::TextWrap, ui::t("Format SQL"))
+                .disabled(
+                    busy || self.sql.as_ref().is_none_or(|sql| sql.formatting.is_some())
+                        || self.editor.read(cx).is_empty(cx)
+                        || self.editor.read(cx).buffer().read(cx).len(cx).0 > MAX_CELL,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlights_an_unfinished_input_without_splitting_utf8() {
+        assert_eq!(marker("数据", 6..6), Some(3..6));
+        assert_eq!(marker("数据", 0..0), Some(0..3));
+        assert_eq!(marker("数据", 1..4), None);
+        assert_eq!(marker("", 0..0), None);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::{Connection, Saved, add_to_workspace, tests::Audit};
+    use database_core::{Actor, Grant, Request, Session};
+    use gpui::TestAppContext;
+    use gpui_tokio::Tokio;
+    use settings::SettingsStore;
+    use uuid::Uuid;
+    use zeroize::Zeroizing;
+
+    async fn finish_analysis(console: &Entity<Console>, cx: &mut gpui::VisualTestContext) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        if let Some(task) = console.update(cx, |console, _| console.sql.as_mut()?.analysis.take()) {
+            task.await;
+        }
+        cx.run_until_parked();
+    }
+
+    async fn exercise_quick_fix(
+        console: &Entity<Console>,
+        editor: &Entity<Editor>,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        let typo = "SELECT titel FROM books";
+        let other = "SELECT tille FROM books";
+        editor.update_in(cx, |editor, window, cx| editor.set_text(typo, window, cx));
+        finish_analysis(console, cx).await;
+        let old = console
+            .read_with(cx, |console, _| console.navigation.fix_input.clone())
+            .expect("field name suggestion");
+        console.update_in(cx, |console, window, cx| {
+            console
+                .editor
+                .update(cx, |editor, _| editor.set_read_only(true));
+            console.apply_fix(&old, 0, window, cx);
+            assert_eq!(console.editor.read(cx).text(cx), typo);
+            console
+                .editor
+                .update(cx, |editor, _| editor.set_read_only(false));
+            let operation =
+                std::mem::replace(&mut console.operation, Operation::Routine("books".into()));
+            console.apply_fix(&old, 0, window, cx);
+            assert_eq!(console.editor.read(cx).text(cx), typo);
+            console.operation = operation;
+            console
+                .editor
+                .update(cx, |editor, cx| editor.set_text(other, window, cx));
+            console.apply_fix(&old, 0, window, cx);
+            assert_eq!(console.editor.read(cx).text(cx), other);
+            console
+                .editor
+                .update(cx, |editor, cx| editor.set_text(typo, window, cx));
+            console.apply_fix(&old, 0, window, cx);
+            assert_eq!(console.editor.read(cx).text(cx), typo);
+        });
+        finish_analysis(console, cx).await;
+        console.update_in(cx, |console, window, cx| {
+            console.apply_fix(&old, 0, window, cx);
+            assert_eq!(console.editor.read(cx).text(cx), typo);
+            console.navigation.show_issues = true;
+            cx.notify();
+        });
+        if cfg!(debug_assertions) {
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+            }
+            let apply = cx
+                .debug_bounds("sql-quick-fix-0")
+                .expect("Apply Quick Fix button");
+            cx.simulate_click(apply.center(), gpui::Modifiers::none());
+        } else {
+            console.update_in(cx, |console, window, cx| {
+                let current = console
+                    .navigation
+                    .fix_input
+                    .clone()
+                    .expect("current field suggestion");
+                console.apply_fix(&current, 0, window, cx);
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "SELECT title FROM books"
+        );
+        assert!(console.read_with(cx, |console, _| console.running.is_none()
+            && console.page.is_none()));
+        assert!(!cx.has_pending_prompt());
+        editor.update_in(cx, |editor, window, cx| {
+            editor.undo(&editor::actions::Undo, window, cx)
+        });
+        assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), typo);
+        console.update(cx, |console, cx| {
+            console.navigation.show_issues = false;
+            cx.notify();
+        });
+    }
+
+    #[gpui::test]
+    async fn sql_editor_uses_live_columns_and_rejects_stale_analysis(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("SQL fixture directory");
+        let file = directory.path().join("completion.sqlite");
+        std::fs::File::create_new(&file).expect("SQL fixture file");
+        let audit = directory.path().join("audit.log");
+        let source = Source {
+            id: Uuid::new_v4(),
+            route: Default::default(),
+            name: "Local".into(),
+            engine: Engine::Sqlite,
+            database: file.to_string_lossy().into_owned(),
+            port: 0,
+            host: String::new(),
+            user: String::new(),
+            tls: false,
+            production: false,
+            read_only: false,
+        };
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            cx.set_global(Audit(audit.clone()));
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            gpui_tokio::init(cx);
+        });
+        let session = Session::new(source.clone(), Grant::None);
+        let fixture = session.clone();
+        let catalog = cx
+            .update(|cx| {
+                Tokio::spawn_result(cx, async move {
+                    let create = Operation::Query(
+                        "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL)".into(),
+                    );
+                    Request::prepare(fixture.clone(), Actor::User, create, audit.clone())
+                        .await?
+                        .execute(Zeroizing::default(), true)
+                        .await?;
+                    for table in ["authors", "editions", "orders", "shops"] {
+                        Request::prepare(
+                            fixture.clone(),
+                            Actor::User,
+                            Operation::Query(format!(
+                                "CREATE TABLE {table} (id INTEGER PRIMARY KEY, {table}_name TEXT)"
+                            )),
+                            audit.clone(),
+                        )
+                        .await?
+                        .execute(Zeroizing::default(), true)
+                        .await?;
+                    }
+                    Request::prepare(
+                        fixture,
+                        Actor::User,
+                        Operation::Catalog {
+                            filter: "shops".into(),
+                            cursor: 0,
+                        },
+                        audit,
+                    )
+                    .await?
+                    .execute(Zeroizing::default(), false)
+                    .await
+                })
+            })
+            .await
+            .expect("create and inspect SQL fixture");
+
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) = cx
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, add_to_workspace);
+        cx.run_until_parked();
+        let panel = workspace
+            .read_with(cx, |workspace, cx| workspace.panel::<DatabasePanel>(cx))
+            .expect("database panel");
+        panel.update(cx, |panel, _| {
+            panel.sources.push(Saved {
+                source: source.clone(),
+                credential: false,
+                group: String::new(),
+            });
+            panel.connections.insert(
+                source.id,
+                Connection {
+                    columns: Default::default(),
+                    revision: Uuid::new_v4(),
+                    session,
+                    page: catalog,
+                    filter: "shops".into(),
+                },
+            );
+        });
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.object_names(&source)),
+            vec!["shops".to_string()]
+        );
+        let full = cx
+            .update(|window, cx| DatabasePanel::catalog(panel.clone(), source.clone(), window, cx))
+            .await
+            .expect("unfiltered catalog");
+        assert_eq!(full.rows.len(), 5);
+        let repeated = cx
+            .update(|window, cx| DatabasePanel::catalog(panel.clone(), source.clone(), window, cx))
+            .await
+            .expect("cached catalog");
+        assert!(Arc::ptr_eq(&full, &repeated));
+        let columns = cx
+            .update(|window, cx| {
+                DatabasePanel::columns(panel.clone(), source.clone(), "books".into(), window, cx)
+            })
+            .await
+            .expect("load real column types");
+        assert!(
+            columns
+                .iter()
+                .any(|(name, ty)| name == "title" && ty.contains("TEXT"))
+        );
+        cx.update(|window, cx| {
+            open(
+                panel,
+                source,
+                Operation::Query("SELECT b FROM books b".into()),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let console = workspace
+            .read_with(cx, |workspace, cx| workspace.active_item_as::<Console>(cx))
+            .expect("console item");
+        let editor = console.read_with(cx, |console, _| console.editor.clone());
+        cx.focus(&editor);
+        editor.update_in(cx, |editor, window, cx| {
+            let position = MultiBufferOffset("SELECT b".len());
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([position..position])
+            });
+        });
+        cx.simulate_input(".");
+        cx.run_until_parked();
+        let completions = editor
+            .read_with(cx, |editor, _| editor.current_completions())
+            .expect("automatic alias completions");
+        assert!(completions.iter().any(|item| item.new_text == "title"
+            && item.label.text.contains("TEXT")
+            && item.label.text.contains("books")));
+        assert!(
+            completions
+                .iter()
+                .filter(|item| item.new_text == "title")
+                .all(|item| item
+                    .label
+                    .runs
+                    .iter()
+                    .all(|(span, _)| span.end <= item.label.filter_range.end)),
+            "Avoid further dimming the Editor's muted detail text"
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("SELECT * FROM bo", window, cx);
+            let end = editor.buffer().read(cx).len(cx);
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([end..end])
+            });
+            editor.show_completions(&editor::actions::ShowCompletions, window, cx);
+        });
+        cx.run_until_parked();
+        let completions = editor
+            .read_with(cx, |editor, _| editor.current_completions())
+            .expect("manual table completions");
+        assert!(completions.iter().any(|item| item.new_text == "books"));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("SELECT (", window, cx)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert!(console.read_with(cx, |console, _| {
+            console
+                .sql
+                .as_ref()
+                .is_some_and(|state| state.diagnostic.is_some())
+        }));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("select id from books", window, cx)
+        });
+        console.update_in(cx, |console, window, cx| console.format(window, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "SELECT id\nFROM books"
+        );
+        assert!(editor.read_with(cx, |editor, cx| {
+            editor
+                .text_highlights(HighlightKey::ConsoleAnsiHighlight(1), cx)
+                .is_some()
+        }));
+        assert!(console.read_with(cx, |console, _| {
+            console
+                .sql
+                .as_ref()
+                .is_some_and(|state| state.diagnostic.is_none())
+        }));
+        console.update_in(cx, |console, window, cx| {
+            console
+                .editor
+                .update(cx, |editor, cx| editor.set_text("select 1", window, cx));
+            console.format(window, cx);
+            console
+                .editor
+                .update(cx, |editor, cx| editor.set_text("select 2", window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "select 2"
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text(
+                "select id from books where id=1; select id from books where id=2;",
+                window,
+                cx,
+            );
+            editor.set_scroll_position(point(0., 0.), window, cx);
+        });
+        console.update_in(cx, |console, window, cx| console.format(window, cx));
+        cx.run_until_parked();
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.text(cx).lines().count(), 7);
+            assert_eq!(editor.scroll_position(cx).y, 0.);
+        });
+        // A read-only connection forbids writes to the database, not edits to a local draft.
+        console.update(cx, |console, cx| {
+            let original = console.source.read_only;
+            console.source.read_only = true;
+            assert!(console.can_fix(cx));
+            console.source.read_only = original;
+        });
+        exercise_quick_fix(&console, &editor, cx).await;
+        for (query, expected) in [
+            (
+                "SELECT id, b.titel FROM books b JOIN shops s ON b.id=s.id",
+                2,
+            ),
+            ("SELECT id FROM boooks", 1),
+            (
+                "SELECT shops_name FROM books, authors, editions, orders, shops",
+                0,
+            ),
+            (
+                "WITH x AS (SELECT id AS book_id FROM books) SELECT x.book_id FROM x",
+                0,
+            ),
+            ("SELECT title FROM books WHERE title IS NOT NULL", 0),
+        ] {
+            editor.update_in(cx, |editor, window, cx| editor.set_text(query, window, cx));
+            finish_analysis(&console, cx).await;
+            let diagnostics = editor.read_with(cx, |editor, cx| {
+                editor
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
+                    .expect("SQL buffer")
+                    .read(cx)
+                    .buffer_diagnostics(None)
+                    .into_iter()
+                    .map(|entry| entry.diagnostic.message.as_str().to_string())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(diagnostics.len(), expected, "{query}: {diagnostics:?}");
+        }
+        let cached_count = console.read_with(cx, |console, cx| {
+            console
+                .panel
+                .read(cx)
+                .connections
+                .get(&console.source.id)
+                .map(|connection| connection.columns.len())
+        });
+        assert_eq!(cached_count, Some(5), "All five tables were inspected");
+        editor.update_in(cx, |editor, window, cx| {
+            let position = MultiBufferOffset(9);
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([position..position])
+            });
+        });
+        cx.focus(&editor);
+        cx.dispatch_action(FindReferences);
+        cx.run_until_parked();
+        assert_eq!(
+            console.read_with(cx, |console, _| console.navigation.references.len()),
+            2
+        );
+        cx.dispatch_action(GoToDefinition);
+        cx.run_until_parked();
+        let definition = workspace
+            .read_with(cx, |workspace, cx| workspace.active_item_as::<Console>(cx))
+            .expect("definition console");
+        if let Some(task) = definition.update(cx, |console, _| console.running.take()) {
+            task.await;
+        }
+        assert!(definition.read_with(cx, |console, _| console.operation
+            == Operation::Describe("books".into())
+            && matches!(console.selection, Some(Selection::Cell(_, 1)))));
+    }
+    #[gpui::test]
+    #[ignore = "requires the isolated PostgreSQL instance from script/test-database.mjs --ui"]
+    async fn live_postgres_routine_navigation(cx: &mut TestAppContext) {
+        use credentials_provider::test_support::FakeCredentialsProvider;
+        use std::env;
+        let directory = tempfile::tempdir().expect("audit directory");
+        let audit = directory.path().join("routine-audit.log");
+        let source = Source {
+            id: Uuid::new_v4(),
+            name: "Routine test".into(),
+            engine: Engine::Postgres,
+            host: "127.0.0.1".into(),
+            port: env::var("LUMA_DATABASE_TEST_POSTGRES_PORT")
+                .expect("temporary PostgreSQL port")
+                .parse()
+                .expect("port"),
+            database: "luma".into(),
+            user: "luma".into(),
+            tls: false,
+            production: false,
+            read_only: true,
+            route: Default::default(),
+        };
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        credentials.state.lock().keys.insert(
+            source.credential_key(),
+            env::var("LUMA_DATABASE_TEST_PASSWORD")
+                .expect("temporary credential")
+                .into_bytes(),
+        );
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            cx.set_global(db::AppDatabase::test_new());
+            cx.set_global(Audit(audit));
+            cx.set_global(zed_credentials_provider::ZedCredentialsProvider(
+                credentials.clone(),
+            ));
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            gpui_tokio::init(cx);
+        });
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) = cx
+            .add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, add_to_workspace);
+        cx.run_until_parked();
+        let panel = workspace
+            .read_with(cx, |workspace, cx| workspace.panel::<DatabasePanel>(cx))
+            .expect("panel");
+        panel.update(cx, |panel, _| {
+            panel.sources.push(Saved {
+                source: source.clone(),
+                credential: true,
+                group: String::new(),
+            });
+            panel.connections.insert(
+                source.id,
+                Connection {
+                    columns: Default::default(),
+                    revision: Uuid::new_v4(),
+                    session: Session::new(source.clone(), Grant::None),
+                    page: Page::default(),
+                    filter: String::new(),
+                },
+            );
+        });
+        let seeded = env::var_os("LUMA_DATABASE_TEST_ROUTINES").is_some();
+        let name = if seeded {
+            "demo_target"
+        } else {
+            "nonexistent_routine_6819"
+        };
+        cx.update(|window, cx| {
+            open(
+                panel.clone(),
+                source.clone(),
+                Operation::Query(format!("CALL {name}();")),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let console = workspace
+            .read_with(cx, |workspace, cx| workspace.active_item_as::<Console>(cx))
+            .expect("console");
+        let editor = console.read_with(cx, |console, _| console.editor.clone());
+        cx.focus(&editor);
+        editor.update_in(cx, |editor, window, cx| {
+            let start = MultiBufferOffset(7);
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([start..start])
+            });
+        });
+        finish_analysis(&console, cx).await;
+        credentials.assert_reads(&[]);
+        cx.dispatch_action(FindReferences);
+        cx.run_until_parked();
+        if let Some(task) = console.update(cx, |console, _| console.navigation.pending.take()) {
+            task.await;
+        }
+        cx.run_until_parked();
+        credentials.assert_reads(&[&source.credential_key()]);
+        console.read_with(cx, |console, _| {
+            assert!(!console.navigation.partial);
+            assert_eq!(
+                console.navigation.references.len(),
+                if seeded { 2 } else { 1 }
+            );
+        });
+        if seeded && cfg!(debug_assertions) {
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+            }
+            let hit = cx
+                .debug_bounds("routine-reference")
+                .expect("external routine result");
+            cx.simulate_click(hit.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            if let Some(task) = console.update(cx, |console, _| console.navigation.pending.take()) {
+                task.await;
+            }
+            cx.run_until_parked();
+            let definition = workspace
+                .read_with(cx, |workspace, cx| workspace.active_item_as::<Console>(cx))
+                .expect("definition");
+            assert!(definition.read_with(cx, |item, _| item.operation
+                == Operation::Routine("demo_caller".into())
+                && item.page.is_none()));
+            let editor = definition.read_with(cx, |console, _| console.editor.clone());
+            editor.update(cx, |editor, cx| {
+                assert!(editor.read_only(cx));
+                let selection = editor
+                    .selections
+                    .newest::<MultiBufferOffset>(&editor.display_snapshot(cx));
+                assert_eq!(
+                    editor.text(cx).get(selection.start.0..selection.end.0),
+                    Some(name)
+                );
+            });
+        }
+        panel.update(cx, |panel, cx| {
+            panel.disconnect(source.id);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(console.read_with(cx, |console, _| console.navigation.references.is_empty()));
+    }
+}

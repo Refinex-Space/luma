@@ -693,9 +693,21 @@
     },
   },
   {
+    "context": "DatabaseConsole > Editor",
+    "bindings": {
+      "cmd-shift-enter": "database::RunScript",
+      "f12": "database::GoToDefinition",
+      "shift-f12": "database::FindReferences",
+      "ctrl-space": "editor::ShowCompletions",
+      "cmd-enter": "database::RunQuery",
+      "cmd-.": "database::StopQuery"
+    }
+  },
+  {
     "context": "Workspace",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-k d": "database::ToggleFocus",
       "cmd-o": "workspace::Open",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
