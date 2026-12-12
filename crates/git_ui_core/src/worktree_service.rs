@@ -252,14 +252,19 @@ impl Render for WorktreeFetchFailedToast {
                     .size(IconSize::Small)
                     .color(Color::Error),
             )
-            .child(Label::new(format!(
-                "git fetch failed for {}",
-                self.remote_branch_name
-            )))
+            .child(Label::new(if ui::is_chinese() {
+                format!("无法获取远程分支 {}", self.remote_branch_name)
+            } else {
+                format!("git fetch failed for {}", self.remote_branch_name)
+            }))
             .child(
                 Button::new(
                     "use-local-worktree-base",
-                    format!("Use local {}", self.remote_branch_name),
+                    if ui::is_chinese() {
+                        format!("使用本地 {}", self.remote_branch_name)
+                    } else {
+                        format!("Use local {}", self.remote_branch_name)
+                    },
                 )
                 .color(Color::Muted)
                 .on_click(cx.listener(move |_, _event, window, cx| {
@@ -285,7 +290,7 @@ impl Render for WorktreeFetchFailedToast {
                 })),
             )
             .child(
-                Button::new("view-worktree-fetch-log", "Show Error Logs")
+                Button::new("view-worktree-fetch-log", ui::t("Show Error Logs"))
                     .color(Color::Muted)
                     .on_click(cx.listener(move |_, _event, window, cx| {
                         cx.emit(DismissEvent);
@@ -547,7 +552,7 @@ pub async fn await_and_rollback_on_failure(
             }
             Err(_canceled) => {
                 if first_error.is_none() {
-                    first_error = Some(anyhow!("Worktree creation was canceled"));
+                    first_error = Some(anyhow!(ui::t("Worktree creation was canceled")));
                 }
             }
         }
@@ -782,7 +787,9 @@ fn create_worktree_workspace_inner(
     // wrapper [`handle_create_worktree`] swallows the error via
     // `detach_and_log_err`, matching the pre-existing silent return.
     if workspace.active_worktree_creation().label.is_some() {
-        return Task::ready(Err(anyhow!("A worktree creation is already in progress")));
+        return Task::ready(Err(anyhow!(ui::t(
+            "A worktree creation is already in progress"
+        ))));
     }
 
     let previous_state =
@@ -798,10 +805,12 @@ fn create_worktree_workspace_inner(
         show_error_toast(
             toast_workspace,
             "worktree create",
-            anyhow!("No git repositories found in the project"),
+            anyhow!(ui::t("No git repositories found in the project")),
             cx,
         );
-        return Task::ready(Err(anyhow!("No git repositories found in the project")));
+        return Task::ready(Err(anyhow!(ui::t(
+            "No git repositories found in the project"
+        ))));
     }
 
     if remote_connection_options.is_some() {
@@ -814,12 +823,14 @@ fn create_worktree_workspace_inner(
             show_error_toast(
                 toast_workspace,
                 "worktree create",
-                anyhow!("Cannot create worktree: remote connection is not active"),
+                anyhow!(ui::t(
+                    "Cannot create worktree: remote connection is not active"
+                )),
                 cx,
             );
-            return Task::ready(Err(anyhow!(
+            return Task::ready(Err(anyhow!(ui::t(
                 "Cannot create worktree: remote connection is not active"
-            )));
+            ))));
         }
     }
 

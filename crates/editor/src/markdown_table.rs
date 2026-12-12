@@ -454,7 +454,7 @@ pub(super) fn append_markdown_table_menu(
         };
         let anchor = source_snapshot.anchor_before(offset);
         let handle = source.downgrade();
-        return menu.submenu("Table", move |menu, _, _| {
+        return menu.submenu(ui::t("Table"), move |menu, _, _| {
             build_actions(menu, &table, &handle, anchor, None, Some(reveal.clone()))
         });
     }
@@ -466,7 +466,7 @@ pub(super) fn append_markdown_table_menu(
     {
         return menu;
     }
-    menu.submenu("Table", move |menu, _, _| {
+    menu.submenu(ui::t("Table"), move |menu, _, _| {
         build_actions(menu, &table, &handle, position, None, None)
     })
 }
@@ -488,7 +488,7 @@ fn build_actions(
         }
         let handle = handle.clone();
         let reveal = reveal.clone();
-        menu = menu.entry(label, None, move |window, cx| {
+        menu = menu.entry(ui::t(label), None, move |window, cx| {
             let Some(editor) = handle.upgrade() else {
                 return;
             };
@@ -534,7 +534,7 @@ fn build_actions(
             continue;
         }
         let handle = handle.clone();
-        menu = menu.entry(label, None, move |window, cx| {
+        menu = menu.entry(ui::t(label), None, move |window, cx| {
             if let Some(editor) = handle.upgrade() {
                 editor.update(cx, |editor, cx| {
                     editor.apply_table_operation(position, operation, window, cx)

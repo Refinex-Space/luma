@@ -679,8 +679,8 @@ impl PickerDelegate for CallHierarchyDelegate {
             (Some(root), CallHierarchyMode::Outgoing) => {
                 Arc::from(format!("Search calls from `{}`...", root.name))
             }
-            (None, CallHierarchyMode::Incoming) => Arc::from("Search incoming calls..."),
-            (None, CallHierarchyMode::Outgoing) => Arc::from("Search outgoing calls..."),
+            (None, CallHierarchyMode::Incoming) => Arc::from(ui::t("Search incoming calls...")),
+            (None, CallHierarchyMode::Outgoing) => Arc::from(ui::t("Search outgoing calls...")),
         }
     }
 
@@ -694,16 +694,16 @@ impl PickerDelegate for CallHierarchyDelegate {
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
         Some(SharedString::new_static(match self.state {
-            FetchState::Loading => "Fetching call hierarchy…",
-            FetchState::NoSymbol => "No callable symbol under the cursor",
+            FetchState::Loading => ui::t("Fetching call hierarchy…"),
+            FetchState::NoSymbol => ui::t("No callable symbol under the cursor"),
             FetchState::Loaded => {
                 if self.calls.is_empty() {
                     match self.mode {
-                        CallHierarchyMode::Incoming => "No incoming calls found",
-                        CallHierarchyMode::Outgoing => "No outgoing calls found",
+                        CallHierarchyMode::Incoming => ui::t("No incoming calls found"),
+                        CallHierarchyMode::Outgoing => ui::t("No outgoing calls found"),
                     }
                 } else {
-                    "No matches"
+                    ui::t("No matches")
                 }
             }
         }))
@@ -843,7 +843,7 @@ impl PickerDelegate for CallHierarchyDelegate {
                 .border_color(cx.theme().colors().border_variant)
                 .when(!self.root_stack.is_empty(), |this| {
                     this.child(
-                        Button::new("collapse-call", "Back")
+                        Button::new("collapse-call", ui::t("Back"))
                             .key_binding(
                                 KeyBinding::for_action_in(&menu::SelectParent, &focus_handle, cx)
                                     .map(|key_binding| key_binding.size(rems_from_px(12_f32))),
@@ -866,7 +866,7 @@ impl PickerDelegate for CallHierarchyDelegate {
                     )
                 })
                 .child(
-                    Button::new("toggle-direction", "Switch Direction")
+                    Button::new("toggle-direction", ui::t("Switch Direction"))
                         .key_binding(
                             KeyBinding::for_action_in(&ToggleDirection, &focus_handle, cx)
                                 .map(|key_binding| key_binding.size(rems_from_px(12_f32))),

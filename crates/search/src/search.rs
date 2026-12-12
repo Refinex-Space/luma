@@ -109,12 +109,12 @@ impl SearchOption {
 
     pub fn label(&self) -> &'static str {
         match self {
-            SearchOption::WholeWord => "Match Whole Words",
-            SearchOption::CaseSensitive => "Match Case Sensitivity",
-            SearchOption::IncludeIgnored => "Also search files ignored by configuration",
-            SearchOption::Regex => "Use Regular Expressions",
-            SearchOption::OneMatchPerLine => "One Match Per Line",
-            SearchOption::Backwards => "Search Backwards",
+            SearchOption::WholeWord => ui::t("Match Whole Words"),
+            SearchOption::CaseSensitive => ui::t("Match Case Sensitivity"),
+            SearchOption::IncludeIgnored => ui::t("Also search files ignored by configuration"),
+            SearchOption::Regex => ui::t("Use Regular Expressions"),
+            SearchOption::OneMatchPerLine => ui::t("One Match Per Line"),
+            SearchOption::Backwards => ui::t("Search Backwards"),
         }
     }
 
@@ -248,7 +248,7 @@ pub(crate) fn show_no_more_matches(window: &mut Window, cx: &mut App) {
         };
         workspace.update(cx, |workspace, cx| {
             workspace.show_toast(
-                Toast::new(notification_id.clone(), "No more matches").autohide(),
+                Toast::new(notification_id.clone(), ui::t("No more matches")).autohide(),
                 cx,
             );
         })

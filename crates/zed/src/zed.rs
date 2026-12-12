@@ -673,9 +673,9 @@ fn initialize_file_watcher(fs: &dyn Fs, window: &mut Window, cx: &mut Context<Wo
         );
         let prompt = window.prompt(
             PromptLevel::Critical,
-            "Could not start inotify",
+            ui::t("Could not start inotify"),
             Some(&message),
-            &["Troubleshoot and Quit"],
+            &[ui::t("Troubleshoot and Quit")],
             cx,
         );
         cx.spawn(async move |_, cx| {
@@ -704,9 +704,9 @@ fn initialize_file_watcher(fs: &dyn Fs, window: &mut Window, cx: &mut Context<Wo
         );
         let prompt = window.prompt(
             PromptLevel::Critical,
-            "Could not start ReadDirectoryChangesW",
+            ui::t("Could not start ReadDirectoryChangesW"),
             Some(&message),
-            &["Troubleshoot and Quit"],
+            &[ui::t("Troubleshoot and Quit")],
             cx,
         );
         cx.spawn(async move |_, cx| {
@@ -754,9 +754,9 @@ fn show_software_emulation_warning_if_needed(
         );
         let prompt = window.prompt(
             PromptLevel::Critical,
-            "Unsupported GPU",
+            ui::t("Unsupported GPU"),
             Some(&message),
-            &["Skip", "Troubleshoot and Quit"],
+            &[ui::t("Skip"), ui::t("Troubleshoot and Quit")],
             cx,
         );
         cx.spawn(async move |_, cx| {
@@ -1639,14 +1639,14 @@ fn open_about_window(cx: &mut App) {
                             .child(Headline::new(self.message.clone()))
                             .when_some(self.commit.clone(), |this, commit| {
                                 this.child(
-                                    Label::new("Commit")
+                                    Label::new(ui::t("Commit"))
                                         .color(Color::Muted)
                                         .size(LabelSize::XSmall),
                                 )
                                 .child(Label::new(commit).size(LabelSize::Small))
                             })
                             .child(
-                                Label::new("Version")
+                                Label::new(ui::t("Version"))
                                     .color(Color::Muted)
                                     .size(LabelSize::XSmall),
                             )
@@ -1664,7 +1664,7 @@ fn open_about_window(cx: &mut App) {
                                         window.remove_window();
                                     }))
                                     .child(
-                                        Button::new("ok", "OK")
+                                        Button::new("ok", ui::t("OK"))
                                             .full_width()
                                             .style(ButtonStyle::OutlinedGhost)
                                             .toggle_state(ok_is_focused)
@@ -1684,7 +1684,7 @@ fn open_about_window(cx: &mut App) {
                                         },
                                     ))
                                     .child(
-                                        Button::new("copy", "Copy")
+                                        Button::new("copy", ui::t("Copy"))
                                             .full_width()
                                             .style(ButtonStyle::Tinted(TintColor::Accent))
                                             .toggle_state(copy_is_focused)
@@ -1802,9 +1802,12 @@ fn quit(_: &Quit, cx: &mut App) {
                 .update(cx, |_, window, cx| {
                     window.prompt(
                         PromptLevel::Info,
-                        "Are you sure you want to quit?",
+                        ui::t("Are you sure you want to quit?"),
                         None,
-                        &["Quit", "Cancel"],
+                        &[
+                            gpui::PromptButton::new(ui::t("Quit")),
+                            gpui::PromptButton::cancel(ui::t("Cancel")),
+                        ],
                         cx,
                     )
                 })
@@ -2037,7 +2040,7 @@ fn init_global_config_error_notifications(cx: &mut App) {
                     show_app_notification(id, cx, move |cx| {
                         cx.new(|cx| {
                             MessageNotification::new(message.clone(), cx)
-                                .primary_message("Open File")
+                                .primary_message(ui::t("Open File"))
                                 .primary_icon(IconName::Settings)
                                 .primary_on_click(move |window, cx| {
                                     on_click(window, cx);
@@ -2364,7 +2367,7 @@ fn reload_keymaps(cx: &mut App, mut user_key_bindings: Vec<KeyBinding>) {
     // On Windows, this is set in the `update_jump_list` method of the `HistoryManager`.
     #[cfg(not(target_os = "windows"))]
     cx.set_dock_menu(vec![gpui::MenuItem::action(
-        "New Window",
+        ui::t("New Window"),
         workspace::NewWindow,
     )]);
     // todo: nicer api here?

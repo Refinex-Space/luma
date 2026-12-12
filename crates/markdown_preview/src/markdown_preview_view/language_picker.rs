@@ -152,7 +152,7 @@ impl MarkdownPreviewView {
                 ..Default::default()
             });
             input.set_use_autoclose(false);
-            input.set_placeholder_text("Plain text", window, cx);
+            input.set_placeholder_text(ui::t("Plain text"), window, cx);
             input.set_text(original.clone(), window, cx);
             input.select_all(&editor::actions::SelectAll, window, cx);
             input
@@ -297,7 +297,7 @@ impl MarkdownPreviewView {
         for (index, name) in picker.matches.iter().enumerate() {
             let language = name.clone();
             let display = if name.is_empty() {
-                "Plain text"
+                ui::t("Plain text")
             } else {
                 name.as_str()
             };

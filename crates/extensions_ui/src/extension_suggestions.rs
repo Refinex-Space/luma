@@ -138,10 +138,10 @@ fn suggest_for_buffer(
                         .into_any_element()
                 })
                 .with_title(suggestion.title)
-                .more_info_message("Learn more")
+                .more_info_message(ui::t("Learn more"))
                 .more_info_url(suggestion.docs_url)
                 .primary_message(suggestion.install_message)
-                .secondary_message("Don't show again")
+                .secondary_message(ui::t("Don't show again"))
             });
         }
         None => {
@@ -168,8 +168,8 @@ fn suggest_for_buffer(
                     ),
                     cx,
                 )
-                .primary_message("Yes, install extension")
-                .secondary_message("No, don't install it")
+                .primary_message(ui::t("Yes, install extension"))
+                .secondary_message(ui::t("No, don't install it"))
             });
         }
     }
@@ -234,7 +234,7 @@ fn show_suggestion(
                 .secondary_icon(IconName::Close)
                 .secondary_icon_color(Color::Error)
                 .secondary_on_click(move |_window, cx| dismiss_suggestion(&extension_id, cx))
-                .secondary_menu_entry("Disable Suggestions", |_window, cx| {
+                .secondary_menu_entry(ui::t("Disable Suggestions"), |_window, cx| {
                     disable_extension_suggestions(cx)
                 })
         })

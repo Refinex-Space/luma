@@ -132,7 +132,8 @@ impl CodeActionProvider for Provider {
                     index,
                     intent,
                 } => {
-                    let path = buffer_path(buffer.read(cx), cx).context("Document unavailable")?;
+                    let path =
+                        buffer_path(buffer.read(cx), cx).context(ui::t("Document unavailable"))?;
                     service.draft(path, stamp, index, intent, window, cx);
                     Ok(ProjectTransaction::default())
                 }
@@ -153,29 +154,29 @@ impl QualityService {
     ) -> Result<ProjectTransaction> {
         ensure!(
             self.blocked(cx).is_none() && !buffer.read(cx).read_only(),
-            "Analysis paused or file read-only"
+            ui::t("Analysis paused or file read-only")
         );
-        let path = buffer_path(buffer.read(cx), cx).context("Document unavailable")?;
+        let path = buffer_path(buffer.read(cx), cx).context(ui::t("Document unavailable"))?;
         let result = self
             .results
             .get(&path)
-            .context("Reanalyze the file before applying this fix")?;
+            .context(ui::t("Reanalyze the file before applying this fix"))?;
         ensure!(
             result.stamp == stamp && result.matches(&buffer, cx),
-            "Document changed. Reanalyze before applying this fix"
+            ui::t("Document changed. Reanalyze before applying this fix")
         );
         let fix = result
             .issues
             .get(index)
             .and_then(|issue| issue.fixes.get(fix))
-            .context("Fix no longer available")?;
+            .context(ui::t("Fix no longer available"))?;
         let snapshot = buffer.read(cx).as_text_snapshot();
         let mut edits = fix
             .edits
             .iter()
             .map(|edit| {
                 Ok((
-                    offsets(snapshot, edit.range).context("Invalid fix position")?,
+                    offsets(snapshot, edit.range).context(ui::t("Invalid fix position"))?,
                     edit.text.clone(),
                 ))
             })
@@ -186,7 +187,7 @@ impl QualityService {
                 && edits
                     .windows(2)
                     .all(|pair| pair[0].0.end <= pair[1].0.start),
-            "Empty or overlapping edits"
+            ui::t("Empty or overlapping edits")
         );
         let transaction = buffer
             .update(cx, |buffer, cx| {
@@ -194,7 +195,7 @@ impl QualityService {
                 buffer.edit_non_coalesce(edits, None, cx)?;
                 buffer.finalize_last_transaction().cloned()
             })
-            .context("Fix did not change the document")?;
+            .context(ui::t("Fix did not change the document"))?;
         Ok(ProjectTransaction(
             [(buffer, transaction)].into_iter().collect(),
         ))
@@ -219,7 +220,7 @@ impl QualityService {
             return;
         };
         let Some(buffer) = self.project.read(cx).get_open_buffer(&location, cx) else {
-            self.status = "Open and reanalyze the file before applying this fix".into();
+            self.status = ui::t("Open and reanalyze the file before applying this fix").into();
             if let Some(issue) = result.issues.get(index) {
                 self.reveal(path, issue.range, window, cx);
             }

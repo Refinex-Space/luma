@@ -54,6 +54,15 @@ pub use vscode_import::{VsCodeSettings, VsCodeSettingsSource};
 pub use keymap_file::ActionSequence;
 
 #[derive(Clone, Debug, Default, RegisterSetting)]
+pub struct UiLanguageSetting(pub UiLanguage);
+
+impl Settings for UiLanguageSetting {
+    fn from_settings(content: &SettingsContent) -> Self {
+        Self(content.ui_language.unwrap_or_default())
+    }
+}
+
+#[derive(Clone, Debug, Default, RegisterSetting)]
 pub struct CopilotSettings {
     pub enterprise_uri: Option<String>,
 }

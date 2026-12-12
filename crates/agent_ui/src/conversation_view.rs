@@ -1373,7 +1373,7 @@ impl ConversationView {
         {
             return ServerState::LoadError {
                 error: LoadError::Other(
-                    "External agents are not yet supported in shared projects.".into(),
+                    ui::t("External agents are not yet supported in shared projects.").into(),
                 ),
             };
         }
@@ -1481,7 +1481,8 @@ impl ConversationView {
                         )
                     } else {
                         Task::ready(Err(anyhow!(LoadError::Other(
-                            "Loading or resuming sessions is not supported by this agent.".into()
+                            ui::t("Loading or resuming sessions is not supported by this agent.")
+                                .into()
                         ))))
                     }
                 })
@@ -2042,7 +2043,7 @@ impl ConversationView {
             ServerState::Loading { .. } => self
                 .loading_status
                 .clone()
-                .unwrap_or_else(|| "Loading…".into()),
+                .unwrap_or_else(|| ui::t("Loading…").into()),
             ServerState::LoadError { error, .. } => match error {
                 LoadError::Unsupported { .. } => {
                     format!("Upgrade {}", self.agent.agent_id()).into()
@@ -2203,13 +2204,13 @@ impl ConversationView {
             // redraws them.
             AcpThreadEvent::SubagentAssociationUpdated => {}
             AcpThreadEvent::ToolAuthorizationRequested(_) => {
-                self.notify_for_action("Waiting for tool confirmation", window, cx);
+                self.notify_for_action(ui::t("Waiting for tool confirmation"), window, cx);
             }
             AcpThreadEvent::ToolAuthorizationReceived(_) => {
                 self.dismiss_notification_if_resumed(true, cx);
             }
             AcpThreadEvent::ElicitationRequested(_) => {
-                self.notify_for_action("Waiting for input", window, cx);
+                self.notify_for_action(ui::t("Waiting for input"), window, cx);
             }
             AcpThreadEvent::ElicitationResponded(_) => {
                 self.dismiss_notification_if_resumed(true, cx);
@@ -2276,7 +2277,7 @@ impl ConversationView {
                     }
                     if !is_subagent {
                         self.notify_with_sound(
-                            "Agent stopped at the output token limit",
+                            ui::t("Agent stopped at the output token limit"),
                             window,
                             cx,
                         );
@@ -2294,7 +2295,7 @@ impl ConversationView {
                     }
                     if !is_subagent {
                         self.notify_with_sound(
-                            "Agent refused to respond to this request",
+                            ui::t("Agent refused to respond to this request"),
                             window,
                             cx,
                         );
@@ -2325,7 +2326,11 @@ impl ConversationView {
                         });
                     }
                     if !is_subagent {
-                        self.notify_with_sound("Agent stopped because of an error", window, cx);
+                        self.notify_with_sound(
+                            ui::t("Agent stopped because of an error"),
+                            window,
+                            cx,
+                        );
                     }
                     return;
                 }
@@ -2342,9 +2347,9 @@ impl ConversationView {
                     let used_tools = thread.read(cx).used_tools_since_last_user_message();
                     self.notify_with_sound(
                         if used_tools {
-                            "Finished running tools"
+                            ui::t("Finished running tools")
                         } else {
-                            "New message"
+                            ui::t("New message")
                         },
                         window,
                         cx,
@@ -2381,13 +2386,14 @@ impl ConversationView {
                     });
                 }
                 if !is_subagent {
-                    self.notify_with_sound("Agent stopped due to an error", window, cx);
+                    self.notify_with_sound(ui::t("Agent stopped due to an error"), window, cx);
                 }
             }
             AcpThreadEvent::ConnectionLost => {
                 self.handle_load_error(
                     LoadError::Other(
-                        "Agent connection lost. Reconnect to restore the conversation.".into(),
+                        ui::t("Agent connection lost. Reconnect to restore the conversation.")
+                            .into(),
                     ),
                     window,
                     cx,
@@ -3010,9 +3016,11 @@ impl ConversationView {
                     .map(|this| {
                         if show_fallback_description {
                             this.child(
-                                Label::new("Choose one of the following authentication options:")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
+                                Label::new(ui::t(
+                                    "Choose one of the following authentication options:",
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
                             )
                         } else {
                             this.children(description.map(|desc| {
@@ -3396,10 +3404,10 @@ impl ConversationView {
         div()
             .debug_selector(|| "copy-saved-agent-input".into())
             .child(
-                Button::new("copy-saved-agent-input", "Copy Saved Input")
-                    .tooltip(Tooltip::text(
+                Button::new("copy-saved-agent-input", ui::t("Copy Saved Input"))
+                    .tooltip(Tooltip::text(ui::t(
                         "Copy the original content and receipt evidence as JSON",
-                    ))
+                    )))
                     .on_click(cx.listener(|this, _, window, cx| {
                         match ThreadRecovery::to_json(
                             this.root_session_id.as_ref(),
@@ -3435,23 +3443,23 @@ impl ConversationView {
             } => {
                 return self.render_unsupported(path, current_version, minimum_version, window, cx);
             }
-            LoadError::FailedToInstall(msg) => ("Failed to Install", msg.to_string()),
+            LoadError::FailedToInstall(msg) => (ui::t("Failed to Install"), msg.to_string()),
             LoadError::Exited { status, stderr } => {
                 let mut message = format!("Server exited with status {status}");
                 if let Some(stderr) = stderr {
                     message.push_str("\n");
                     message.push_str(stderr);
                 };
-                ("Failed to Launch", message)
+                (ui::t("Failed to Launch"), message)
             }
-            LoadError::Other(msg) => ("Failed to Launch", msg.to_string()),
+            LoadError::Other(msg) => (ui::t("Failed to Launch"), msg.to_string()),
         };
 
         let action_slot = h_flex()
             .gap_1()
             .child(
-                Button::new("retry-agent-launch", "Retry")
-                    .tooltip(Tooltip::text("Try to restart the agent"))
+                Button::new("retry-agent-launch", ui::t("Retry"))
+                    .tooltip(Tooltip::text(ui::t("Try to restart the agent")))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.retry_connection(window, cx);
                     })),
@@ -3935,12 +3943,12 @@ impl ConversationView {
         // Sending resolves mentions asynchronously and reads the live editor before clearing it.
         anyhow::ensure!(
             !thread.is_submitting_draft(),
-            "Wait for the current message to finish sending, then add the issue again."
+            ui::t("Wait for the current message to finish sending, then add the issue again.")
         );
         let editor = &thread.message_editor;
         anyhow::ensure!(
             thread.editing_message.is_none() && !editor.read(cx).editor().read(cx).read_only(cx),
-            "Open an editable Agent draft to add this issue."
+            ui::t("Open an editable Agent draft to add this issue.")
         );
         editor.update(cx, |editor, cx| {
             editor.append_quality_context(context, window, cx)
@@ -3967,7 +3975,7 @@ impl ConversationView {
     fn create_copy_button(&self, message: impl Into<String>) -> impl IntoElement {
         let message = message.into();
 
-        CopyButton::new("copy-error-message", message).tooltip_label("Copy Error Message")
+        CopyButton::new("copy-error-message", message).tooltip_label(ui::t("Copy Error Message"))
     }
 
     pub(crate) fn reauthenticate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4064,6 +4072,13 @@ fn native_available_skills(
 }
 
 fn placeholder_text(agent_name: &str, has_commands: bool) -> String {
+    if ui::is_chinese() {
+        return if has_commands || agent_name == agent::ZED_AGENT_ID.as_ref() {
+            format!("向 {agent_name} 发送消息，@ 添加上下文，/ 使用命令")
+        } else {
+            format!("向 {agent_name} 发送消息，@ 添加上下文")
+        };
+    }
     if agent_name == agent::ZED_AGENT_ID.as_ref() {
         format!(
             "Message the {}, @ to include context, / for commands",
@@ -4134,7 +4149,7 @@ impl Render for ConversationView {
                 let label_text = self
                     .loading_status
                     .clone()
-                    .unwrap_or_else(|| "Loading…".into());
+                    .unwrap_or_else(|| ui::t("Loading…").into());
                 v_flex()
                     .flex_1()
                     .size_full()
@@ -4204,7 +4219,7 @@ impl Render for ConversationView {
                         .flex_wrap()
                         .when(unconfirmed, |this| this.child(
                             div().debug_selector(|| "saved-input-outcome-unknown".into())
-                                .child(Label::new("Some messages were not confirmed. The agent may already have acted on them. Zed has not sent them again.").size(LabelSize::Small))
+                                .child(Label::new(ui::t("Some messages were not confirmed. The agent may already have acted on them. Zed has not sent them again.")).size(LabelSize::Small))
                         ))
                         .child(self.copy_saved_input_button(cx))
                         .when(
@@ -4215,8 +4230,8 @@ impl Render for ConversationView {
                                     div()
                                         .debug_selector(|| "discard-saved-agent-submissions".into())
                                         .child(
-                                            Button::new("discard-saved-agent-submissions", "Discard Saved Submissions")
-                                                .tooltip(Tooltip::text("Discard local copies only; does not cancel agent work"))
+                                            Button::new("discard-saved-agent-submissions", ui::t("Discard Saved Submissions"))
+                                                .tooltip(Tooltip::text(ui::t("Discard local copies only; does not cancel agent work")))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.saved_submissions.clear();
                                                     if let Some(recovery) = &mut this.recovery {

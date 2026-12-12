@@ -85,7 +85,7 @@ pub(crate) fn render_add_llm_provider_popover(
 
     PopoverMenu::new("add-llm-provider-popover")
         .trigger(
-            Button::new("add-llm-provider", "Add Provider")
+            Button::new("add-llm-provider", ui::t("Add Provider"))
                 .style(ButtonStyle::Outlined)
                 .track_focus(&focus_handle)
                 .label_size(LabelSize::Small)
@@ -103,7 +103,7 @@ pub(crate) fn render_add_llm_provider_popover(
         .menu(move |window, cx| {
             let settings_window = settings_window.clone();
             Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                menu.header("Compatible APIs")
+                menu.header(ui::t("Compatible APIs"))
                     .entry("OpenAI", None, {
                         let settings_window = settings_window.clone();
                         move |window, cx| {
@@ -223,20 +223,22 @@ fn render_api_key_providers_item(
 
     if has_key {
         let configured_label = if is_from_env_var {
-            "API Key Set in Environment Variable"
+            ui::t("API Key Set in Environment Variable")
         } else {
-            "API Key Configured"
+            ui::t("API Key Configured")
         };
         let button_id = format!("reset-api-key-{}", provider_id.0);
 
         let card = ConfiguredApiCard::new(button_id, configured_label)
-            .button_label("Reset Key")
+            .button_label(ui::t("Reset Key"))
             .button_tab_index(0)
             .disabled(is_from_env_var)
             .when(is_from_env_var, |this| {
-                this.tooltip_label(format!(
-                    "To reset your API key, unset the {env_var_name} environment variable."
-                ))
+                this.tooltip_label(if ui::is_chinese() {
+                    format!("要重置 API 密钥，请取消设置环境变量 {env_var_name}。")
+                } else {
+                    format!("To reset your API key, unset the {env_var_name} environment variable.")
+                })
             })
             .on_click({
                 let provider = provider.clone();
@@ -250,7 +252,11 @@ fn render_api_key_providers_item(
     }
 
     let input_id = format!("{}-api-key-input", provider_id.0);
-    let aria_label = format!("{provider_name} API Key");
+    let aria_label = if ui::is_chinese() {
+        format!("{provider_name} API 密钥")
+    } else {
+        format!("{provider_name} API Key")
+    };
 
     v_flex()
         .gap_2()
@@ -267,7 +273,7 @@ fn render_api_key_providers_item(
                         .min_w_0()
                         .max_w_1_2()
                         .gap_0p5()
-                        .child(Label::new("API Key"))
+                        .child(Label::new(ui::t("API Key")))
                         .child(
                             h_flex()
                                 .w_full()
@@ -275,13 +281,13 @@ fn render_api_key_providers_item(
                                 .flex_wrap()
                                 .gap_0p5()
                                 .child(
-                                    Label::new("Visit the")
+                                    Label::new(ui::t("Visit the"))
                                         .size(LabelSize::Small)
                                         .color(Color::Muted),
                                 )
                                 .child(
                                     ButtonLink::new(
-                                        format!("{provider_name} dashboard"),
+                                        if ui::is_chinese() { format!("{provider_name} 控制台") } else { format!("{provider_name} dashboard") },
                                         api_key_url,
                                     )
                                     .no_icon(true)
@@ -289,15 +295,15 @@ fn render_api_key_providers_item(
                                     .label_color(Color::Muted),
                                 )
                                 .child(
-                                    Label::new("to generate an API key.")
+                                    Label::new(ui::t("to generate an API key."))
                                         .size(LabelSize::Small)
                                         .color(Color::Muted),
                                 ),
                         )
                         .child(
-                            Label::new(format!(
+                            Label::new(if ui::is_chinese() { format!("也可设置环境变量 {env_var_name} 并重启应用使其生效。") } else { format!(
                                 "Or set the {env_var_name} env var and restart Zed for it to take effect."
-                            ))
+                            ) })
                             .size(LabelSize::XSmall)
                             .color(Color::Muted),
                         ),
@@ -385,13 +391,13 @@ fn render_subpage_item(
                 .min_w_0()
                 .max_w_1_2()
                 .gap_0p5()
-                .child(Label::new("Configure Provider"))
+                .child(Label::new(ui::t("Configure Provider")))
                 .when_some(description, |this, description| {
                     this.child(render_inline_description(provider_name, description))
                 }),
         )
         .child(
-            Button::new(format!("configure-{}", provider_id.0), "Configure")
+            Button::new(format!("configure-{}", provider_id.0), ui::t("Configure"))
                 .style(ButtonStyle::OutlinedGhost)
                 .size(ButtonSize::Medium)
                 .end_icon(
@@ -415,13 +421,20 @@ fn render_inline_description(
         InlineDescription::ApiKeyUrl(url) => h_flex()
             .gap_0p5()
             .child(
-                Label::new("To find an API key, visit the")
+                Label::new(ui::t("To find an API key, visit the"))
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             )
             .child(
-                ButtonLink::new(format!("{provider_name} dashboard."), url)
-                    .label_size(LabelSize::Small),
+                ButtonLink::new(
+                    if ui::is_chinese() {
+                        format!("{provider_name} 控制台。")
+                    } else {
+                        format!("{provider_name} dashboard.")
+                    },
+                    url,
+                )
+                .label_size(LabelSize::Small),
             )
             .into_any_element(),
         InlineDescription::Text(text) => Label::new(text)
@@ -583,15 +596,21 @@ impl ModelInput {
 
         Self {
             name: new_input(
-                "e.g. gpt-5, claude-opus-4, gemini-2.5-pro",
+                ui::t("e.g. gpt-5, claude-opus-4, gemini-2.5-pro"),
                 None,
                 false,
                 window,
                 cx,
             ),
             max_completion_tokens: new_input("200000", Some("200000"), false, window, cx),
-            max_output_tokens: new_input("Max Output Tokens", Some("32000"), false, window, cx),
-            max_tokens: new_input("Max Tokens", Some("200000"), false, window, cx),
+            max_output_tokens: new_input(
+                ui::t("Max Output Tokens"),
+                Some("32000"),
+                false,
+                window,
+                cx,
+            ),
+            max_tokens: new_input(ui::t("Max Tokens"), Some("200000"), false, window, cx),
             reasoning_effort: OpenAiReasoningEffort::Medium,
             supports_tools: tools.into(),
             supports_images: images.into(),
@@ -633,7 +652,11 @@ fn open_llm_provider_form(
 ) {
     settings_window.llm_provider_form = Some(LlmProviderForm::new(kind, window, cx));
     settings_window.push_dynamic_sub_page(
-        format!("Add {}-Compatible Provider", kind.label()),
+        if ui::is_chinese() {
+            format!("添加兼容 {} 的提供商", kind.label())
+        } else {
+            format!("Add {}-Compatible Provider", kind.label())
+        },
         "Agent Configuration",
         Some("llm_providers"),
         true,
@@ -666,28 +689,28 @@ fn render_llm_provider_form_page(
                 .overflow_y_scroll()
                 .child(Label::new(match form.kind {
                     CompatibleProviderKind::OpenAi => {
-                        "This provider will use an OpenAI-compatible API."
+                        ui::t("This provider will use an OpenAI-compatible API.")
                     }
                     CompatibleProviderKind::Anthropic => {
-                        "This provider will use an Anthropic Messages-compatible API."
+                        ui::t("This provider will use an Anthropic Messages-compatible API.")
                     }
                 }))
                 .child(Divider::horizontal().flex_shrink_0())
                 .child(render_form_field(
-                    "Provider Name",
-                    "A unique name used to identify this provider.",
+                    ui::t("Provider Name"),
+                    ui::t("A unique name used to identify this provider."),
                     &form.provider_name,
                     cx,
                 ))
                 .child(render_form_field(
-                    "API URL",
-                    "The base URL for the compatible API.",
+                    ui::t("API URL"),
+                    ui::t("The base URL for the compatible API."),
                     &form.api_url,
                     cx,
                 ))
                 .child(render_form_field(
-                    "API Key",
-                    "Stored in the system keychain, not in settings.json.",
+                    ui::t("API Key"),
+                    ui::t("Stored in the system keychain, not in settings.json."),
                     &form.api_key,
                     cx,
                 ))
@@ -764,9 +787,9 @@ fn render_models_section(
         .child(
             h_flex()
                 .justify_between()
-                .child(Label::new("Models"))
+                .child(Label::new(ui::t("Models")))
                 .child(
-                    Button::new("add-model", "Add Model")
+                    Button::new("add-model", ui::t("Add Model"))
                         .start_icon(
                             Icon::new(IconName::Plus)
                                 .size(IconSize::XSmall)
@@ -804,35 +827,35 @@ fn render_model(
         .border_color(cx.theme().colors().border.opacity(0.6))
         .bg(cx.theme().colors().element_active.opacity(0.15))
         .child(render_form_field(
-            "Model Name",
-            "The model's name in the provider's API.",
+            ui::t("Model Name"),
+            ui::t("The model's name in the provider's API."),
             &model.name,
             cx,
         ))
         .when(matches!(kind, CompatibleProviderKind::OpenAi), |this| {
             this.child(render_form_field(
-                "Max Completion Tokens",
-                "Maximum completion tokens for OpenAI-compatible requests.",
+                ui::t("Max Completion Tokens"),
+                ui::t("Maximum completion tokens for OpenAI-compatible requests."),
                 &model.max_completion_tokens,
                 cx,
             ))
         })
         .child(render_form_field(
-            "Max Output Tokens",
-            "The maximum number of tokens the model can output.",
+            ui::t("Max Output Tokens"),
+            ui::t("The maximum number of tokens the model can output."),
             &model.max_output_tokens,
             cx,
         ))
         .child(render_form_field(
-            "Max Tokens",
-            "The model context window size.",
+            ui::t("Max Tokens"),
+            ui::t("The model context window size."),
             &model.max_tokens,
             cx,
         ))
         .child(render_model_capabilities(kind, model, index, window, cx))
         .when(model_count > 1, |this| {
             this.child(
-                Button::new(("remove-model", index), "Remove Model")
+                Button::new(("remove-model", index), ui::t("Remove Model"))
                     .start_icon(
                         Icon::new(IconName::Trash)
                             .size(IconSize::XSmall)
@@ -866,7 +889,7 @@ fn render_model_capabilities(
         .child(render_capability_checkbox(
             "supports-tools",
             index,
-            "Supports tools",
+            ui::t("Supports tools"),
             model.supports_tools,
             |model, state| model.supports_tools = state,
             cx,
@@ -874,7 +897,7 @@ fn render_model_capabilities(
         .child(render_capability_checkbox(
             "supports-images",
             index,
-            "Supports images",
+            ui::t("Supports images"),
             model.supports_images,
             |model, state| model.supports_images = state,
             cx,
@@ -883,7 +906,7 @@ fn render_model_capabilities(
             this.child(render_capability_checkbox(
                 "supports-parallel-tool-calls",
                 index,
-                "Supports parallel_tool_calls",
+                ui::t("Supports parallel_tool_calls"),
                 model.supports_parallel_tool_calls,
                 |model, state| model.supports_parallel_tool_calls = state,
                 cx,
@@ -891,7 +914,7 @@ fn render_model_capabilities(
             .child(render_capability_checkbox(
                 "supports-prompt-cache-key",
                 index,
-                "Supports prompt_cache_key",
+                ui::t("Supports prompt_cache_key"),
                 model.supports_prompt_cache_key,
                 |model, state| model.supports_prompt_cache_key = state,
                 cx,
@@ -899,7 +922,7 @@ fn render_model_capabilities(
             .child(render_capability_checkbox(
                 "supports-chat-completions",
                 index,
-                "Supports /chat/completions",
+                ui::t("Supports /chat/completions"),
                 model.supports_chat_completions,
                 |model, state| model.supports_chat_completions = state,
                 cx,
@@ -908,7 +931,7 @@ fn render_model_capabilities(
                 this.child(render_capability_checkbox(
                     "max-tokens-parameter",
                     index,
-                    "Uses max_tokens for output limit",
+                    ui::t("Uses max_tokens for output limit"),
                     model.max_tokens_parameter,
                     |model, state| model.max_tokens_parameter = state,
                     cx,
@@ -917,7 +940,7 @@ fn render_model_capabilities(
             .child(render_capability_checkbox(
                 "supports-thinking",
                 index,
-                "Supports thinking",
+                ui::t("Supports thinking"),
                 model.supports_thinking,
                 |model, state| model.supports_thinking = state,
                 cx,
@@ -933,7 +956,7 @@ fn render_model_capabilities(
                     this.child(render_capability_checkbox(
                         "interleaved-reasoning",
                         index,
-                        "Preserves thinking in chat history",
+                        ui::t("Preserves thinking in chat history"),
                         model.interleaved_reasoning,
                         |model, state| model.interleaved_reasoning = state,
                         cx,
@@ -975,7 +998,7 @@ fn render_reasoning_effort_selector(
             let is_selected = effort == selected;
             let settings_window = settings_window.clone();
             menu.push_item(
-                ui::ContextMenuEntry::new(effort.label())
+                ui::ContextMenuEntry::new(ui::t(effort.label()))
                     .toggleable(IconPosition::End, is_selected)
                     .handler(move |_window, cx| {
                         settings_window
@@ -996,17 +1019,17 @@ fn render_reasoning_effort_selector(
 
     v_flex()
         .gap_1()
-        .child(Label::new("Default reasoning effort").size(LabelSize::Small))
+        .child(Label::new(ui::t("Default reasoning effort")).size(LabelSize::Small))
         .child(
             DropdownMenu::new(
                 ElementId::Name(format!("reasoning-effort-selector-{index}").into()),
-                selected.label(),
+                ui::t(selected.label()),
                 menu,
             )
             .style(DropdownStyle::Outlined)
             .trigger_size(ButtonSize::Compact)
             .full_width(true)
-            .aria_label("Default reasoning effort"),
+            .aria_label(ui::t("Default reasoning effort")),
         )
 }
 
@@ -1028,7 +1051,7 @@ fn render_form_actions(cx: &mut Context<SettingsWindow>) -> impl IntoElement {
         .gap_1()
         .justify_end()
         .child(
-            Button::new("llm-provider-form-cancel", "Cancel").on_click(cx.listener(
+            Button::new("llm-provider-form-cancel", ui::t("Cancel")).on_click(cx.listener(
                 |this, _, window, cx| {
                     this.llm_provider_form = None;
                     this.pop_sub_page(window, cx);
@@ -1036,7 +1059,7 @@ fn render_form_actions(cx: &mut Context<SettingsWindow>) -> impl IntoElement {
             )),
         )
         .child(
-            Button::new("llm-provider-form-save", "Save Provider")
+            Button::new("llm-provider-form-save", ui::t("Save Provider"))
                 .style(ButtonStyle::Filled)
                 .on_click(cx.listener(|this, _, window, cx| {
                     save_llm_provider_form(this, window, cx);
@@ -1160,12 +1183,12 @@ fn save_llm_provider_form(
 
             settings_update
                 .await
-                .map_err(|_| anyhow::anyhow!("Settings update was canceled"))??;
+                .map_err(|_| anyhow::anyhow!(ui::t("Settings update was canceled")))??;
 
             let set_api_key = cx.update(|_window, cx| {
                 let provider = LanguageModelRegistry::read_global(cx)
                     .provider(&provider_id)
-                    .ok_or_else(|| anyhow::anyhow!("Provider was not registered"))?;
+                    .ok_or_else(|| anyhow::anyhow!(ui::t("Provider was not registered")))?;
                 anyhow::Ok(provider.set_api_key(Some(api_key), cx))
             })??;
             set_api_key.await?;
@@ -1202,7 +1225,7 @@ fn validate_llm_provider_form(
 ) -> Result<(String, String, String, ParsedModels), SharedString> {
     let provider_name = values.provider_name.clone();
     if provider_name.is_empty() {
-        return Err("Provider Name cannot be empty".into());
+        return Err(ui::t("Provider Name cannot be empty").into());
     }
 
     if LanguageModelRegistry::read_global(cx)
@@ -1213,17 +1236,17 @@ fn validate_llm_provider_form(
                 || provider.name().0.as_ref() == provider_name.as_str()
         })
     {
-        return Err("Provider Name is already taken by another provider".into());
+        return Err(ui::t("Provider Name is already taken by another provider").into());
     }
 
     let api_url = values.api_url.clone();
     if api_url.is_empty() {
-        return Err("API URL cannot be empty".into());
+        return Err(ui::t("API URL cannot be empty").into());
     }
 
     let api_key = values.api_key.clone();
     if api_key.is_empty() {
-        return Err("API Key cannot be empty".into());
+        return Err(ui::t("API Key cannot be empty").into());
     }
 
     let models = match values.kind {
@@ -1253,7 +1276,7 @@ fn validate_llm_provider_form(
             .all(|model| model_names.insert(model.name.clone())),
     };
     if !model_names_are_unique {
-        return Err("Model Names must be unique".into());
+        return Err(ui::t("Model Names must be unique").into());
     }
 
     Ok((provider_name, api_url, api_key, models))
@@ -1261,7 +1284,7 @@ fn validate_llm_provider_form(
 
 fn parse_model_name(model: &ModelValues) -> Result<String, SharedString> {
     if model.name.is_empty() {
-        return Err("Model Name cannot be empty".into());
+        return Err(ui::t("Model Name cannot be empty").into());
     }
     Ok(model.name.clone())
 }
@@ -1274,13 +1297,13 @@ fn parse_open_ai_model(
         display_name: None,
         max_completion_tokens: Some(parse_u64_field(
             &model.max_completion_tokens,
-            "Max Completion Tokens",
+            ui::t("Max Completion Tokens"),
         )?),
         max_output_tokens: Some(parse_u64_field(
             &model.max_output_tokens,
-            "Max Output Tokens",
+            ui::t("Max Output Tokens"),
         )?),
-        max_tokens: parse_u64_field(&model.max_tokens, "Max Tokens")?,
+        max_tokens: parse_u64_field(&model.max_tokens, ui::t("Max Tokens"))?,
         reasoning_effort: model.supports_thinking.then_some(model.reasoning_effort),
         capabilities: OpenAiCompatibleModelCapabilities {
             tools: model.supports_tools,
@@ -1302,11 +1325,11 @@ fn parse_anthropic_model(
     Ok(AnthropicCompatibleAvailableModel {
         name: parse_model_name(model)?,
         display_name: None,
-        max_tokens: parse_u64_field(&model.max_tokens, "Max Tokens")?,
+        max_tokens: parse_u64_field(&model.max_tokens, ui::t("Max Tokens"))?,
         tool_override: None,
         max_output_tokens: Some(parse_u64_field(
             &model.max_output_tokens,
-            "Max Output Tokens",
+            ui::t("Max Output Tokens"),
         )?),
         default_temperature: None,
         extra_beta_headers: Vec::new(),
@@ -1320,9 +1343,14 @@ fn parse_anthropic_model(
 }
 
 fn parse_u64_field(value: &str, name: &str) -> Result<u64, SharedString> {
-    value
-        .parse::<u64>()
-        .map_err(|_| format!("{name} must be a number").into())
+    value.parse::<u64>().map_err(|_| {
+        if ui::is_chinese() {
+            format!("{name}必须是数字")
+        } else {
+            format!("{name} must be a number")
+        }
+        .into()
+    })
 }
 
 #[cfg(test)]

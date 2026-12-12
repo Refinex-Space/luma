@@ -334,18 +334,25 @@ pub async fn open_remote_project(
                         window.prompt(
                             PromptLevel::Critical,
                             match connection_options {
-                                RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
-                                RemoteConnectionOptions::Wsl(_) => "Failed to connect to WSL",
+                                RemoteConnectionOptions::Ssh(_) => {
+                                    ui::t("Failed to connect over SSH")
+                                }
+                                RemoteConnectionOptions::Wsl(_) => {
+                                    ui::t("Failed to connect to WSL")
+                                }
                                 RemoteConnectionOptions::Docker(_) => {
-                                    "Failed to connect to Dev Container"
+                                    ui::t("Failed to connect to Dev Container")
                                 }
                                 #[cfg(any(test, feature = "test-support"))]
                                 RemoteConnectionOptions::Mock(_) => {
-                                    "Failed to connect to mock server"
+                                    ui::t("Failed to connect to mock server")
                                 }
                             },
                             Some(&format!("{e:#}")),
-                            &["Retry", "Cancel"],
+                            &[
+                                gpui::PromptButton::new(ui::t("Retry")),
+                                gpui::PromptButton::cancel(ui::t("Cancel")),
+                            ],
                             cx,
                         )
                     })?
@@ -395,18 +402,25 @@ pub async fn open_remote_project(
                         window.prompt(
                             PromptLevel::Critical,
                             match connection_options {
-                                RemoteConnectionOptions::Ssh(_) => "Failed to connect over SSH",
-                                RemoteConnectionOptions::Wsl(_) => "Failed to connect to WSL",
+                                RemoteConnectionOptions::Ssh(_) => {
+                                    ui::t("Failed to connect over SSH")
+                                }
+                                RemoteConnectionOptions::Wsl(_) => {
+                                    ui::t("Failed to connect to WSL")
+                                }
                                 RemoteConnectionOptions::Docker(_) => {
-                                    "Failed to connect to Dev Container"
+                                    ui::t("Failed to connect to Dev Container")
                                 }
                                 #[cfg(any(test, feature = "test-support"))]
                                 RemoteConnectionOptions::Mock(_) => {
-                                    "Failed to connect to mock server"
+                                    ui::t("Failed to connect to mock server")
                                 }
                             },
                             Some(&format!("{e:#}")),
-                            &["Retry", "Cancel"],
+                            &[
+                                gpui::PromptButton::new(ui::t("Retry")),
+                                gpui::PromptButton::cancel(ui::t("Cancel")),
+                            ],
                             cx,
                         )
                     })?

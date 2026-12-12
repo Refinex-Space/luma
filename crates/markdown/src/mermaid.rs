@@ -551,7 +551,9 @@ pub(crate) fn render_mermaid_diagram(
         let diagram = img(ImageSource::Render(image.clone()))
             .w(size.width)
             .h(size.height)
-            .with_fallback(|| Label::new("Failed to Load Mermaid Diagram").into_any_element());
+            .with_fallback(|| {
+                Label::new(ui::t("Failed to Load Mermaid Diagram")).into_any_element()
+            });
         let diagram =
             mermaid_scroll_container(markdown.clone(), source_offset, &scroll, on_zoom.clone())
                 .child(diagram)
@@ -562,14 +564,18 @@ pub(crate) fn render_mermaid_diagram(
             match render_result {
                 Some(Err(error)) => {
                     container = container.child(
-                        Label::new(format!("Diagram unavailable: {error}"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
+                        Label::new(if ui::is_chinese() {
+                            format!("图表不可用：{error}")
+                        } else {
+                            format!("Diagram unavailable: {error}")
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
                     );
                 }
                 None => {
                     container = container.child(
-                        Label::new("Rendering diagram…")
+                        Label::new(ui::t("Rendering diagram…"))
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     );
@@ -684,7 +690,7 @@ fn render_mermaid_tab_header(
             div()
                 .debug_selector(move || format!("mermaid-diagram-{source_offset}"))
                 .child(
-                    Button::new(preview_id, "Diagram")
+                    Button::new(preview_id, ui::t("Diagram"))
                         .label_size(LabelSize::Small)
                         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                         .toggle_state(!showing_code)
@@ -702,7 +708,7 @@ fn render_mermaid_tab_header(
             div()
                 .debug_selector(move || format!("mermaid-source-{source_offset}"))
                 .child(
-                    Button::new(code_id, "Source")
+                    Button::new(code_id, if ui::is_chinese() { "源码" } else { "Source" })
                         .label_size(LabelSize::Small)
                         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                         .toggle_state(showing_code)
@@ -749,12 +755,12 @@ fn render_mermaid_overlay_controls(
                     .icon_size(IconSize::Small)
                     .icon_color(Color::Muted)
                     .visible_on_hover("code_block")
-                    .tooltip(Tooltip::text("Enlarge diagram"))
+                    .tooltip(Tooltip::text(ui::t("Enlarge diagram")))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         open(
                             ImageSource::Render(image.clone()),
-                            "Mermaid diagram".into(),
+                            ui::t("Mermaid diagram").into(),
                             window,
                             cx,
                         );
@@ -778,9 +784,13 @@ fn render_mermaid_zoom_indicator(
     h_flex()
         .gap_0p5()
         .child(
-            Label::new(format!("Zoom {percentage}%"))
-                .size(LabelSize::Small)
-                .color(Color::Muted),
+            Label::new(if ui::is_chinese() {
+                format!("缩放 {percentage}%")
+            } else {
+                format!("Zoom {percentage}%")
+            })
+            .size(LabelSize::Small)
+            .color(Color::Muted),
         )
         .child(
             IconButton::new(
@@ -789,7 +799,7 @@ fn render_mermaid_zoom_indicator(
             )
             .icon_size(IconSize::Small)
             .icon_color(Color::Muted)
-            .tooltip(Tooltip::text("Reset Zoom"))
+            .tooltip(Tooltip::text(ui::t("Reset Zoom")))
             .on_click(move |_event, window, cx| {
                 let zoom_changed = markdown.update(cx, |markdown, cx| {
                     let current_zoom = markdown.mermaid_zoom_level(source_offset);

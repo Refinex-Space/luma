@@ -634,7 +634,7 @@ impl Editor {
         // Create the prompt editor for the review input
         let prompt_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Add a review comment...", window, cx);
+            editor.set_placeholder_text(ui::t("Add a review comment..."), window, cx);
             editor
         });
 
@@ -1054,7 +1054,9 @@ impl Editor {
                     .border_color(icon_color.opacity(0.5))
             })
             .child(Icon::new(IconName::Plus).size(IconSize::Small))
-            .tooltip(Tooltip::text("Add Review (drag to select multiple lines)"))
+            .tooltip(Tooltip::text(ui::t(
+                "Add Review (drag to select multiple lines)",
+            )))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |editor, _event: &gpui::MouseDownEvent, window, cx| {
@@ -2506,9 +2508,17 @@ impl Editor {
                     let start_line = start + 1;
                     let end_line = end + 1;
                     if start_line == end_line {
-                        format!("Line {start_line}")
+                        if ui::is_chinese() {
+                            format!("第 {start_line} 行")
+                        } else {
+                            format!("Line {start_line}")
+                        }
                     } else {
-                        format!("Lines {start_line}-{end_line}")
+                        if ui::is_chinese() {
+                            format!("第 {start_line}–{end_line} 行")
+                        } else {
+                            format!("Lines {start_line}-{end_line}")
+                        }
                     }
                 })
                 .collect();
@@ -2637,7 +2647,7 @@ impl Editor {
                                 IconButton::new("diff-review-close", IconName::Close)
                                     .icon_color(ui::Color::Muted)
                                     .icon_size(action_icon_size)
-                                    .tooltip(Tooltip::text("Close"))
+                                    .tooltip(Tooltip::text(ui::t("Close")))
                                     .on_click(|_, window, cx| {
                                         window
                                             .dispatch_action(Box::new(crate::actions::Cancel), cx);
@@ -2647,7 +2657,7 @@ impl Editor {
                                 IconButton::new("diff-review-add", IconName::Return)
                                     .icon_color(ui::Color::Muted)
                                     .icon_size(action_icon_size)
-                                    .tooltip(Tooltip::text("Add comment"))
+                                    .tooltip(Tooltip::text(ui::t("Add comment")))
                                     .on_click(|_, window, cx| {
                                         window.dispatch_action(
                                             Box::new(crate::actions::SubmitDiffReviewComment),
@@ -2714,11 +2724,15 @@ impl Editor {
                         .color(ui::Color::Muted),
                     )
                     .child(
-                        Label::new(format!(
-                            "{} Comment{}",
-                            comment_count,
-                            if comment_count == 1 { "" } else { "s" }
-                        ))
+                        Label::new(if ui::is_chinese() {
+                            format!("{comment_count} 条评论")
+                        } else {
+                            format!(
+                                "{} Comment{}",
+                                comment_count,
+                                if comment_count == 1 { "" } else { "s" }
+                            )
+                        })
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                     ),
@@ -2807,7 +2821,7 @@ impl Editor {
                         )
                         .icon_color(ui::Color::Muted)
                         .icon_size(action_icon_size)
-                        .tooltip(Tooltip::text("Cancel"))
+                        .tooltip(Tooltip::text(ui::t("Cancel")))
                         .on_click(move |_, window, cx| {
                             window.dispatch_action(
                                 Box::new(crate::actions::CancelEditReviewComment {
@@ -2824,7 +2838,7 @@ impl Editor {
                         )
                         .icon_color(ui::Color::Muted)
                         .icon_size(action_icon_size)
-                        .tooltip(Tooltip::text("Confirm"))
+                        .tooltip(Tooltip::text(ui::t("Confirm")))
                         .on_click(move |_, window, cx| {
                             window.dispatch_action(
                                 Box::new(crate::actions::ConfirmEditReviewComment {
@@ -3062,14 +3076,14 @@ pub fn render_diff_hunk_controls(
         .gap_0p5()
         .when(show_stage_or_unstage, |el| {
             el.child(if status.has_secondary_hunk() {
-                Button::new(("stage", row as u64), "Stage")
+                Button::new(("stage", row as u64), ui::t("Stage"))
                     .size(ButtonSize::Compact)
                     .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
                         move |_window, cx| {
                             Tooltip::for_action_in(
-                                "Stage Hunk",
+                                ui::t("Stage Hunk"),
                                 &::git::ToggleStaged,
                                 &focus_handle,
                                 cx,
@@ -3090,14 +3104,14 @@ pub fn render_diff_hunk_controls(
                         }
                     })
             } else {
-                Button::new(("unstage", row as u64), "Unstage")
+                Button::new(("unstage", row as u64), ui::t("Unstage"))
                     .size(ButtonSize::Compact)
                     .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
                         move |_window, cx| {
                             Tooltip::for_action_in(
-                                "Unstage Hunk",
+                                ui::t("Unstage Hunk"),
                                 &::git::ToggleStaged,
                                 &focus_handle,
                                 cx,
@@ -3121,13 +3135,13 @@ pub fn render_diff_hunk_controls(
         })
         .when(show_restore, |el| {
             el.child(
-                Button::new(("restore", row as u64), "Restore")
+                Button::new(("restore", row as u64), ui::t("Restore"))
                     .size(ButtonSize::Compact)
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
                         move |_window, cx| {
                             Tooltip::for_action_in(
-                                "Restore Hunk",
+                                ui::t("Restore Hunk"),
                                 &::git::Restore,
                                 &focus_handle,
                                 cx,
@@ -3157,7 +3171,7 @@ pub fn render_diff_hunk_controls(
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
                         move |_window, cx| {
-                            Tooltip::for_action_in("Next Hunk", &GoToHunk, &focus_handle, cx)
+                            Tooltip::for_action_in(ui::t("Next Hunk"), &GoToHunk, &focus_handle, cx)
                         }
                     })
                     .on_click({
@@ -3189,7 +3203,7 @@ pub fn render_diff_hunk_controls(
                         let focus_handle = editor.focus_handle(cx);
                         move |_window, cx| {
                             Tooltip::for_action_in(
-                                "Previous Hunk",
+                                ui::t("Previous Hunk"),
                                 &GoToPreviousHunk,
                                 &focus_handle,
                                 cx,

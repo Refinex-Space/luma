@@ -695,13 +695,13 @@ impl KernelStatus {
 impl ToString for KernelStatus {
     fn to_string(&self) -> String {
         match self {
-            KernelStatus::Idle => "Idle".to_string(),
-            KernelStatus::Busy => "Busy".to_string(),
-            KernelStatus::Starting => "Starting".to_string(),
-            KernelStatus::Error => "Error".to_string(),
-            KernelStatus::ShuttingDown => "Shutting Down".to_string(),
-            KernelStatus::Shutdown => "Shutdown".to_string(),
-            KernelStatus::Restarting => "Restarting".to_string(),
+            KernelStatus::Idle => ui::t("Idle").to_string(),
+            KernelStatus::Busy => ui::t("Busy").to_string(),
+            KernelStatus::Starting => ui::t("Starting").to_string(),
+            KernelStatus::Error => ui::t("Error").to_string(),
+            KernelStatus::ShuttingDown => ui::t("Shutting Down").to_string(),
+            KernelStatus::Shutdown => ui::t("Shutdown").to_string(),
+            KernelStatus::Restarting => ui::t("Restarting").to_string(),
         }
     }
 }

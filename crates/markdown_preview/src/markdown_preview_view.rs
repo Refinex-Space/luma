@@ -1532,8 +1532,8 @@ impl MarkdownPreviewView {
                 .occlude()
                 .children(
                     [
-                        (IconName::Copy, "Copy text"),
-                        (IconName::Code, "Copy as Markdown"),
+                        (IconName::Copy, ui::t("Copy text")),
+                        (IconName::Code, ui::t("Copy as Markdown")),
                     ]
                     .into_iter()
                     .enumerate()
@@ -2073,7 +2073,7 @@ impl Item for MarkdownPreviewView {
                 "{mode} {}",
                 util::truncate_and_trailoff(&editor.title(cx), max_title_len)
             ),
-            None => "Markdown Preview".to_string(),
+            None => ui::t("Markdown Preview").to_string(),
         };
         let description = editor
             .zip(params.detail)
@@ -2123,7 +2123,7 @@ impl Item for MarkdownPreviewView {
                 let mode = self.writing.mode_name();
                 format!("{mode} {title}").into()
             })
-            .unwrap_or_else(|| SharedString::from("Markdown Preview"))
+            .unwrap_or_else(|| SharedString::from(ui::t("Markdown Preview")))
     }
 
     // Save As writes the source file, so suggest its name rather than the tab text, which can be a
@@ -2132,7 +2132,7 @@ impl Item for MarkdownPreviewView {
         self.active_editor
             .as_ref()
             .map(|editor_state| editor_state.editor.read(cx).suggested_filename(cx))
-            .unwrap_or_else(|| SharedString::from("Markdown Preview"))
+            .unwrap_or_else(|| SharedString::from(ui::t("Markdown Preview")))
     }
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
@@ -2152,7 +2152,10 @@ impl Item for MarkdownPreviewView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<(SharedString, Box<dyn Action>)> {
-        vec![("Show Source".into(), Box::new(CloseAndReturnToEditor))]
+        vec![(
+            ui::t("Show Source").into(),
+            Box::new(CloseAndReturnToEditor),
+        )]
     }
 
     fn added_to_workspace(
@@ -2390,8 +2393,8 @@ fn back_to_top_button(
         .occlude()
         .debug_selector(|| "markdown-back-to-top".into())
         .role(gpui::Role::Button)
-        .aria_label("Back to top")
-        .tooltip(ui::Tooltip::text("Back to top"))
+        .aria_label(ui::t("Back to top"))
+        .tooltip(ui::Tooltip::text(ui::t("Back to top")))
         .on_click(on_click)
         .child(Icon::new(IconName::ArrowUp).size(IconSize::Small))
 }
@@ -2552,9 +2555,9 @@ impl Render for MarkdownPreviewView {
                                     },
                                 )
                                 .tooltip(ui::Tooltip::text(if zoomed {
-                                    "Restore document pane"
+                                    ui::t("Restore document pane")
                                 } else {
-                                    "Expand document pane"
+                                    ui::t("Expand document pane")
                                 }))
                                 .on_click(move |_, window, cx| {
                                     pane.update(cx, |pane, cx| {

@@ -478,7 +478,7 @@ impl BranchNameModal {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             if matches!(action, BranchNameAction::CreateFrom(_)) {
-                editor.set_placeholder_text("New branch name", window, cx);
+                editor.set_placeholder_text(ui::t("New branch name"), window, cx);
             } else {
                 editor.set_text(current_branch.clone(), window, cx);
                 editor.select_all(&Default::default(), window, cx);
@@ -519,7 +519,7 @@ impl BranchNameModal {
                         Ok(())
                     })
                     .detach_and_prompt_err(
-                        "Failed to rename branch",
+                        ui::t("Failed to rename branch"),
                         window,
                         cx,
                         |_, _, _| None,
@@ -558,9 +558,17 @@ impl Render for BranchNameModal {
         let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
         let create = matches!(self.action, BranchNameAction::CreateFrom(_));
         let title = if create {
-            format!("New Branch from {}", self.current_branch)
+            if ui::is_chinese() {
+                format!("基于 {} 新建分支", self.current_branch)
+            } else {
+                format!("New Branch from {}", self.current_branch)
+            }
         } else {
-            format!("Rename Branch ({})", self.current_branch)
+            if ui::is_chinese() {
+                format!("重命名分支（{}）", self.current_branch)
+            } else {
+                format!("Rename Branch ({})", self.current_branch)
+            }
         };
         let invalid = new_name.is_empty()
             || new_name.starts_with('-')
@@ -600,16 +608,16 @@ impl Render for BranchNameModal {
                                         .truncate(),
                                 ),
                             )
-                            .child(Button::new("cancel", "Cancel").on_click(
+                            .child(Button::new("cancel", ui::t("Cancel")).on_click(
                                 cx.listener(|this, _, window, cx| this.cancel(&Cancel, window, cx)),
                             ))
                             .child(
                                 Button::new(
                                     "confirm",
                                     if create {
-                                        "Create and Switch"
+                                        ui::t("Create and Switch")
                                     } else {
-                                        "Rename"
+                                        ui::t("Rename")
                                     },
                                 )
                                 .style(ButtonStyle::Filled)
@@ -642,7 +650,7 @@ impl CreateTagModal {
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Tag name", window, cx);
+            editor.set_placeholder_text(ui::t("Tag name"), window, cx);
             editor
         });
         Self {
@@ -677,10 +685,17 @@ impl CreateTagModal {
         let repo = self.repo.clone();
         let commit = self.commit.to_string();
         let workspace = self.workspace.clone();
-        let success_message = format!(
-            "Created tag \"{tag_name}\" at {}",
-            self.tag_target_commit_label()
-        );
+        let success_message = if ui::is_chinese() {
+            format!(
+                "已在 {} 创建标签“{tag_name}”",
+                self.tag_target_commit_label()
+            )
+        } else {
+            format!(
+                "Created tag \"{tag_name}\" at {}",
+                self.tag_target_commit_label()
+            )
+        };
         cx.spawn(async move |_, cx| {
             repo.update(cx, |repo, _| repo.create_tag(tag_name, commit))
                 .await??;
@@ -693,9 +708,12 @@ impl CreateTagModal {
                 .log_err();
             Ok(())
         })
-        .detach_and_prompt_err("Failed to create tag", window, cx, |error, _, _| {
-            Some(error.to_string())
-        });
+        .detach_and_prompt_err(
+            ui::t("Failed to create tag"),
+            window,
+            cx,
+            |error, _, _| Some(error.to_string()),
+        );
         cx.emit(DismissEvent);
     }
 }
@@ -710,7 +728,11 @@ impl Focusable for CreateTagModal {
 
 impl Render for CreateTagModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = format!("Create Tag at {}", self.tag_target_commit_label());
+        let title = if ui::is_chinese() {
+            format!("在 {} 创建标签", self.tag_target_commit_label())
+        } else {
+            format!("Create Tag at {}", self.tag_target_commit_label())
+        };
         v_flex()
             .key_context("CreateTagModal")
             .on_action(cx.listener(Self::cancel))
@@ -825,7 +847,7 @@ impl RefPickerModal {
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Enter git ref...", window, cx);
+            editor.set_placeholder_text(ui::t("Enter git ref..."), window, cx);
             editor
         });
 
@@ -926,7 +948,7 @@ impl RefPickerModal {
                     }
                     Ok(Err(_)) | Err(_) => {
                         workspace.update(cx, |workspace, cx| {
-                            let error = anyhow::anyhow!("View commit failed");
+                            let error = anyhow::anyhow!(ui::t("View commit failed"));
                             Self::show_git_error_toast(&git_ref_string, error, workspace, cx);
                         })?;
                     }
@@ -1009,7 +1031,7 @@ impl Render for RefPickerModal {
                     .w_full()
                     .gap_1p5()
                     .child(Icon::new(IconName::Hash).size(IconSize::XSmall))
-                    .child(Headline::new("View Commit").size(HeadlineSize::XSmall)),
+                    .child(Headline::new(ui::t("View Commit")).size(HeadlineSize::XSmall)),
             )
             .child(div().px_3().w_full().child(self.editor.clone()))
             .when_some(commit_preview, |el, preview| {
@@ -1114,7 +1136,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Fetch",
+            ui::t("Fetch"),
             0,
             0,
             Some(IconName::ArrowCircle),
@@ -1125,7 +1147,7 @@ mod remote_button {
             },
             move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Fetch updates from remote",
+                    ui::t("Fetch updates from remote"),
                     Some(&git::Fetch),
                     "git fetch",
                     &keybinding_target,
@@ -1144,7 +1166,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Push",
+            ui::t("Push"),
             ahead as usize,
             0,
             None,
@@ -1155,7 +1177,7 @@ mod remote_button {
             },
             move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Push committed changes to remote",
+                    ui::t("Push committed changes to remote"),
                     Some(&git::Push),
                     "git push",
                     &keybinding_target,
@@ -1175,7 +1197,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Pull",
+            ui::t("Pull"),
             ahead as usize,
             behind as usize,
             None,
@@ -1185,7 +1207,13 @@ mod remote_button {
                 window.dispatch_action(Box::new(git::Pull), cx);
             },
             move |_window, cx| {
-                Tooltip::with_meta_in("Pull", Some(&git::Pull), "git pull", &keybinding_target, cx)
+                Tooltip::with_meta_in(
+                    ui::t("Pull"),
+                    Some(&git::Pull),
+                    "git pull",
+                    &keybinding_target,
+                    cx,
+                )
             },
         )
     }
@@ -1198,7 +1226,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Publish",
+            ui::t("Publish"),
             0,
             0,
             Some(IconName::ExpandUp),
@@ -1209,7 +1237,7 @@ mod remote_button {
             },
             move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Publish branch to remote",
+                    ui::t("Publish branch to remote"),
                     Some(&git::Push),
                     "git push --set-upstream",
                     &keybinding_target,
@@ -1227,7 +1255,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Republish",
+            ui::t("Republish"),
             0,
             0,
             Some(IconName::ExpandUp),
@@ -1238,7 +1266,7 @@ mod remote_button {
             },
             move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Re-publish branch to remote",
+                    ui::t("Re-publish branch to remote"),
                     Some(&git::Push),
                     "git push --set-upstream",
                     &keybinding_target,
@@ -1250,9 +1278,9 @@ mod remote_button {
 
     fn in_progress_tooltip(operation: RemoteOperationKind) -> &'static str {
         match operation {
-            RemoteOperationKind::Fetch => "Fetch in Progress…",
-            RemoteOperationKind::Pull => "Pull in Progress…",
-            RemoteOperationKind::Push => "Push in Progress…",
+            RemoteOperationKind::Fetch => ui::t("Fetch in Progress…"),
+            RemoteOperationKind::Pull => ui::t("Pull in Progress…"),
+            RemoteOperationKind::Push => ui::t("Push in Progress…"),
         }
     }
 
@@ -1277,14 +1305,14 @@ mod remote_button {
                             menu.parent_key_context(menu_key_context)
                         })
                         .context(keybinding_target.clone())
-                        .action("Fetch", git::Fetch.boxed_clone())
-                        .action("Fetch From", git::FetchFrom.boxed_clone())
-                        .action("Pull", git::Pull.boxed_clone())
-                        .action("Pull (Rebase)", git::PullRebase.boxed_clone())
+                        .action(ui::t("Fetch"), git::Fetch.boxed_clone())
+                        .action(ui::t("Fetch From"), git::FetchFrom.boxed_clone())
+                        .action(ui::t("Pull"), git::Pull.boxed_clone())
+                        .action(ui::t("Pull (Rebase)"), git::PullRebase.boxed_clone())
                         .separator()
-                        .action("Push", git::Push.boxed_clone())
-                        .action("Push To", git::PushTo.boxed_clone())
-                        .action("Force Push", git::ForcePush.boxed_clone())
+                        .action(ui::t("Push"), git::Push.boxed_clone())
+                        .action(ui::t("Push To"), git::PushTo.boxed_clone())
+                        .action(ui::t("Force Push"), git::ForcePush.boxed_clone())
                 }))
             })
             .anchor(Anchor::TopRight)
@@ -1486,7 +1514,7 @@ impl GitCloneModal {
     pub fn show(panel: Entity<GitPanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let repo_input = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Enter repository URL…", window, cx);
+            editor.set_placeholder_text(ui::t("Enter repository URL…"), window, cx);
             editor
         });
         let focus_handle = repo_input.focus_handle(cx);
@@ -1530,12 +1558,12 @@ impl Render for GitCloneModal {
                     .rounded_b_sm()
                     .bg(cx.theme().colors().editor_background)
                     .child(
-                        Label::new("Clone a repository from GitHub or other sources.")
+                        Label::new(ui::t("Clone a repository from GitHub or other sources."))
                             .color(Color::Muted)
                             .size(LabelSize::Small),
                     )
                     .child(
-                        Button::new("learn-more", "Learn More")
+                        Button::new("learn-more", ui::t("Learn More"))
                             .label_size(LabelSize::Small)
                             .end_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::XSmall))
                             .on_click(|_, _, cx| {

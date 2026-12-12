@@ -1,5 +1,7 @@
 {
   "$schema": "zed://schemas/settings",
+  // Display language ("en" or "zh-CN"). Restart Luma to apply changes.
+  "ui_language": "en",
   "experimental": {
     "permissions": {
       "default": "allowed",

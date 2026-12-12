@@ -141,7 +141,7 @@ fn files_not_created_on_launch(errors: HashMap<io::ErrorKind, Vec<&Path>>) {
                                 gpui::PromptLevel::Critical,
                                 &message,
                                 Some(&error_details),
-                                &["Exit"],
+                                &[ui::t("Exit")],
                                 cx,
                             );
 
@@ -508,6 +508,10 @@ fn main() {
         settings::init(cx);
         zlog_settings::init(cx);
         zed::watch_settings_files(fs.clone(), cx);
+        ui::i18n::init(match settings::UiLanguageSetting::get_global(cx).0 {
+            settings::UiLanguage::English => ui::i18n::Locale::English,
+            settings::UiLanguage::SimplifiedChinese => ui::i18n::Locale::SimplifiedChinese,
+        });
         handle_keymap_file_changes(user_keymap_file_rx, user_keymap_watcher, cx);
 
         let user_agent = format!(

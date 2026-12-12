@@ -2400,7 +2400,7 @@ impl MarkdownElement {
                 let title = alt_text
                     .clone()
                     .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| "Image".into());
+                    .unwrap_or_else(|| ui::t("Image").into());
                 div()
                     .debug_selector(|| "expand-document-image".into())
                     .absolute()
@@ -2419,8 +2419,8 @@ impl MarkdownElement {
                             ("expand-markdown-image", range.start),
                             IconName::Maximize,
                         )
-                        .aria_label("Expand image")
-                        .tooltip(ui::Tooltip::text("Expand image"))
+                        .aria_label(ui::t("Expand image"))
+                        .tooltip(ui::Tooltip::text(ui::t("Expand image")))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             open(source.clone(), title.clone(), window, cx);
@@ -2475,7 +2475,7 @@ impl MarkdownElement {
                 let title = alt_text
                     .clone()
                     .filter(|text| !text.is_empty())
-                    .unwrap_or_else(|| "Image".into());
+                    .unwrap_or_else(|| ui::t("Image").into());
                 wrapper
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2603,11 +2603,11 @@ impl MarkdownElement {
 
         let header = kind.map(|kind| {
             let (icon_name, label) = match kind {
-                BlockQuoteKind::Note => (IconName::Info, "Note"),
-                BlockQuoteKind::Tip => (IconName::Sparkle, "Tip"),
-                BlockQuoteKind::Important => (IconName::Chat, "Important"),
-                BlockQuoteKind::Warning => (IconName::Warning, "Warning"),
-                BlockQuoteKind::Caution => (IconName::Stop, "Caution"),
+                BlockQuoteKind::Note => (IconName::Info, ui::t("Note")),
+                BlockQuoteKind::Tip => (IconName::Sparkle, ui::t("Tip")),
+                BlockQuoteKind::Important => (IconName::Chat, ui::t("Important")),
+                BlockQuoteKind::Warning => (IconName::Warning, ui::t("Warning")),
+                BlockQuoteKind::Caution => (IconName::Stop, ui::t("Caution")),
             };
             h_flex()
                 .gap_1()
@@ -3557,7 +3557,7 @@ impl Element for MarkdownElement {
                                             })
                                             .filter(|name| !name.is_empty())
                                             .map(SharedString::new)
-                                            .unwrap_or_else(|| "Plain text".into());
+                                            .unwrap_or_else(|| ui::t("Plain text").into());
                                         let header = render_code_card_header(
                                             range.start,
                                             language_name,
@@ -4174,7 +4174,7 @@ impl Element for MarkdownElement {
                         .when_some(self.on_formula_edit.clone(), |element, edit| {
                             element
                                 .cursor(gpui::CursorStyle::IBeam)
-                                .aria_label("Edit formula")
+                                .aria_label(ui::t("Edit formula"))
                                 .when(display, |element| {
                                     element
                                         .rounded_md()
@@ -4438,15 +4438,19 @@ fn image_fallback_element(
         .filter(|alt| !alt.is_empty())
         .unwrap_or_else(|| dest_url.clone());
 
-    let label = format!("Failed to Load: {link_label}");
+    let label = if ui::is_chinese() {
+        format!("加载失败：{link_label}")
+    } else {
+        format!("Failed to Load: {link_label}")
+    };
 
     div()
         .id("image-fallback")
         .min_w_0()
         .child(Label::new(label).color(Color::Warning).underline())
-        .tooltip(Tooltip::text(
+        .tooltip(Tooltip::text(ui::t(
             "Image failed to load. Open `zed: log` for more details.",
-        ))
+        )))
         .when(open_image_url_on_click, |this| {
             this.cursor_pointer()
                 .on_click(move |_, _, cx| cx.open_url(&dest_url))
@@ -4545,7 +4549,7 @@ fn render_code_card_header(
             Button::new(("edit-code-language", id), language)
                 .size(ui::ButtonSize::Compact)
                 .label_size(LabelSize::Small)
-                .tooltip(Tooltip::text("Change code language"))
+                .tooltip(Tooltip::text(ui::t("Change code language")))
                 .on_click(move |_, window, cx| edit(range.clone(), window, cx))
                 .into_any_element()
         } else {
@@ -4563,9 +4567,9 @@ fn render_wrap_code_block_button(
     markdown: Entity<Markdown>,
 ) -> impl IntoElement {
     let (icon, tooltip) = if is_wrapped {
-        (IconName::TextUnwrap, "Unwrap Content")
+        (IconName::TextUnwrap, ui::t("Unwrap Content"))
     } else {
-        (IconName::TextWrap, "Wrap Content")
+        (IconName::TextWrap, ui::t("Wrap Content"))
     };
     let button_id = ElementId::NamedChild(
         Arc::new(ElementId::from(("wrap-code-block", markdown.entity_id()))),

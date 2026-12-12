@@ -182,8 +182,8 @@ impl MarkdownElement {
                 let markdown = self.markdown.downgrade();
                 let menu = menu.clone();
                 let (label, id) = match axis {
-                    TableAxis::Row => ("Row actions", "markdown-row-grip"),
-                    TableAxis::Column => ("Column actions", "markdown-column-grip"),
+                    TableAxis::Row => (ui::t("Row actions"), "markdown-row-grip"),
+                    TableAxis::Column => (ui::t("Column actions"), "markdown-column-grip"),
                 };
                 let handle = PopoverMenuHandle::default();
                 let dot_color = cx.theme().colors().text_muted;

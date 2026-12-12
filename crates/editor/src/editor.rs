@@ -1716,8 +1716,8 @@ enum GutterButtonIntent {
 impl GutterButtonIntent {
     fn as_str(&self) -> &'static str {
         match self {
-            Self::SetBookmark => "Set Bookmark",
-            Self::SetBreakpoint => "Set Breakpoint",
+            Self::SetBookmark => ui::t("Set Bookmark"),
+            Self::SetBreakpoint => ui::t("Set Breakpoint"),
         }
     }
 
@@ -1761,23 +1761,30 @@ impl GutterButtonTooltip {
     }
 
     fn meta_text(&self, cx: &App) -> String {
-        const RIGHT_CLICK_HINT: &str = "right-click for more options";
+        let right_click_hint = ui::t("right-click for more options");
 
         if self.primary == self.secondary {
-            return RIGHT_CLICK_HINT.to_string();
+            return right_click_hint.to_string();
         }
         let modifier_as_text = gpui::Keystroke {
             modifiers: Modifiers::secondary_key(cx),
             ..Default::default()
         };
         let secondary = match self.secondary {
-            GutterButtonIntent::SetBookmark => "bookmark",
-            GutterButtonIntent::SetBreakpoint => "breakpoint",
+            GutterButtonIntent::SetBookmark => ui::t("bookmark"),
+            GutterButtonIntent::SetBreakpoint => ui::t("breakpoint"),
         };
-        format!(
-            "{}-click to add a {secondary}\n{RIGHT_CLICK_HINT}",
-            modifier_as_text.display(cx.platform_info().os)
-        )
+        if ui::is_chinese() {
+            format!(
+                "按住 {} 点击以添加{secondary}\n{right_click_hint}",
+                modifier_as_text.display(cx.platform_info().os)
+            )
+        } else {
+            format!(
+                "{}-click to add a {secondary}\n{right_click_hint}",
+                modifier_as_text.display(cx.platform_info().os)
+            )
+        }
     }
 }
 
@@ -2244,7 +2251,7 @@ impl Editor {
                             Self::open_transaction_for_hidden_buffers(
                                 workspace,
                                 transaction.clone(),
-                                "LSP Edit".to_string(),
+                                ui::t("LSP Edit").to_string(),
                                 window,
                                 cx,
                             );
@@ -3010,7 +3017,7 @@ impl Editor {
         cx: &mut Context<Workspace>,
     ) {
         Self::new_in_workspace(workspace, window, cx).detach_and_prompt_err(
-            "Failed to create buffer",
+            ui::t("Failed to create buffer"),
             window,
             cx,
             |e, _, _| match e.error_code() {
@@ -3098,7 +3105,7 @@ impl Editor {
             })?;
             anyhow::Ok(())
         })
-        .detach_and_prompt_err("Failed to create buffer", window, cx, |e, _, _| {
+        .detach_and_prompt_err(ui::t("Failed to create buffer"), window, cx, |e, _, _| {
             match e.error_code() {
                 ErrorCode::RemoteUpgradeRequired => Some(format!(
                 "The remote instance of Zed does not support this yet. It must be upgraded to {}",
@@ -4400,9 +4407,9 @@ impl Editor {
             }))
             .tooltip(move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Remove Bookmark",
+                    ui::t("Remove Bookmark"),
                     Some(&ToggleBookmark),
-                    SharedString::from("Right-click for more options"),
+                    SharedString::from(ui::t("Right-click for more options")),
                     &focus_handle,
                     cx,
                 )
@@ -4487,47 +4494,47 @@ impl Editor {
             .map(|(anchor, bp)| (anchor, Arc::from(bp)));
 
         let log_breakpoint_msg = if breakpoint.as_ref().is_some_and(|bp| bp.1.message.is_some()) {
-            "Edit Log Breakpoint"
+            ui::t("Edit Log Breakpoint")
         } else {
-            "Set Log Breakpoint"
+            ui::t("Set Log Breakpoint")
         };
 
         let condition_breakpoint_msg = if breakpoint
             .as_ref()
             .is_some_and(|bp| bp.1.condition.is_some())
         {
-            "Edit Condition Breakpoint"
+            ui::t("Edit Condition Breakpoint")
         } else {
-            "Set Condition Breakpoint"
+            ui::t("Set Condition Breakpoint")
         };
 
         let hit_condition_breakpoint_msg = if breakpoint
             .as_ref()
             .is_some_and(|bp| bp.1.hit_condition.is_some())
         {
-            "Edit Hit Condition Breakpoint"
+            ui::t("Edit Hit Condition Breakpoint")
         } else {
-            "Set Hit Condition Breakpoint"
+            ui::t("Set Hit Condition Breakpoint")
         };
 
         let set_breakpoint_msg = if breakpoint.as_ref().is_some() {
-            "Unset Breakpoint"
+            ui::t("Unset Breakpoint")
         } else {
-            "Set Breakpoint"
+            ui::t("Set Breakpoint")
         };
 
         let git_blame_msg = if self.show_git_blame_gutter {
-            "Close Git Blame"
+            ui::t("Close Git Blame")
         } else {
-            "Open Git Blame"
+            ui::t("Open Git Blame")
         };
 
         let bookmark = self.bookmark_at_row(row, &snapshot, cx);
 
         let set_bookmark_msg = if bookmark.as_ref().is_some() {
-            "Remove Bookmark"
+            ui::t("Remove Bookmark")
         } else {
-            "Add Bookmark"
+            ui::t("Add Bookmark")
         };
         let has_bookmark = bookmark.as_ref().is_some();
 
@@ -4544,12 +4551,14 @@ impl Editor {
 
         let toggle_state_entry: Option<(&str, Box<dyn Action>)> =
             breakpoint.as_ref().map(|bp| match bp.1.state {
-                BreakpointState::Enabled => {
-                    ("Disable", crate::actions::DisableBreakpoint.boxed_clone())
-                }
-                BreakpointState::Disabled => {
-                    ("Enable", crate::actions::EnableBreakpoint.boxed_clone())
-                }
+                BreakpointState::Enabled => (
+                    ui::t("Disable"),
+                    crate::actions::DisableBreakpoint.boxed_clone(),
+                ),
+                BreakpointState::Disabled => (
+                    ui::t("Enable"),
+                    crate::actions::EnableBreakpoint.boxed_clone(),
+                ),
             });
 
         let (anchor, breakpoint) =
@@ -4561,7 +4570,7 @@ impl Editor {
                 .when_some(
                     clear_runnable_task_status,
                     |this, (buffer_id, buffer_row)| {
-                        this.entry("Clear Run Status", None, {
+                        this.entry(ui::t("Clear Run Status"), None, {
                             let weak_editor = weak_editor.clone();
                             move |_window, cx| {
                                 weak_editor
@@ -4577,7 +4586,7 @@ impl Editor {
                 .when(run_to_cursor, |this| {
                     let weak_editor = weak_editor.clone();
                     this.entry(
-                        "Run to Cursor",
+                        ui::t("Run to Cursor"),
                         Some(RunToCursor.boxed_clone()),
                         move |window, cx| {
                             weak_editor
@@ -4717,7 +4726,7 @@ impl Editor {
                 })
                 .when(has_bookmark, |this| {
                     this.entry(
-                        "Edit Bookmark",
+                        ui::t("Edit Bookmark"),
                         Some(EditBookmark.boxed_clone()),
                         move |window, cx| {
                             weak_editor
@@ -4764,19 +4773,19 @@ impl Editor {
             modifiers: Modifiers::secondary_key(cx),
             ..Default::default()
         };
-        let primary_action_text = "Unset breakpoint";
+        let primary_action_text = ui::t("Unset breakpoint");
         let focus_handle = self.focus_handle.clone();
         let has_context_menu = self.has_mouse_context_menu();
 
         let meta = if is_rejected {
-            SharedString::from("No executable code is associated with this line.")
+            SharedString::from(ui::t("No executable code is associated with this line."))
         } else if !breakpoint.is_disabled() {
             SharedString::from(format!(
                 "{}-click to disable\nright-click for more options",
                 alt_as_text.display(cx.platform_info().os)
             ))
         } else {
-            SharedString::from("Right-click for more options")
+            SharedString::from(ui::t("Right-click for more options"))
         };
         IconButton::new(("breakpoint_indicator", row.0 as usize), icon)
             .icon_size(IconSize::XSmall)
@@ -6309,13 +6318,13 @@ impl Editor {
         .unwrap_or_default();
 
         let placeholder_text = match edit_action {
-            BreakpointPromptEditAction::Log => {
-                "Message to log when a breakpoint is hit. Expressions within {} are interpolated."
-            }
+            BreakpointPromptEditAction::Log => ui::t(
+                "Message to log when a breakpoint is hit. Expressions within {} are interpolated.",
+            ),
             BreakpointPromptEditAction::Condition => {
-                "Condition when a breakpoint is hit. Expressions within {} are interpolated."
+                ui::t("Condition when a breakpoint is hit. Expressions within {} are interpolated.")
             }
-            BreakpointPromptEditAction::HitCondition => "How many breakpoint hits to ignore",
+            BreakpointPromptEditAction::HitCondition => ui::t("How many breakpoint hits to ignore"),
         };
 
         let breakpoint = breakpoint.clone();
@@ -8427,7 +8436,11 @@ impl Editor {
                 &editor,
                 workspace,
                 project_transaction,
-                format!("Rename: {} → {}", old_name, new_name),
+                if ui::is_chinese() {
+                    format!("重命名：{} → {}", old_name, new_name)
+                } else {
+                    format!("Rename: {} → {}", old_name, new_name)
+                },
                 cx,
             )
             .await?;
@@ -9318,7 +9331,11 @@ impl Editor {
                 Self::open_locations_in_multibuffer(
                     workspace,
                     locations,
-                    format!("Selections for '{title}'"),
+                    if ui::is_chinese() {
+                        format!("“{title}”的选区")
+                    } else {
+                        format!("Selections for '{title}'")
+                    },
                     false,
                     false,
                     MultibufferSelectionMode::All,
@@ -13398,7 +13415,7 @@ impl PromptEditor {
             .icon_color(Color::Muted)
             .shape(IconButtonShape::Square)
             .tooltip(move |_window, cx| {
-                Tooltip::for_action_in("Cancel", &menu::Cancel, &focus_handle, cx)
+                Tooltip::for_action_in(ui::t("Cancel"), &menu::Cancel, &focus_handle, cx)
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.cancel(&menu::Cancel, window, cx);
@@ -13411,7 +13428,7 @@ impl PromptEditor {
             .icon_color(Color::Muted)
             .shape(IconButtonShape::Square)
             .tooltip(move |_window, cx| {
-                Tooltip::for_action_in("Confirm", &menu::Confirm, &focus_handle, cx)
+                Tooltip::for_action_in(ui::t("Confirm"), &menu::Confirm, &focus_handle, cx)
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.confirm(&menu::Confirm, window, cx);

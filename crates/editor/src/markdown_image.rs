@@ -23,9 +23,9 @@ impl Editor {
         }) else {
             drop(window.prompt(
                 gpui::PromptLevel::Info,
-                "Save the document locally to choose an image.",
-                Some("You can also enter a Markdown image link directly."),
-                &["OK"],
+                ui::t("Save the document locally to choose an image."),
+                Some(ui::t("You can also enter a Markdown image link directly.")),
+                &[gpui::PromptButton::ok(ui::t("OK"))],
                 cx,
             ));
             return;
@@ -34,7 +34,7 @@ impl Editor {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Insert Image".into()),
+            prompt: Some(ui::t("Insert Image").into()),
         });
         self.insert_markdown_images(
             document,
@@ -220,7 +220,7 @@ impl Editor {
                             .text_for_range(insertion.clone())
                             .collect::<String>()
                             == selected,
-                    "The target text changed while choosing the image. Select it again."
+                    ui::t("The target text changed while choosing the image. Select it again.")
                 );
                 editor.apply_markdown_insertion(transaction, window, cx, |editor, _, cx| {
                     editor.edit([(insertion, reference)], cx)
@@ -242,17 +242,24 @@ async fn import_image_reference(
     if directory.is_empty() {
         return markdown_image_reference(document, image);
     }
-    anyhow::ensure!(fs.is_file(image).await, "Choose an existing image file");
+    anyhow::ensure!(
+        fs.is_file(image).await,
+        ui::t("Choose an existing image file")
+    );
     let destination = resolve_asset_directory(fs, document, directory).await?;
     let name = image
         .file_stem()
         .and_then(|name| name.to_str())
-        .context("Invalid image filename")?;
+        .context(ui::t("Invalid image filename"))?;
     let source = fs.canonicalize(image).await?;
     if source.parent() == Some(fs.canonicalize(&destination).await?.as_path()) {
         return markdown_image_reference(
             document,
-            &destination.join(source.file_name().context("Invalid image filename")?),
+            &destination.join(
+                source
+                    .file_name()
+                    .context(ui::t("Invalid image filename"))?,
+            ),
         );
     }
     let target = store_image(fs, &destination, name, &extension, ImageData::Path(image)).await?;
@@ -279,7 +286,7 @@ impl Editor {
                 );
             anyhow::ensure!(
                 !reserved,
-                "Choose a folder name supported on both macOS and Windows."
+                ui::t("Choose a folder name supported on both macOS and Windows.")
             );
             anyhow::ensure!(
                 !segment.is_empty()
@@ -287,7 +294,9 @@ impl Editor {
                     && !segment.ends_with('.')
                     && !segment.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
                     && !segment.chars().any(char::is_control),
-                "Use a folder relative to the document, such as images/notes or {{stem}}.assets."
+                ui::t(
+                    "Use a folder relative to the document, such as images/notes or {stem}.assets."
+                )
             );
         }
         Ok(())
@@ -298,25 +307,27 @@ async fn resolve_asset_directory(fs: &dyn Fs, document: &Path, directory: &str) 
     let stem = document
         .file_stem()
         .and_then(|name| name.to_str())
-        .context("Missing document name")?;
+        .context(ui::t("Missing document name"))?;
     let folder = directory.replace("{stem}", stem);
     Editor::validate_markdown_image_directory(&folder)?;
     let parent = document
         .parent()
-        .context("Save the document before importing images")?;
+        .context(ui::t("Save the document before importing images"))?;
     let root = fs.canonicalize(parent).await?;
     let mut destination = parent.to_owned();
     for part in Path::new(&folder).components() {
         match part {
             std::path::Component::CurDir => continue,
             std::path::Component::Normal(name) => destination.push(name),
-            _ => anyhow::bail!("Image folder must be relative to the document"),
+            _ => anyhow::bail!(ui::t("Image folder must be relative to the document")),
         }
         fs.create_dir(&destination).await?;
         anyhow::ensure!(
             !fs.is_symlink(&destination).await?
                 && fs.canonicalize(&destination).await?.starts_with(&root),
-            "Choose an image directory inside the document folder without symlinks or junctions"
+            ui::t(
+                "Choose an image directory inside the document folder without symlinks or junctions"
+            )
         );
     }
     Ok(destination)
@@ -371,7 +382,7 @@ async fn store_image(
                 Err(err) => return Err(err),
             }
         }
-        anyhow::bail!("No available filename for the image")
+        anyhow::bail!(ui::t("No available filename for the image"))
     }
     .await;
     if publish.is_err() {
@@ -396,26 +407,27 @@ fn supported_image_extension(path: &Path) -> Result<String> {
         .to_ascii_lowercase();
     anyhow::ensure!(
         gpui::Img::extensions().contains(&extension.as_str()),
-        "Choose a supported image file."
+        ui::t("Choose a supported image file.")
     );
     Ok(extension)
 }
 
 fn markdown_image_reference(document: &Path, path: &Path) -> Result<String> {
     supported_image_extension(path)?;
-    let document = Url::from_file_path(document).map_err(|_| anyhow!("Invalid document path"))?;
-    let image = Url::from_file_path(path).map_err(|_| anyhow!("Invalid image path"))?;
+    let document =
+        Url::from_file_path(document).map_err(|_| anyhow!(ui::t("Invalid document path")))?;
+    let image = Url::from_file_path(path).map_err(|_| anyhow!(ui::t("Invalid image path")))?;
     let destination = document
         .make_relative(&image)
-        .context("Choose an image on the same volume as the document")?;
+        .context(ui::t("Choose an image on the same volume as the document"))?;
     anyhow::ensure!(
         document.join(&destination).ok().as_ref() == Some(&image),
-        "Choose an image on the same volume or choose an image folder to copy it"
+        ui::t("Choose an image on the same volume or choose an image folder to copy it")
     );
     let alt = path
         .file_stem()
         .and_then(|name| name.to_str())
-        .unwrap_or("Image")
+        .unwrap_or(ui::t("Image"))
         .replace('\\', "\\\\")
         .replace('[', "\\[")
         .replace(']', "\\]")

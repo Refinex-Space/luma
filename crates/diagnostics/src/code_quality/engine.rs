@@ -34,13 +34,13 @@ struct Response {
 }
 
 fn verify(root: &Path) -> Result<()> {
-    let manifest: Manifest = serde_json::from_slice(
-        &fs::read(root.join("manifest.json"))
-            .context("Code Quality components missing. Repair the installation")?,
-    )?;
+    let manifest: Manifest =
+        serde_json::from_slice(&fs::read(root.join("manifest.json")).context(ui::t(
+            "Code Quality components missing. Repair the installation",
+        ))?)?;
     ensure!(
         manifest.version == 1,
-        "Unsupported Code Quality bundle version"
+        ui::t("Unsupported Code Quality bundle version")
     );
     let pins: Vec<ComponentPin> = serde_json::from_str(include_str!(
         "../../../../tooling/code_quality/components.json"
@@ -156,9 +156,9 @@ impl Drop for Engine {
 
 impl Engine {
     fn start(heap: u32) -> Result<Self> {
-        let root = bundle_dir()?
-            .canonicalize()
-            .context("Missing Code Quality bundle. Repair the installation")?;
+        let root = bundle_dir()?.canonicalize().context(ui::t(
+            "Missing Code Quality bundle. Repair the installation",
+        ))?;
         verify(&root)?;
         let cache_dir = paths::temp_dir().join("code-quality");
         fs::create_dir_all(&cache_dir)?;
@@ -207,7 +207,7 @@ impl Engine {
             command.creation_flags(0x08000000);
         }
         let mut child = Child::spawn(command, Stdio::piped(), Stdio::piped(), Stdio::null())
-            .map_err(|_| anyhow::anyhow!("Cannot start Code Quality runtime"))?;
+            .map_err(|_| anyhow::anyhow!(ui::t("Cannot start Code Quality runtime")))?;
         let stdout = child.stdout.take().context("Missing engine output")?;
         Ok(Self {
             child,
@@ -263,7 +263,7 @@ impl Engine {
             };
             let reply = futures_lite::future::race(process.exchange(&bytes, id), async {
                 timeout().await;
-                bail!("Code Quality timed out")
+                bail!(ui::t("Code Quality timed out"))
             })
             .await;
             match reply {
@@ -285,7 +285,7 @@ impl Engine {
         }
         (
             None,
-            Err(anyhow::anyhow!("Code Quality engine unavailable")),
+            Err(anyhow::anyhow!(ui::t("Code Quality engine unavailable"))),
         )
     }
 }

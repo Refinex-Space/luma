@@ -33,6 +33,17 @@ pub fn format_local_timestamp(
     reference: OffsetDateTime,
     format: TimestampFormat,
 ) -> String {
+    if i18n::is_chinese() {
+        match format {
+            TimestampFormat::Relative => return chinese_relative_time(timestamp, reference),
+            TimestampFormat::EnhancedAbsolute => {
+                if let Some(day) = chinese_day(timestamp, reference) {
+                    return format!("{day} {}", format_absolute_time(timestamp));
+                }
+            }
+            _ => {}
+        }
+    }
     match format {
         TimestampFormat::Absolute => format_absolute_timestamp(timestamp, reference, false),
         TimestampFormat::EnhancedAbsolute => format_absolute_timestamp(timestamp, reference, true),
@@ -48,6 +59,12 @@ pub fn format_date(
     reference: OffsetDateTime,
     enhanced_formatting: bool,
 ) -> String {
+    if enhanced_formatting
+        && i18n::is_chinese()
+        && let Some(day) = chinese_day(timestamp, reference)
+    {
+        return day.to_string();
+    }
     format_absolute_date(timestamp, reference, enhanced_formatting)
 }
 
@@ -62,6 +79,12 @@ pub fn format_date_medium(
     reference: OffsetDateTime,
     enhanced_formatting: bool,
 ) -> String {
+    if enhanced_formatting
+        && i18n::is_chinese()
+        && let Some(day) = chinese_day(timestamp, reference)
+    {
+        return day.to_string();
+    }
     format_absolute_date_medium(timestamp, reference, enhanced_formatting)
 }
 
@@ -253,6 +276,43 @@ fn format_absolute_timestamp_medium(
         // todo(linux) respect user's date/time preferences
         // todo(windows) respect user's date/time preferences
         format_timestamp_fallback(timestamp, reference)
+    }
+}
+
+fn chinese_day(timestamp: OffsetDateTime, reference: OffsetDateTime) -> Option<&'static str> {
+    match (reference.date() - timestamp.date()).whole_days() {
+        0 => Some("今天"),
+        1 => Some("昨天"),
+        _ => None,
+    }
+}
+
+fn chinese_relative_time(timestamp: OffsetDateTime, reference: OffsetDateTime) -> String {
+    let elapsed = reference - timestamp;
+    let minutes = elapsed.whole_minutes();
+    let hours = elapsed.whole_hours();
+    if minutes <= 0 {
+        return "刚刚".into();
+    }
+    if minutes < 60 {
+        return format!("{minutes} 分钟前");
+    }
+    if hours < 24 {
+        return format!("{hours} 小时前");
+    }
+    let days = (reference.date() - timestamp.date()).whole_days();
+    match days {
+        1 => "昨天".into(),
+        2..=6 => format!("{days} 天前"),
+        7..=34 => format!("{} 周前", days / 7),
+        _ => {
+            let months = calculate_month_difference(timestamp, reference).max(1);
+            match months {
+                1..=11 => format!("{months} 个月前"),
+                12..60 if months % 12 != 0 => format!("{} 年 {} 个月前", months / 12, months % 12),
+                _ => format!("{} 年前", (months + 6) / 12),
+            }
+        }
     }
 }
 
@@ -633,6 +693,27 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chinese_relative_labels() {
+        let reference = create_offset_datetime(2026, 12, 12, 10, 30, 0);
+        for (elapsed, label) in [
+            (time::Duration::ZERO, "刚刚"),
+            (time::Duration::minutes(3), "3 分钟前"),
+            (time::Duration::hours(12), "12 小时前"),
+            (time::Duration::days(1), "昨天"),
+            (time::Duration::days(6), "6 天前"),
+            (time::Duration::days(14), "2 周前"),
+            (time::Duration::days(365), "1 年前"),
+        ] {
+            assert_eq!(chinese_relative_time(reference - elapsed, reference), label);
+        }
+        let timestamp = create_offset_datetime(2025, 2, 12, 11, 0, 0);
+        assert_eq!(
+            chinese_relative_time(timestamp, reference),
+            "1 年 10 个月前"
+        );
+    }
 
     #[test]
     fn test_format_date() {

@@ -64,9 +64,9 @@ enum Filter {
 impl Filter {
     fn label(self) -> &'static str {
         match self {
-            Self::Severity => "Severity",
-            Self::Rule => "Rule",
-            Self::Source => "Source",
+            Self::Severity => ui::t("Severity"),
+            Self::Rule => ui::t("Rule"),
+            Self::Source => ui::t("Source"),
         }
     }
 
@@ -146,7 +146,8 @@ impl QualityPanel {
             {
                 let service = panel.read_with(cx, |panel, _| panel.service.clone());
                 service.update(cx, |service, cx| {
-                    service.status = "Could not save rule. Check your user settings file.".into();
+                    service.status =
+                        ui::t("Could not save rule. Check your user settings file.").into();
                     cx.notify();
                 });
             }
@@ -291,9 +292,13 @@ impl QualityPanel {
         let panel = cx.weak_entity();
         let count = self.filters.values.len();
         let label = if count == 0 {
-            "Filter".to_string()
+            ui::t("Filter").to_string()
         } else {
-            format!("Filter ({count})")
+            if ui::is_chinese() {
+                format!("筛选（{count}）")
+            } else {
+                format!("Filter ({count})")
+            }
         };
         PopoverMenu::new("quality-filters")
             .trigger(
@@ -331,7 +336,7 @@ impl QualityPanel {
                                 .collect::<BTreeSet<_>>();
                             for value in std::iter::once(None).chain(values.into_iter().map(Some)) {
                                 let panel = panel.clone();
-                                let label = value.unwrap_or("All").to_string();
+                                let label = value.unwrap_or(ui::t("All")).to_string();
                                 let checked = current.as_deref() == value;
                                 let value = value.map(str::to_owned);
                                 menu = menu.toggleable_entry(
@@ -356,8 +361,9 @@ impl QualityPanel {
                     }
                     let disabled = disabled_rules(cx).map(str::to_owned).collect::<Vec<_>>();
                     menu.when(!disabled.is_empty(), |menu| {
-                        menu.separator()
-                            .submenu("Enable Rule for User", move |mut menu, _, _| {
+                        menu.separator().submenu(
+                            ui::t("Enable Rule for User"),
+                            move |mut menu, _, _| {
                                 for rule in &disabled {
                                     let panel = panel.clone();
                                     let rule = rule.clone();
@@ -368,7 +374,8 @@ impl QualityPanel {
                                     });
                                 }
                                 menu
-                            })
+                            },
+                        )
                     })
                 }))
             })
@@ -378,7 +385,7 @@ impl QualityPanel {
         let service = self.service.clone();
         PopoverMenu::new("quality-scan")
             .trigger(
-                Button::new("analyze", "Analyze")
+                Button::new("analyze", ui::t("Analyze"))
                     .tab_index(0_isize)
                     .start_icon(
                         Icon::new(IconName::PlayFilled)
@@ -397,19 +404,19 @@ impl QualityPanel {
                         .map(|path| path.to_path_buf());
                     let service = service.clone();
                     let picker=service.downgrade();
-                    menu.action("Current File", Box::new(super::AnalyzeCurrentFile))
-                        .action("Open Files", Box::new(super::AnalyzeOpenFiles))
+                    menu.action(ui::t("Current File"), Box::new(super::AnalyzeCurrentFile))
+                        .action(ui::t("Open Files"), Box::new(super::AnalyzeOpenFiles))
                         .when_some(directory, |menu, directory| {
-                            menu.entry("Current File’s Directory", None, move |_, cx| {
+                            menu.entry(ui::t("Current File’s Directory"), None, move |_, cx| {
                                 service.update(cx, |service, cx| {
                                     service.scan(Scope::Directory(directory.clone()), cx)
                                 });
                             })
                         })
-                        .entry("Choose File or Folder…",None,move |_,cx|{
+                        .entry(ui::t("Choose File or Folder…"),None,move |_,cx|{
                             let picker=picker.clone();
                             let selection=cx.prompt_for_paths(gpui::PathPromptOptions{
-                                files:true,directories:true,multiple:false,prompt:Some("Analyze".into())
+                                files:true,directories:true,multiple:false,prompt:Some(ui::t("Analyze").into())
                             });
                             cx.spawn(async move|cx|{
                                 let selection=selection.await;
@@ -420,23 +427,23 @@ impl QualityPanel {
                                                 if service.project.read(cx).project_path_for_absolute_path(&path,cx).is_some(){
                                                     service.scan(Scope::Directory(path),cx);
                                                 }else{
-                                                    service.status="Choose a file or directory in this project".into();
+                                                    service.status=ui::t("Choose a file or directory in this project").into();
                                                     cx.notify();
                                                 }
                                             }
                                         }
                                         Ok(Ok(None))=>{}
                                         _=>{
-                                            service.status="Could not open the file picker".into();
+                                            service.status=ui::t("Could not open the file picker").into();
                                             cx.notify();
                                         }
                                     });
                                 }
                             }).detach();
                         })
-                        .action("Workspace", Box::new(super::AnalyzeWorkspace))
+                        .action(ui::t("Workspace"), Box::new(super::AnalyzeWorkspace))
                         .separator()
-                        .action("Restart Analyzer", Box::new(super::RestartEngine))
+                        .action(ui::t("Restart Analyzer"), Box::new(super::RestartEngine))
                 }))
             })
     }
@@ -451,18 +458,20 @@ impl QualityPanel {
             .gap_1()
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
-            .when(!compact, |bar| bar.child(Label::new("Code Quality").mr_2()))
+            .when(!compact, |bar| {
+                bar.child(Label::new(ui::t("Code Quality")).mr_2())
+            })
             .children(
                 [
                     (
                         false,
                         if compact {
-                            "Analyzed"
+                            ui::t("Analyzed")
                         } else {
-                            "Analyzed Files"
+                            ui::t("Analyzed Files")
                         },
                     ),
-                    (true, "Current File"),
+                    (true, ui::t("Current File")),
                 ]
                 .into_iter()
                 .map(|(current, title)| {
@@ -480,7 +489,7 @@ impl QualityPanel {
             .when(!running, |bar| bar.child(self.scan_menu()))
             .when(running, |bar| {
                 bar.child(
-                    Button::new("cancel", "Cancel")
+                    Button::new("cancel", ui::t("Cancel"))
                         .tab_index(0_isize)
                         .start_icon(
                             Icon::new(IconName::Stop)
@@ -495,7 +504,7 @@ impl QualityPanel {
             .child(
                 IconButton::new("quality-settings", IconName::Settings)
                     .tab_index(0_isize)
-                    .tooltip(Tooltip::text("Code Quality Settings"))
+                    .tooltip(Tooltip::text(ui::t("Code Quality Settings")))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(
                             Box::new(zed_actions::OpenSettingsAt {
@@ -554,7 +563,7 @@ impl QualityPanel {
                 bar.child(
                     IconButton::new("clear-quality-filters", IconName::Close)
                         .tab_index(0_isize)
-                        .tooltip(Tooltip::text("Clear Search and Filters"))
+                        .tooltip(Tooltip::text(ui::t("Clear Search and Filters")))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(editor) = &this.search {
                                 editor.update(cx, |editor, cx| editor.set_text("", window, cx));
@@ -622,7 +631,9 @@ impl QualityPanel {
                     let row = row.clone();
                     item.end_slot_on_hover(
                         IconButton::new(("quality-add-agent", index), IconName::Sparkle)
-                            .tooltip(Tooltip::text("Add issue and affected lines to Agent draft"))
+                            .tooltip(Tooltip::text(ui::t(
+                                "Add issue and affected lines to Agent draft",
+                            )))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.draft(&row, Intent::Add, window, cx);
@@ -672,9 +683,9 @@ impl QualityPanel {
                     Some(ContextMenu::build(window, cx, move |menu, _, _| {
                         let mut menu = menu.entry(
                             if has_fix {
-                                "Review Quick Fix"
+                                ui::t("Review Quick Fix")
                             } else {
-                                "Show Rule Details"
+                                ui::t("Show Rule Details")
                             },
                             None,
                             move |window, cx| {
@@ -772,7 +783,7 @@ impl QualityPanel {
                     .child(
                         IconButton::new("close-details", IconName::ArrowLeft)
                             .tab_index(0_isize)
-                            .tooltip(Tooltip::text("Back to Issues"))
+                            .tooltip(Tooltip::text(ui::t("Back to Issues")))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.details = false;
                                 window.focus(&this.focus, cx);
@@ -788,13 +799,20 @@ impl QualityPanel {
                             .flex_1(),
                     )
                     .child(
-                        Button::new("open-location", format!("Go to {}", location(issue.range)))
-                            .tab_index(0_isize)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(index) = this.selection {
-                                    this.select(index, true, window, cx);
-                                }
-                            })),
+                        Button::new(
+                            "open-location",
+                            if ui::is_chinese() {
+                                format!("转到 {}", location(issue.range))
+                            } else {
+                                format!("Go to {}", location(issue.range))
+                            },
+                        )
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(index) = this.selection {
+                                this.select(index, true, window, cx);
+                            }
+                        })),
                     ),
             )
             .child(
@@ -811,7 +829,7 @@ impl QualityPanel {
                             .into_iter()
                             .map(|intent| {
                                 let row = row.clone();
-                                Button::new(intent.label(), intent.label())
+                                Button::new(intent.id(), intent.label())
                                     .tab_index(0_isize)
                                     .style(ButtonStyle::Outlined)
                                     .when(intent == Intent::Add, |button| {
@@ -821,9 +839,9 @@ impl QualityPanel {
                                                 .color(Color::Accent),
                                         )
                                     })
-                                    .tooltip(Tooltip::text(
+                                    .tooltip(Tooltip::text(ui::t(
                                         "Append this issue and its code to a draft for review",
-                                    ))
+                                    )))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.draft(&row, intent, window, cx)
                                     }))
@@ -835,13 +853,15 @@ impl QualityPanel {
                 Button::new(
                     "toggle-rule",
                     if disabled {
-                        "Enable Rule for User"
+                        ui::t("Enable Rule for User")
                     } else {
-                        "Disable Rule for User"
+                        ui::t("Disable Rule for User")
                     },
                 )
                 .tab_index(0_isize)
-                .tooltip(Tooltip::text("Project settings can override user rules"))
+                .tooltip(Tooltip::text(ui::t(
+                    "Project settings can override user rules",
+                )))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_rule_enabled(rule.clone(), disabled, cx);
                 })),
@@ -886,7 +906,7 @@ impl QualityPanel {
                     .children(fix.edits.iter().map(|edit| {
                         let [_, _, line, column] = edit.range;
                         let replacement = if edit.text.is_empty() {
-                            "Delete"
+                            ui::t("Delete")
                         } else {
                             &edit.text
                         };
@@ -901,7 +921,7 @@ impl QualityPanel {
                         .color(Color::Muted)
                     }))
                     .child(
-                        Button::new(("apply-fix", fix_index), "Apply Quick Fix")
+                        Button::new(("apply-fix", fix_index), ui::t("Apply Quick Fix"))
                             .tab_index(0_isize)
                             .style(ButtonStyle::Outlined)
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -930,14 +950,14 @@ impl QualityPanel {
         details = details
             .child(
                 Label::new(if issue.name.is_empty() {
-                    "Rule Details".to_owned()
+                    ui::t("Rule Details").to_owned()
                 } else {
                     issue.name.clone()
                 })
                 .weight(gpui::FontWeight::SEMIBOLD),
             )
             .child(if issue.description.is_empty() {
-                Label::new("No local description available.").color(Color::Muted)
+                Label::new(ui::t("No local description available.")).color(Color::Muted)
             } else {
                 Label::new(issue.description.clone()).render_code_spans()
             });
@@ -949,23 +969,23 @@ impl QualityPanel {
         let status = service.status.clone();
         let failed = !service.running && service.last_error.is_some();
         let empty = if failed && self.results.files == 0 {
-            "Analysis failed"
+            ui::t("Analysis failed")
         } else if let Some(reason) = service.blocked(cx) {
             reason
         } else if self.current_only && service.current.is_none() {
-            "No active file"
+            ui::t("No active file")
         } else if self.results.files == 0 {
             if service.running {
-                "Analyzing…"
+                ui::t("Analyzing…")
             } else if self.current_only {
-                "Current file has not been analyzed"
+                ui::t("Current file has not been analyzed")
             } else {
-                "No files analyzed yet"
+                ui::t("No files analyzed yet")
             }
         } else if self.filters.active() {
-            "No matching issues"
+            ui::t("No matching issues")
         } else {
-            "No issues in analyzed files"
+            ui::t("No issues in analyzed files")
         };
         let details = if self.details {
             self.issue_details(cx)
@@ -1110,7 +1130,7 @@ impl Panel for QualityPanel {
         Some(IconName::ListTodo)
     }
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
-        Some("Code Quality")
+        Some(ui::t("Code Quality"))
     }
     fn icon_label(&self, _: &Window, cx: &App) -> Option<String> {
         let service = self.service.read(cx);
@@ -1136,7 +1156,7 @@ impl Panel for QualityPanel {
         if self.search.is_none() {
             let search = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Search issues, rules or files…", window, cx);
+                editor.set_placeholder_text(ui::t("Search issues, rules or files…"), window, cx);
                 editor
             });
             cx.subscribe(&search, |this, editor, event, cx| {

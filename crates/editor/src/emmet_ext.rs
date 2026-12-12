@@ -147,7 +147,7 @@ pub fn wrap_with_abbreviation(
     let confirm_ranges = ranges.clone();
     let preview_ranges = ranges;
     editor.show_inline_input(
-        "Emmet abbreviation, e.g. ul>li*",
+        ui::t("Emmet abbreviation, e.g. ul>li*"),
         position,
         preview_language,
         history,

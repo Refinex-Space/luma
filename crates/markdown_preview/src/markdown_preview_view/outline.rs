@@ -182,7 +182,7 @@ pub(super) trait OutlineHost: Sized + 'static {
     fn search_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Find heading", window, cx);
+            editor.set_placeholder_text(ui::t("Find heading"), window, cx);
             editor
         });
         let sub = cx.subscribe(&editor, |this, editor, event, cx| {
@@ -298,7 +298,7 @@ pub(super) trait OutlineHost: Sized + 'static {
             v_flex()
                 .id("document-outline-marks")
                 .role(gpui::Role::Button)
-                .aria_label("Table of Contents")
+                .aria_label(ui::t("Table of Contents"))
                 .aria_expanded(self.outline().open)
                 .debug_selector(|| "markdown-outline-marks".into())
                 .w(px(26.))
@@ -312,7 +312,7 @@ pub(super) trait OutlineHost: Sized + 'static {
                     this.outline_mut().rail_position = Some(event.position)
                 }))
                 .on_click(cx.listener(|this, _, window, cx| this.open_outline(window, cx)))
-                .tooltip(ui::Tooltip::text("Table of Contents"))
+                .tooltip(ui::Tooltip::text(ui::t("Table of Contents")))
                 .children(headings.iter().skip(start).take(max_marks).enumerate().map(
                     |(row, h)| {
                         let ink = if start + row == active {
@@ -394,14 +394,14 @@ pub(super) trait OutlineHost: Sized + 'static {
                 } else {
                     header
                         .child(
-                            Label::new("Table of Contents")
+                            Label::new(ui::t("Table of Contents"))
                                 .size(LabelSize::Small)
                                 .color(Color::Muted),
                         )
                         .child(
                             IconButton::new("find-heading", IconName::MagnifyingGlass)
                                 .icon_size(IconSize::Small)
-                                .tooltip(ui::Tooltip::text("Find heading"))
+                                .tooltip(ui::Tooltip::text(ui::t("Find heading")))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.search_outline(window, cx)
                                 })),
@@ -415,7 +415,7 @@ pub(super) trait OutlineHost: Sized + 'static {
                 .child(header);
             let popup = if row_count == 0 {
                 popup.child(
-                    Label::new("No matching headings")
+                    Label::new(ui::t("No matching headings"))
                         .color(Color::Muted)
                         .size(LabelSize::Small),
                 )

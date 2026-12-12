@@ -54,13 +54,22 @@ impl WritingState {
         self.editor.as_ref().filter(|_| self.enabled)
     }
 
-    pub(super) fn mode_name(&self) -> &'static str {
-        if self.source.is_some() {
-            "Source"
-        } else if self.enabled {
-            "Write"
+    fn mode_names() -> [&'static str; 3] {
+        if ui::is_chinese() {
+            ["源码", "写作", "预览"]
         } else {
-            "Preview"
+            ["Source", "Write", "Preview"]
+        }
+    }
+
+    pub(super) fn mode_name(&self) -> &'static str {
+        let [source, write, preview] = Self::mode_names();
+        if self.source.is_some() {
+            source
+        } else if self.enabled {
+            write
+        } else {
+            preview
         }
     }
 
@@ -960,7 +969,7 @@ impl MarkdownPreviewView {
                         .rounded_md()
                         .border_1()
                         .border_color(cx.theme().colors().border_variant)
-                        .children(["Source", "Write", "Preview"].into_iter().enumerate().map(
+                        .children(WritingState::mode_names().into_iter().enumerate().map(
                             |(index, name)| {
                                 Button::new(("document-mode", index), name)
                                     .size(ButtonSize::Compact)

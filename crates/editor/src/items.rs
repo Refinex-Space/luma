@@ -1231,14 +1231,14 @@ impl Item for Editor {
 
         if is_markdown {
             actions.push((
-                "Open Markdown Preview".into(),
+                ui::t("Open Markdown Preview").into(),
                 Box::new(OpenMarkdownPreview) as Box<dyn gpui::Action>,
             ));
         }
 
         if is_svg {
             actions.push((
-                "Open SVG Preview".into(),
+                ui::t("Open SVG Preview").into(),
                 Box::new(OpenSvgPreview) as Box<dyn gpui::Action>,
             ));
         }
@@ -1441,7 +1441,7 @@ impl SerializableItem for Editor {
                 let buffer = project
                     .update(cx, |project, cx| project.create_buffer(None, true, cx))
                     .await
-                    .context("Failed to create buffer")?;
+                    .context(ui::t("Failed to create buffer"))?;
                 if language.is_none() {
                     buffer.update(cx, |buffer, _| {
                         buffer.set_content_language_detection_enabled(true);

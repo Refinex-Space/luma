@@ -98,27 +98,27 @@ impl Render for ImageInspector {
                     .child(
                         Button::new("reduce-image", "−")
                             .disabled(self.zoom <= 1.)
-                            .tooltip(ui::Tooltip::text("Zoom out"))
+                            .tooltip(ui::Tooltip::text(ui::t("Zoom out")))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.set_zoom(this.zoom - 0.5, cx)),
                             ),
                     )
                     .child(
                         Button::new("fit-image", format!("{}%", (self.zoom * 100.) as u32))
-                            .tooltip(ui::Tooltip::text("Fit to window"))
+                            .tooltip(ui::Tooltip::text(ui::t("Fit to window")))
                             .on_click(cx.listener(|this, _, _, cx| this.set_zoom(1., cx))),
                     )
                     .child(
                         IconButton::new("enlarge-image", IconName::Plus)
                             .disabled(self.zoom >= 8.)
-                            .tooltip(ui::Tooltip::text("Zoom in"))
+                            .tooltip(ui::Tooltip::text(ui::t("Zoom in")))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.set_zoom(this.zoom + 0.5, cx)),
                             ),
                     )
                     .child(
                         IconButton::new("close-image", IconName::Close)
-                            .tooltip(ui::Tooltip::text("Close"))
+                            .tooltip(ui::Tooltip::text(ui::t("Close")))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
                     ),
             )

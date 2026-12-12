@@ -356,12 +356,11 @@ impl LspLogView {
                 .server_version
                 .as_ref()
                 .map(|version| version.as_ref())
-                .unwrap_or("Unknown"),
-            BINARY = info
-                .status
-                .binary
-                .as_ref()
-                .map_or_else(|| "Unknown".to_string(), |binary| format!("{:#?}", binary)),
+                .unwrap_or(ui::t("Unknown")),
+            BINARY = info.status.binary.as_ref().map_or_else(
+                || ui::t("Unknown").to_string(),
+                |binary| format!("{:#?}", binary)
+            ),
             WORKSPACE_FOLDERS = info
                 .status
                 .workspace_folders
@@ -377,7 +376,7 @@ impl LspLogView {
                 .map(|configuration| serde_json::to_string_pretty(&configuration))
                 .transpose()
                 .unwrap_or_else(|e| Some(format!("Failed to serialize configuration: {e}")))
-                .unwrap_or_else(|| "Unknown".to_string()),
+                .unwrap_or_else(|| ui::t("Unknown").to_string()),
         );
         let editor = initialize_new_editor(server_info, false, window, cx);
         let editor_subscription = cx.subscribe(
@@ -419,7 +418,7 @@ impl LspLogView {
                         .worktree_id
                         .and_then(|id| self.project.read(cx).worktree_for_id(id, cx))
                         .map(|worktree| worktree.read(cx).root_name_str().to_string())
-                        .unwrap_or_else(|| "Unknown worktree".to_string());
+                        .unwrap_or_else(|| ui::t("Unknown worktree").to_string());
 
                     LogMenuItem {
                         server_id: key.server_id,
@@ -840,7 +839,7 @@ impl Item for LspLogView {
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        "LSP Logs".into()
+        ui::t("LSP Logs").into()
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
@@ -1069,7 +1068,7 @@ impl Render for LspLogToolbarItemView {
                                 row.server_name.0, row.worktree_root_name,
                             ))
                         })
-                        .unwrap_or_else(|| "No server selected".into()),
+                        .unwrap_or_else(|| ui::t("No server selected").into()),
                 )
                 .end_icon(
                     Icon::new(IconName::ChevronDown)
@@ -1137,10 +1136,10 @@ impl Render for LspLogToolbarItemView {
             let rpc_trace_enabled = server.rpc_trace_enabled;
             let log_view = log_view.clone();
             let label = match server.selected_entry {
-                LogKind::Rpc => RPC_MESSAGES,
-                LogKind::Trace => SERVER_TRACE,
-                LogKind::Logs => SERVER_LOGS,
-                LogKind::ServerInfo => SERVER_INFO,
+                LogKind::Rpc => ui::t(RPC_MESSAGES),
+                LogKind::Trace => ui::t(SERVER_TRACE),
+                LogKind::Logs => ui::t(SERVER_LOGS),
+                LogKind::ServerInfo => ui::t(SERVER_INFO),
             };
             PopoverMenu::new("LspViewSelector")
                 .anchor(Anchor::TopLeft)
@@ -1157,7 +1156,7 @@ impl Render for LspLogToolbarItemView {
                     let server_key = server_key.clone();
                     Some(ContextMenu::build(window, cx, move |this, window, _| {
                         this.entry(
-                            SERVER_LOGS,
+                            ui::t(SERVER_LOGS),
                             None,
                             window.handler_for(&log_view, {
                                 let server_key = server_key.clone();
@@ -1167,7 +1166,7 @@ impl Render for LspLogToolbarItemView {
                             }),
                         )
                         .entry(
-                            SERVER_TRACE,
+                            ui::t(SERVER_TRACE),
                             None,
                             window.handler_for(&log_view, {
                                 let server_key = server_key.clone();
@@ -1185,7 +1184,7 @@ impl Render for LspLogToolbarItemView {
                                     h_flex()
                                         .w_full()
                                         .justify_between()
-                                        .child(Label::new(RPC_MESSAGES))
+                                        .child(Label::new(ui::t(RPC_MESSAGES)))
                                         .child(
                                             div().child(
                                                 Checkbox::new(
@@ -1225,7 +1224,7 @@ impl Render for LspLogToolbarItemView {
                             }),
                         )
                         .entry(
-                            SERVER_INFO,
+                            ui::t(SERVER_INFO),
                             None,
                             window.handler_for(&log_view, {
                                 let server_key = server_key.clone();
@@ -1257,7 +1256,7 @@ impl Render for LspLogToolbarItemView {
                                         .trigger(
                                             Button::new(
                                                 "language_server_trace_level_selector",
-                                                "Trace level",
+                                                ui::t("Trace level"),
                                             )
                                             .end_icon(
                                                 Icon::new(IconName::ChevronDown)
@@ -1291,9 +1290,12 @@ impl Render for LspLogToolbarItemView {
                                                         let log_view = log_view.clone();
 
                                                         for (option, label) in [
-                                                            (TraceValue::Off, "Off"),
-                                                            (TraceValue::Messages, "Messages"),
-                                                            (TraceValue::Verbose, "Verbose"),
+                                                            (TraceValue::Off, ui::t("Off")),
+                                                            (
+                                                                TraceValue::Messages,
+                                                                ui::t("Messages"),
+                                                            ),
+                                                            (TraceValue::Verbose, ui::t("Verbose")),
                                                         ] {
                                                             menu = menu.entry(label, None, {
                                                                 let log_view = log_view.clone();
@@ -1331,7 +1333,7 @@ impl Render for LspLogToolbarItemView {
                                         .trigger(
                                             Button::new(
                                                 "language_server_log_level_selector",
-                                                "Log level",
+                                                ui::t("Log level"),
                                             )
                                             .end_icon(
                                                 Icon::new(IconName::ChevronDown)
@@ -1365,10 +1367,13 @@ impl Render for LspLogToolbarItemView {
                                                         let log_view = log_view.clone();
 
                                                         for (option, label) in [
-                                                            (MessageType::LOG, "Log"),
-                                                            (MessageType::INFO, "Info"),
-                                                            (MessageType::WARNING, "Warning"),
-                                                            (MessageType::ERROR, "Error"),
+                                                            (MessageType::LOG, ui::t("Log")),
+                                                            (MessageType::INFO, ui::t("Info")),
+                                                            (
+                                                                MessageType::WARNING,
+                                                                ui::t("Warning"),
+                                                            ),
+                                                            (MessageType::ERROR, ui::t("Error")),
                                                         ] {
                                                             menu = menu.entry(label, None, {
                                                                 let log_view = log_view.clone();
@@ -1403,7 +1408,7 @@ impl Render for LspLogToolbarItemView {
                     ),
             )
             .child(
-                Button::new("clear_log_button", "Clear").on_click(cx.listener(
+                Button::new("clear_log_button", ui::t("Clear")).on_click(cx.listener(
                     |this, _, window, cx| {
                         if let Some(log_view) = this.log_view.as_ref() {
                             log_view.update(cx, |log_view, cx| {

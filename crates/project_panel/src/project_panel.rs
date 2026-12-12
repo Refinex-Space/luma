@@ -967,12 +967,12 @@ impl ProjectPanel {
                                     true,
                                     window, cx,
                                 )
-                                .detach_and_prompt_err("Failed to open file", window, cx, move |e, _, _| {
+                                .detach_and_prompt_err(ui::t("Failed to open file"), window, cx, move |e, _, _| {
                                     match e.error_code() {
                                         ErrorCode::Disconnected => if is_via_ssh {
-                                            Some("Disconnected from SSH host".to_string())
+                                            Some(ui::t("Disconnected from SSH host").to_string())
                                         } else {
-                                            Some("Disconnected from remote project".to_string())
+                                            Some(ui::t("Disconnected from remote project").to_string())
                                         },
                                         ErrorCode::UnsharedItem => Some(format!(
                                             "{} is not shared by the host. This could be because it has been marked as `private`",
@@ -1195,17 +1195,20 @@ impl ProjectPanel {
                 menu.context(self.focus_handle.clone()).map(|menu| {
                     if is_read_only {
                         menu.when(is_markdown, |menu| {
-                            menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
+                            menu.action(
+                                ui::t("Open Markdown Preview"),
+                                Box::new(OpenMarkdownPreview),
+                            )
                         })
                         .when(is_svg, |menu| {
-                            menu.action("Open SVG Preview", Box::new(OpenSvgPreview))
+                            menu.action(ui::t("Open SVG Preview"), Box::new(OpenSvgPreview))
                         })
                         .when(is_dir, |menu| {
-                            menu.action("Search Inside", Box::new(NewSearchInDirectory))
+                            menu.action(ui::t("Search Inside"), Box::new(NewSearchInDirectory))
                         })
                     } else {
-                        menu.action("New File", Box::new(NewFile))
-                            .action("New Folder", Box::new(NewDirectory))
+                        menu.action(ui::t("New File"), Box::new(NewFile))
+                            .action(ui::t("New Folder"), Box::new(NewDirectory))
                             .separator()
                             .when(is_local, |menu| {
                                 menu.action(
@@ -1214,110 +1217,139 @@ impl ProjectPanel {
                                 )
                             })
                             .when(is_local, |menu| {
-                                menu.action("Open in Default App", Box::new(OpenWithSystem))
+                                menu.action(ui::t("Open in Default App"), Box::new(OpenWithSystem))
                             })
                             .when(self.quick_look_entry(window, cx).is_some(), |menu| {
-                                menu.action("Quick Look", Box::new(QuickLook))
+                                menu.action(ui::t("Quick Look"), Box::new(QuickLook))
                             })
-                            .action("Open in Terminal", Box::new(OpenInTerminal))
+                            .action(ui::t("Open in Terminal"), Box::new(OpenInTerminal))
                             .when(is_markdown, |menu| {
-                                menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
+                                menu.action(
+                                    ui::t("Open Markdown Preview"),
+                                    Box::new(OpenMarkdownPreview),
+                                )
                             })
                             .when(is_svg, |menu| {
-                                menu.action("Open SVG Preview", Box::new(OpenSvgPreview))
+                                menu.action(ui::t("Open SVG Preview"), Box::new(OpenSvgPreview))
                             })
                             .when(is_dir, |menu| {
-                                menu.separator()
-                                    .action("Find in Folder…", Box::new(NewSearchInDirectory))
+                                menu.separator().action(
+                                    ui::t("Find in Folder…"),
+                                    Box::new(NewSearchInDirectory),
+                                )
                             })
                             .when(is_unfoldable, |menu| {
-                                menu.action("Unfold Directory", Box::new(UnfoldDirectory))
+                                menu.action(ui::t("Unfold Directory"), Box::new(UnfoldDirectory))
                             })
                             .when(is_foldable, |menu| {
-                                menu.action("Fold Directory", Box::new(FoldDirectory))
+                                menu.action(ui::t("Fold Directory"), Box::new(FoldDirectory))
                             })
                             .when(should_show_compare, |menu| {
-                                menu.separator()
-                                    .action("Compare Marked Files", Box::new(CompareMarkedFiles))
+                                menu.separator().action(
+                                    ui::t("Compare Marked Files"),
+                                    Box::new(CompareMarkedFiles),
+                                )
                             })
                             .separator()
-                            .action("Cut", Box::new(Cut))
-                            .action("Copy", Box::new(Copy))
-                            .action("Duplicate", Box::new(Duplicate))
-                            .action_disabled_when(!has_pasteable_content, "Paste", Box::new(Paste))
+                            .action(ui::t("Cut"), Box::new(Cut))
+                            .action(ui::t("Copy"), Box::new(Copy))
+                            .action(ui::t("Duplicate"), Box::new(Duplicate))
+                            .action_disabled_when(
+                                !has_pasteable_content,
+                                ui::t("Paste"),
+                                Box::new(Paste),
+                            )
                             .when(!is_collab, |menu| {
                                 let can_undo = self.undo_manager.can_undo();
                                 let can_redo = self.undo_manager.can_redo();
 
-                                menu.action_disabled_when(!can_undo, "Undo", Box::new(Undo))
-                                    .action_disabled_when(!can_redo, "Redo", Box::new(Redo))
+                                menu.action_disabled_when(!can_undo, ui::t("Undo"), Box::new(Undo))
+                                    .action_disabled_when(!can_redo, ui::t("Redo"), Box::new(Redo))
                             })
                             .when(is_remote, |menu| {
                                 menu.separator()
-                                    .action("Download...", Box::new(DownloadFromRemote))
+                                    .action(ui::t("Download..."), Box::new(DownloadFromRemote))
                             })
                             .separator()
-                            .action("Copy Path", Box::new(zed_actions::workspace::CopyPath))
                             .action(
-                                "Copy Relative Path",
+                                ui::t("Copy Path"),
+                                Box::new(zed_actions::workspace::CopyPath),
+                            )
+                            .action(
+                                ui::t("Copy Relative Path"),
                                 Box::new(zed_actions::workspace::CopyRelativePath),
                             )
                             .when(has_git_repo, |menu| {
                                 menu.separator()
                                     .when(!is_dir && self.has_git_changes(entry_id), |menu| {
                                         menu.action(
-                                            "Restore File",
+                                            ui::t("Restore File"),
                                             Box::new(git::RestoreFile { skip_prompt: false }),
                                         )
                                     })
-                                    .action("Add to .gitignore", Box::new(git::AddToGitignore))
                                     .action(
-                                        "Add to .git/info/exclude",
+                                        ui::t("Add to .gitignore"),
+                                        Box::new(git::AddToGitignore),
+                                    )
+                                    .action(
+                                        ui::t("Add to .git/info/exclude"),
                                         Box::new(git::AddToGitInfoExclude),
                                     )
                                     .when(has_history, |menu| {
-                                        menu.action("View History", Box::new(git::FileHistory))
+                                        menu.action(
+                                            ui::t("View History"),
+                                            Box::new(git::FileHistory),
+                                        )
                                     })
                                     .when(!is_dir, |menu| {
                                         menu.action(
-                                            "Open File Permalink",
+                                            ui::t("Open File Permalink"),
                                             git::OpenFilePermalink.boxed_clone(),
                                         )
                                         .action(
-                                            "Copy File Permalink",
+                                            ui::t("Copy File Permalink"),
                                             git::CopyFilePermalink.boxed_clone(),
                                         )
                                     })
                             })
                             .when(!should_hide_rename, |menu| {
-                                menu.separator().action("Rename", Box::new(Rename))
+                                menu.separator().action(ui::t("Rename"), Box::new(Rename))
                             })
                             .when(!is_root && !is_collab, |menu| {
-                                menu.action("Trash", Box::new(Trash { skip_prompt: false }))
+                                menu.action(ui::t("Trash"), Box::new(Trash { skip_prompt: false }))
                             })
                             .when(!is_root, |menu| {
-                                menu.action("Delete", Box::new(Delete { skip_prompt: false }))
+                                menu.action(
+                                    ui::t("Delete"),
+                                    Box::new(Delete { skip_prompt: false }),
+                                )
                             })
                             .when(!is_collab && is_root, |menu| {
                                 menu.separator()
                                     .action(
-                                        "Add Folders to Project…",
+                                        ui::t("Add Folders to Project…"),
                                         Box::new(workspace::AddFolderToProject),
                                     )
-                                    .action("Remove from Project", Box::new(RemoveFromProject))
+                                    .action(
+                                        ui::t("Remove from Project"),
+                                        Box::new(RemoveFromProject),
+                                    )
                             })
                             .when(is_dir && !is_root, |menu| {
                                 menu.separator()
-                                    .action("Expand All", Box::new(ExpandSelectedEntryAndChildren))
                                     .action(
-                                        "Collapse All",
+                                        ui::t("Expand All"),
+                                        Box::new(ExpandSelectedEntryAndChildren),
+                                    )
+                                    .action(
+                                        ui::t("Collapse All"),
                                         Box::new(CollapseSelectedEntryAndChildren),
                                     )
                             })
                             .when(is_dir && is_root, |menu| {
                                 menu.separator()
-                                    .action("Expand All", Box::new(ExpandAllEntries))
-                                    .action("Collapse All", Box::new(CollapseAllEntries))
+                                    .action(ui::t("Expand All"), Box::new(ExpandAllEntries))
+                                    .action(ui::t("Collapse All"), Box::new(CollapseAllEntries))
                             })
                     }
                 })
@@ -2084,15 +2116,17 @@ impl ProjectPanel {
         if !filename.is_empty() {
             let trimmed_filename = filename.trim();
             if trimmed_filename.is_empty() {
-                edit_state.validation_state =
-                    ValidationState::Error("File or directory name cannot be empty.".to_string());
+                edit_state.validation_state = ValidationState::Error(
+                    ui::t("File or directory name cannot be empty.").to_string(),
+                );
                 cx.notify();
                 return;
             }
 
             if trimmed_filename != filename {
                 edit_state.validation_state = ValidationState::Warning(
-                    "File or directory name contains leading or trailing whitespace.".to_string(),
+                    ui::t("File or directory name contains leading or trailing whitespace.")
+                        .to_string(),
                 );
                 cx.notify();
                 return;
@@ -2101,7 +2135,8 @@ impl ProjectPanel {
 
             let Ok(filename) = RelPath::from_unix_str(trimmed_filename) else {
                 edit_state.validation_state = ValidationState::Warning(
-                    "File or directory name contains leading or trailing whitespace.".to_string(),
+                    ui::t("File or directory name contains leading or trailing whitespace.")
+                        .to_string(),
                 );
                 cx.notify();
                 return;
@@ -2136,10 +2171,17 @@ impl ProjectPanel {
                     }
                 };
                 if already_exists {
-                    edit_state.validation_state = ValidationState::Error(format!(
-                        "File or directory '{}' already exists at location. Please choose a different name.",
-                        filename.as_unix_str()
-                    ));
+                    edit_state.validation_state = ValidationState::Error(if ui::is_chinese() {
+                        format!(
+                            "此处已存在名为“{}”的文件或目录，请使用其他名称。",
+                            filename.as_unix_str()
+                        )
+                    } else {
+                        format!(
+                            "File or directory '{}' already exists at location. Please choose a different name.",
+                            filename.as_unix_str()
+                        )
+                    });
                     cx.notify();
                     return;
                 }
@@ -2674,8 +2716,21 @@ impl ProjectPanel {
             let file_name = entry.path.file_name()?.to_string();
 
             let answer = if !action.skip_prompt {
-                let prompt = format!("Discard changes to {}?", MarkdownInlineCode(&file_name));
-                Some(window.prompt(PromptLevel::Info, &prompt, None, &["Restore", "Cancel"], cx))
+                let prompt = if ui::is_chinese() {
+                    format!("要放弃对 {} 的更改吗？", MarkdownInlineCode(&file_name))
+                } else {
+                    format!("Discard changes to {}?", MarkdownInlineCode(&file_name))
+                };
+                Some(window.prompt(
+                    PromptLevel::Info,
+                    &prompt,
+                    None,
+                    &[
+                        gpui::PromptButton::new(ui::t("Restore")),
+                        gpui::PromptButton::cancel(ui::t("Cancel")),
+                    ],
+                    cx,
+                ))
             } else {
                 None
             };
@@ -2849,15 +2904,22 @@ impl ProjectPanel {
         S: AsRef<str>,
     {
         let (message_start, confirmation_label, detail) = match kind {
-            RemovalKind::Trash => ("Do you want to trash", "Trash", None),
+            RemovalKind::Trash => ("Do you want to trash", ui::t("Trash"), None),
             RemovalKind::Delete => (
                 "Are you sure you want to permanently delete",
-                "Delete",
-                Some("This cannot be undone."),
+                ui::t("Delete"),
+                Some(ui::t("This cannot be undone.")),
             ),
         };
 
         let mut message = match names {
+            [name] if ui::is_chinese() => {
+                let name = MarkdownInlineCode(name.as_ref());
+                match kind {
+                    RemovalKind::Trash => format!("要将 {name} 移到回收站吗？"),
+                    RemovalKind::Delete => format!("确定要永久删除 {name} 吗？"),
+                }
+            }
             [name] => format!("{message_start} {}?", MarkdownInlineCode(name.as_ref())),
             _ => {
                 const CUTOFF_POINT: usize = 10;
@@ -2868,20 +2930,43 @@ impl ProjectPanel {
                     .collect::<Vec<_>>();
                 let omitted_count = names.len().saturating_sub(CUTOFF_POINT);
                 if omitted_count == 1 {
-                    listed_names.push(".. 1 file not shown".into());
+                    listed_names.push(ui::t(".. 1 file not shown").into());
                 } else if omitted_count > 1 {
-                    listed_names.push(format!(".. {omitted_count} files not shown"));
+                    listed_names.push(if ui::is_chinese() {
+                        format!("…另有 {omitted_count} 个文件未显示")
+                    } else {
+                        format!(".. {omitted_count} files not shown")
+                    });
                 }
 
-                format!(
-                    "{message_start} the following {} files?\n{}",
-                    names.len(),
-                    listed_names.join("\n")
-                )
+                if ui::is_chinese() {
+                    let count = names.len();
+                    let files = listed_names.join("\n");
+                    match kind {
+                        RemovalKind::Trash => {
+                            format!("要将以下 {count} 个文件移到回收站吗？\n{files}")
+                        }
+                        RemovalKind::Delete => {
+                            format!("确定要永久删除以下 {count} 个文件吗？\n{files}")
+                        }
+                    }
+                } else {
+                    format!(
+                        "{message_start} the following {} files?\n{}",
+                        names.len(),
+                        listed_names.join("\n")
+                    )
+                }
             }
         };
         match dirty_buffers {
             0 => {}
+            1 if ui::is_chinese() && names.len() == 1 => {
+                message.push_str("\n\n该文件未保存的更改将会丢失。")
+            }
+            count if ui::is_chinese() => {
+                message.push_str(&format!("\n\n其中 {count} 个文件未保存的更改将会丢失。"))
+            }
             1 if names.len() == 1 => {
                 message.push_str("\n\nIt has unsaved changes, which will be lost.");
             }
@@ -2957,7 +3042,10 @@ impl ProjectPanel {
                     PromptLevel::Info,
                     &prompt.message,
                     prompt.detail,
-                    &[prompt.confirmation_label, "Cancel"],
+                    &[
+                        gpui::PromptButton::new(prompt.confirmation_label),
+                        gpui::PromptButton::cancel(ui::t("Cancel")),
+                    ],
                     cx,
                 ))
             } else {
@@ -3937,7 +4025,7 @@ impl ProjectPanel {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Download".into()),
+            prompt: Some(ui::t("Download").into()),
         });
 
         let fs = self.fs.clone();
@@ -3952,7 +4040,11 @@ impl ProjectPanel {
                             workspace.show_toast(
                                 workspace::Toast::new(
                                     notification_id.clone(),
-                                    format!("Downloading 0/{} files...", total_files),
+                                    if ui::is_chinese() {
+                                        format!("正在下载 0/{} 个文件…", total_files)
+                                    } else {
+                                        format!("Downloading 0/{} files...", total_files)
+                                    },
                                 ),
                                 cx,
                             );
@@ -3968,11 +4060,19 @@ impl ProjectPanel {
                                 workspace.show_toast(
                                     workspace::Toast::new(
                                         notification_id.clone(),
-                                        format!(
-                                            "Downloading {}/{} files...",
-                                            index + 1,
-                                            total_files
-                                        ),
+                                        if ui::is_chinese() {
+                                            format!(
+                                                "正在下载 {}/{} 个文件…",
+                                                index + 1,
+                                                total_files
+                                            )
+                                        } else {
+                                            format!(
+                                                "Downloading {}/{} files...",
+                                                index + 1,
+                                                total_files
+                                            )
+                                        },
                                     ),
                                     cx,
                                 );
@@ -4003,7 +4103,11 @@ impl ProjectPanel {
                             workspace.show_toast(
                                 workspace::Toast::new(
                                     notification_id.clone(),
-                                    format!("Downloaded {} files", total_files),
+                                    if ui::is_chinese() {
+                                        format!("已下载 {} 个文件", total_files)
+                                    } else {
+                                        format!("Downloaded {} files", total_files)
+                                    },
                                 ),
                                 cx,
                             );
@@ -5112,21 +5216,31 @@ impl ProjectPanel {
         cx.spawn_in(window, async move |this, cx| {
             async move {
                 for (filename, original_path) in &paths_to_replace {
-                    let prompt_message = format!(
-                        concat!(
-                            "A file or folder with name {} ",
-                            "already exists in the destination folder. ",
-                            "Do you want to replace it?"
-                        ),
-                        MarkdownInlineCode(filename)
-                    );
+                    let prompt_message = if ui::is_chinese() {
+                        format!(
+                            "目标文件夹中已存在名为 {} 的文件或文件夹。要替换它吗？",
+                            MarkdownInlineCode(filename)
+                        )
+                    } else {
+                        format!(
+                            concat!(
+                                "A file or folder with name {} ",
+                                "already exists in the destination folder. ",
+                                "Do you want to replace it?"
+                            ),
+                            MarkdownInlineCode(filename)
+                        )
+                    };
                     let answer = cx
                         .update(|window, cx| {
                             window.prompt(
                                 PromptLevel::Info,
                                 &prompt_message,
                                 None,
-                                &["Replace", "Cancel"],
+                                &[
+                                    gpui::PromptButton::new(ui::t("Replace")),
+                                    gpui::PromptButton::cancel(ui::t("Cancel")),
+                                ],
                                 cx,
                             )
                         })?
@@ -6681,7 +6795,7 @@ impl ProjectPanel {
                                         Tooltip::with_meta(
                                             path.to_string_lossy().into_owned(),
                                             None,
-                                            "Symbolic Link",
+                                            ui::t("Symbolic Link"),
                                             cx,
                                         )
                                     })
@@ -8278,7 +8392,11 @@ impl Render for DraggedProjectEntryView {
                     .bg(cx.theme().colors().background)
                     .map(|this| {
                         if self.selections.len() > 1 && self.selections.contains(&self.selection) {
-                            this.child(Label::new(format!("{} entries", self.selections.len())))
+                            this.child(Label::new(if ui::is_chinese() {
+                                format!("{} 项", self.selections.len())
+                            } else {
+                                format!("{} entries", self.selections.len())
+                            }))
                         } else {
                             this.child(
                                 h_flex()
@@ -8334,7 +8452,7 @@ impl Panel for ProjectPanel {
     }
 
     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
-        Some("Project Panel")
+        Some(ui::t("Project Panel"))
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {

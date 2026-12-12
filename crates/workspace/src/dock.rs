@@ -351,9 +351,9 @@ impl From<TerminalDockPosition> for DockPosition {
 impl DockPosition {
     fn label(&self) -> &'static str {
         match self {
-            Self::Left => "Left",
-            Self::Bottom => "Bottom",
-            Self::Right => "Right",
+            Self::Left => ui::t("Left"),
+            Self::Bottom => ui::t("Bottom"),
+            Self::Right => ui::t("Right"),
         }
     }
 
@@ -1417,8 +1417,12 @@ impl Render for PanelButtons {
                 let (action, tooltip) = if is_active_button {
                     let action = dock.toggle_action();
 
-                    let tooltip: SharedString =
-                        format!("Close {} Dock", dock.position.label()).into();
+                    let tooltip: SharedString = if ui::is_chinese() {
+                        format!("关闭{}停靠区", dock.position.label())
+                    } else {
+                        format!("Close {} Dock", dock.position.label())
+                    }
+                    .into();
 
                     (action, tooltip)
                 } else {
@@ -1447,7 +1451,11 @@ impl Render for PanelButtons {
                                         let is_current = position == dock_position;
                                         let panel = panel.clone();
                                         menu = menu.toggleable_entry(
-                                            format!("Dock {}", position.label()),
+                                            if ui::is_chinese() {
+                                                format!("停靠到{}", position.label())
+                                            } else {
+                                                format!("Dock {}", position.label())
+                                            },
                                             is_current,
                                             IconPosition::Start,
                                             None,
@@ -1468,7 +1476,7 @@ impl Render for PanelButtons {
                                     let dock_for_flex = dock_for_menu.clone();
                                     let workspace_for_flex = workspace_for_menu.clone();
                                     menu = menu.toggleable_entry(
-                                        "Flex Width",
+                                        ui::t("Flex Width"),
                                         currently_flexible,
                                         IconPosition::Start,
                                         None,
@@ -1491,7 +1499,7 @@ impl Render for PanelButtons {
                                     let dock_for_fixed = dock_for_menu.clone();
                                     let workspace_for_fixed = workspace_for_menu.clone();
                                     menu = menu.toggleable_entry(
-                                        "Fixed Width",
+                                        ui::t("Fixed Width"),
                                         !currently_flexible,
                                         IconPosition::Start,
                                         None,

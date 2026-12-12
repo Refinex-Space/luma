@@ -520,7 +520,7 @@ impl PickerDelegate for ColumnFilterDelegate {
                         .id("table-filter-clear-all")
                         .cursor_pointer()
                         .child(
-                            Label::new("Clear all")
+                            Label::new(ui::t("Clear all"))
                                 .size(LabelSize::Small)
                                 .color(Color::Accent),
                         )

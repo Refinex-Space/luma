@@ -3621,8 +3621,8 @@ impl Workspace {
             if path_prompt_options.prompt.is_none() {
                 path_prompt_options.prompt = match mode {
                     OpenPathPromptMode::SelectPath => None,
-                    OpenPathPromptMode::CurrentWindow => Some("Open in This Window"),
-                    OpenPathPromptMode::NewWindow => Some("Open in New Window"),
+                    OpenPathPromptMode::CurrentWindow => Some(ui::t("Open in This Window")),
+                    OpenPathPromptMode::NewWindow => Some(ui::t("Open in New Window")),
                 }
                 .map(SharedString::from);
             }
@@ -3930,9 +3930,12 @@ impl Workspace {
                     let answer = cx.update(|window, cx| {
                         window.prompt(
                             PromptLevel::Warning,
-                            "Do you want to leave the current call?",
+                            ui::t("Do you want to leave the current call?"),
                             None,
-                            &["Close window and hang up", "Cancel"],
+                            &[
+                                gpui::PromptButton::new(ui::t("Close window and hang up")),
+                                gpui::PromptButton::cancel(ui::t("Cancel")),
+                            ],
                             cx,
                         )
                     })?;
@@ -4166,9 +4169,13 @@ impl Workspace {
                         );
                         window.prompt(
                             PromptLevel::Warning,
-                            "Do you want to save all changes in the following files?",
+                            ui::t("Do you want to save all changes in the following files?"),
                             Some(&detail),
-                            &["Save all", "Discard all", "Cancel"],
+                            &[
+                                gpui::PromptButton::new(ui::t("Save all")),
+                                gpui::PromptButton::new(ui::t("Discard all")),
+                                gpui::PromptButton::cancel(ui::t("Cancel")),
+                            ],
                             cx,
                         )
                     })?;
@@ -4488,7 +4495,10 @@ impl Workspace {
     ) {
         let project = self.project.read(cx);
         if project.is_via_collab() {
-            self.show_error("You cannot add folders to someone else's project", cx);
+            self.show_error(
+                ui::t("You cannot add folders to someone else's project"),
+                cx,
+            );
             return;
         }
         let paths = self.prompt_for_open_path(
@@ -6909,7 +6919,7 @@ impl Workspace {
                     cx,
                 )
                 .detach_and_prompt_err(
-                    "Failed to join project",
+                    ui::t("Failed to join project"),
                     window,
                     cx,
                     |error, _, _| Some(format!("{error:#}")),
@@ -7975,10 +7985,10 @@ impl Workspace {
         let util::paths::WslPath { distro, path } = wsl_path;
         self.show_notification(NotificationId::unique::<OpenInWsl>(), cx, move |cx| {
             let display_path = util::markdown::MarkdownInlineCode(&path.to_string_lossy());
-            let msg = format!("{display_path} is inside a WSL filesystem, some features may not work unless you open it with WSL remote");
+            let msg = if ui::is_chinese() { format!("{display_path} 位于 WSL 文件系统中。使用 WSL 远程连接打开才能正常使用部分功能。") } else { format!("{display_path} is inside a WSL filesystem, some features may not work unless you open it with WSL remote") };
             cx.new(move |cx| {
                 MessageNotification::new(msg, cx)
-                    .primary_message("Open in WSL")
+                    .primary_message(ui::t("Open in WSL"))
                     .primary_icon(IconName::FolderOpen)
                     .primary_on_click(move |window, cx| {
                         window.dispatch_action(Box::new(remote::OpenWslPath {
@@ -8558,25 +8568,30 @@ impl Workspace {
                             window,
                             cx,
                         )
-                        .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
+                        .detach_and_prompt_err(ui::t("Failed to save"), window, cx, |_, _, _| None);
                 }))
                 .on_action(cx.listener(|workspace, _: &FormatAndSave, window, cx| {
                     workspace
                         .save_active_item(SaveIntent::FormatAndSave, window, cx)
-                        .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
+                        .detach_and_prompt_err(ui::t("Failed to save"), window, cx, |_, _, _| None);
                 }))
                 .on_action(cx.listener(
                     |workspace, _: &SaveWithoutFormat, window, cx| {
                         workspace
                             .save_active_item(SaveIntent::SaveWithoutFormat, window, cx)
-                            .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
+                            .detach_and_prompt_err(
+                                ui::t("Failed to save"),
+                                window,
+                                cx,
+                                |_, _, _| None,
+                            );
                     },
                 ))
             })
             .on_action(cx.listener(|workspace, _: &SaveAs, window, cx| {
                 workspace
                     .save_active_item(SaveIntent::SaveAs, window, cx)
-                    .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
+                    .detach_and_prompt_err(ui::t("Failed to save"), window, cx, |_, _, _| None);
             }))
             .on_action(
                 cx.listener(|workspace, _: &ActivatePreviousPane, window, cx| {
@@ -9129,9 +9144,9 @@ impl Workspace {
         // window. We only make it focusable in that case so it never adds a
         // hitbox or intercepts mouse focus for other users.
         let (dock_element_id, dock_label) = match position {
-            DockPosition::Left => ("left-dock", "Left dock"),
-            DockPosition::Right => ("right-dock", "Right dock"),
-            DockPosition::Bottom => ("bottom-dock", "Bottom dock"),
+            DockPosition::Left => ("left-dock", ui::t("Left dock")),
+            DockPosition::Right => ("right-dock", ui::t("Right dock")),
+            DockPosition::Bottom => ("bottom-dock", ui::t("Bottom dock")),
         };
         let dock_is_open = dock.read(cx).is_open();
         let a11y_active = window.is_a11y_active();
@@ -9350,7 +9365,7 @@ impl Workspace {
         div()
             .id("editor-region")
             .role(gpui::Role::Main)
-            .aria_label("Editor")
+            .aria_label(ui::t("Editor"))
             .when(window.is_a11y_active(), |this| {
                 this.track_focus(&self.region_focus_handles.editor)
             })
@@ -10149,26 +10164,26 @@ fn notify_if_database_failed(window: WindowHandle<MultiWorkspace>, cx: &mut Asyn
 impl WorkspaceError for db::FileDbFailure {
     fn primary_message(&self) -> SharedString {
         match self {
-            Self::NewerVersion => "A newer version of Zed changed the database.",
-            Self::Other => "Failed to load the database file.",
+            Self::NewerVersion => ui::t("A newer version of Zed changed the database."),
+            Self::Other => ui::t("Failed to load the database file."),
         }
         .into()
     }
 
     fn secondary_message(&self) -> Option<SharedString> {
         match self {
-            Self::NewerVersion => {
-                Some("Update Zed to restore your workspace; until then, nothing is saved.".into())
-            }
+            Self::NewerVersion => Some(
+                ui::t("Update Zed to restore your workspace; until then, nothing is saved.").into(),
+            ),
             Self::Other => None,
         }
     }
 
     fn primary_action(&self) -> ErrorAction {
         match self {
-            Self::NewerVersion => ErrorAction::new("Check for Updates", Check),
+            Self::NewerVersion => ErrorAction::new(ui::t("Check for Updates"), Check),
             Self::Other => {
-                ErrorAction::new("File an Issue", FileBugReport).with_icon(IconName::Plus)
+                ErrorAction::new(ui::t("File an Issue"), FileBugReport).with_icon(IconName::Plus)
             }
         }
     }
@@ -10329,7 +10344,7 @@ impl Render for Workspace {
                         .track_focus(&self.titlebar_focus_handle)
                         .tab_group()
                         .role(gpui::Role::Toolbar)
-                        .aria_label("Title bar")
+                        .aria_label(ui::t("Title bar"))
                         .on_key_down(cx.listener(
                             |workspace, event: &gpui::KeyDownEvent, window, cx| {
                                 if event.keystroke.modifiers.modified() {
@@ -11235,9 +11250,14 @@ async fn join_channel_internal(
                 .update(cx, |_, window, cx| {
                     window.prompt(
                         PromptLevel::Warning,
-                        "Do you want to switch channels?",
-                        Some("Leaving this call will unshare your current project."),
-                        &["Yes, Join Channel", "Cancel"],
+                        ui::t("Do you want to switch channels?"),
+                        Some(ui::t(
+                            "Leaving this call will unshare your current project.",
+                        )),
+                        &[
+                            gpui::PromptButton::new(ui::t("Yes, Join Channel")),
+                            gpui::PromptButton::cancel(ui::t("Cancel")),
+                        ],
                         cx,
                     )
                 })?
@@ -11442,7 +11462,7 @@ pub fn join_channel(
                 active_window
                     .update(cx, |_, window, cx| {
                         let detail: SharedString = match err.error_code() {
-                            ErrorCode::SignedOut => "Please sign in to continue.".into(),
+                            ErrorCode::SignedOut => ui::t("Please sign in to continue.").into(),
                             ErrorCode::UpgradeRequired => concat!(
                                 "Your are running an unsupported version of Zed. ",
                                 "Please update to continue."
@@ -11465,9 +11485,9 @@ pub fn join_channel(
                         };
                         window.prompt(
                             PromptLevel::Critical,
-                            "Failed to join channel",
+                            ui::t("Failed to join channel"),
                             Some(&detail),
-                            &["OK"],
+                            &[gpui::PromptButton::ok(ui::t("OK"))],
                             cx,
                         )
                     })?
@@ -12553,9 +12573,12 @@ pub fn reload(cx: &mut App) {
             .update(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Info,
-                    "Are you sure you want to restart?",
+                    ui::t("Are you sure you want to restart?"),
                     None,
-                    &["Restart", "Cancel"],
+                    &[
+                        gpui::PromptButton::new(ui::t("Restart")),
+                        gpui::PromptButton::cancel(ui::t("Cancel")),
+                    ],
                     cx,
                 )
             })

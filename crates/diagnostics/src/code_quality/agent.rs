@@ -28,12 +28,16 @@ pub(super) enum Intent {
 }
 
 impl Intent {
-    pub fn label(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
             Self::Add => "Add to Agent",
             Self::Explain => "Explain with Agent",
             Self::Fix => "Ask Agent to Fix",
         }
+    }
+
+    pub fn label(self) -> &'static str {
+        ui::t(self.id())
     }
 
     fn instruction(self) -> &'static str {
@@ -114,7 +118,7 @@ impl QualityService {
         cx: &mut Context<Self>,
     ) {
         if !self.agent_available(&path, cx) {
-            self.status = "Agent unavailable for this file".into();
+            self.status = ui::t("Agent unavailable for this file").into();
             cx.notify();
             return;
         }
@@ -126,7 +130,7 @@ impl QualityService {
             .update(cx, |project, cx| project.open_buffer(location, cx));
         cx.spawn_in(window, async move |this, cx| {
             let outcome = async {
-                let buffer = open.await.context("Cannot load the issue file")?;
+                let buffer = open.await.context(ui::t("Cannot load the issue file"))?;
                 let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
                 let version = snapshot.version().clone();
                 let digest = cx
@@ -142,13 +146,13 @@ impl QualityService {
                                 && service.config(&path, cx).is_some()
                                 && buffer_path(source, cx).as_ref() == Some(&path)
                                 && !DisableAiSettings::is_ai_disabled_for_buffer(Some(&buffer), cx),
-                            "Agent unavailable for this file"
+                            ui::t("Agent unavailable for this file")
                         );
                         let report = service
                             .results
                             .get(&path)
                             .filter(|report| report.stamp == stamp)
-                            .context("Issue changed. Analyze the file again")?;
+                            .context(ui::t("Issue changed. Analyze the file again"))?;
                         // A workspace scan can release a closed buffer. Reopening it assigns a new ID.
                         ensure!(
                             source.as_text_snapshot().version() == &version
@@ -162,15 +166,15 @@ impl QualityService {
                                             .buffer
                                             .as_ref()
                                             .is_some_and(|(id, _)| *id != buffer.entity_id())),
-                            "File changed. Analyze it again before attaching"
+                            ui::t("File changed. Analyze it again before attaching")
                         );
                         let issue = report
                             .issues
                             .get(index)
-                            .context("Issue is no longer available")?;
+                            .context(ui::t("Issue is no longer available"))?;
                         let snapshot = source.as_text_snapshot();
                         let exact = super::fixes::offsets(snapshot, issue.range)
-                            .context("Invalid issue location")?;
+                            .context(ui::t("Invalid issue location"))?;
                         let start = snapshot.offset_to_point(exact.start);
                         let end = snapshot.offset_to_point(exact.end);
                         let first = snapshot.point_to_offset(text::Point::new(start.row, 0));
@@ -183,7 +187,7 @@ impl QualityService {
                         };
                         ensure!(
                             !region.is_empty() && region.len() <= 4096,
-                            "Issue is too large or has no attachable code"
+                            ui::t("Issue is too large or has no attachable code")
                         );
                         let range =
                             snapshot.anchor_before(region.start)..snapshot.anchor_after(region.end);
@@ -193,7 +197,10 @@ impl QualityService {
                             issue,
                             report.degraded.as_deref(),
                         );
-                        let workspace = service.workspace.upgrade().context("Workspace closed")?;
+                        let workspace = service
+                            .workspace
+                            .upgrade()
+                            .context(ui::t("Workspace closed"))?;
                         Ok::<_, anyhow::Error>((
                             workspace,
                             range,

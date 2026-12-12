@@ -150,9 +150,9 @@ impl ReferenceTree {
                 continue;
             };
             let root_label = match root {
-                "heads" => "Local",
-                "remotes" => "Remotes",
-                "tags" => "Tags",
+                "heads" => ui::t("Local"),
+                "remotes" => ui::t("Remotes"),
+                "tags" => ui::t("Tags"),
                 _ => continue,
             };
             if !self.query.is_empty() && !name.to_lowercase().contains(&self.query) {
@@ -273,7 +273,7 @@ impl GitLogPanel {
                 self.references.reset(&repo.read(cx).branch_list);
                 let search = cx.new(|cx| {
                     let mut editor = Editor::single_line(window, cx);
-                    editor.set_placeholder_text("Branches or tags…", window, cx);
+                    editor.set_placeholder_text(ui::t("Branches or tags…"), window, cx);
                     editor
                 });
                 cx.subscribe(&search, |this, editor, event, cx| {
@@ -487,9 +487,9 @@ impl GitLogPanel {
                 .tooltip(move |_, cx| {
                     Tooltip::simple(
                         if expanded {
-                            "Hide Branches"
+                            ui::t("Hide Branches")
                         } else {
-                            "Show Branches"
+                            ui::t("Show Branches")
                         },
                         cx,
                     )
@@ -521,7 +521,7 @@ impl GitLogPanel {
                         field.child(
                             IconButton::new("clear-branch-filter", IconName::Close)
                                 .icon_size(IconSize::Small)
-                                .tooltip(Tooltip::text("Clear Branch Filter"))
+                                .tooltip(Tooltip::text(ui::t("Clear Branch Filter")))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if let Some(search) = &this.branch_search {
                                         search.update(cx, |editor, cx| {
@@ -564,7 +564,11 @@ impl GitLogPanel {
                     .strip_prefix("refs/heads/")
                     .or_else(|| name.strip_prefix("refs/remotes/"))
                     .unwrap_or(name);
-                let tooltip = format!("Show All Branches (clear {title})");
+                let tooltip = if ui::is_chinese() {
+                    format!("显示所有分支（清除 {title}）")
+                } else {
+                    format!("Show All Branches (clear {title})")
+                };
                 self.filter_item(
                     0,
                     title.to_owned().into(),
@@ -576,7 +580,7 @@ impl GitLogPanel {
             } else {
                 self.filter_item(
                     0,
-                    "All Branches".into(),
+                    ui::t("All Branches").into(),
                     IconName::GitGraph,
                     LogSource::All,
                     cx,
@@ -608,7 +612,7 @@ impl GitLogPanel {
                     |sidebar| {
                         sidebar.child(
                             div().px_2().child(
-                                Label::new("No matching refs")
+                                Label::new(ui::t("No matching refs"))
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             ),
@@ -656,9 +660,9 @@ impl Render for GitLogPanel {
                                 .child(graph.clone()),
                         );
                     } else {
-                        content = content
-                            .justify_center()
-                            .child(Label::new("No active Git repository").color(Color::Muted));
+                        content = content.justify_center().child(
+                            Label::new(ui::t("No active Git repository")).color(Color::Muted),
+                        );
                     }
                     content
                 })
@@ -718,7 +722,7 @@ impl Panel for GitLogPanel {
     }
 
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
-        Some("Git Log")
+        Some(ui::t("Git Log"))
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {

@@ -144,15 +144,15 @@ impl SubagentStatus {
                 ),
                 Some(acp_v2::StopReason::MaxTokens) => (
                     Self::Failed,
-                    Some("The subagent reached its token limit.".into()),
+                    Some(ui::t("The subagent reached its token limit.").into()),
                 ),
                 Some(acp_v2::StopReason::MaxTurnRequests) => (
                     Self::Failed,
-                    Some("The subagent reached its limit of model requests.".into()),
+                    Some(ui::t("The subagent reached its limit of model requests.").into()),
                 ),
                 Some(acp_v2::StopReason::Refusal) => (
                     Self::Failed,
-                    Some("The subagent's model refused to continue.".into()),
+                    Some(ui::t("The subagent's model refused to continue.").into()),
                 ),
                 _ => (Self::Idle, None),
             },
@@ -314,12 +314,12 @@ impl SubagentCardState {
             thread_title.or(label)
         };
         title.unwrap_or_else(|| match self.status {
-            SubagentStatus::Canceled => "Subagent Canceled".into(),
-            SubagentStatus::Failed => "Subagent Failed".into(),
+            SubagentStatus::Canceled => ui::t("Subagent Canceled").into(),
+            SubagentStatus::Failed => ui::t("Subagent Failed").into(),
             SubagentStatus::Running
             | SubagentStatus::Completed
             | SubagentStatus::Unknown
-            | SubagentStatus::Idle => "Spawning Agent…".into(),
+            | SubagentStatus::Idle => ui::t("Spawning Agent…").into(),
         })
     }
 

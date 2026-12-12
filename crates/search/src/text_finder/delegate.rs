@@ -735,7 +735,7 @@ impl PickerDelegate for Delegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Search all files…".into()
+        ui::t("Search all files…").into()
     }
 
     fn searchbar_trailer(
@@ -796,30 +796,36 @@ impl PickerDelegate for Delegate {
     ) -> Vec<picker::PickerAction> {
         use gpui::Action as _;
         vec![
-            picker::PickerAction::header("Split…"),
+            picker::PickerAction::header(ui::t("Split…")),
             picker::PickerAction::button(
-                "Left",
+                ui::t("Left"),
                 workspace::pane::SplitLeft::default().boxed_clone(),
             ),
             picker::PickerAction::button(
-                "Right",
+                ui::t("Right"),
                 workspace::pane::SplitRight::default().boxed_clone(),
             ),
-            picker::PickerAction::button("Up", workspace::pane::SplitUp::default().boxed_clone()),
             picker::PickerAction::button(
-                "Down",
+                ui::t("Up"),
+                workspace::pane::SplitUp::default().boxed_clone(),
+            ),
+            picker::PickerAction::button(
+                ui::t("Down"),
                 workspace::pane::SplitDown::default().boxed_clone(),
             ),
             picker::PickerAction::separator(),
             picker::PickerAction::button(
                 if self.selected_matches.len() > 1 {
-                    "Open Multiple"
+                    ui::t("Open Multiple")
                 } else {
-                    "Open File"
+                    ui::t("Open File")
                 },
                 menu::Confirm.boxed_clone(),
             ),
-            picker::PickerAction::button("Open as Tab", super::ToProjectSearch.boxed_clone()),
+            picker::PickerAction::button(
+                ui::t("Open as Tab"),
+                super::ToProjectSearch.boxed_clone(),
+            ),
         ]
     }
 
@@ -1128,9 +1134,9 @@ impl Delegate {
                                             .tooltip(move |_window, cx| {
                                                 let (label, action): (_, &dyn gpui::Action) =
                                                     if is_collapsed {
-                                                        ("Unfold", &Unfold)
+                                                        (ui::t("Unfold"), &Unfold)
                                                     } else {
-                                                        ("Fold", &Fold)
+                                                        (ui::t("Fold"), &Fold)
                                                     };
                                                 Tooltip::with_meta_in(
                                                     label,

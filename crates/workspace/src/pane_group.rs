@@ -362,27 +362,37 @@ impl PaneLeaderDecorator for PaneRenderContext<'_> {
                     } => {
                         if Some(leader_project_id) == self.project.read(cx).remote_id() {
                             is_in_unshared_view.then(|| {
-                                Label::new(format!(
-                                    "{} is in an unshared pane",
-                                    leader.user.username
-                                ))
+                                Label::new(if ui::is_chinese() {
+                                    format!("{} 正在查看未共享的窗格", leader.user.username)
+                                } else {
+                                    format!("{} is in an unshared pane", leader.user.username)
+                                })
                             })
                         } else {
                             leader_join_data = Some((leader_project_id, leader.user.legacy_id));
-                            Some(Label::new(format!(
-                                "Follow {} to their active project",
-                                leader.user.username,
-                            )))
+                            Some(Label::new(if ui::is_chinese() {
+                                format!("跟随 {} 前往当前项目", leader.user.username)
+                            } else {
+                                format!("Follow {} to their active project", leader.user.username,)
+                            }))
                         }
                     }
-                    ParticipantLocation::UnsharedProject => Some(Label::new(format!(
-                        "{} is viewing an unshared Zed project",
-                        leader.user.username
-                    ))),
-                    ParticipantLocation::External => Some(Label::new(format!(
-                        "{} is viewing a window outside of Zed",
-                        leader.user.username
-                    ))),
+                    ParticipantLocation::UnsharedProject => Some(Label::new(if ui::is_chinese() {
+                        format!("{} 正在查看未共享的项目", leader.user.username)
+                    } else {
+                        format!(
+                            "{} is viewing an unshared Zed project",
+                            leader.user.username
+                        )
+                    })),
+                    ParticipantLocation::External => Some(Label::new(if ui::is_chinese() {
+                        format!("{} 正在查看 Luma 以外的窗口", leader.user.username)
+                    } else {
+                        format!(
+                            "{} is viewing a window outside of Zed",
+                            leader.user.username
+                        )
+                    })),
                 };
                 status_box = leader_status_box.map(|status| {
                     div()
@@ -407,7 +417,7 @@ impl PaneLeaderDecorator for PaneRenderContext<'_> {
                                             cx,
                                         )
                                         .detach_and_prompt_err(
-                                            "Failed to join project",
+                                            ui::t("Failed to join project"),
                                             window,
                                             cx,
                                             |error, _, _| Some(format!("{error:#}")),

@@ -361,7 +361,7 @@ impl ConfigOptionsView {
 
         let format = self.config_options.description_format();
         Some(ContextMenu::build(window, cx, |mut menu, _, cx| {
-            menu = menu.header("Agent Options");
+            menu = menu.header(ui::t("Agent Options"));
             for option in overflow {
                 let config_options = self.config_options.clone();
                 let agent_server = self.agent_server.clone();
@@ -440,8 +440,8 @@ impl ConfigOptionsView {
                     .icon_size(IconSize::Small)
                     .icon_color(Color::Muted)
                     .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                    .aria_label("Agent Options"),
-                Tooltip::text("Agent Options"),
+                    .aria_label(ui::t("Agent Options")),
+                Tooltip::text(ui::t("Agent Options")),
             )
             .anchor(gpui::Anchor::BottomRight)
             .offset(gpui::point(px(0.), px(-2.)))
@@ -566,13 +566,17 @@ impl Render for ConfigOptionSelector {
             let value = match &option.kind {
                 acp::SessionConfigKind::Select(select) => {
                     find_option_name(&select.options, &select.current_value)
-                        .unwrap_or_else(|| "Unknown".to_string())
+                        .unwrap_or_else(|| ui::t("Unknown").to_string())
                 }
                 acp::SessionConfigKind::Boolean(boolean) => {
                     format!(
                         "{}: {}",
                         option.name,
-                        if boolean.current_value { "On" } else { "Off" }
+                        if boolean.current_value {
+                            ui::t("On")
+                        } else {
+                            ui::t("Off")
+                        }
                     )
                 }
                 _ => return div().into_any_element(),
@@ -636,33 +640,33 @@ impl Render for ConfigOptionSelector {
                             acp::SessionConfigOptionCategory::Mode => {
                                 content = content
                                     .child(action_tooltip_container(
-                                        "Change Mode",
+                                        ui::t("Change Mode"),
                                         KeyBinding::for_action(&ToggleProfileSelector, cx),
                                     ))
                                     .child(action_tooltip_container(
-                                        "Cycle Through Modes",
+                                        ui::t("Cycle Through Modes"),
                                         KeyBinding::for_action(&CycleModeSelector, cx),
                                     ));
                             }
                             acp::SessionConfigOptionCategory::Model => {
                                 content = content
                                     .child(action_tooltip_container(
-                                        "Change Model",
+                                        ui::t("Change Model"),
                                         KeyBinding::for_action(&ToggleModelSelector, cx),
                                     ))
                                     .child(action_tooltip_container(
-                                        "Cycle Favorite Models",
+                                        ui::t("Cycle Favorite Models"),
                                         KeyBinding::for_action(&CycleFavoriteModels, cx),
                                     ));
                             }
                             acp::SessionConfigOptionCategory::ThoughtLevel => {
                                 content = content
                                     .child(action_tooltip_container(
-                                        "Change Thinking Effort",
+                                        ui::t("Change Thinking Effort"),
                                         KeyBinding::for_action(&ToggleThinkingEffortMenu, cx),
                                     ))
                                     .child(action_tooltip_container(
-                                        "Cycle Thinking Effort",
+                                        ui::t("Cycle Thinking Effort"),
                                         KeyBinding::for_action(&CycleThinkingEffort, cx),
                                     ));
                             }
@@ -709,9 +713,9 @@ impl Render for ConfigOptionSelector {
             }
             acp::SessionConfigKind::Boolean(boolean) => {
                 let (action, state) = if boolean.current_value {
-                    ("Disable", "On")
+                    (ui::t("Disable"), ui::t("On"))
                 } else {
-                    ("Enable", "Off")
+                    (ui::t("Enable"), ui::t("Off"))
                 };
                 let label = format!("{}: {state}", option.name);
                 let tooltip_label = format!("{action} {}", option.name);
@@ -924,7 +928,7 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Select an option…".into()
+        ui::t("Select an option…").into()
     }
 
     fn render_header(
@@ -1085,9 +1089,9 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
                                 }))
                                 .end_slot_on_hover(div().pr_1p5().child({
                                     let (icon, color, tooltip) = if is_favorite {
-                                        (IconName::StarFilled, Color::Accent, "Unfavorite")
+                                        (IconName::StarFilled, Color::Accent, ui::t("Unfavorite"))
                                     } else {
-                                        (IconName::Star, Color::Default, "Favorite")
+                                        (IconName::Star, Color::Default, ui::t("Favorite"))
                                     };
 
                                     let config_id = self.config_id.clone();
@@ -1309,7 +1313,9 @@ fn options_to_picker_entries(
     }
 
     if !favorite_options.is_empty() {
-        entries.push(ConfigOptionPickerEntry::Separator("Favorites".into()));
+        entries.push(ConfigOptionPickerEntry::Separator(
+            ui::t("Favorites").into(),
+        ));
         for option in favorite_options {
             entries.push(ConfigOptionPickerEntry::Option(option));
         }
@@ -1319,7 +1325,9 @@ fn options_to_picker_entries(
         if let Some(option) = options.first()
             && option.group.is_none()
         {
-            entries.push(ConfigOptionPickerEntry::Separator("All Options".into()));
+            entries.push(ConfigOptionPickerEntry::Separator(
+                ui::t("All Options").into(),
+            ));
         }
     }
 

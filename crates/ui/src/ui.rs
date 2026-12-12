@@ -9,6 +9,7 @@
 
 pub mod component_prelude;
 mod components;
+pub use i18n::{self, is_chinese, t};
 pub mod prelude;
 mod styles;
 mod traits;

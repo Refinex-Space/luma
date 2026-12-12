@@ -275,17 +275,25 @@ impl WritingCommand {
 
     fn match_rank(&self, query: &str) -> Option<(u8, usize)> {
         let name = self.name.to_ascii_lowercase();
+        let localized_name = ui::t(self.name).to_ascii_lowercase();
         let hint = self.hint.to_ascii_lowercase();
         let mut aliases = self.aliases.split_whitespace();
-        let rank = if name == query || hint == query {
+        let rank = if name == query || localized_name == query || hint == query {
             0
         } else if aliases.clone().any(|alias| alias == query) {
             1
-        } else if name.starts_with(query) || hint.starts_with(query) {
+        } else if name.starts_with(query)
+            || localized_name.starts_with(query)
+            || hint.starts_with(query)
+        {
             2
         } else if aliases.any(|alias| alias.starts_with(query)) {
             3
-        } else if name.contains(query) || hint.contains(query) || self.aliases.contains(query) {
+        } else if name.contains(query)
+            || localized_name.contains(query)
+            || hint.contains(query)
+            || self.aliases.contains(query)
+        {
             4
         } else {
             return None;
@@ -759,13 +767,13 @@ impl Editor {
             .into_iter()
             .fold(menu, |menu, group| {
                 let editor = editor.clone();
-                menu.submenu(group, move |mut menu, _, _| {
+                menu.submenu(ui::t(group), move |mut menu, _, _| {
                     for command in WRITING_COMMANDS
                         .iter()
                         .filter(|command| command.group() == group)
                     {
                         let editor = editor.clone();
-                        menu = menu.entry(command.name, None, move |window, cx| {
+                        menu = menu.entry(ui::t(command.name), None, move |window, cx| {
                             if let Some(editor) = editor.upgrade() {
                                 editor.update(cx, |editor, cx| {
                                     editor.apply_writing_command(command, false, window, cx)
@@ -788,9 +796,9 @@ impl Editor {
         ContextMenu::build(window, cx, move |menu, _, cx| {
             self.markdown_submenus(menu.context(focus), editor, cx)
                 .separator()
-                .action("Cut", Box::new(Cut))
-                .action("Copy", Box::new(Copy))
-                .action("Paste", Box::new(Paste))
+                .action(ui::t("Cut"), Box::new(Cut))
+                .action(ui::t("Copy"), Box::new(Copy))
+                .action(ui::t("Paste"), Box::new(Paste))
         })
     }
 
@@ -816,7 +824,7 @@ impl Editor {
                 .track_scroll(&self.markdown_slash_menu.as_ref()?.scroll)
                 .elevation_2(cx);
             if commands.is_empty() {
-                menu = menu.child(Label::new("No matching commands").color(Color::Muted));
+                menu = menu.child(Label::new(ui::t("No matching commands")).color(Color::Muted));
             }
             for (row, command) in commands.into_iter().enumerate() {
                 menu = menu.child(
@@ -845,7 +853,7 @@ impl Editor {
                                 .w(px(26.))
                                 .child(Label::new(command.hint).color(Color::Muted)),
                         )
-                        .child(Label::new(command.name)),
+                        .child(Label::new(ui::t(command.name))),
                 );
             }
             return Some((menu.into_any_element(), false));
@@ -881,9 +889,9 @@ impl Editor {
             toolbar = toolbar.child(
                 Button::new(command.name, command.hint)
                     .size(ui::ButtonSize::Compact)
-                    .aria_label(command.name)
+                    .aria_label(ui::t(command.name))
                     .toggle_state(matches!(command.format, Inline(left, right) if mark_widths(&snapshot, &range, left, right).is_some()))
-                    .tooltip(Tooltip::text(command.name))
+                    .tooltip(Tooltip::text(ui::t(command.name)))
                     .on_click(cx.listener(move |editor, _, window, cx| {
                         editor.apply_writing_command(command, false, window, cx)
                     })),

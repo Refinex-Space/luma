@@ -370,12 +370,12 @@ impl Editor {
                 }
             };
             if run_to_cursor {
-                menu = action(menu, "Run to Cursor", Box::new(RunToCursor), false);
+                menu = action(menu, ui::t("Run to Cursor"), Box::new(RunToCursor), false);
             }
             if evaluate_selection && has_selections {
                 menu = action(
                     menu,
-                    "Evaluate Selection",
+                    ui::t("Evaluate Selection"),
                     Box::new(EvaluateSelectedText),
                     false,
                 );
@@ -385,64 +385,64 @@ impl Editor {
             }
             menu = action(
                 menu,
-                "Go to Definition",
+                ui::t("Go to Definition"),
                 Box::new(GoToDefinition::default()),
                 false,
             );
             menu = action(
                 menu,
-                "Go to Declaration",
+                ui::t("Go to Declaration"),
                 Box::new(GoToDeclaration::default()),
                 false,
             );
             menu = action(
                 menu,
-                "Go to Type Definition",
+                ui::t("Go to Type Definition"),
                 Box::new(GoToTypeDefinition::default()),
                 false,
             );
             menu = action(
                 menu,
-                "Go to Implementation",
+                ui::t("Go to Implementation"),
                 Box::new(GoToImplementation::default()),
                 false,
             );
             menu = action(
                 menu,
-                "Find All References",
+                ui::t("Find All References"),
                 Box::new(FindAllReferences::default()),
                 false,
             );
             menu = action(
                 menu,
-                "Show Incoming Calls",
+                ui::t("Show Incoming Calls"),
                 Box::new(zed_actions::ShowIncomingCalls),
                 false,
             );
             menu = action(
                 menu,
-                "Show Outgoing Calls",
+                ui::t("Show Outgoing Calls"),
                 Box::new(zed_actions::ShowOutgoingCalls),
                 false,
             );
             menu = action(
                 menu.separator(),
-                "Rename Symbol",
+                ui::t("Rename Symbol"),
                 Box::new(Rename),
                 read_only,
             );
-            menu = action(menu, "Format Buffer", Box::new(Format), read_only);
+            menu = action(menu, ui::t("Format Buffer"), Box::new(Format), read_only);
             if format_selections {
                 menu = action(
                     menu,
-                    "Format Selections",
+                    ui::t("Format Selections"),
                     Box::new(FormatSelections),
                     read_only,
                 );
             }
             menu = action(
                 menu,
-                "Show Code Actions",
+                ui::t("Show Code Actions"),
                 Box::new(ToggleCodeActions {
                     deployed_from: None,
                     quick_launch: false,
@@ -452,7 +452,7 @@ impl Editor {
             if !disable_ai && has_selections {
                 menu = action(
                     menu,
-                    "Add to Agent Thread",
+                    ui::t("Add to Agent Thread"),
                     Box::new(AddSelectionToThread),
                     false,
                 );
@@ -465,7 +465,7 @@ impl Editor {
                 let plain = document.target.plain_text.clone();
                 menu = menu
                     .item(
-                        ui::ContextMenuEntry::new("Cut")
+                        ui::ContextMenuEntry::new(ui::t("Cut"))
                             .disabled(read_only)
                             .action(Box::new(Cut))
                             .handler(move |window, cx| {
@@ -474,7 +474,7 @@ impl Editor {
                                 }
                             }),
                     )
-                    .entry("Copy", Some(Box::new(Copy)), move |window, cx| {
+                    .entry(ui::t("Copy"), Some(Box::new(Copy)), move |window, cx| {
                         if let Some(text) = &plain {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                 text.to_string(),
@@ -484,7 +484,7 @@ impl Editor {
                         }
                     })
                     .entry(
-                        "Copy and Trim",
+                        ui::t("Copy and Trim"),
                         Some(Box::new(CopyAndTrim)),
                         move |window, cx| {
                             if let Some(editor) = trim.upgrade() {
@@ -496,7 +496,7 @@ impl Editor {
                     )
                     .when_some(document.target.markdown.clone(), |menu, text| {
                         menu.entry(
-                            "Copy as Markdown",
+                            ui::t("Copy as Markdown"),
                             Some(Box::new(markdown::CopyAsMarkdown)),
                             move |_, cx| {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -506,12 +506,12 @@ impl Editor {
                         )
                     })
                     .when_some(document.target.link.clone(), |menu, url| {
-                        menu.entry("Copy Link", None, move |_, cx| {
+                        menu.entry(ui::t("Copy Link"), None, move |_, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.to_string()))
                         })
                     })
                     .item(
-                        ui::ContextMenuEntry::new("Paste")
+                        ui::ContextMenuEntry::new(ui::t("Paste"))
                             .disabled(read_only)
                             .action(Box::new(Paste))
                             .handler(move |window, cx| {
@@ -523,10 +523,10 @@ impl Editor {
                     );
             } else {
                 menu = menu
-                    .action("Cut", Box::new(Cut))
-                    .action("Copy", Box::new(Copy))
-                    .action("Copy and Trim", Box::new(CopyAndTrim))
-                    .action("Paste", Box::new(Paste));
+                    .action(ui::t("Cut"), Box::new(Cut))
+                    .action(ui::t("Copy"), Box::new(Copy))
+                    .action(ui::t("Copy and Trim"), Box::new(CopyAndTrim))
+                    .action(ui::t("Paste"), Box::new(Paste));
             }
             menu = action(
                 menu.separator(),
@@ -535,26 +535,29 @@ impl Editor {
                 !has_reveal_target,
             );
             if is_markdown && rendered.is_none() {
-                menu = menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview));
+                menu = menu.action(
+                    ui::t("Open Markdown Preview"),
+                    Box::new(OpenMarkdownPreview),
+                );
             }
             if is_svg {
-                menu = menu.action("Open SVG Preview", Box::new(OpenSvgPreview));
+                menu = menu.action(ui::t("Open SVG Preview"), Box::new(OpenSvgPreview));
             }
             menu = action(
                 menu,
-                "Open in Terminal",
+                ui::t("Open in Terminal"),
                 Box::new(OpenInTerminal),
                 !has_reveal_target,
             );
             menu = action(
                 menu,
-                "Copy Permalink to Line",
+                ui::t("Copy Permalink to Line"),
                 Box::new(CopyPermalinkToLine),
                 !has_git_repo,
             );
             menu = action(
                 menu,
-                "View File History",
+                ui::t("View File History"),
                 Box::new(git::FileHistory),
                 !has_git_repo,
             );

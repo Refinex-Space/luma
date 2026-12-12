@@ -192,7 +192,7 @@ impl ExtensionCard {
     fn uninstall_button(extension_id: &Arc<str>, is_dev: bool) -> Button {
         Button::new(
             Self::button_id(extension_id, ExtensionOperation::Remove),
-            "Uninstall",
+            ui::t("Uninstall"),
         )
         .on_click({
             let extension_id = extension_id.clone();
@@ -215,7 +215,7 @@ impl ExtensionCard {
     ) -> Button {
         Button::new(
             SharedString::from(format!("configure-{extension_id}")),
-            "Configure",
+            ui::t("Configure"),
         )
         .on_click({
             let extension_id = extension_id.clone();
@@ -246,7 +246,7 @@ impl ExtensionCard {
         let rebuild = is_dev.then(|| {
             Button::new(
                 SharedString::from(format!("rebuild-{}", extension.id)),
-                "Rebuild",
+                ui::t("Rebuild"),
             )
             .color(Color::Accent)
             .disabled(Self::disables_actions(status))
@@ -286,7 +286,7 @@ impl ExtensionCard {
     fn install_button(extension_id: &Arc<str>) -> Button {
         Button::new(
             Self::button_id(extension_id, ExtensionOperation::Install),
-            "Install",
+            ui::t("Install"),
         )
         .style(ButtonStyle::Tinted(ui::TintColor::Accent))
         .start_icon(
@@ -339,7 +339,7 @@ impl ExtensionCard {
                 let upgrade = matches!(status, ExtensionStatus::Upgrading).then(|| {
                     Button::new(
                         Self::button_id(&extension.id, ExtensionOperation::Upgrade),
-                        "Upgrade",
+                        ui::t("Upgrade"),
                     )
                     .disabled(Self::disables_actions(status))
                 });
@@ -360,7 +360,7 @@ impl ExtensionCard {
                     );
                     Button::new(
                         Self::button_id(&extension.id, ExtensionOperation::Upgrade),
-                        "Upgrade",
+                        ui::t("Upgrade"),
                     )
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))
                     .when(!is_compatible, |button| {
@@ -426,17 +426,17 @@ fn provided_feature_labels(
 
 pub(crate) fn extension_provides_label(provides: ExtensionProvides) -> &'static str {
     match provides {
-        ExtensionProvides::Themes => "Themes",
-        ExtensionProvides::IconThemes => "Icon Themes",
-        ExtensionProvides::Languages => "Languages",
-        ExtensionProvides::Grammars => "Grammars",
-        ExtensionProvides::LanguageServers => "Language Servers",
-        ExtensionProvides::ContextServers => "MCP Servers",
-        ExtensionProvides::AgentServers => "Agent Servers",
-        ExtensionProvides::SlashCommands => "Slash Commands",
-        ExtensionProvides::IndexedDocsProviders => "Indexed Docs Providers",
-        ExtensionProvides::Snippets => "Snippets",
-        ExtensionProvides::DebugAdapters => "Debug Adapters",
+        ExtensionProvides::Themes => ui::t("Themes"),
+        ExtensionProvides::IconThemes => ui::t("Icon Themes"),
+        ExtensionProvides::Languages => ui::t("Languages"),
+        ExtensionProvides::Grammars => ui::t("Grammars"),
+        ExtensionProvides::LanguageServers => ui::t("Language Servers"),
+        ExtensionProvides::ContextServers => ui::t("MCP Servers"),
+        ExtensionProvides::AgentServers => ui::t("Agent Servers"),
+        ExtensionProvides::SlashCommands => ui::t("Slash Commands"),
+        ExtensionProvides::IndexedDocsProviders => ui::t("Indexed Docs Providers"),
+        ExtensionProvides::Snippets => ui::t("Snippets"),
+        ExtensionProvides::DebugAdapters => ui::t("Debug Adapters"),
     }
 }
 
@@ -719,7 +719,7 @@ impl RenderOnce for ExtensionCard {
                                             .icon_size(IconSize::Small)
                                             .tooltip(move |_, cx| {
                                                 Tooltip::with_meta(
-                                                    "Visit Extension Repository",
+                                                    ui::t("Visit Extension Repository"),
                                                     None,
                                                     repository_url_for_tooltip.clone(),
                                                     cx,
@@ -768,7 +768,7 @@ impl RenderOnce for ExtensionCard {
                             .size_full()
                             .justify_center()
                             .bg(cx.theme().colors().elevated_surface_background.alpha(0.8))
-                            .child(Label::new("Overridden by dev extension.")),
+                            .child(Label::new(ui::t("Overridden by dev extension."))),
                     )
                 }),
         )

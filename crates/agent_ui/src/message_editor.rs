@@ -595,14 +595,14 @@ impl MessageEditor {
                 let has_selection = editor.has_non_empty_selection(&editor.display_snapshot(cx));
 
                 Some(ContextMenu::build(window, cx, |menu, _, _| {
-                    menu.action("Cut", Box::new(editor::actions::Cut))
+                    menu.action(ui::t("Cut"), Box::new(editor::actions::Cut))
                         .action_disabled_when(
                             !has_selection,
-                            "Copy",
+                            ui::t("Copy"),
                             Box::new(editor::actions::Copy),
                         )
-                        .action("Paste", Box::new(editor::actions::Paste))
-                        .action("Paste as Plain Text", Box::new(PasteRaw))
+                        .action(ui::t("Paste"), Box::new(editor::actions::Paste))
+                        .action(ui::t("Paste as Plain Text"), Box::new(PasteRaw))
                 }))
             });
 
@@ -1738,7 +1738,7 @@ impl MessageEditor {
         Completion {
             replace_range: source_range,
             new_text,
-            label: CodeLabel::plain("Selection".into(), None),
+            label: CodeLabel::plain(ui::t("Selection").into(), None),
             icon_path: Some(IconName::Reader.path().into()),
             icon_color: None,
             documentation: None,
@@ -1764,7 +1764,7 @@ impl MessageEditor {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Select Images".into()),
+            prompt: Some(ui::t("Select Images").into()),
         });
 
         window

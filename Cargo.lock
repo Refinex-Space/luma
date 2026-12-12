@@ -8534,6 +8534,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "i18n"
+version = "0.1.0"
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.64"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -18862,6 +18866,7 @@ version = "0.1.0"
 dependencies = [
  "core-foundation 0.10.0",
  "core-foundation-sys",
+ "i18n",
  "sys-locale",
  "time",
  "windows 0.62.2",
@@ -19798,6 +19803,7 @@ dependencies = [
  "gpui",
  "gpui_macros",
  "gpui_util",
+ "i18n",
  "icons",
  "itertools 0.14.0",
  "log",

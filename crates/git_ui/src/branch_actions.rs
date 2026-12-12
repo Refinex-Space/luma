@@ -44,23 +44,29 @@ impl OperationTarget {
         self.branch
             .as_deref()
             .and_then(|name| name.strip_prefix("refs/heads/"))
-            .unwrap_or("detached HEAD")
+            .unwrap_or(ui::t("detached HEAD"))
     }
 
     fn validate(&self, cx: &App) -> Result<Entity<Repository>> {
-        let workspace = self.workspace.upgrade().context("Workspace closed")?;
+        let workspace = self
+            .workspace
+            .upgrade()
+            .context(ui::t("Workspace closed"))?;
         let project = workspace.read(cx).project().read(cx);
-        let repository = self.repository.upgrade().context("Repository closed")?;
+        let repository = self
+            .repository
+            .upgrade()
+            .context(ui::t("Repository closed"))?;
         ensure!(
             project.active_repository(cx).as_ref() == Some(&repository),
-            "Active repository changed. Reopen the menu."
+            ui::t("Active repository changed. Reopen the menu.")
         );
         ensure!(
             project.is_local() && !project.is_read_only(cx) && !project.is_via_collab(),
-            "Requires a writable local project"
+            ui::t("Requires a writable local project")
         );
         let repo = repository.read(cx);
-        ensure!(repo.is_trusted(), "Requires a trusted repository");
+        ensure!(repo.is_trusted(), ui::t("Requires a trusted repository"));
         ensure!(
             repo.branch.as_ref().map(|branch| &branch.ref_name) == self.branch.as_ref()
                 && repo
@@ -68,7 +74,7 @@ impl OperationTarget {
                     .as_ref()
                     .and_then(|commit| commit.sha.parse::<Oid>().ok())
                     == Some(self.head),
-            "Current branch or HEAD changed. Reopen the menu."
+            ui::t("Current branch or HEAD changed. Reopen the menu.")
         );
         Ok(repository)
     }
@@ -101,26 +107,44 @@ impl OperationTarget {
         let short_sha = self.source_tip.display_short();
         let (command, question) = match &operation {
             BranchOperation::Merge => (
-                "Merge",
-                Some(format!(
-                    "Merge {} into {destination}?",
-                    MarkdownEscaped(source.unwrap_or(&short_sha))
-                )),
+                ui::t("Merge"),
+                Some(if ui::is_chinese() {
+                    format!(
+                        "要将 {} 合并到 {destination} 吗？",
+                        MarkdownEscaped(source.unwrap_or(&short_sha))
+                    )
+                } else {
+                    format!(
+                        "Merge {} into {destination}?",
+                        MarkdownEscaped(source.unwrap_or(&short_sha))
+                    )
+                }),
             ),
             BranchOperation::CherryPick => (
-                "Cherry-Pick",
-                Some(format!("Cherry-pick {short_sha} into {destination}?")),
+                ui::t("Cherry-Pick"),
+                Some(if ui::is_chinese() {
+                    format!("要将提交 {short_sha} 拣选到 {destination} 吗？")
+                } else {
+                    format!("Cherry-pick {short_sha} into {destination}?")
+                }),
             ),
             BranchOperation::Delete => (
-                "Delete Branch",
-                Some(format!(
-                    "Delete local branch {}?",
-                    MarkdownEscaped(source.unwrap_or_default())
-                )),
+                ui::t("Delete Branch"),
+                Some(if ui::is_chinese() {
+                    format!(
+                        "要删除本地分支 {} 吗？",
+                        MarkdownEscaped(source.unwrap_or_default())
+                    )
+                } else {
+                    format!(
+                        "Delete local branch {}?",
+                        MarkdownEscaped(source.unwrap_or_default())
+                    )
+                }),
             ),
-            BranchOperation::Switch => ("Switch Branch", None),
-            BranchOperation::Create { .. } => ("Create Branch", None),
-            BranchOperation::Rename { .. } => ("Rename Branch", None),
+            BranchOperation::Switch => (ui::t("Switch Branch"), None),
+            BranchOperation::Create { .. } => (ui::t("Create Branch"), None),
+            BranchOperation::Rename { .. } => (ui::t("Rename Branch"), None),
         };
         let confirmation = question.map(|title| {
             let repo = repository.read(cx);
@@ -132,7 +156,11 @@ impl OperationTarget {
                     MarkdownEscaped(name)
                 ),
                 (BranchOperation::CherryPick, None) => {
-                    format!("Repository {}", MarkdownEscaped(&repo_name))
+                    if ui::is_chinese() {
+                        format!("仓库 {}", MarkdownEscaped(&repo_name))
+                    } else {
+                        format!("Repository {}", MarkdownEscaped(&repo_name))
+                    }
                 }
                 _ => format!("{} · {}", MarkdownEscaped(&repo_name), short_sha),
             };
@@ -140,7 +168,10 @@ impl OperationTarget {
                 PromptLevel::Warning,
                 &title,
                 Some(&detail),
-                &[command, "Cancel"],
+                &[
+                    gpui::PromptButton::new(command),
+                    gpui::PromptButton::cancel(ui::t("Cancel")),
+                ],
                 cx,
             )
         });
@@ -160,11 +191,11 @@ impl OperationTarget {
                             Some(command.into()),
                             move |state, cx| async move {
                                 let RepositoryState::Local(local) = state else {
-                                    anyhow::bail!("Requires a local repository");
+                                    anyhow::bail!(ui::t("Requires a local repository"));
                                 };
                                 ensure!(
                                     matches!(local.backend.check_access().await?, GitAccess::Yes),
-                                    "Repository access denied"
+                                    ui::t("Repository access denied")
                                 );
                                 cx.update(|cx| target.validate(cx))?;
                                 local
@@ -184,7 +215,16 @@ impl OperationTarget {
                 job.await??;
                 Ok(())
             })
-            .detach_and_prompt_err(&format!("{command} Failed"), window, cx, |_, _, _| None);
+            .detach_and_prompt_err(
+                &if ui::is_chinese() {
+                    format!("{command}失败")
+                } else {
+                    format!("{command} Failed")
+                },
+                window,
+                cx,
+                |_, _, _| None,
+            );
     }
 }
 
@@ -198,7 +238,11 @@ pub(super) fn cherry_pick_entry(
     let target = OperationTarget::capture(workspace, &repo, None, sha, cx)?;
     let enabled = target.validate(cx).is_ok() && target.branch.is_some() && target.head != sha;
     Some(target.command_entry(
-        format!("Cherry-Pick into {}…", target.destination()),
+        if ui::is_chinese() {
+            format!("拣选到 {}…", target.destination())
+        } else {
+            format!("Cherry-Pick into {}…", target.destination())
+        },
         BranchOperation::CherryPick,
         enabled,
     ))
@@ -255,7 +299,7 @@ fn branch_entries(
         });
     let writable = match target
         .as_ref()
-        .context("Missing commit metadata")
+        .context(ui::t("Missing commit metadata"))
         .and_then(|target| target.validate(cx))
     {
         Ok(_) => true,
@@ -282,24 +326,24 @@ fn branch_entries(
     if let Some(target) = &target {
         if !current {
             let title = if branch.is_remote() {
-                "Check Out Tracking Branch"
+                ui::t("Check Out Tracking Branch")
             } else {
-                "Switch to Branch"
+                ui::t("Switch to Branch")
             };
             menu = menu.item(target.command_entry(title, BranchOperation::Switch, writable));
         }
         menu = menu
             .item(name_entry(
-                "New Branch from Here…",
+                ui::t("New Branch from Here…"),
                 BranchNameAction::CreateFrom(target.clone()),
             ))
             .separator();
     }
 
     let comparison = if current {
-        "View Working Tree Changes"
+        ui::t("View Working Tree Changes")
     } else {
-        "Compare with Current Branch"
+        ui::t("Compare with Current Branch")
     };
     menu = menu.entry(comparison, None, {
         let workspace = workspace.clone();
@@ -336,12 +380,20 @@ fn branch_entries(
         let can_apply = writable && target.head != target.source_tip;
         menu = menu
             .item(target.command_entry(
-                format!("Merge into {}…", target.destination()),
+                if ui::is_chinese() {
+                    format!("合并到 {}…", target.destination())
+                } else {
+                    format!("Merge into {}…", target.destination())
+                },
                 BranchOperation::Merge,
                 can_apply,
             ))
             .item(target.command_entry(
-                format!("Cherry-Pick Tip {}…", target.source_tip.display_short()),
+                if ui::is_chinese() {
+                    format!("拣选最新提交 {}…", target.source_tip.display_short())
+                } else {
+                    format!("Cherry-Pick Tip {}…", target.source_tip.display_short())
+                },
                 BranchOperation::CherryPick,
                 can_apply,
             ));
@@ -350,11 +402,15 @@ fn branch_entries(
         let workspace = workspace.clone();
         let repository = repository.clone();
         menu = menu.submenu(
-            format!("Tracked Branch · {}", upstream.name()),
+            if ui::is_chinese() {
+                format!("跟踪的分支 · {}", upstream.name())
+            } else {
+                format!("Tracked Branch · {}", upstream.name())
+            },
             move |menu, _, cx| branch_entries(menu, &workspace, &repository, &upstream, None, cx),
         );
     }
-    menu = menu.separator().entry("Copy Branch Name", None, {
+    menu = menu.separator().entry(ui::t("Copy Branch Name"), None, {
         let name = name.clone();
         move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
     });
@@ -362,12 +418,12 @@ fn branch_entries(
         && !branch.is_remote()
     {
         menu = menu.item(name_entry(
-            "Rename Branch…",
+            ui::t("Rename Branch…"),
             BranchNameAction::RenameSelected(target.clone()),
         ));
         if !current {
             menu = menu.item(target.command_entry(
-                "Delete Branch…",
+                ui::t("Delete Branch…"),
                 BranchOperation::Delete,
                 writable,
             ));

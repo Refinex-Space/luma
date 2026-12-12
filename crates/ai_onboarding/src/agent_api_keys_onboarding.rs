@@ -95,7 +95,7 @@ impl Render for ApiKeysWithProviders {
                                 div()
                                     .w_full()
                                     .child(
-                                        Label::new("Start now using API keys from your environment for the following providers:")
+                                        Label::new(ui::t("Start now using API keys from your environment for the following providers:"))
                                             .color(Color::Muted)
                                     )
                             )
@@ -123,18 +123,18 @@ impl RenderOnce for ApiKeysWithoutProviders {
                 h_flex()
                     .gap_2()
                     .child(
-                        Label::new("API Keys")
+                        Label::new(ui::t("API Keys"))
                             .size(LabelSize::Small)
                             .color(Color::Muted)
                             .buffer_font(cx),
                     )
                     .child(Divider::horizontal()),
             )
-            .child(List::new().child(ListBulletItem::new(
+            .child(List::new().child(ListBulletItem::new(ui::t(
                 "Add your own keys to use AI without signing in.",
-            )))
+            ))))
             .child(
-                Button::new("configure-providers", "Configure Providers")
+                Button::new("configure-providers", ui::t("Configure Providers"))
                     .full_width()
                     .style(ButtonStyle::Outlined)
                     .on_click(move |_, window, cx| {

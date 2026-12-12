@@ -183,7 +183,7 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
             project,
             workspace: handle,
             server,
-            status: "Waiting for a supported file".into(),
+            status: ui::t("Waiting for a supported file").into(),
             running: false,
             results: BTreeMap::new(),
             current: None,
@@ -342,11 +342,11 @@ impl QualityService {
     fn blocked(&self, cx: &App) -> Option<&'static str> {
         let project = self.project.read(cx);
         if Options::get_global(cx).0.enabled == Some(false) {
-            Some("Disabled")
+            Some(ui::t("Disabled"))
         } else if project.is_shared() || !project.is_local() {
-            Some("Paused in shared or remote projects")
+            Some(ui::t("Paused in shared or remote projects"))
         } else if TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx) {
-            Some("Restricted Mode · Trust the project to analyze")
+            Some(ui::t("Restricted Mode · Trust the project to analyze"))
         } else {
             None
         }
@@ -571,7 +571,10 @@ impl QualityService {
                 store.clear_local_diagnostic_source(self.server, cx)
             });
         }
-        self.status = self.blocked(cx).unwrap_or("Waiting for analysis").into();
+        self.status = self
+            .blocked(cx)
+            .unwrap_or(ui::t("Waiting for analysis"))
+            .into();
         for path in self
             .tracked
             .values()
@@ -597,7 +600,7 @@ impl QualityService {
         self.failures = 0;
         self.skipped = 0;
         self.last_error = None;
-        self.status = self.blocked(cx).unwrap_or("Stopped").into();
+        self.status = self.blocked(cx).unwrap_or(ui::t("Stopped")).into();
         cx.notify();
     }
 
@@ -629,7 +632,7 @@ impl QualityService {
                     .collect::<Vec<_>>();
                 let optional = self.optional;
                 let policy = self.policy.clone();
-                self.status = "Finding files…".into();
+                self.status = ui::t("Finding files…").into();
                 self.discovery = Some(cx.spawn(async move |this, cx| {
                     let paths = cx
                         .background_spawn(async move {
@@ -726,7 +729,7 @@ impl QualityService {
             }
         }
         if self.pending.is_empty() && !self.running {
-            self.status = "No eligible files".into();
+            self.status = ui::t("No eligible files").into();
             cx.notify();
             return;
         }
@@ -757,9 +760,9 @@ impl QualityService {
 
             let engine = self.engine.take();
             let state = if engine.is_none() {
-                "Initializing"
+                ui::t("Initializing")
             } else {
-                "Analyzing"
+                ui::t("Analyzing")
             };
             self.status = format!("{state} · {} remaining", self.pending.len() + 1);
             cx.notify();
@@ -779,20 +782,20 @@ impl QualityService {
                 .update(cx, |project, cx| project.open_buffer(location, cx));
             self.task = Some(cx.spawn(async move |this, cx| {
                 let result = async {
-                    let buffer = open.await.context("Cannot open file for analysis")?;
+                    let buffer = open.await.context(ui::t("Cannot open file for analysis"))?;
                     let snapshot = this.read_with(cx, |service, cx| {
                         let buffer = buffer.read(cx);
                         anyhow::ensure!(
                             service.blocked(cx).is_none()
                                 && buffer_path(buffer, cx).as_ref() == Some(&path)
                                 && service.config(&path, cx).is_some(),
-                            "Analysis target is no longer available"
+                            ui::t("Analysis target is no longer available")
                         );
                         Ok::<_, anyhow::Error>(buffer.text_snapshot())
                     })??;
                     anyhow::ensure!(
                         snapshot.len() <= file_limit(&config),
-                        "File exceeds analysis limit"
+                        ui::t("File exceeds analysis limit")
                     );
                     let version = snapshot.version().clone();
                     let request_path = path.clone();
@@ -898,13 +901,25 @@ impl QualityService {
             .filter(|report| report.degraded.is_some())
             .count();
         self.status = if let Some(error) = &self.last_error {
-            format!("{} failed · {error}", self.failures)
+            if ui::is_chinese() {
+                format!("{} 项失败 · {error}", self.failures)
+            } else {
+                format!("{} failed · {error}", self.failures)
+            }
         } else if self.skipped > 0 {
-            format!("Partial · {}+ skipped", self.skipped)
+            if ui::is_chinese() {
+                format!("部分完成 · 已跳过至少 {} 项", self.skipped)
+            } else {
+                format!("Partial · {}+ skipped", self.skipped)
+            }
         } else if partial > 0 {
-            format!("Degraded · {partial} files")
+            if ui::is_chinese() {
+                format!("降级分析 · {partial} 个文件")
+            } else {
+                format!("Degraded · {partial} files")
+            }
         } else {
-            "Ready".into()
+            ui::t("Ready").into()
         };
         if self.engine.is_some() {
             self.idle = Some(cx.spawn(async move |this, cx| {
@@ -923,8 +938,8 @@ impl QualityService {
     }
 
     fn publish(&self, path: &Path, issues: &[Issue], cx: &mut Context<Self>) -> Result<()> {
-        let uri =
-            lsp::Uri::from_file_path(path).map_err(|_| anyhow::anyhow!("Invalid document path"))?;
+        let uri = lsp::Uri::from_file_path(path)
+            .map_err(|_| anyhow::anyhow!(ui::t("Invalid document path")))?;
         let diagnostics = issues
             .iter()
             .map(|issue| {

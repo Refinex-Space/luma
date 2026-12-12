@@ -410,7 +410,7 @@ pub(crate) fn render_compare_button(
         .child(
             div()
                 .debug_selector(|| "compare-theme-button".to_string())
-                .child(Button::new("compare-theme", "Compare").key_binding(
+                .child(Button::new("compare-theme", ui::t("Compare")).key_binding(
                     KeyBinding::from_keystrokes(
                         [alt_keystroke].into(),
                         KeyBinding::is_vim_mode(cx),
@@ -531,7 +531,7 @@ impl PickerDelegate for ThemeSelectorDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Select Theme...".into()
+        ui::t("Select Theme...").into()
     }
 
     fn match_count(&self) -> usize {
@@ -708,7 +708,7 @@ impl PickerDelegate for ThemeSelectorDelegate {
                 .border_t_1()
                 .border_color(cx.theme().colors().border_variant)
                 .child(
-                    Button::new("docs", "View Theme Docs")
+                    Button::new("docs", ui::t("View Theme Docs"))
                         .end_icon(
                             Icon::new(IconName::ArrowUpRight)
                                 .size(IconSize::Small)
@@ -719,7 +719,7 @@ impl PickerDelegate for ThemeSelectorDelegate {
                         })),
                 )
                 .child(h_flex().gap_2().children(compare_button).child(
-                    Button::new("more-themes", "Install Themes").on_click(cx.listener({
+                    Button::new("more-themes", ui::t("Install Themes")).on_click(cx.listener({
                         move |_, _, window, cx| {
                             window.dispatch_action(
                                 Box::new(Extensions {
