@@ -5544,6 +5544,7 @@ dependencies = [
  "sum_tree",
  "task",
  "telemetry",
+ "tempfile",
  "text",
  "theme",
  "theme_settings",
@@ -10669,6 +10670,7 @@ dependencies = [
  "log",
  "managed_resources",
  "markup5ever_rcdom",
+ "mathra",
  "mermaid_render",
  "pulldown-cmark 0.13.6",
  "settings",
@@ -10678,6 +10680,7 @@ dependencies = [
  "theme",
  "theme_settings",
  "ui",
+ "unicode-width 0.2.3",
  "util",
 ]
 
@@ -10694,6 +10697,7 @@ dependencies = [
  "language",
  "log",
  "markdown",
+ "menu",
  "project",
  "serde_json",
  "settings",
@@ -10754,6 +10758,18 @@ name = "matchit"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
+
+[[package]]
+name = "mathra"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9f5a8b5eebb4e4072178c603e9c4706deec733741dcdc5d933c37960acb7bb5"
+dependencies = [
+ "roxmltree 0.20.0",
+ "serde",
+ "serde_json",
+ "ttf-parser",
+]
 
 [[package]]
 name = "maybe-owned"

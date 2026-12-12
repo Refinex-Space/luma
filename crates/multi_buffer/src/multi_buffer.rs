@@ -75,6 +75,8 @@ pub struct MultiBuffer {
     /// A snapshot of the [`Excerpt`]s in the MultiBuffer.
     /// Use [`MultiBuffer::snapshot`] to get a up-to-date snapshot.
     snapshot: RefCell<MultiBufferSnapshot>,
+    excerpt_edit_filter: Option<ExcerptEditFilter>,
+    excerpt_history: Option<Entity<Buffer>>,
     /// Contains the state of the buffers being edited
     buffers: BTreeMap<BufferId, BufferState>,
     /// Mapping from buffer IDs to their diff states
@@ -93,6 +95,10 @@ pub struct MultiBuffer {
     /// through [`Buffer::record_changes`].
     changed_buffers: Rc<RefCell<HashSet<BufferId>>>,
 }
+
+/// Constrains edits inside an embedded editor whose source excerpt has structural delimiters.
+pub type ExcerptEditFilter =
+    fn(&MultiBufferSnapshot, &mut Vec<(Range<MultiBufferOffset>, Arc<str>)>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct PathKeyIndex(u64);
@@ -1324,6 +1330,21 @@ impl MultiBuffer {
         )
     }
 
+    /// Excerpts in a document writer participate in the same undo history as its full source view.
+    pub fn for_document_excerpts(buffer: Entity<Buffer>, cx: &App) -> Self {
+        let mut excerpts = Self::without_headers(buffer.read(cx).capability());
+        excerpts.excerpt_history = Some(buffer);
+        excerpts
+    }
+
+    fn transaction_buffer(&self) -> Option<Entity<Buffer>> {
+        self.as_singleton().or_else(|| {
+            let source = self.excerpt_history.as_ref()?;
+            (self.buffers.len() == 1 && self.buffers.values().all(|state| &state.buffer == source))
+                .then(|| source.clone())
+        })
+    }
+
     pub fn singleton(buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Self {
         let mut this = Self::new_(
             buffer.read(cx).capability(),
@@ -1348,6 +1369,8 @@ impl MultiBuffer {
     pub fn new_(capability: Capability, snapshot: MultiBufferSnapshot) -> Self {
         Self {
             snapshot: RefCell::new(snapshot),
+            excerpt_edit_filter: None,
+            excerpt_history: None,
             buffers: Default::default(),
             diffs: HashMap::default(),
             subscriptions: Topic::default(),
@@ -1383,6 +1406,8 @@ impl MultiBuffer {
         }
         Self {
             snapshot: RefCell::new(self.snapshot.borrow().clone()),
+            excerpt_edit_filter: self.excerpt_edit_filter,
+            excerpt_history: self.excerpt_history.clone(),
             buffers,
             diffs: diff_bases,
             subscriptions: Default::default(),
@@ -1392,6 +1417,10 @@ impl MultiBuffer {
             title: self.title.clone(),
             changed_buffers,
         }
+    }
+
+    pub fn set_excerpt_edit_filter(&mut self, filter: Option<ExcerptEditFilter>) {
+        self.excerpt_edit_filter = filter;
     }
 
     pub fn set_group_interval(&mut self, group_interval: Duration, cx: &mut Context<Self>) {
@@ -1539,7 +1568,7 @@ impl MultiBuffer {
             return;
         }
         self.sync_mut(cx);
-        let edits = edits
+        let mut edits = edits
             .into_iter()
             .map(|(range, new_text)| {
                 let mut range = range.start.to_offset(self.snapshot.get_mut())
@@ -1550,6 +1579,10 @@ impl MultiBuffer {
                 (range, new_text.into())
             })
             .collect::<Vec<_>>();
+
+        if let Some(filter) = self.excerpt_edit_filter {
+            filter(self.snapshot.get_mut(), &mut edits);
+        }
 
         return edit_internal(
             self,

@@ -24,6 +24,9 @@ echo -n "" >"$OUTPUT_FILE"
     echo -e "\n# ###### ICON LICENSES ######\n"
     cat assets/icons/LICENSES
 
+    echo -e "\n# ###### MATH FONT LICENSE ######\n"
+    cat assets/fonts/stix-two-math/OFL.txt
+
     echo -e "\n# ###### CODE LICENSES ######\n"
 } >>"$OUTPUT_FILE"
 

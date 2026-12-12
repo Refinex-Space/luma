@@ -23,6 +23,9 @@ accepted = [
     "CDLA-Permissive-2.0",
 ]
 
+[mathra]
+accepted = ["OFL-1.1"]
+
 [fuchsia-cprng.clarify]
 license = "BSD-3-Clause"
 [[fuchsia-cprng.clarify.files]]

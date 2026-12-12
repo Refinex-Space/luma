@@ -50,6 +50,9 @@ pub struct EditorSettings {
     pub middle_click_paste: bool,
     pub double_click_in_multibuffer: DoubleClickInMultibuffer,
     pub search_wrap: bool,
+    pub markdown_image_asset_directory: String,
+    pub markdown_selection_toolbar: bool,
+    pub markdown_slash_menu: bool,
     pub search: SearchSettings,
     pub auto_signature_help: bool,
     pub language_detection: bool,
@@ -240,6 +243,21 @@ impl Settings for EditorSettings {
         let commit_view = content.git.as_ref().unwrap().commit_view.unwrap();
         let file_diff = content.git.as_ref().unwrap().file_diff.unwrap();
         Self {
+            markdown_image_asset_directory: content
+                .markdown_preview
+                .as_ref()
+                .and_then(|s| s.image_asset_directory.clone())
+                .unwrap_or_else(|| "assert".into()),
+            markdown_selection_toolbar: content
+                .markdown_preview
+                .as_ref()
+                .and_then(|s| s.show_selection_toolbar)
+                .unwrap_or(true),
+            markdown_slash_menu: content
+                .markdown_preview
+                .as_ref()
+                .and_then(|s| s.enable_slash_menu)
+                .unwrap_or(true),
             cursor_blink: editor.cursor_blink.unwrap(),
             cursor_shape: editor.cursor_shape.map(Into::into),
             cursor_animation: CursorAnimationSettings {

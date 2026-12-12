@@ -774,6 +774,9 @@ impl EditorElement {
             register_action(editor, window, Editor::toggle_comments);
             register_action(editor, window, Editor::toggle_block_comments);
             register_action(editor, window, Editor::toggle_markdown_block_quote);
+            if editor.read(cx).can_use_markdown_tools(cx) {
+                register_action(editor, window, Editor::toggle_markdown_format);
+            }
             register_action(editor, window, Editor::unwrap_syntax_node);
             register_action(editor, window, Editor::accept_next_word_edit_prediction);
             register_action(editor, window, Editor::accept_next_line_edit_prediction);
@@ -3962,6 +3965,8 @@ impl EditorElement {
         start_row: DisplayRow,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
         line_layouts: &[LineWithInvisibles],
+        selections: &[(PlayerColor, Vec<SelectionLayout>)],
+        parent_bounds: Bounds<Pixels>,
         cursor: DisplayPoint,
         cursor_point: Point,
         style: &EditorStyle,
@@ -3995,7 +4000,10 @@ impl EditorElement {
         }
 
         let visible = edit_prediction_popover_visible || context_menu_visible;
-        if !visible {
+        let markdown_popover = self
+            .editor
+            .update(cx, |editor, cx| editor.render_markdown_tools(window, cx));
+        if !visible && markdown_popover.is_none() {
             return None;
         }
 
@@ -4025,6 +4033,70 @@ impl EditorElement {
                 ..Default::default()
             });
 
+        if let Some((mut element, is_selection_toolbar)) = markdown_popover {
+            if is_selection_toolbar {
+                let range = &selections
+                    .iter()
+                    .flat_map(|(_, selections)| selections)
+                    .find(|selection| selection.is_local && selection.is_newest)?
+                    .range;
+                let rows = line_layouts.iter().enumerate().filter_map(|(index, line)| {
+                    let row = start_row + index as u32;
+                    if row < range.start.row() || row > range.end.row() {
+                        return None;
+                    }
+                    let left = if row == range.start.row() {
+                        line.x_for_index(range.start.column() as usize)
+                    } else {
+                        Pixels::ZERO
+                    };
+                    let right = if row == range.end.row() {
+                        line.x_for_index(range.end.column() as usize)
+                    } else {
+                        line.width
+                    };
+                    if right <= left {
+                        return None;
+                    }
+                    let x = content_origin.x
+                        + line.alignment_offset(style.text.text_align, text_hitbox.size.width)
+                        + Pixels::from(ScrollPixelOffset::from(left) - scroll_pixel_position.x);
+                    let y = content_origin.y
+                        + Pixels::from(
+                            row.as_f64() * ScrollPixelOffset::from(line_height)
+                                - scroll_pixel_position.y,
+                        );
+                    Some(Bounds::new(point(x, y), size(right - left, line_height)))
+                });
+                // A writing excerpt can be a single line tall. Its toolbar belongs to the surrounding document.
+                let viewport = if self.editor.read(cx).markdown_writing_surface {
+                    parent_bounds
+                } else {
+                    window.content_mask().bounds
+                };
+                markdown::place_selection_toolbar(element, rows, viewport, window, cx);
+                return None;
+            }
+            let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
+            let top = target_position.y - line_height - size.height - MENU_GAP;
+            let below = target_position.y + MENU_GAP;
+            let place_above = below + size.height > viewport_bounds.bottom() && top >= Pixels::ZERO;
+            let origin = point(
+                target_position
+                    .x
+                    .min(viewport_bounds.right() - size.width)
+                    .max(Pixels::ZERO),
+                if place_above {
+                    top
+                } else {
+                    below
+                        .min(viewport_bounds.bottom() - size.height)
+                        .max(Pixels::ZERO)
+                },
+            );
+            window.defer_draw(element, origin, 2, None);
+            return None;
+        }
         let min_height = height_above_menu + min_menu_height;
         let max_height = height_above_menu + max_menu_height;
         let (laid_out_popovers, y_flipped) = self.layout_popovers_above_or_below_line(
@@ -8723,6 +8795,7 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let parent_bounds = window.content_mask().bounds;
         let _prepaint_depth_guard = request_layout.increment_prepaint_depth();
         let text_style = TextStyleRefinement {
             font_size: Some(self.style.text.font_size),
@@ -9850,6 +9923,8 @@ impl Element for EditorElement {
                                     start_row,
                                     scroll_pixel_position,
                                     &line_layouts,
+                                    &selections,
+                                    parent_bounds,
                                     newest_selection_head,
                                     newest_selection_point,
                                     style,

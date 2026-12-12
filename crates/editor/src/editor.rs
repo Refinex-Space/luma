@@ -72,6 +72,8 @@ mod diagnostics;
 mod edit_prediction;
 mod input;
 mod markdown_actions;
+mod markdown_image;
+mod markdown_table;
 mod navigation;
 mod rewrap;
 mod selection;
@@ -768,6 +770,10 @@ impl BufferSerialization {
 
 /// Addons allow storing per-editor state in other crates (e.g. Vim)
 pub trait Addon: 'static {
+    fn render_document_overlay(&self, _: &App) -> Option<AnyElement> {
+        None
+    }
+
     fn extend_key_context(&self, _: &mut KeyContext, _: &App) {}
 
     fn render_buffer_header_controls(
@@ -1116,6 +1122,10 @@ pub struct Editor {
     show_git_blame_inline_delay_task: Option<Task<()>>,
     git_blame_inline_enabled: bool,
     buffer_serialization: Option<BufferSerialization>,
+    markdown_writing_surface: bool,
+    markdown_cell_preedit: Option<String>,
+    pub(crate) markdown_table_source: Option<(WeakEntity<Editor>, markdown_table::RevealSelection)>,
+    markdown_slash_menu: Option<markdown_actions::SlashMenu>,
     show_selection_menu: Option<bool>,
     blame: Option<Entity<GitBlame>>,
     blame_subscription: Option<Subscription>,
@@ -1801,6 +1811,19 @@ impl Render for GutterButtonTooltip {
 }
 
 impl Editor {
+    pub fn set_markdown_table_source(
+        &mut self,
+        source: Option<WeakEntity<Editor>>,
+        reveal: impl Fn(Vec<Range<MultiBufferOffset>>, &mut Window, &mut App) + 'static,
+    ) {
+        self.markdown_table_source = source.map(|source| {
+            (
+                source,
+                std::rc::Rc::new(reveal) as markdown_table::RevealSelection,
+            )
+        });
+    }
+
     pub fn single_line(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let buffer = cx.new(|cx| Buffer::local("", cx));
         let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
@@ -2504,6 +2527,10 @@ impl Editor {
             custom_context_menu: None,
             show_git_blame_gutter: false,
             show_git_blame_inline: false,
+            markdown_writing_surface: false,
+            markdown_table_source: None,
+            markdown_cell_preedit: None,
+            markdown_slash_menu: None,
             show_selection_menu: None,
             show_git_blame_inline_delay_task: None,
             git_blame_inline_enabled: full_mode
@@ -2778,6 +2805,12 @@ impl Editor {
     ) -> KeyContext {
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("Editor");
+        if self.markdown_writing_surface {
+            key_context.add("markdown_writing");
+        }
+        if self.markdown_slash_state(cx).is_some() {
+            key_context.add("markdown_slash_menu");
+        }
         let mode = match self.mode {
             EditorMode::SingleLine => "single_line",
             EditorMode::AutoHeight { .. } => "auto_height",
@@ -3521,6 +3554,9 @@ impl Editor {
     }
 
     pub fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_slash_cancel(window, cx) {
+            return;
+        }
         self.selection_mark_mode = false;
         self.selection_drag_state = SelectionDragState::None;
 
@@ -5370,6 +5406,9 @@ impl Editor {
     }
 
     pub fn tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_slash_accept(window, cx) {
+            return;
+        }
         if self.mode.is_single_line() {
             cx.propagate();
             return;
@@ -11051,6 +11090,7 @@ impl Editor {
     }
 
     pub fn handle_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.markdown_slash_menu = None;
         self.cursor_animations.clear();
         self.blink_manager.update(cx, BlinkManager::disable);
         self.buffer
@@ -12794,7 +12834,22 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        EditorElement::new(&cx.entity(), self.create_style(cx))
+        let editor = EditorElement::new(&cx.entity(), self.create_style(cx));
+        let mut overlays = self
+            .addons
+            .values()
+            .filter_map(|addon| addon.render_document_overlay(cx))
+            .peekable();
+        if overlays.peek().is_some() {
+            div()
+                .relative()
+                .size_full()
+                .child(editor)
+                .children(overlays)
+                .into_any_element()
+        } else {
+            editor.into_any_element()
+        }
     }
 }
 

@@ -1812,4 +1812,22 @@
       "escape": "tabular_data::ClearSelection",
     },
   },
+  {
+    "context": "Editor && markdown_writing",
+    "bindings": {
+      "cmd-b": ["markdown::ToggleFormat", "bold"],
+      "cmd-i": ["markdown::ToggleFormat", "italic"],
+      "cmd-u": ["markdown::ToggleFormat", "underline"],
+    },
+  },
+  {
+    "context": "Editor && markdown_slash_menu",
+    "bindings": {
+      "up": "editor::MoveUp",
+      "down": "editor::MoveDown",
+      "enter": "editor::Newline",
+      "tab": "editor::Tab",
+      "escape": "editor::Cancel",
+    },
+  },
 ]

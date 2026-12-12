@@ -1,8 +1,8 @@
 use collections::HashMap;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, ImageSource,
-    ParsedSvg, RenderImage, SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent, ScrollHandle, Size,
-    Stateful, Task, Window, img, pulsating_between, size,
+    AnyElement, App, ClipboardItem, Context, Entity, ImageSource, ParsedSvg, RenderImage,
+    SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent, ScrollHandle, Size, Stateful, Task, Window,
+    img, size,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -15,7 +15,10 @@ use crate::parser::{CodeBlockKind, MarkdownEvent, MarkdownTag};
 use settings::Settings as _;
 use theme_settings::ThemeSettings;
 
-use super::{CopyButtonVisibility, Markdown, MarkdownStyle, MermaidZoomCallback, ParsedMarkdown};
+use super::{
+    CopyButtonVisibility, ImageClickCallback, Markdown, MarkdownStyle, MermaidZoomCallback,
+    ParsedMarkdown,
+};
 
 type MermaidDiagramCache = HashMap<ParsedMarkdownMermaidDiagramContents, Arc<CachedMermaidDiagram>>;
 
@@ -509,6 +512,7 @@ pub(crate) fn render_mermaid_diagram(
     showing_code: bool,
     zoom: f32,
     copy_button_visibility: CopyButtonVisibility,
+    on_inspect: Option<ImageClickCallback>,
     on_zoom: Option<MermaidZoomCallback>,
     code_view: &mut dyn FnMut() -> AnyElement,
     window: &mut Window,
@@ -523,155 +527,76 @@ pub(crate) fn render_mermaid_diagram(
     let mut container = div().group("code_block").relative().w_full().rounded_lg();
     container.style().refine(&style.code_block);
 
-    match render_result {
-        Some(Ok(render_image)) => {
-            let body = if showing_code {
-                code_view()
-            } else {
-                let rasterized_scale = cached.map_or(1.0, |cached| cached.rasterized_scale);
-                let image_element =
-                    img(ImageSource::Render(render_image.clone())).with_fallback(|| {
-                        Label::new("Failed to Load Mermaid Diagram").into_any_element()
-                    });
-                let scroll_handle = markdown.update(cx, |markdown, _| {
-                    markdown.mermaid_scroll_handle(source_offset)
-                });
-                let base_size = mermaid_base_size(render_image, rasterized_scale);
-                let display_size = mermaid_display_size(base_size, zoom);
-                let body = mermaid_scroll_container(
-                    markdown.clone(),
-                    source_offset,
-                    &scroll_handle,
-                    on_zoom.clone(),
-                )
-                .child(image_element.w(display_size.width).h(display_size.height))
-                .into_any_element();
-                with_mermaid_horizontal_scrollbar(source_offset, &scroll_handle, body, window, cx)
-            };
+    let image = match render_result {
+        Some(Ok(image)) => Some((
+            image.clone(),
+            cached.map_or(1., |entry| entry.rasterized_scale),
+        )),
+        None => cached.and_then(|entry| entry.fallback_image.clone()),
+        Some(Err(_)) => None,
+    };
 
-            container
-                .when(show_interactive, |container| {
-                    container.child(render_mermaid_tab_header(
-                        source_offset,
-                        showing_code,
-                        markdown.clone(),
-                    ))
-                })
-                .child(body)
-                .when(show_interactive, |container| {
-                    container.child(render_mermaid_overlay_controls(
-                        source_offset,
-                        code.to_string(),
-                        (!showing_code && zoom != 1.0).then_some(zoom),
-                        markdown,
-                        on_zoom,
-                    ))
-                })
-                .into_any_element()
-        }
-        Some(Err(_)) => {
-            // Render failed — show the source code without tabs
-            container
-                .child(code_view())
-                .when(show_interactive, |container| {
-                    container.child(render_mermaid_overlay_controls(
-                        source_offset,
-                        code.to_string(),
-                        None,
-                        markdown,
-                        on_zoom,
-                    ))
-                })
-                .into_any_element()
-        }
-        None => {
-            // Still rendering
-            if let Some((fallback, fallback_scale)) =
-                cached.and_then(|cached| cached.fallback_image.clone())
-            {
-                let fallback_element =
-                    img(ImageSource::Render(fallback.clone())).with_fallback(|| {
-                        div()
-                            .child(Label::new("Failed to load mermaid diagram"))
-                            .into_any_element()
-                    });
-                let scroll_handle = markdown.update(cx, |markdown, _| {
-                    markdown.mermaid_scroll_handle(source_offset)
-                });
-                let base_size = mermaid_base_size(&fallback, fallback_scale);
-                let display_size = mermaid_display_size(base_size, zoom);
-                // The fallback is the prior raster shown at the new size while
-                // the sharper one renders; keep it static so swapping rasters
-                // (e.g. on zoom) is seamless rather than flashing.
-                let inner = mermaid_scroll_container(
-                    markdown.clone(),
-                    source_offset,
-                    &scroll_handle,
-                    on_zoom.clone(),
-                )
-                .child(
-                    fallback_element
-                        .w(display_size.width)
-                        .h(display_size.height),
-                )
+    if show_interactive {
+        container = container.child(render_mermaid_tab_header(
+            source_offset,
+            showing_code,
+            markdown.clone(),
+        ));
+    }
+    let body = if let Some((image, scale)) = image.as_ref().filter(|_| !showing_code) {
+        let scroll = markdown.update(cx, |markdown, _| {
+            markdown.mermaid_scroll_handle(source_offset)
+        });
+        let size = mermaid_display_size(mermaid_base_size(image, *scale), zoom);
+        let diagram = img(ImageSource::Render(image.clone()))
+            .w(size.width)
+            .h(size.height)
+            .with_fallback(|| Label::new("Failed to Load Mermaid Diagram").into_any_element());
+        let diagram =
+            mermaid_scroll_container(markdown.clone(), source_offset, &scroll, on_zoom.clone())
+                .child(diagram)
                 .into_any_element();
-                let body = with_mermaid_horizontal_scrollbar(
-                    source_offset,
-                    &scroll_handle,
-                    inner,
-                    window,
-                    cx,
-                );
-                container
-                    .when(show_interactive, |container| {
-                        container.child(render_mermaid_tab_header(
-                            source_offset,
-                            showing_code,
-                            markdown.clone(),
-                        ))
-                    })
-                    .child(body)
-                    .when(show_interactive, |container| {
-                        container.child(render_mermaid_overlay_controls(
-                            source_offset,
-                            code.to_string(),
-                            (zoom != 1.0).then_some(zoom),
-                            markdown,
-                            on_zoom,
-                        ))
-                    })
-                    .into_any_element()
-            } else {
-                // No fallback — show the code so the user has something to look at
-                container
-                    .child(code_view())
-                    .child(
-                        div().absolute().top_1().right_2().child(
-                            Label::new("Rendering...")
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .with_animation(
-                                    "mermaid-loading-pulse",
-                                    Animation::new(Duration::from_secs(2))
-                                        .repeat()
-                                        .with_easing(pulsating_between(0.4, 0.8)),
-                                    |label, delta| label.alpha(delta),
-                                ),
-                        ),
-                    )
-                    .when(show_interactive, |container| {
-                        container.child(render_mermaid_overlay_controls(
-                            source_offset,
-                            code.to_string(),
-                            None,
-                            markdown,
-                            on_zoom,
-                        ))
-                    })
-                    .into_any_element()
+        with_mermaid_horizontal_scrollbar(source_offset, &scroll, diagram, window, cx)
+    } else {
+        if !showing_code && show_interactive {
+            match render_result {
+                Some(Err(error)) => {
+                    container = container.child(
+                        Label::new(format!("Diagram unavailable: {error}"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    );
+                }
+                None => {
+                    container = container.child(
+                        Label::new("Rendering diagram…")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    );
+                }
+                Some(Ok(_)) => {}
             }
         }
-    }
+        code_view()
+    };
+    container
+        .child(body)
+        .when(show_interactive, |container| {
+            let inspect = render_result
+                .and_then(|result| result.as_ref().ok())
+                .filter(|_| !showing_code)
+                .cloned()
+                .zip(on_inspect);
+            container.child(render_mermaid_overlay_controls(
+                source_offset,
+                code.to_string(),
+                (!showing_code && zoom != 1.).then_some(zoom),
+                markdown,
+                on_zoom,
+                inspect,
+            ))
+        })
+        .into_any_element()
 }
 
 /// The horizontal scroll container wrapping a mermaid raster. The element id
@@ -691,6 +616,7 @@ fn mermaid_scroll_container(
             source_offset,
         ))
         .w_full()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .overflow_x_scroll()
         .track_scroll(scroll_handle)
         .on_scroll(on_mermaid_zoom_scroll(markdown, source_offset, on_zoom));
@@ -751,35 +677,44 @@ fn render_mermaid_tab_header(
     let code_markdown = markdown;
 
     h_flex()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .gap_0p5()
         .mb_2p5()
         .child(
-            Button::new(preview_id, "Preview")
-                .label_size(LabelSize::Small)
-                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                .toggle_state(!showing_code)
-                .on_click(move |_event, _window, cx| {
-                    preview_markdown.update(cx, |md, cx| {
-                        if md.is_mermaid_showing_code(source_offset) {
-                            md.toggle_mermaid_tab(source_offset);
-                            cx.notify();
-                        }
-                    });
-                }),
+            div()
+                .debug_selector(move || format!("mermaid-diagram-{source_offset}"))
+                .child(
+                    Button::new(preview_id, "Diagram")
+                        .label_size(LabelSize::Small)
+                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                        .toggle_state(!showing_code)
+                        .on_click(move |_event, _window, cx| {
+                            preview_markdown.update(cx, |md, cx| {
+                                if md.is_mermaid_showing_code(source_offset) {
+                                    md.toggle_mermaid_tab(source_offset);
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                ),
         )
         .child(
-            Button::new(code_id, "Code")
-                .label_size(LabelSize::Small)
-                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                .toggle_state(showing_code)
-                .on_click(move |_event, _window, cx| {
-                    code_markdown.update(cx, |md, cx| {
-                        if !md.is_mermaid_showing_code(source_offset) {
-                            md.toggle_mermaid_tab(source_offset);
-                            cx.notify();
-                        }
-                    });
-                }),
+            div()
+                .debug_selector(move || format!("mermaid-source-{source_offset}"))
+                .child(
+                    Button::new(code_id, "Source")
+                        .label_size(LabelSize::Small)
+                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                        .toggle_state(showing_code)
+                        .on_click(move |_event, _window, cx| {
+                            code_markdown.update(cx, |md, cx| {
+                                if !md.is_mermaid_showing_code(source_offset) {
+                                    md.toggle_mermaid_tab(source_offset);
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                ),
         )
 }
 
@@ -792,8 +727,10 @@ fn render_mermaid_overlay_controls(
     zoom: Option<f32>,
     markdown: Entity<Markdown>,
     on_zoom: Option<MermaidZoomCallback>,
+    inspect: Option<(Arc<RenderImage>, ImageClickCallback)>,
 ) -> impl IntoElement {
     h_flex()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .absolute()
         .top_1()
         .right_1()
@@ -805,6 +742,24 @@ fn render_mermaid_overlay_controls(
                 markdown.clone(),
                 on_zoom,
             ))
+        })
+        .when_some(inspect, |row, (image, open)| {
+            row.child(
+                IconButton::new(("inspect-mermaid", source_offset), IconName::Maximize)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .visible_on_hover("code_block")
+                    .tooltip(Tooltip::text("Enlarge diagram"))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        open(
+                            ImageSource::Render(image.clone()),
+                            "Mermaid diagram".into(),
+                            window,
+                            cx,
+                        );
+                    }),
+            )
         })
         .child(render_mermaid_copy_button(source_offset, code, markdown))
 }
@@ -1858,6 +1813,87 @@ mod tests {
             });
         }
     }
+    #[gpui::test]
+    fn document_code_card_only_offers_source_for_mermaid(cx: &mut TestAppContext) {
+        struct TestView {
+            markdown: Entity<Markdown>,
+            inspected: Rc<std::cell::Cell<bool>>,
+            text: Rc<RefCell<Option<crate::RenderedText>>>,
+        }
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let inspected = self.inspected.clone();
+                let text = self.text.clone();
+                div().size_full().child(
+                    MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
+                        .with_document_code_cards()
+                        .on_image_click(move |source, name, _, _| {
+                            inspected.set(
+                                matches!(source, gpui::ImageSource::Render(_))
+                                    && name.as_ref() == "Mermaid diagram",
+                            );
+                        })
+                        .on_render(move |result| *text.borrow_mut() = Some(result)),
+                )
+            }
+        }
+        ensure_theme_initialized(cx);
+        let source = "~~~rust ignore\nlet x = 3;\n~~~\n\n```mermaid\ngraph TD\n A --> B\n```";
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                None,
+                None,
+                MarkdownOptions {
+                    render_mermaid_diagrams: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        let inspected = Rc::new(std::cell::Cell::new(false));
+        let text = Rc::new(RefCell::new(None));
+        let (_, visual) = cx.add_window_view(|_, cx| {
+            cx.observe(&markdown, |_, _, cx| cx.notify()).detach();
+            TestView {
+                markdown: markdown.clone(),
+                inspected: inspected.clone(),
+                text: text.clone(),
+            }
+        });
+        visual.run_until_parked();
+        let click = |visual: &mut gpui::VisualTestContext, selector| {
+            let bounds = visual
+                .debug_bounds(selector)
+                .expect("visible document control");
+            visual.simulate_mouse_move(bounds.center(), None, gpui::Modifiers::none());
+            visual.simulate_click(bounds.center(), gpui::Modifiers::none());
+            visual.run_until_parked();
+        };
+        let mermaid_offset = source.find("```mermaid").unwrap();
+        let diagram_selector = format!("mermaid-diagram-{mermaid_offset}").leak();
+        let source_selector = format!("mermaid-source-{mermaid_offset}").leak();
+        let text = || {
+            text.borrow()
+                .as_ref()
+                .unwrap()
+                .text_for_range(0..source.len())
+        };
+        assert!(!text().contains("~~~rust"));
+        assert!(text().contains("let x = 3;"));
+        assert!(
+            visual
+                .debug_bounds("markdown-code-source-toggle-0")
+                .is_none()
+        );
+        click(visual, source_selector);
+        assert!(text().contains("A --> B"));
+        click(visual, diagram_selector);
+        assert!(!text().contains("A --> B"));
+        click(visual, "ICON-Maximize");
+        assert!(inspected.get());
+    }
+
     #[gpui::test]
     fn test_mermaid_code_view_is_selectable(cx: &mut TestAppContext) {
         struct TestWindow;

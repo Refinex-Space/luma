@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 242" width="800" height="242">
+  <title>海湾观测站 24 小时潮位曲线示意</title>
+  <defs>
+    <linearGradient id="sea" x1="0" x2="0" y1="0" y2="1">
+      <stop stop-color="#52dcc9" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#52dcc9" stop-opacity="0"/>
+    </linearGradient>
+    <path id="curve" d="M48 142 C122 142 132 51 222 51 S313 159 400 159 S493 71 579 71 S665 136 752 136"/>
+  </defs>
+  <rect width="800" height="242" rx="14" fill="#112b3c"/>
+  <path stroke="#26485b" d="M48 52H752M48 98H752M48 144H752M48 190H752M48 32V190M224 32V190M400 32V190M576 32V190M752 32V190"/>
+  <path d="M48 142 C122 142 132 51 222 51 S313 159 400 159 S493 71 579 71 S665 136 752 136 V190 H48Z" fill="url(#sea)"/>
+  <use href="#curve" fill="none" stroke="#64e1d1" stroke-width="3.5"/>
+  <g fill="#efbd76" stroke="#112b3c" stroke-width="3">
+    <circle cx="222" cy="51" r="7"/><circle cx="400" cy="159" r="7"/><circle cx="579" cy="71" r="7"/>
+  </g>
+  <g fill="#b5d2df" font-family="monospace" font-size="14" text-anchor="middle">
+    <text x="48" y="217">00:00</text><text x="224" y="217">06:00</text>
+    <text x="400" y="217">12:00</text><text x="576" y="217">18:00</text><text x="752" y="217">24:00</text>
+    <g fill="#ffda9c"><text x="222" y="33">3.0 m</text><text x="400" y="182">0.7 m</text><text x="579" y="53">2.6 m</text></g>
+  </g>
+</svg>

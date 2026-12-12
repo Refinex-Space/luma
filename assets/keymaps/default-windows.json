@@ -1738,4 +1738,22 @@
       "escape": "tabular_data::ClearSelection",
     },
   },
+  {
+    "context": "Editor && markdown_writing",
+    "bindings": {
+      "ctrl-b": ["markdown::ToggleFormat", "bold"],
+      "ctrl-i": ["markdown::ToggleFormat", "italic"],
+      "ctrl-u": ["markdown::ToggleFormat", "underline"],
+    },
+  },
+  {
+    "context": "Editor && markdown_slash_menu",
+    "bindings": {
+      "up": "editor::MoveUp",
+      "down": "editor::MoveDown",
+      "enter": "editor::Newline",
+      "tab": "editor::Tab",
+      "escape": "editor::Cancel",
+    },
+  },
 ]

@@ -549,7 +549,13 @@ fn init_renderers(cx: &mut App) {
             },
         )
         .add_basic_renderer::<bool>(render_toggle_button)
-        .add_basic_renderer::<String>(render_text_field)
+        .add_basic_renderer::<String>(|field, file, metadata, title, description, window, cx| {
+            if field.json_path == Some("markdown_preview.image_asset_directory") {
+                render_image_location(field, file, title, description, window, cx)
+            } else {
+                render_text_field(field, file, metadata, title, description, window, cx)
+            }
+        })
         .add_basic_renderer::<SharedString>(render_text_field)
         .add_basic_renderer::<settings::SaturatingBool>(render_toggle_button)
         .add_basic_renderer::<settings::CursorShape>(render_dropdown)
@@ -5039,6 +5045,149 @@ fn get_current_value<'a, T>(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, strum::VariantArray, strum::VariantNames)]
+enum ImageLocation {
+    #[strum(serialize = "assert/")]
+    Assert,
+    #[strum(serialize = "assets/")]
+    Assets,
+    #[strum(serialize = "Document folder")]
+    Document,
+    #[strum(serialize = "Document name.assets/")]
+    Named,
+    #[strum(serialize = "Link original file")]
+    Reference,
+    #[strum(serialize = "Custom folder…")]
+    Custom,
+}
+
+impl ImageLocation {
+    fn directory(self) -> Option<&'static str> {
+        match self {
+            Self::Assert => Some("assert"),
+            Self::Assets => Some("assets"),
+            Self::Document => Some("."),
+            Self::Named => Some("{stem}.assets"),
+            Self::Reference => Some(""),
+            Self::Custom => None,
+        }
+    }
+
+    fn from_directory(directory: &str) -> Self {
+        <Self as strum::VariantArray>::VARIANTS
+            .iter()
+            .copied()
+            .find(|choice| choice.directory() == Some(directory))
+            .unwrap_or(Self::Custom)
+    }
+}
+
+fn render_image_location(
+    field: SettingField<String>,
+    file: SettingsUiFile,
+    title: &'static str,
+    description: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let current = get_current_value(SettingsStore::global(cx), &file, &field, cx);
+    let directory = current
+        .map(|value| value.value.clone())
+        .unwrap_or_else(|| "assert".into());
+    let stored = ImageLocation::from_directory(&directory);
+    // Keep the previous location until a custom path has been confirmed.
+    let draft = window.use_keyed_state("image-location-draft", cx, |_, _| false);
+    let choice = if *draft.read(cx) {
+        ImageLocation::Custom
+    } else {
+        stored
+    };
+    let save = move |directory: String, window: &mut Window, cx: &mut App| {
+        update_settings_file(
+            file.clone(),
+            field.json_path,
+            window,
+            cx,
+            move |settings, app| {
+                (field.write)(settings, Some(directory), app);
+            },
+        )
+        .log_err();
+    };
+    let dropdown = EnumVariantDropdown::new(
+        "image-location",
+        choice,
+        <ImageLocation as strum::VariantArray>::VARIANTS,
+        <ImageLocation as strum::VariantNames>::VARIANTS,
+        {
+            let draft = draft.clone();
+            let save = save.clone();
+            move |choice, window, cx| {
+                *draft.as_mut(cx) = choice == ImageLocation::Custom;
+                if let Some(directory) = choice.directory() {
+                    save(directory.to_owned(), window, cx);
+                }
+                window.refresh();
+            }
+        },
+    )
+    .title_case(false)
+    .aria_label(title)
+    .aria_description(description)
+    .tab_index(0);
+    v_flex()
+        .gap_2()
+        .items_end()
+        .flex_none()
+        .pl_3()
+        .when(choice == ImageLocation::Custom, |field| field.min_w_64())
+        .child(dropdown)
+        .when(choice == ImageLocation::Custom, |element| {
+            element.child(
+                SettingsInputField::new("custom-image-directory")
+                    .tab_index(0)
+                    .aria_label("Custom image folder")
+                    .with_placeholder("images/{stem}")
+                    .when(stored == ImageLocation::Custom, |input| {
+                        input.with_initial_text(directory.to_owned())
+                    })
+                    .display_confirm_button()
+                    .on_confirm(move |value, window, cx| {
+                        let Some(directory) = value.filter(|path| !path.is_empty()) else {
+                            return;
+                        };
+                        if let Err(error) = Editor::validate_markdown_image_directory(&directory) {
+                            drop(window.prompt(
+                                gpui::PromptLevel::Warning,
+                                "Invalid image folder",
+                                Some(&error.to_string()),
+                                &["OK"],
+                                cx,
+                            ));
+                            return;
+                        }
+                        *draft.as_mut(cx) = false;
+                        save(directory, window, cx);
+                    }),
+            )
+        })
+        .when(
+            matches!(stored, ImageLocation::Named | ImageLocation::Custom) && choice == stored,
+            |element| {
+                element.child(
+                    Label::new(format!(
+                        "Guide.md → {}/",
+                        directory.replace("{stem}", "Guide").trim_end_matches('/')
+                    ))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate(),
+                )
+            },
+        )
+        .into_any_element()
+}
+
 fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
     field: SettingField<T>,
     file: SettingsUiFile,
@@ -5535,6 +5684,18 @@ pub mod test {
                 && self.item_index == other.item_index
             // ignoring focus_handle
         }
+    }
+
+    #[test]
+    fn markdown_image_location_presets_round_trip() {
+        for choice in <ImageLocation as strum::VariantArray>::VARIANTS {
+            if let Some(directory) = choice.directory() {
+                assert!(ImageLocation::from_directory(directory) == *choice);
+            }
+        }
+        assert!(ImageLocation::from_directory("images/{stem}") == ImageLocation::Custom);
+        assert!(ImageLocation::from_directory("") == ImageLocation::Reference);
+        assert!(ImageLocation::from_directory("assert") == ImageLocation::Assert);
     }
 
     pub fn register_settings(cx: &mut App) {

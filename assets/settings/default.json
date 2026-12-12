@@ -122,6 +122,16 @@
   },
   // Markdown preview settings
   "markdown_preview": {
+    // Copy selected images here, relative to the document. Empty references the original file.
+    "image_asset_directory": "assert",
+    // Show the heading navigator along the right edge of a Markdown document.
+    "show_table_of_contents": true,
+    // Open the Markdown preview in writing mode so you can edit blocks in place.
+    "start_in_writing_mode": false,
+    // Show Markdown block commands when typing a slash at the start of a paragraph.
+    "enable_slash_menu": true,
+    // Show formatting actions beside selected Markdown text.
+    "show_selection_toolbar": true,
     // The default font size for the markdown preview. Falls back to the UI font size if unset.
     "font_size": null,
     // The font family for the markdown preview. Falls back to the UI font family if unset.

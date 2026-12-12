@@ -45756,9 +45756,23 @@ async fn test_paste_url_from_other_app_creates_markdown_link_selectively_in_mult
     ));
 }
 
+pub(crate) fn use_original_markdown_image_paths(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .markdown_preview
+                    .get_or_insert_default()
+                    .image_asset_directory = Some(String::new());
+            });
+        });
+    });
+}
+
 #[gpui::test]
 async fn test_paste_image_in_markdown_saves_file_and_inserts_markdown(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
+    use_original_markdown_image_paths(cx);
 
     let markdown_language = Arc::new(Language::new(
         LanguageConfig {
@@ -45827,6 +45841,7 @@ async fn test_paste_image_in_markdown_saves_file_and_inserts_markdown(cx: &mut T
 #[gpui::test]
 async fn test_paste_multiple_images_in_markdown_increments_filename(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
+    use_original_markdown_image_paths(cx);
 
     let markdown_language = Arc::new(Language::new(
         LanguageConfig {
@@ -45972,6 +45987,7 @@ async fn test_paste_image_in_markdown_without_open_file_falls_through(cx: &mut T
 #[gpui::test]
 async fn test_paste_image_in_markdown_single_file_worktree_falls_through(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
+    use_original_markdown_image_paths(cx);
 
     let markdown_language = Arc::new(Language::new(
         LanguageConfig {

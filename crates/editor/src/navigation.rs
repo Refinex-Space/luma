@@ -42,6 +42,9 @@ impl Editor {
     }
 
     pub fn move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_slash_previous(window, cx) {
+            return;
+        }
         if self.take_rename(true, window, cx).is_some() {
             return;
         }
@@ -262,6 +265,9 @@ impl Editor {
     }
 
     pub fn move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_slash_next(window, cx) {
+            return;
+        }
         if self.take_rename(true, window, cx).is_some() {
             return;
         }

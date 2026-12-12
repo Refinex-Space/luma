@@ -1517,6 +1517,17 @@ pub enum LineIndicatorFormat {
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
 pub struct MarkdownPreviewSettingsContent {
+    /// Folder, relative to the document, for locally inserted images. An empty
+    /// value references selected files in place. Use `{stem}` for the document name.
+    pub image_asset_directory: Option<String>,
+    /// Show the heading navigator along the right edge of a Markdown document.
+    pub show_table_of_contents: Option<bool>,
+    /// Open the Markdown preview in writing mode so you can edit blocks in place.
+    pub start_in_writing_mode: Option<bool>,
+    /// Show Markdown block commands when typing a slash at the start of a paragraph.
+    pub enable_slash_menu: Option<bool>,
+    /// Show formatting actions beside selected Markdown text.
+    pub show_selection_toolbar: Option<bool>,
     /// The name of a font to use for rendering in the markdown preview.
     /// Falls back to the UI font if unset.
     pub font_family: Option<FontFamilyName>,
