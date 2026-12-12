@@ -518,7 +518,7 @@ fn general_page(cx: &App) -> SettingsPage {
             SettingsPageItem::SectionHeader("Auto Update"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Auto Update",
-                description: "Automatic updates are unavailable in this build. Open Luma Releases for downloads.",
+                description: "Automatically download and install stable releases from GitHub in official Luma builds.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("auto_update"),
@@ -10125,7 +10125,7 @@ fn network_page() -> SettingsPage {
             SettingsPageItem::SectionHeader("Network"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Proxy",
-                description: "The proxy to use for network requests.",
+                description: "Leave blank to detect a proxy automatically, or enter a proxy URL. Restart Luma to apply changes to updates, agents and local terminals.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("proxy"),
@@ -10135,7 +10135,7 @@ fn network_page() -> SettingsPage {
                     },
                 }),
                 metadata: Some(Box::new(SettingsFieldMetadata {
-                    placeholder: Some("socks5h://localhost:10808"),
+                    placeholder: Some(ui::t("Auto-detect")),
                     ..Default::default()
                 })),
                 files: USER,

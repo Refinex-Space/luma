@@ -204,9 +204,7 @@ impl ReleaseChannel {
 
     /// Returns whether we want to poll for updates for this [`ReleaseChannel`]
     pub fn poll_for_updates(&self) -> bool {
-        // The upstream desktop packages would replace Luma with Zed.
-        // Leave polling off until Luma has its own update source.
-        false
+        matches!(self, Self::Stable)
     }
 
     /// Returns the display name for this [`ReleaseChannel`].
@@ -338,7 +336,10 @@ mod tests {
                     bundle_id
                 }
             );
-            assert!(!channel.poll_for_updates());
+            assert_eq!(
+                channel.poll_for_updates(),
+                channel == ReleaseChannel::Stable
+            );
         }
     }
 

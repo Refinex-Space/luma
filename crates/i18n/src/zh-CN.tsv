@@ -274,14 +274,15 @@ Auto Update	自动更新
 Auto Watch Screens	自动观看屏幕
 Auto Watch Screens (paused while sharing)	自动观看屏幕（共享期间暂停）
 Auto-Generate Thread Titles	自动生成会话标题
+Auto-detect	自动检测
 Autoclose	自动闭合
 Automate Setup	自动配置
 Automate Worktree Setup	自动配置工作树
 Automatic Analysis	自动分析
 Automatic name	自动命名
-Automatic updates are unavailable in this build. Open Luma Releases for downloads.	此版本暂不支持自动更新。请前往 Luma 发行版页面下载。
 Automatically close files that have been deleted.	自动关闭已删除的文件。
 Automatically compact the agent's context when it grows too large, summarizing earlier messages to free up room in the model's context window.	智能体上下文过长时自动压缩，将较早的消息汇总为摘要，腾出模型上下文空间。
+Automatically download and install stable releases from GitHub in official Luma builds.	Luma 官方稳定版会自动从 GitHub 下载并安装更新。
 Automatically fetch the default branch's remote and the current branch's upstream remote.	自动从默认分支的远程仓库和当前分支的上游远程仓库获取更新。
 Automatically mark all new projects as trusted to unlock all Luma's features	自动将所有新项目标记为可信，启用 Luma 的全部功能
 Automatically open menus in the titlebar on hover.	鼠标悬停在标题栏菜单上时自动打开菜单。
@@ -411,6 +412,7 @@ Chat about your codebase.	讨论你的代码库。
 Check Out Tracking Branch	检出跟踪分支
 Check for Updates	检查更新
 Check your payment status or contact us at billing-support@zed.dev to continue using this feature.	请检查付款状态或联系 billing-support@zed.dev 以继续使用此功能。
+Checking for Luma Updates…	正在检查 Luma 更新…
 Cherry-Pick	拣选
 Chevron	箭头
 Choose CSV or JSON	选择 CSV 或 JSON
@@ -1008,6 +1010,7 @@ Download LM Studio	下载 LM Studio
 Download Ollama	下载 Ollama
 Download and install Ollama from	下载并安装 Ollama，下载地址：
 Download...	下载…
+Downloading Luma Update…	正在下载 Luma 更新…
 Drag And Drop Selection	拖放选区
 Drag and Drop	拖放
 Driver	驱动
@@ -1224,6 +1227,7 @@ Failed	失败
 Failed to Install	安装失败
 Failed to Launch	启动失败
 Failed to Load Mermaid Diagram	Mermaid 图表加载失败
+Failed to Update	更新失败
 Failed to apply stash	应用贮藏失败
 Failed to change branch	切换分支失败
 Failed to connect	连接失败
@@ -1713,6 +1717,7 @@ Install llama.cpp from	安装 llama.cpp，下载地址：
 Install your favorite agents and start your first thread.	安装常用智能体并开启第一次会话。
 Installed	已安装
 Installed the Luma CLI at {}	已将 Luma 命令行工具安装到 {}
+Installing Luma Update…	正在安装 Luma 更新…
 Installing Luma…	正在安装 Luma…
 Instruction	指令
 Instrumentation	性能监测
@@ -1829,6 +1834,7 @@ Learn more about sandboxing	了解沙箱机制
 Leave	离开
 Leave Call	离开通话
 Leave Channel	离开频道
+Leave blank to detect a proxy automatically, or enter a proxy URL. Restart Luma to apply changes to updates, agents and local terminals.	留空自动检测，或输入代理网址。重启 Luma 后，更新、智能体和本地终端将使用此设置。
 Leave blank to reuse credentials for the same target	留空可复用同一目标的凭据
 Leaving this call will unshare your current project.	离开此通话将停止共享当前项目。
 Left	左侧
@@ -2708,6 +2714,7 @@ Restart Kernel	重启内核
 Restart Luma to apply the new display language.	重启 Luma 后，新的界面语言才会生效。
 Restart Server	重启服务器
 Restart Stack Frame	重新启动堆栈帧
+Restart to Update	重启以更新
 Restart to update Luma	重启以更新 Luma
 Restarting	正在重启
 Restore	还原
@@ -3490,7 +3497,6 @@ The number of characters to keep on either side when scrolling with the mouse.	�
 The number of lines to keep above/below the cursor when auto-scrolling.	自动滚动时在光标上方和下方保留的行数。
 The object catalog is incomplete	对象目录不完整
 The prompt format to use when requesting predictions. Set to Infer to have the format inferred based on the model name.	请求预测时使用的提示词格式。选择“推断”可根据模型名称自动判断格式。
-The proxy to use for network requests.	网络请求使用的代理。
 The session is attached, but the agent has not reported its activity. You can send manually; automatic sends wait for confirmed Idle.	会话已连接，但智能体尚未报告活动状态。你可手动发送，自动发送会等到确认空闲后再进行。
 The shell program to run.	要运行的 Shell 程序。
 The shell program to use.	要使用的 Shell 程序。
@@ -3747,8 +3753,11 @@ Untracked	未跟踪
 Untrusted projects are opened in Restricted Mode to protect your system.	为保护系统，未受信任的项目将在受限模式下打开。
 Unwrap Content	取消自动换行
 Up	上
+Up to Date	已是最新版本
 Update Debounce	更新防抖时间
 Update Luma to restore your workspace; until then, nothing is saved.	请更新应用以恢复工作区。在此之前，任何更改都不会保存。
+Update to Version:	更新至版本
+Updated to	已更新至
 Updating...	正在更新…
 Upgrade	升级
 Upgrade to Pro	升级到 Pro
@@ -4151,6 +4160,7 @@ changes	更改
 click to change min width	点击以更改最小宽度
 current directory	当前目录
 detached HEAD	分离的 HEAD
+downloaded	已下载
 e.g. gpt-5, claude-opus-4, gemini-2.5-pro	例如 gpt-5、claude-opus-4、gemini-2.5-pro
 e.g., Fill the PR description following this template.	例如，按照此模板填写拉取请求描述。
 enabled for all	全部启用

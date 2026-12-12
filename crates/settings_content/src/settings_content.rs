@@ -480,6 +480,7 @@ pub struct SettingsContent {
     #[serde(default)]
     pub experimental: ExperimentalSettingsContent,
 
+    /// Proxy URL for network requests and local processes. Leave empty to detect automatically.
     pub proxy: Option<String>,
 
     /// Whether to reduce non-essential motion in the UI, such as loading

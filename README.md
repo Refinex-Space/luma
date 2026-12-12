@@ -98,7 +98,13 @@ Without `--user-data-dir`, Luma starts with its own profile. It does not import 
 
 To reuse a dedicated Luma profile, close Luma and start the editor binary with `--user-data-dir <directory>`. The directory contains `config/`, `db/`, and `extensions/`. Avoid pointing it at Zed's data. Cache and state paths remain application-wide. Logs use `~/Library/Logs/Luma/Luma.log` on macOS and `logs/Luma.log` under the data directory elsewhere.
 
-The desktop update command opens [Luma releases](https://github.com/Refinex-Space/luma/releases). This build does not automatically download or install desktop updates.
+## Updates and proxy settings
+
+Official stable builds check [Luma releases](https://github.com/Refinex-Space/luma/releases) at startup and hourly. Luma verifies the package size and SHA-256 before installing. Restart when prompted. Turn off **Auto Update** to check manually. Development and package-managed builds open the releases page instead.
+
+In **Settings → Network → Proxy**, leave the field empty for automatic detection or enter a URL such as `http://127.0.0.1:7890`. Restart Luma. Updates, agents and local terminals use this setting. Use `NO_PROXY` for exceptions.
+
+Maintainers can run [Luma Release](./.github/workflows/luma-release.yml) on `main` with the Cargo version prefixed by `v`. The publish job needs `contents: write` via the built-in GitHub token. No store account or personal token is required. The macOS package has an ad hoc signature without notarization and the Windows installer is unsigned. Both systems may block the first launch.
 
 ## Build binaries and packages
 

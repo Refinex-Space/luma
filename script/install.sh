@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-# Install a local build only. Release downloads are not configured for Luma yet.
+# Install an archive downloaded from Luma Releases or built locally.
 bundle="${LUMA_BUNDLE_PATH:-${ZED_BUNDLE_PATH:-}}"
 if [ ! -f "$bundle" ]; then
     echo "Set LUMA_BUNDLE_PATH to a local Luma archive or DMG. On Linux, run script/install-linux to build and install from source." >&2

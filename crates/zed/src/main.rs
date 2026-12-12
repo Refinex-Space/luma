@@ -360,6 +360,9 @@ fn main() {
         .with_restart_arguments(restart_arguments);
 
     let app_db = db::AppDatabase::new();
+    let system_proxy = app
+        .background_executor()
+        .spawn(client::LocalProxy::detect_system());
     let system_id = app.background_executor().spawn(system_id());
     let installation_id = app
         .background_executor()
@@ -524,13 +527,18 @@ fn main() {
             std::env::consts::OS,
             std::env::consts::ARCH
         );
-        let proxy_url = ProxySettings::get_global(cx).proxy_url();
+        let proxy = ProxySettings::get_global(cx).resolve_proxy(|| {
+            cx.foreground_executor()
+                .block_with_timeout(Duration::from_millis(50), system_proxy)
+                .unwrap_or_default()
+        });
         let http = {
             let _guard = Tokio::handle(cx).enter();
 
-            ReqwestClient::proxy_and_user_agent(proxy_url, &user_agent)
+            ReqwestClient::with_proxies(proxy.http.clone(), proxy.https.clone(), &user_agent, None)
                 .expect("could not start HTTP client")
         };
+        cx.set_global(proxy);
         cx.set_http_client(Arc::new(http));
 
         <dyn Fs>::set_global(fs.clone(), cx);

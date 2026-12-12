@@ -13,6 +13,10 @@ Open the command palette with {#kb command_palette::Toggle} and run {#action zed
 
 ## Auto-updates
 
-Luma does not download or install desktop updates automatically. The manual update check opens the project releases page. Changing the auto-update setting does not enable downloads.
+Official stable builds check GitHub at startup and once an hour. Luma downloads a newer stable release for your platform, checks its size and SHA-256, and installs it. Restart when prompted.
+
+To check on demand, turn off **Auto Update** in Settings and run {#action auto_update::Check} from the command palette. A manual check also downloads and installs an available update. Development builds and builds with self-updates disabled open the releases page.
+
+If the download fails, check [Network Proxy](./reference/all-settings.md#network-proxy) and retry. If Luma cannot replace the app, check that the installation directory is writable or download the package manually.
 
 If you built Luma from source, [rebuild the editor](./installation.md#build-from-source) from the revision you want to use.

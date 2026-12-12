@@ -74,7 +74,7 @@ pub(super) fn spawn_stdio(
             })
             .transpose()
     })?;
-    let (path, arguments, environment, command_input) = match remote_command {
+    let (path, arguments, mut environment, command_input) = match remote_command {
         Some((template, input)) => (template.program, template.args, template.env, Some(input)),
         None => (
             command.path.display().to_string(),
@@ -88,8 +88,8 @@ pub(super) fn spawn_stdio(
         .non_interactive()
         .literal_args();
     let mut child = builder.build_std_command(Some(path.clone()), &arguments);
-    child.envs(environment);
-    if let Some(cwd) = project.read_with(cx, |project, _cx| {
+    if let Some(cwd) = project.read_with(cx, |project, cx| {
+        client::LocalProxy::apply_to_env(project.is_local(), &mut environment, cx);
         if project.is_local() {
             root_dir.as_ref()
         } else {
@@ -98,6 +98,7 @@ pub(super) fn spawn_stdio(
     }) {
         child.current_dir(cwd);
     }
+    child.envs(environment);
     let mut child = Child::spawn(child, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
 
     let stdout = child.stdout.take().context("Failed to take stdout")?;
@@ -216,6 +217,10 @@ mod tests {
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
+            cx.set_global(client::LocalProxy {
+                https: Some("http://proxy.test:8080".parse().expect("test proxy")),
+                ..Default::default()
+            });
         });
         cx.executor().allow_parking();
         let directory = tempfile::tempdir().expect("create working directory");
@@ -228,7 +233,7 @@ mod tests {
             path: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
-                r#"printf '%s\n' "$ACP_TRANSPORT_TEST"; pwd -P; printf 'transport stderr\r\n' >&2; IFS= read -r line && printf '%s\n' "$line""#.into(),
+                r#"printf '%s\n' "$ACP_TRANSPORT_TEST" "$HTTPS_PROXY"; pwd -P; printf 'transport stderr\r\n' >&2; IFS= read -r line && printf '%s\n' "$line""#.into(),
             ],
             env: Some(HashMap::from_iter([(
                 "ACP_TRANSPORT_TEST".into(),
@@ -266,6 +271,7 @@ mod tests {
                     output,
                     [
                         "value with spaces and $literal".to_string(),
+                        "http://proxy.test:8080/".to_string(),
                         expected_directory.to_string_lossy().into_owned(),
                         request,
                     ]

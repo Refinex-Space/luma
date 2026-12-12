@@ -2,6 +2,7 @@
 pub mod test;
 
 mod llm_token;
+mod local_proxy;
 mod proxy;
 pub mod telemetry;
 pub mod user;
@@ -27,7 +28,7 @@ use futures::{
     stream::BoxStream,
 };
 use gpui::{App, AsyncApp, Entity, Global, Task, TaskExt, WeakEntity, actions};
-use http_client::{HttpClient, HttpClientWithUrl, http, read_proxy_from_env};
+use http_client::{HttpClient, HttpClientWithUrl, http};
 use parking_lot::{Mutex, RwLock};
 use postage::watch;
 use proxy::{connect_proxy_stream, excluded_from_proxy};
@@ -55,6 +56,7 @@ use url::Url;
 use util::{ConnectionResult, ResultExt};
 
 pub use llm_token::*;
+pub use local_proxy::LocalProxy;
 pub use rpc::*;
 pub use telemetry_events::Event;
 pub use user::*;
@@ -128,22 +130,6 @@ impl Settings for ClientSettings {
 #[derive(Deserialize, Default, RegisterSetting)]
 pub struct ProxySettings {
     pub proxy: Option<String>,
-}
-
-impl ProxySettings {
-    pub fn proxy_url(&self) -> Option<Url> {
-        self.proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|input| !input.is_empty())
-            .and_then(|input| {
-                input
-                    .parse::<Url>()
-                    .inspect_err(|e| log::error!("Error parsing proxy settings: {}", e))
-                    .ok()
-            })
-            .or_else(read_proxy_from_env)
-    }
 }
 
 impl Settings for ProxySettings {
@@ -1989,6 +1975,14 @@ mod tests {
     use proto::TypedEnvelope;
     use settings::SettingsStore;
     use std::future;
+
+    #[test]
+    fn proxy_rejects_unsupported_manual_scheme() {
+        let settings = ProxySettings {
+            proxy: Some("ftp://proxy.invalid:8080".into()),
+        };
+        assert!(settings.resolve_proxy(LocalProxy::default).https.is_none());
+    }
 
     #[test]
     fn test_proxy_settings_trims_and_ignores_empty_proxy() {

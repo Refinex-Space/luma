@@ -95,7 +95,13 @@ cargo run --locked --release -p zed --bin zed -- --user-data-dir target/luma-dev
 
 要复用已有的 Luma 专用目录，先退出 Luma，再用 `--user-data-dir <目录>` 启动编辑器可执行文件。该目录下直接存放 `config/`、`db/` 和 `extensions/`。请勿指定 Zed 的数据目录。缓存和状态仍使用 Luma 的应用级路径。macOS 日志位于 `~/Library/Logs/Luma/Luma.log`，其他平台使用数据目录下的 `logs/Luma.log`。
 
-桌面更新入口打开 [Luma 发行版页面](https://github.com/Refinex-Space/luma/releases)。当前版本不自动下载或安装桌面更新。
+## 更新与代理
+
+官方稳定版启动时和之后每小时检查一次 [Luma 发行版](https://github.com/Refinex-Space/luma/releases)。下载后先校验安装包大小和 SHA-256，再安装并提示重启。关闭“自动更新”后，仍可手动检查。开发版和禁用自更新的包管理器版本会打开发行版页面。
+
+打开“设置 → 网络 → 代理”。留空自动检测，手动设置可填入 `http://127.0.0.1:7890` 这样的代理地址。重启 Luma 后，更新、智能体和本地终端会使用此设置。可用 `NO_PROXY` 指定无需代理的地址。
+
+维护者可在 `main` 上运行 [Luma Release](./.github/workflows/luma-release.yml)，输入带 `v` 前缀的 Cargo 版本号。发布作业使用 GitHub 自带令牌的 `contents: write` 权限，无需商店账号或个人令牌。macOS 包使用临时签名，未经 Apple 公证。Windows 安装包未签名。两种系统均可能拦截首次运行。
 
 ## 编译与打包
 

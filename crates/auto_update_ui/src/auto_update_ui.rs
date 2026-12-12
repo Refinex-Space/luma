@@ -53,13 +53,16 @@ fn show_update_notification(cx: &mut App) {
         cx,
         move |cx| {
             cx.new(|cx| {
-                MessageNotification::new(format!("Updated to {app_name} {}", version), cx)
-                    .primary_message(ui::t("Luma Releases"))
-                    .primary_on_click(|_, cx| {
-                        view_release_notes(&ViewReleaseNotes, cx);
-                        cx.emit(DismissEvent);
-                    })
-                    .show_suppress_button(false)
+                MessageNotification::new(
+                    format!("{} {app_name} {version}", ui::t("Updated to")),
+                    cx,
+                )
+                .primary_message(ui::t("Luma Releases"))
+                .primary_on_click(|_, cx| {
+                    view_release_notes(&ViewReleaseNotes, cx);
+                    cx.emit(DismissEvent);
+                })
+                .show_suppress_button(false)
             })
         },
     );

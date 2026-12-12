@@ -65,7 +65,7 @@ Luma supports X11 and Wayland. Set `WAYLAND_DISPLAY=''` to run in X11 mode on Wa
 - Install the `crates/zed` binary as `libexec/luma-editor` or `lib/luma/luma-editor` under the same prefix.
 - Set the release channel in `crates/zed/RELEASE_CHANNEL`. Stable uses the application ID `com.refinex.luma`. Dev, Preview, and Nightly add `-Dev`, `-Preview`, or `-Nightly`.
 - Use the [bundle script](https://github.com/Refinex-Space/luma/blob/HEAD/script/bundle-linux) to check dependencies and generate the desktop entry from `crates/zed/resources/zed.desktop.in`.
-- [Automatic desktop updates](../update.md) are disabled.
+- Leave `LUMA_AUTO_UPDATE` unset for distribution packages so the package manager controls [updates](../update.md).
 
 ### Other things to note
 

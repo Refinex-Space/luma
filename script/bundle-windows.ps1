@@ -40,8 +40,19 @@ function Get-VSArch {
     }
 }
 
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$component = if ($Architecture -eq "aarch64") { "ARM64" } else { "x86.x64" }
+$installation = & $vswhere -latest -products '*' -requires "Microsoft.VisualStudio.Component.VC.Tools.$component" -property installationPath
+if (-not $installation) {
+    throw "Visual Studio C++ tools for $Architecture are required"
+}
+$innoSetupPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+if (-not (Test-Path $innoSetupPath)) {
+    throw "Missing Inno Setup compiler: $innoSetupPath"
+}
+
 Push-Location
-& "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
+& "$installation\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
 Pop-Location
 
 $target = "$Architecture-pc-windows-msvc"
@@ -119,23 +130,23 @@ function GenerateLicenses {
 function BuildLumaAndItsFriends {
     Write-Output "Building Luma, for channel: $channel"
     # Build zed.exe, cli.exe and auto-update-helper.exe
-    cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
+    cargo --config .cargo/bundle-config.toml build --locked --release --package zed --package cli --package auto_update_helper --target $target
     Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Luma.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
     # Build explorer_command_injector.dll
     switch ($channel) {
         "stable" {
-            cargo --config .cargo/bundle-config.toml build --release --features stable --no-default-features --package explorer_command_injector --target $target
+            cargo --config .cargo/bundle-config.toml build --locked --release --features stable --no-default-features --package explorer_command_injector --target $target
         }
         "preview" {
-            cargo --config .cargo/bundle-config.toml build --release --features preview --no-default-features --package explorer_command_injector --target $target
+            cargo --config .cargo/bundle-config.toml build --locked --release --features preview --no-default-features --package explorer_command_injector --target $target
         }
         "nightly" {
-            cargo --config .cargo/bundle-config.toml build --release --features nightly --no-default-features --package explorer_command_injector --target $target
+            cargo --config .cargo/bundle-config.toml build --locked --release --features nightly --no-default-features --package explorer_command_injector --target $target
         }
         "dev" {
-            cargo --config .cargo/bundle-config.toml build --release --no-default-features --package explorer_command_injector --target $target
+            cargo --config .cargo/bundle-config.toml build --locked --release --no-default-features --package explorer_command_injector --target $target
         }
         default { throw "Unsupported channel: $channel" }
     }
@@ -144,7 +155,7 @@ function BuildLumaAndItsFriends {
 
 function BuildRemoteServer {
     Write-Output "Building remote_server for $target"
-    cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
+    cargo --config .cargo/bundle-config.toml build --locked --release --package remote_server --target $target
 
     # SSH clients expect remote_server.exe inside the archive.
     Copy-Item -Path ".\$CargoOutDir\remote-server.exe" -Destination "$innoDir\remote_server.exe" -Force
@@ -255,8 +266,11 @@ function SignLumaAndItsFriends {
 
 function DownloadConpty {
     $url = "https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
-    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
+    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.261109001.zip"
     Invoke-WebRequest -Uri $url -OutFile $zipPath
+    if ((Get-FileHash $zipPath -Algorithm SHA256).Hash -ne "2d4f846e9b59ab85977d4d15022c696b36e5400f6320608be1c75d3d0195fee7") {
+        throw "ConPTY checksum mismatch"
+    }
     Expand-Archive -Path $zipPath -DestinationPath ".\conpty" -Force
 }
 
@@ -320,11 +334,6 @@ function BuildInstaller {
     # The workflows still consume the upstream archive name.
     $appSetupName = if ($env:CI) { "Zed-$Architecture" } else { "Luma-$Architecture" }
 
-    # Windows runner 2022 default has iscc in PATH, https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md
-    # Currently, we are using Windows 2022 runner.
-    # Windows runner 2025 doesn't have iscc in PATH for now, https://github.com/actions/runner-images/issues/11228
-    $innoSetupPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-
     $definitions = @{
         "AppId"          = $appId
         "AppIconName"    = $appIconName
@@ -387,7 +396,9 @@ BuildLumaAndItsFriends
 BuildRemoteServer
 MakeAppx
 SignLumaAndItsFriends
-ZipLumaAndItsFriendsDebug
+if ($env:CARGO_PROFILE_RELEASE_DEBUG -ne "0") {
+    ZipLumaAndItsFriendsDebug
+}
 DownloadConpty
 CollectFiles
 python "$PSScriptRoot\prepare-code-quality" --target $target --output "$innoDir\code-quality"

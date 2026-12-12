@@ -31,7 +31,15 @@ cargo run --locked -p zed --bin zed
 
 ## Releases and updates {#releases-and-updates}
 
-Check [Luma Releases](https://github.com/Refinex-Space/luma/releases) for published builds. If your platform has no package, use the source build above. [Automatic desktop updates](./update.md) are disabled.
+Download the package for your platform from [Luma Releases](https://github.com/Refinex-Space/luma/releases). Choose `aarch64` for Apple Silicon or ARM64 and `x86_64` for Intel or AMD PCs and Intel Macs. Compare its SHA-256 with the entry in `SHA256SUMS`.
+
+- On macOS, open the DMG and drag Luma to Applications.
+- On Windows, run the EXE installer.
+- On Linux, extract the archive into a writable directory and start `luma.app/bin/luma`. Keep the folder structure intact and install `rsync` for updates.
+
+The macOS build uses an ad hoc signature without Apple notarization. The Windows installer is unsigned. Your system may block installation. You can also build from source using the steps above.
+
+Official stable builds support [automatic updates](./update.md).
 
 ## System Requirements
 
