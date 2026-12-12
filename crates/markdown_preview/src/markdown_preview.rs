@@ -11,6 +11,8 @@ use crate::markdown_preview_view::MarkdownPreviewView;
 actions!(
     markdown,
     [
+        /// Opens the table of contents for the current Markdown document.
+        ShowTableOfContents,
         /// Scrolls up by one page in the markdown preview.
         #[action(deprecated_aliases = ["markdown::MovePageUp"])]
         ScrollPageUp,

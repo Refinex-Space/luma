@@ -45,6 +45,7 @@ pub const THREADS_LIST_MAX_WIDTH: Pixels = px(800.0);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PanelLayout {
     pub(crate) agent_dock: Option<DockPosition>,
+    threads_sidebar_position: Option<SidebarDockPosition>,
     pub(crate) project_panel_dock: Option<DockSide>,
     pub(crate) outline_panel_dock: Option<DockSide>,
     pub(crate) collaboration_panel_dock: Option<DockPosition>,
@@ -54,6 +55,7 @@ pub struct PanelLayout {
 impl PanelLayout {
     const AGENT: Self = Self {
         agent_dock: Some(DockPosition::Left),
+        threads_sidebar_position: Some(SidebarDockPosition::Left),
         project_panel_dock: Some(DockSide::Right),
         outline_panel_dock: Some(DockSide::Right),
         collaboration_panel_dock: Some(DockPosition::Right),
@@ -62,6 +64,7 @@ impl PanelLayout {
 
     const EDITOR: Self = Self {
         agent_dock: Some(DockPosition::Right),
+        threads_sidebar_position: Some(SidebarDockPosition::Right),
         project_panel_dock: Some(DockSide::Left),
         outline_panel_dock: Some(DockSide::Left),
         collaboration_panel_dock: Some(DockPosition::Left),
@@ -79,6 +82,11 @@ impl PanelLayout {
     fn read_from(content: &SettingsContent) -> Self {
         Self {
             agent_dock: content.agent.as_ref().and_then(|a| a.dock),
+            threads_sidebar_position: content
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.threads_sidebar.as_ref())
+                .and_then(|sidebar| sidebar.position),
             project_panel_dock: content.project_panel.as_ref().and_then(|p| p.dock),
             outline_panel_dock: content.outline_panel.as_ref().and_then(|p| p.dock),
             collaboration_panel_dock: content.collaboration_panel.as_ref().and_then(|p| p.dock),
@@ -87,7 +95,9 @@ impl PanelLayout {
     }
 
     fn write_to(&self, settings: &mut SettingsContent) {
-        settings.agent.get_or_insert_default().dock = self.agent_dock;
+        let agent = settings.agent.get_or_insert_default();
+        agent.dock = self.agent_dock;
+        agent.set_threads_sidebar_position(self.threads_sidebar_position);
         settings.project_panel.get_or_insert_default().dock = self.project_panel_dock;
         settings.outline_panel.get_or_insert_default().dock = self.outline_panel_dock;
         settings.collaboration_panel.get_or_insert_default().dock = self.collaboration_panel_dock;
@@ -97,6 +107,12 @@ impl PanelLayout {
     fn write_diff_to(&self, current_merged: &PanelLayout, settings: &mut SettingsContent) {
         if self.agent_dock != current_merged.agent_dock {
             settings.agent.get_or_insert_default().dock = self.agent_dock;
+        }
+        if self.threads_sidebar_position != current_merged.threads_sidebar_position {
+            settings
+                .agent
+                .get_or_insert_default()
+                .set_threads_sidebar_position(self.threads_sidebar_position);
         }
         if self.project_panel_dock != current_merged.project_panel_dock {
             settings.project_panel.get_or_insert_default().dock = self.project_panel_dock;
@@ -1172,40 +1188,40 @@ mod tests {
         AgentSettings::register(cx);
 
         for (content, expected_position, expected_width) in [
-            (r#"{}"#, SidebarDockPosition::Left, px(300.)),
+            (r#"{}"#, SidebarDockPosition::Right, px(300.)),
             (
                 r#"{ "agent": { "threads_sidebar": { "position": "right", "default_width": 360 } } }"#,
                 SidebarDockPosition::Right,
                 px(360.),
             ),
             (
-                r#"{ "agent": { "threads_sidebar": { "position": "right" } } }"#,
-                SidebarDockPosition::Right,
+                r#"{ "agent": { "threads_sidebar": { "position": "left" } } }"#,
+                SidebarDockPosition::Left,
                 px(300.),
             ),
             (
                 r#"{ "agent": { "threads_sidebar": { "default_width": 360 } } }"#,
-                SidebarDockPosition::Left,
+                SidebarDockPosition::Right,
                 px(360.),
             ),
             (
                 r#"{ "agent": { "threads_sidebar": { "position": null, "default_width": null } } }"#,
-                SidebarDockPosition::Left,
+                SidebarDockPosition::Right,
                 px(300.),
             ),
             (
                 r#"{ "agent": { "threads_sidebar": null } }"#,
-                SidebarDockPosition::Left,
+                SidebarDockPosition::Right,
                 px(300.),
             ),
             (
                 r#"{ "agent": { "threads_sidebar": { "default_width": 5 } } }"#,
-                SidebarDockPosition::Left,
+                SidebarDockPosition::Right,
                 THREADS_LIST_MIN_WIDTH,
             ),
             (
                 r#"{ "agent": { "threads_sidebar": { "default_width": 5000 } } }"#,
-                SidebarDockPosition::Left,
+                SidebarDockPosition::Right,
                 THREADS_LIST_MAX_WIDTH,
             ),
         ] {
@@ -1351,6 +1367,10 @@ mod tests {
                 Field::DefaultWidth => px(300.),
                 Field::Position | Field::AutoOpen => px(360.),
             };
+            let expected_position = match field {
+                Field::Position => SidebarDockPosition::Right,
+                Field::DefaultWidth | Field::AutoOpen => SidebarDockPosition::Left,
+            };
             let expected_auto_open = matches!(field, Field::AutoOpen);
             for rewritten in [reset_text, reset_after_set_text] {
                 SettingsStore::update_global(cx, |store, cx| {
@@ -1358,7 +1378,7 @@ mod tests {
                     assert!(result.parse_error().is_none(), "settings should parse");
                 });
                 let settings = AgentSettings::get_global(cx);
-                assert_eq!(settings.threads_sidebar.position, SidebarDockPosition::Left);
+                assert_eq!(settings.threads_sidebar.position, expected_position);
                 assert_eq!(settings.threads_sidebar.default_width, expected_width);
                 assert_eq!(settings.threads_sidebar.auto_open, expected_auto_open);
             }
@@ -2049,40 +2069,35 @@ mod tests {
         project::DisableAiSettings::register(cx);
         AgentSettings::register(cx);
 
-        // Should be Agent with an empty user layout (user hasn't customized).
         let layout = AgentSettings::get_layout(cx);
-        let WindowLayout::Agent(Some(user_layout)) = layout else {
-            panic!("expected Agent(Some), got {:?}", layout);
+        let WindowLayout::Editor(Some(user_layout)) = layout else {
+            panic!("expected Editor(Some), got {:?}", layout);
         };
         assert_eq!(user_layout, PanelLayout::default());
 
-        // User explicitly sets agent dock to left (matching the default).
-        // The merged result is still agent, but the user layout captures
-        // only what the user wrote.
         SettingsStore::update_global(cx, |store, cx| {
             store
-                .set_user_settings(r#"{ "agent": { "dock": "left" } }"#, cx)
+                .set_user_settings(r#"{ "agent": { "dock": "right" } }"#, cx)
                 .unwrap();
         });
 
         let layout = AgentSettings::get_layout(cx);
-        let WindowLayout::Agent(Some(user_layout)) = layout else {
-            panic!("expected Agent(Some), got {:?}", layout);
+        let WindowLayout::Editor(Some(user_layout)) = layout else {
+            panic!("expected Editor(Some), got {:?}", layout);
         };
-        assert_eq!(user_layout.agent_dock, Some(DockPosition::Left));
+        assert_eq!(user_layout.agent_dock, Some(DockPosition::Right));
+        assert_eq!(user_layout.threads_sidebar_position, None);
         assert_eq!(user_layout.project_panel_dock, None);
         assert_eq!(user_layout.outline_panel_dock, None);
         assert_eq!(user_layout.collaboration_panel_dock, None);
         assert_eq!(user_layout.git_panel_dock, None);
 
-        // User sets a combination that doesn't match either preset:
-        // agent on the left but project panel also on the left.
         SettingsStore::update_global(cx, |store, cx| {
             store
                 .set_user_settings(
                     r#"{
-                        "agent": { "dock": "left" },
-                        "project_panel": { "dock": "left" }
+                        "agent": { "dock": "right" },
+                        "project_panel": { "dock": "right" }
                     }"#,
                     cx,
                 )
@@ -2093,8 +2108,8 @@ mod tests {
         let WindowLayout::Custom(user_layout) = layout else {
             panic!("expected Custom, got {:?}", layout);
         };
-        assert_eq!(user_layout.agent_dock, Some(DockPosition::Left));
-        assert_eq!(user_layout.project_panel_dock, Some(DockSide::Left));
+        assert_eq!(user_layout.agent_dock, Some(DockPosition::Right));
+        assert_eq!(user_layout.project_panel_dock, Some(DockSide::Right));
     }
 
     #[gpui::test]
@@ -2162,14 +2177,13 @@ mod tests {
     #[gpui::test]
     async fn test_set_layout_minimal_diff(cx: &mut TestAppContext) {
         let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let custom_settings = r#"{
+            "agent": { "dock": "left", "threads_sidebar": { "position": "left", "default_width": 360 } },
+            "project_panel": { "dock": "right" }
+        }"#;
         fs.save(
             paths::settings_file().as_path(),
-            &serde_json::json!({
-                "agent": { "dock": "left" },
-                "project_panel": { "dock": "left" }
-            })
-            .to_string()
-            .into(),
+            &custom_settings.into(),
             Default::default(),
         )
         .await
@@ -2181,23 +2195,14 @@ mod tests {
             project::DisableAiSettings::register(cx);
             AgentSettings::register(cx);
 
-            // User has agent=left (matches preset) and project_panel=left (does not)
             SettingsStore::update_global(cx, |store, cx| {
-                store
-                    .set_user_settings(
-                        r#"{
-                            "agent": { "dock": "left" },
-                            "project_panel": { "dock": "left" }
-                        }"#,
-                        cx,
-                    )
-                    .unwrap();
+                store.set_user_settings(custom_settings, cx).unwrap();
             });
 
             let layout = AgentSettings::get_layout(cx);
             assert!(matches!(layout, WindowLayout::Custom(_)));
 
-            AgentSettings::set_layout(WindowLayout::agent(), fs.clone(), cx)
+            AgentSettings::set_layout(WindowLayout::editor(), fs.clone(), cx)
         })
         .await
         .ok();
@@ -2210,22 +2215,28 @@ mod tests {
                 store.set_user_settings(&written, cx).unwrap();
             });
 
-            // The user settings should still have agent=left (preserved)
-            // and now project_panel=right (changed to match preset).
             let store = cx.global::<SettingsStore>();
             let user_layout = store
                 .raw_user_settings()
                 .map(|u| PanelLayout::read_from(u.content.as_ref()))
                 .unwrap_or_default();
 
-            assert_eq!(user_layout.agent_dock, Some(DockPosition::Left));
-            assert_eq!(user_layout.project_panel_dock, Some(DockSide::Right));
-            // Other fields weren't in user settings and didn't need changing.
+            assert_eq!(user_layout.agent_dock, Some(DockPosition::Right));
+            assert_eq!(user_layout.project_panel_dock, Some(DockSide::Left));
+            assert_eq!(
+                user_layout.threads_sidebar_position,
+                Some(SidebarDockPosition::Right)
+            );
+            assert_eq!(
+                AgentSettings::get_global(cx).threads_sidebar.default_width,
+                px(360.)
+            );
             assert_eq!(user_layout.outline_panel_dock, None);
+            assert_eq!(user_layout.collaboration_panel_dock, None);
+            assert_eq!(user_layout.git_panel_dock, None);
 
-            // And the merged result should now match agent.
             let layout = AgentSettings::get_layout(cx);
-            assert!(matches!(layout, WindowLayout::Agent(_)));
+            assert!(matches!(layout, WindowLayout::Editor(_)));
         });
     }
 
@@ -2296,9 +2307,6 @@ mod tests {
             );
             assert_eq!(user_layout.git_panel_dock, Some(DockPosition::Left));
 
-            // Even though defaults are now agent, the backfilled user settings
-            // keep everything in the editor layout. The user's experience
-            // hasn't changed.
             let layout = AgentSettings::get_layout(cx);
             let WindowLayout::Custom(user_layout) = layout else {
                 panic!(

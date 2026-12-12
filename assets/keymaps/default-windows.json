@@ -632,9 +632,21 @@
     },
   },
   {
+    "context": "DatabaseConsole > Editor",
+    "bindings": {
+      "ctrl-shift-enter": "database::RunScript",
+      "f12": "database::GoToDefinition",
+      "shift-f12": "database::FindReferences",
+      "ctrl-space": "editor::ShowCompletions",
+      "ctrl-enter": "database::RunQuery",
+      "ctrl-.": "database::StopQuery"
+    }
+  },
+  {
     "context": "Workspace",
     "use_key_equivalents": true,
     "bindings": {
+      "ctrl-k d": "database::ToggleFocus",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's
@@ -1736,6 +1748,24 @@
       "ctrl-shift-home": ["tabular_data::ExtendSelection", { "direction": "up", "unit": "edge" }],
       "ctrl-shift-end": ["tabular_data::ExtendSelection", { "direction": "down", "unit": "edge" }],
       "escape": "tabular_data::ClearSelection",
+    },
+  },
+  {
+    "context": "Editor && markdown_writing",
+    "bindings": {
+      "ctrl-b": ["markdown::ToggleFormat", "bold"],
+      "ctrl-i": ["markdown::ToggleFormat", "italic"],
+      "ctrl-u": ["markdown::ToggleFormat", "underline"],
+    },
+  },
+  {
+    "context": "Editor && markdown_slash_menu",
+    "bindings": {
+      "up": "editor::MoveUp",
+      "down": "editor::MoveDown",
+      "enter": "editor::Newline",
+      "tab": "editor::Tab",
+      "escape": "editor::Cancel",
     },
   },
 ]

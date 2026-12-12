@@ -180,7 +180,15 @@ pub fn empty_draft_placeholder_label(
             .unwrap_or_else(|| SharedString::from(agent_id.to_string()))
     };
 
-    format!("New {} Thread", agent_name).into()
+    new_thread_label(&agent_name)
+}
+
+pub(crate) fn new_thread_label(agent_name: &str) -> SharedString {
+    if ui::is_chinese() {
+        format!("新建 {agent_name} 会话").into()
+    } else {
+        format!("New {agent_name} Thread").into()
+    }
 }
 
 #[cfg(test)]

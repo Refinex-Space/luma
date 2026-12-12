@@ -321,6 +321,7 @@ actions!(
 );
 
 const MAX_NAVIGATION_HISTORY_LEN: usize = 1024;
+const MAX_TAB_TITLE_CHARS: usize = 32;
 
 pub enum Event {
     AddItem {
@@ -1936,11 +1937,19 @@ impl Pane {
             });
         }
         if file_names.len() > 6 {
-            format!(
-                "{}\n.. and {} more",
-                file_names.iter().take(5).join("\n"),
-                file_names.len() - 5
-            )
+            if ui::is_chinese() {
+                format!(
+                    "{}\n…另有 {} 项",
+                    file_names.iter().take(5).join("\n"),
+                    file_names.len() - 5
+                )
+            } else {
+                format!(
+                    "{}\n.. and {} more",
+                    file_names.iter().take(5).join("\n"),
+                    file_names.len() - 5
+                )
+            }
         } else {
             file_names.into_iter().join("\n")
         }
@@ -1993,9 +2002,13 @@ impl Pane {
                     let detail = Self::file_names_for_prompt(&mut dirty_items.iter(), cx);
                     window.prompt(
                         PromptLevel::Warning,
-                        "Do you want to save changes to the following files?",
+                        ui::t("Do you want to save changes to the following files?"),
                         Some(&detail),
-                        &["Save all", "Discard all", "Cancel"],
+                        &[
+                            gpui::PromptButton::new(ui::t("Save all")),
+                            gpui::PromptButton::new(ui::t("Discard all")),
+                            gpui::PromptButton::cancel(ui::t("Cancel")),
+                        ],
                         cx,
                     )
                 })?;
@@ -2044,9 +2057,16 @@ impl Pane {
                                 );
                                 window.prompt(
                                     PromptLevel::Warning,
-                                    &format!("Unable to save file: {err}"),
+                                    &if ui::is_chinese() {
+                                        format!("无法保存文件：{err}")
+                                    } else {
+                                        format!("Unable to save file: {err}")
+                                    },
                                     Some(&detail),
-                                    &["Close Without Saving", "Cancel"],
+                                    &[
+                                        gpui::PromptButton::new(ui::t("Close Without Saving")),
+                                        gpui::PromptButton::cancel(ui::t("Cancel")),
+                                    ],
                                     cx,
                                 )
                             })?;
@@ -2312,9 +2332,13 @@ impl Pane {
                     pane.activate_item(item_ix, true, true, window, cx);
                     window.prompt(
                         PromptLevel::Warning,
-                        DELETED_MESSAGE,
+                        ui::t(DELETED_MESSAGE),
                         None,
-                        &["Save", "Close", "Cancel"],
+                        &[
+                            gpui::PromptButton::new(ui::t("Save")),
+                            gpui::PromptButton::new(ui::t("Close")),
+                            gpui::PromptButton::cancel(ui::t("Cancel")),
+                        ],
                         cx,
                     )
                 })?;
@@ -2347,9 +2371,13 @@ impl Pane {
                     pane.activate_item(item_ix, true, true, window, cx);
                     window.prompt(
                         PromptLevel::Warning,
-                        CONFLICT_MESSAGE,
+                        ui::t(CONFLICT_MESSAGE),
                         None,
-                        &["Overwrite", "Discard Edits", "Cancel"],
+                        &[
+                            gpui::PromptButton::new(ui::t("Overwrite")),
+                            gpui::PromptButton::new(ui::t("Discard Edits")),
+                            gpui::PromptButton::cancel(ui::t("Cancel")),
+                        ],
                         cx,
                     )
                 })?;
@@ -2392,7 +2420,11 @@ impl Pane {
                                 PromptLevel::Warning,
                                 &prompt,
                                 None,
-                                &["Save", "Don't Save", "Cancel"],
+                                &[
+                                    gpui::PromptButton::new(ui::t("Save")),
+                                    gpui::PromptButton::new(ui::t("Don't Save")),
+                                    gpui::PromptButton::cancel(ui::t("Cancel")),
+                                ],
                                 cx,
                             ))
                         } else {
@@ -2810,7 +2842,11 @@ impl Pane {
         let icon = item
             .tab_icon(window, cx)?
             .size(IconSize::Small)
-            .color(Color::Muted);
+            .color(if is_active {
+                Color::Accent
+            } else {
+                Color::Muted
+            });
 
         let item_diagnostic = item
             .project_path(cx)
@@ -2869,7 +2905,7 @@ impl Pane {
                 selected: is_active,
                 preview: is_preview,
                 deemphasized: !self.has_focus(window, cx),
-                max_title_len: None,
+                max_title_len: Some(MAX_TAB_TITLE_CHARS),
                 truncate_title_middle: false,
             },
             window,
@@ -2899,13 +2935,18 @@ impl Pane {
                 .tooltip(move |_, cx| {
                     if toggleable {
                         Tooltip::with_meta(
-                            "Unlock Tab",
+                            ui::t("Unlock Tab"),
                             None,
-                            "This will make this tab editable",
+                            ui::t("This will make this tab editable"),
                             cx,
                         )
                     } else {
-                        Tooltip::with_meta("Locked Tab", None, "This tab is read-only", cx)
+                        Tooltip::with_meta(
+                            ui::t("Locked Tab"),
+                            None,
+                            ui::t("This tab is read-only"),
+                            cx,
+                        )
                     }
                 })
                 .on_click(cx.listener(move |pane, _, window, cx| {
@@ -3016,7 +3057,7 @@ impl Pane {
                 let end_slot_tooltip_text: &'static str;
                 let end_slot = if is_pinned {
                     end_slot_action = &TogglePinTab;
-                    end_slot_tooltip_text = "Unpin Tab";
+                    end_slot_tooltip_text = ui::t("Unpin Tab");
                     IconButton::new("unpin tab", IconName::Pin)
                         .shape(IconButtonShape::Square)
                         .icon_color(Color::Muted)
@@ -3030,7 +3071,7 @@ impl Pane {
                         save_intent: None,
                         close_pinned: false,
                     };
-                    end_slot_tooltip_text = "Close Tab";
+                    end_slot_tooltip_text = ui::t("Close Tab");
                     match show_close_button {
                         ShowCloseButton::Always => IconButton::new("close tab", IconName::Close),
                         ShowCloseButton::Hover => {
@@ -3083,7 +3124,7 @@ impl Pane {
                             } else {
                                 this.tooltip(move |_, cx| {
                                     let text = text.clone();
-                                    Tooltip::with_meta(text, None, "Read-Only Tab", cx)
+                                    Tooltip::with_meta(text, None, ui::t("Read-Only Tab"), cx)
                                 })
                             }
                         }
@@ -3151,7 +3192,7 @@ impl Pane {
                         let has_clean_items = items.iter().any(|item| !item.is_dirty(cx));
                         menu = menu
                             .entry(
-                                "Close",
+                                ui::t("Close"),
                                 Some(Box::new(close_active_item_action)),
                                 window.handler_for(&pane, move |pane, window, cx| {
                                     pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
@@ -3159,7 +3200,7 @@ impl Pane {
                                 }),
                             )
                             .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new("Close Others")
+                                ContextMenuEntry::new(ui::t("Close Others"))
                                     .action(Box::new(close_inactive_items_action.clone()))
                                     .disabled(total_items == 1)
                                     .handler(window.handler_for(&pane, move |pane, window, cx| {
@@ -3175,7 +3216,7 @@ impl Pane {
                             // We make this optional, instead of using disabled as to not overwhelm the context menu unnecessarily
                             .extend(has_multibuffer_items.then(|| {
                                 ContextMenuItem::Entry(
-                                    ContextMenuEntry::new("Close Multibuffers")
+                                    ContextMenuEntry::new(ui::t("Close Multibuffers"))
                                         .action(Box::new(close_multibuffers_action.clone()))
                                         .handler(window.handler_for(
                                             &pane,
@@ -3192,7 +3233,7 @@ impl Pane {
                             }))
                             .separator()
                             .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new("Close Left")
+                                ContextMenuEntry::new(ui::t("Close Left"))
                                     .action(Box::new(close_items_to_the_left_action.clone()))
                                     .disabled(!has_items_to_left)
                                     .handler(window.handler_for(&pane, move |pane, window, cx| {
@@ -3206,7 +3247,7 @@ impl Pane {
                                     })),
                             ))
                             .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new("Close Right")
+                                ContextMenuEntry::new(ui::t("Close Right"))
                                     .action(Box::new(close_items_to_the_right_action.clone()))
                                     .disabled(!has_items_to_right)
                                     .handler(window.handler_for(&pane, move |pane, window, cx| {
@@ -3221,7 +3262,7 @@ impl Pane {
                             ))
                             .separator()
                             .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new("Close Clean")
+                                ContextMenuEntry::new(ui::t("Close Clean"))
                                     .action(Box::new(close_clean_items_action.clone()))
                                     .disabled(!has_clean_items)
                                     .handler(window.handler_for(&pane, move |pane, window, cx| {
@@ -3234,7 +3275,7 @@ impl Pane {
                                     })),
                             ))
                             .entry(
-                                "Close All",
+                                ui::t("Close All"),
                                 Some(Box::new(close_all_items_action.clone())),
                                 window.handler_for(&pane, move |pane, window, cx| {
                                     pane.close_all_items(&close_all_items_action, window, cx)
@@ -3246,7 +3287,7 @@ impl Pane {
                             menu.separator().map(|this| {
                                 if is_pinned {
                                     this.entry(
-                                        "Unpin Tab",
+                                        ui::t("Unpin Tab"),
                                         Some(TogglePinTab.boxed_clone()),
                                         window.handler_for(&pane, move |pane, window, cx| {
                                             pane.unpin_tab_at(ix, window, cx);
@@ -3254,7 +3295,7 @@ impl Pane {
                                     )
                                 } else {
                                     this.entry(
-                                        "Pin Tab",
+                                        ui::t("Pin Tab"),
                                         Some(TogglePinTab.boxed_clone()),
                                         window.handler_for(&pane, move |pane, window, cx| {
                                             pane.pin_tab_at(ix, window, cx);
@@ -3266,9 +3307,9 @@ impl Pane {
 
                         if can_toggle_read_only && capability != Capability::ReadOnly {
                             let read_only_label = if capability.editable() {
-                                "Make Tab Read-Only"
+                                ui::t("Make Tab Read-Only")
                             } else {
-                                "Make Tab Editable"
+                                ui::t("Make Tab Editable")
                             };
                             menu = menu.separator().entry(
                                 read_only_label,
@@ -3338,7 +3379,7 @@ impl Pane {
                                 .separator()
                                 .when_some(entry_abs_path, |menu, abs_path| {
                                     menu.entry(
-                                        "Copy Path",
+                                        ui::t("Copy Path"),
                                         Some(Box::new(zed_actions::workspace::CopyPath)),
                                         window.handler_for(&pane, move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
@@ -3349,7 +3390,7 @@ impl Pane {
                                 })
                                 .when_some(relative_path, |menu, relative_path| {
                                     menu.entry(
-                                        "Copy Relative Path",
+                                        ui::t("Copy Relative Path"),
                                         Some(Box::new(zed_actions::workspace::CopyRelativePath)),
                                         window.handler_for(&pane, move |this, _, cx| {
                                             let Some(project) = this.project.upgrade() else {
@@ -3368,7 +3409,7 @@ impl Pane {
                                         project_path.clone(),
                                         |menu, project_path| {
                                             menu.entry(
-                                                "Open File Permalink",
+                                                ui::t("Open File Permalink"),
                                                 Some(OpenFilePermalink.boxed_clone()),
                                                 window.handler_for(&pane, {
                                                     let project_path = project_path.clone();
@@ -3388,7 +3429,7 @@ impl Pane {
                                                 }),
                                             )
                                             .entry(
-                                                "Copy File Permalink",
+                                                ui::t("Copy File Permalink"),
                                                 Some(CopyFilePermalink.boxed_clone()),
                                                 window.handler_for(
                                                     &pane,
@@ -3432,7 +3473,7 @@ impl Pane {
                                 .map(pin_tab_entries)
                                 .when(visible_in_project_panel, |menu| {
                                     menu.entry(
-                                        "Reveal In Project Panel",
+                                        ui::t("Reveal In Project Panel"),
                                         Some(Box::new(RevealInProjectPanel::default())),
                                         window.handler_for(&pane, move |pane, _, cx| {
                                             pane.project
@@ -3447,7 +3488,7 @@ impl Pane {
                                 })
                                 .when_some(parent_abs_path, |menu, parent_abs_path| {
                                     menu.entry(
-                                        "Open in Terminal",
+                                        ui::t("Open in Terminal"),
                                         Some(Box::new(OpenInTerminal)),
                                         window.handler_for(&pane, move |_, window, cx| {
                                             window.dispatch_action(
@@ -3501,7 +3542,7 @@ impl Pane {
                 let focus_handle = focus_handle.clone();
                 move |window, cx| {
                     Tooltip::for_action_in(
-                        "Go Back",
+                        ui::t("Go Back"),
                         &GoBack,
                         &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
                         cx,
@@ -3524,7 +3565,7 @@ impl Pane {
                 let focus_handle = focus_handle.clone();
                 move |window, cx| {
                     Tooltip::for_action_in(
-                        "Go Forward",
+                        ui::t("Go Forward"),
                         &GoForward,
                         &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
                         cx,
@@ -4138,13 +4179,13 @@ impl Pane {
                 let project = workspace.project().read(cx);
 
                 if project.is_via_collab() {
-                    workspace.show_error("Cannot drop files on a remote project", cx);
+                    workspace.show_error(ui::t("Cannot drop files on a remote project"), cx);
                     return (true, false);
                 }
                 if project.is_via_remote_server() {
                     if !project.is_via_wsl(cx) {
                         workspace.show_error(
-                            "Cannot drop local files on a remote SSH/Docker project",
+                            ui::t("Cannot drop local files on a remote SSH/Docker project"),
                             cx,
                         );
                         return (true, false);
@@ -4202,7 +4243,9 @@ impl Pane {
                             workspace
                                 .update_in(cx, |workspace, _, cx| {
                                     workspace.show_error(
-                                        "Could not translate the dropped paths into WSL paths",
+                                        ui::t(
+                                            "Could not translate the dropped paths into WSL paths",
+                                        ),
                                         cx,
                                     );
                                 })
@@ -4337,21 +4380,27 @@ fn default_render_tab_bar_buttons(
             PopoverMenu::new("pane-tab-bar-popover-menu")
                 .trigger_with_tooltip(
                     IconButton::new("plus", IconName::Plus).icon_size(IconSize::Small),
-                    Tooltip::text("New…"),
+                    Tooltip::text(ui::t("New…")),
                 )
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.new_item_context_menu_handle.clone())
                 .menu(move |window, cx| {
                     Some(ContextMenu::build(window, cx, |menu, _, _| {
-                        menu.action("New File", NewFile.boxed_clone())
-                            .action("Open File", ToggleFileFinder::default().boxed_clone())
-                            .separator()
-                            .action("Search Project", DeploySearch::default().boxed_clone())
-                            .action("Search Symbols", ToggleProjectSymbols.boxed_clone())
-                            .separator()
-                            .action("New Terminal", NewTerminal::default().boxed_clone())
+                        menu.action(ui::t("New File"), NewFile.boxed_clone())
                             .action(
-                                "New Center Terminal",
+                                ui::t("Open File"),
+                                ToggleFileFinder::default().boxed_clone(),
+                            )
+                            .separator()
+                            .action(
+                                ui::t("Search Project"),
+                                DeploySearch::default().boxed_clone(),
+                            )
+                            .action(ui::t("Search Symbols"), ToggleProjectSymbols.boxed_clone())
+                            .separator()
+                            .action(ui::t("New Terminal"), NewTerminal::default().boxed_clone())
+                            .action(
+                                ui::t("New Center Terminal"),
                                 NewCenterTerminal::default().boxed_clone(),
                             )
                     }))
@@ -4363,7 +4412,7 @@ fn default_render_tab_bar_buttons(
                     IconButton::new("split", IconName::Split)
                         .icon_size(IconSize::Small)
                         .disabled(!can_clone && !can_split_move),
-                    Tooltip::text("Split Pane"),
+                    Tooltip::text(ui::t("Split Pane")),
                 )
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.split_item_context_menu_handle.clone())
@@ -4371,15 +4420,15 @@ fn default_render_tab_bar_buttons(
                     ContextMenu::build(window, cx, |menu, _, _| {
                         let mode = SplitMode::MovePane;
                         if can_split_move {
-                            menu.action("Split Right", SplitRight { mode }.boxed_clone())
-                                .action("Split Left", SplitLeft { mode }.boxed_clone())
-                                .action("Split Up", SplitUp { mode }.boxed_clone())
-                                .action("Split Down", SplitDown { mode }.boxed_clone())
+                            menu.action(ui::t("Split Right"), SplitRight { mode }.boxed_clone())
+                                .action(ui::t("Split Left"), SplitLeft { mode }.boxed_clone())
+                                .action(ui::t("Split Up"), SplitUp { mode }.boxed_clone())
+                                .action(ui::t("Split Down"), SplitDown { mode }.boxed_clone())
                         } else {
-                            menu.action("Split Right", SplitRight::default().boxed_clone())
-                                .action("Split Left", SplitLeft::default().boxed_clone())
-                                .action("Split Up", SplitUp::default().boxed_clone())
-                                .action("Split Down", SplitDown::default().boxed_clone())
+                            menu.action(ui::t("Split Right"), SplitRight::default().boxed_clone())
+                                .action(ui::t("Split Left"), SplitLeft::default().boxed_clone())
+                                .action(ui::t("Split Up"), SplitUp::default().boxed_clone())
+                                .action(ui::t("Split Down"), SplitDown::default().boxed_clone())
                         }
                     })
                     .into()
@@ -4396,7 +4445,11 @@ fn default_render_tab_bar_buttons(
                 }))
                 .tooltip(move |_window, cx| {
                     Tooltip::for_action(
-                        if zoomed { "Zoom Out" } else { "Zoom In" },
+                        if zoomed {
+                            ui::t("Zoom Out")
+                        } else {
+                            ui::t("Zoom In")
+                        },
                         &ToggleZoom,
                         cx,
                     )
@@ -5055,12 +5108,19 @@ fn dirty_message_for(buffer_path: Option<ProjectPath>, path_style: PathStyle) ->
     match path {
         Some(path) => {
             let path = truncate_and_remove_front(&path, 80);
-            format!(
-                "{} contains unsaved edits. Do you want to save it?",
-                MarkdownInlineCode(path.as_str())
-            )
+            if ui::is_chinese() {
+                format!(
+                    "{} 包含未保存的编辑。要保存吗？",
+                    MarkdownInlineCode(path.as_str())
+                )
+            } else {
+                format!(
+                    "{} contains unsaved edits. Do you want to save it?",
+                    MarkdownInlineCode(path.as_str())
+                )
+            }
         }
-        None => "This buffer contains unsaved edits. Do you want to save it?".to_string(),
+        None => ui::t("This buffer contains unsaved edits. Do you want to save it?").to_string(),
     }
 }
 
@@ -5091,7 +5151,7 @@ impl Render for DraggedTab {
                 selected: false,
                 preview: false,
                 deemphasized: false,
-                max_title_len: None,
+                max_title_len: Some(MAX_TAB_TITLE_CHARS),
                 truncate_title_middle: false,
             },
             window,

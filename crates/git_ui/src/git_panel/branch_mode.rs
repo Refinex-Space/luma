@@ -702,11 +702,22 @@ impl GitPanel {
         });
     }
 
-    pub(super) fn render_changes_mode_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_changes_mode_menu(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let label: SharedString = match (self.is_branch_mode(), self.branch_base.effective()) {
-            (true, Some(base_ref)) => format!("Since {base_ref}").into(),
-            (true, None) => "Branch Changes".into(),
-            (false, _) => "Uncommitted".into(),
+            (true, _) if compact => ui::t("Branch").into(),
+            (false, _) if compact => ui::t("Local").into(),
+            (true, Some(base_ref)) => if ui::is_chinese() {
+                format!("自 {base_ref} 以来")
+            } else {
+                format!("Since {base_ref}")
+            }
+            .into(),
+            (true, None) => ui::t("Branch Changes").into(),
+            (false, _) => ui::t("Uncommitted").into(),
         };
         let panel = cx.weak_entity();
 
@@ -714,13 +725,14 @@ impl GitPanel {
             .with_handle(self.changes_mode_menu_handle.clone())
             .trigger_with_tooltip(
                 Button::new("git-panel-changes-mode-trigger", label)
+                    .truncate(true)
                     .label_size(LabelSize::Small)
                     .end_icon(
                         Icon::new(IconName::ChevronDown)
                             .size(IconSize::XSmall)
                             .color(Color::Muted),
                     ),
-                Tooltip::text("Choose Which Changes to Show"),
+                Tooltip::text(ui::t("Choose Which Changes to Show")),
             )
             .menu(move |window, cx| Some(Self::changes_mode_menu(panel.clone(), window, cx)))
             .anchor(Anchor::TopLeft)
@@ -746,7 +758,7 @@ impl GitPanel {
                     menu.context(list_focus_handle)
                 })
                 .toggleable_entry(
-                    "Uncommitted",
+                    ui::t("Uncommitted"),
                     !is_branch_mode,
                     IconPosition::End,
                     Some(ShowUncommittedChanges.boxed_clone()),
@@ -761,7 +773,7 @@ impl GitPanel {
                         }
                     },
                 )
-                .submenu("Compare Against Base", move |menu, window, cx| {
+                .submenu(ui::t("Compare Against Base"), move |menu, window, cx| {
                     Self::compare_against_base_submenu(menu, panel.clone(), window, cx)
                 })
         })
@@ -835,17 +847,22 @@ impl GitPanel {
         let message: SharedString = if branch_list
             .is_some_and(|branch_list| branch_list.tree_diff_error().is_some())
         {
-            "Couldn't load branch changes".into()
+            ui::t("Couldn't load branch changes").into()
         } else if branch_list.is_some_and(|branch_list| branch_list.statuses_by_path().is_none())
             || self.branch_base.is_resolving()
         {
             // Only the first load for a base shows this, so refreshes after
             // every status change don't flicker.
-            "Loading branch changes…".into()
+            ui::t("Loading branch changes…").into()
         } else if let Some(base_ref) = self.branch_base.effective() {
-            format!("No changes since {base_ref}").into()
+            if ui::is_chinese() {
+                format!("自 {base_ref} 以来无更改")
+            } else {
+                format!("No changes since {base_ref}")
+            }
+            .into()
         } else {
-            "No default branch found. Pick a base branch.".into()
+            ui::t("No default branch found. Pick a base branch.").into()
         };
 
         h_flex()
@@ -870,7 +887,7 @@ impl GitPanel {
                 .context(self.list_focus_handle.clone())
                 .when(is_file_or_bulk, |context_menu| {
                     context_menu
-                        .action("Open Diff", menu::Confirm.boxed_clone())
+                        .action(ui::t("Open Diff"), menu::Confirm.boxed_clone())
                         .action(titles.view_file, ViewFile.boxed_clone())
                         .separator()
                 })

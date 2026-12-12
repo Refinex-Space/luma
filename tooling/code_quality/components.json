@@ -1,0 +1,89 @@
+[
+  {
+    "groupId": "org.sonarsource.sonarlint.ls",
+    "artifactId": "sonarlint-language-server",
+    "version": "3.12.0.75621",
+    "output": "server/sonarlint-ls.jar",
+    "sha256": "87bc1da6cea86b1eb42b72752d892d0808c0fa03b0e689f48d82a11c6653e0e7"
+  },
+  {
+    "groupId": "org.sonarsource.slang",
+    "artifactId": "sonar-go-plugin",
+    "version": "1.17.1.145",
+    "output": "analyzers/sonargo.jar",
+    "sha256": "c78e940712bec9c67fa498d4d681da7f921df6f6b316ca48a6a3a480dabc6849"
+  },
+  {
+    "groupId": "org.sonarsource.javascript",
+    "artifactId": "sonar-javascript-plugin",
+    "version": "10.16.0.27621",
+    "output": "analyzers/sonarjs.jar",
+    "sha256": "14f404808a0d80f909f8d413b35700449f61dd00428354e3867b6c514cda92e4"
+  },
+  {
+    "groupId": "org.sonarsource.java",
+    "artifactId": "sonar-java-plugin",
+    "version": "8.5.0.37199",
+    "output": "analyzers/sonarjava.jar",
+    "sha256": "a256c1616c5183184d6995b88caddb343fcd52f2e6c62d5759a3798e35e0e490"
+  },
+  {
+    "groupId": "org.sonarsource.java",
+    "artifactId": "sonar-java-symbolic-execution-plugin",
+    "version": "8.5.0.37199",
+    "output": "analyzers/sonarjavasymbolicexecution.jar",
+    "sha256": "5b528357017a246f8ae34c656382d6e8d6a6dae50dfe21f4cd2ad2d2ff927c13"
+  },
+  {
+    "groupId": "org.sonarsource.php",
+    "artifactId": "sonar-php-plugin",
+    "version": "3.38.0.12239",
+    "output": "analyzers/sonarphp.jar",
+    "sha256": "e4825499699f8c1e564e00a212b52e0ec91ffee1ada78cdd2a8a0f8689efc03d"
+  },
+  {
+    "groupId": "org.sonarsource.python",
+    "artifactId": "sonar-python-plugin",
+    "version": "4.23.0.17664",
+    "output": "analyzers/sonarpython.jar",
+    "sha256": "2e748da2bbd8551f4182885a4d3d93bff618575014110d3fdaba132efd4e9692"
+  },
+  {
+    "groupId": "org.sonarsource.html",
+    "artifactId": "sonar-html-plugin",
+    "version": "3.16.0.5274",
+    "output": "analyzers/sonarhtml.jar",
+    "sha256": "e639fc2cd523d57641e5d3922b2bbdeaed3f428f463e2145336bc6a35d95cf19",
+    "optional": true
+  },
+  {
+    "groupId": "org.sonarsource.xml",
+    "artifactId": "sonar-xml-plugin",
+    "version": "2.11.0.5671",
+    "output": "analyzers/sonarxml.jar",
+    "sha256": "e42dcd7779673d182bfd68224d73d9a19e477420cda97ac6f93073a006148a2d"
+  },
+  {
+    "groupId": "org.sonarsource.text",
+    "artifactId": "sonar-text-plugin",
+    "version": "2.16.0.4008",
+    "output": "analyzers/sonartext.jar",
+    "sha256": "e8b8f52736a0f22f8cea23989ba5097644b0389d74498bd9fc0a940c95418635",
+    "optional": true
+  },
+  {
+    "groupId": "org.sonarsource.iac",
+    "artifactId": "sonar-iac-plugin",
+    "version": "1.37.0.12742",
+    "output": "analyzers/sonariac.jar",
+    "sha256": "b144809f589a5d792afdf2e08210d0a531ee57dec9573bf3de00efda9e2b0f9e",
+    "optional": true
+  },
+  {
+    "groupId": "org.sonarsource.kotlin",
+    "artifactId": "sonar-kotlin-plugin",
+    "version": "2.20.0.4382",
+    "output": "analyzers/sonarkotlin.jar",
+    "sha256": "bd595a97c26f14627b2bd253a31bd2f47504f7d9b39244b0df3d7764d3a5041e"
+  }
+]

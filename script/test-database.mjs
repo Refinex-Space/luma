@@ -1,0 +1,174 @@
+import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const run = promisify(execFile);
+const password = randomBytes(24).toString("hex");
+const mysql57 = process.argv.includes("--mysql57");
+const mysql = (prefix) => ({
+    [prefix + "_USER"]: "luma",
+    [prefix + "_DATABASE"]: "luma",
+    [prefix + "_PASSWORD"]: password,
+    [prefix + "_ROOT_PASSWORD"]: randomBytes(24).toString("hex"),
+});
+const fixtures = [
+    {
+        engine: "ELASTICSEARCH",
+        image: "docker.elastic.co/elasticsearch/elasticsearch:8.19.10",
+        port: 9200,
+        env: {
+            "discovery.type": "single-node",
+            "xpack.security.enabled": "true",
+            "xpack.security.http.ssl.enabled": "false",
+            "xpack.security.autoconfiguration.enabled": "false",
+            ELASTIC_PASSWORD: password,
+            ES_JAVA_OPTS: "-Xms512m -Xmx512m",
+        },
+        ready: [
+            "sh", "-c",
+            'echo "user = elastic:$ELASTIC_PASSWORD" | curl -K - -fsS --max-time 2 http://127.0.0.1:9200/_cluster/health',
+        ],
+    },
+    {
+        engine: "MYSQL",
+        image: mysql57 ? "mysql:5.7.44" : "mysql:8.4.11",
+        port: 3306,
+        env: mysql("MYSQL"),
+        command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci"],
+        ready: ["mysqladmin", "ping", "-h", "127.0.0.1", "--silent"],
+    },
+    {
+        engine: "MARIADB",
+        image: "mariadb:11.4",
+        port: 3306,
+        env: mysql("MARIADB"),
+        ready: ["healthcheck.sh", "--connect", "--innodb_initialized"],
+    },
+    {
+        engine: "POSTGRES",
+        image: "postgres:17-alpine",
+        port: 5432,
+        env: { POSTGRES_DB: "luma", POSTGRES_USER: "luma", POSTGRES_PASSWORD: password },
+        ready: ["pg_isready", "-h", "127.0.0.1", "-U", "luma", "-d", "luma"],
+    },
+    {
+        engine: "REDIS",
+        image: "redis:7.4.11-alpine",
+        port: 6379,
+        env: { REDISCLI_AUTH: password },
+        command: ["sh", "-c", 'echo "requirepass $REDISCLI_AUTH" | redis-server -'],
+        ready: ["redis-cli", "-e", "PING"],
+    },
+];
+
+const containers = [];
+const testEnv = {
+    ...process.env,
+    CARGO_TARGET_DIR: "target/database-tests",
+    CARGO_INCREMENTAL: "0",
+    CARGO_PROFILE_DEV_DEBUG: "0",
+    CARGO_PROFILE_TEST_DEBUG: "0",
+    LUMA_DATABASE_TEST_PASSWORD: password,
+};
+let interrupted = false;
+let cargo;
+for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.on(signal, () => {
+        interrupted = true;
+        cargo?.kill();
+    });
+}
+
+async function docker(args, env = {}) {
+    const { stdout } = await run("docker", args, {
+        cwd: root,
+        env: { ...process.env, ...env },
+        windowsHide: true,
+    });
+    return stdout.trim();
+}
+
+async function start({ engine, image, port, env, command = [] }) {
+    console.log(`Starting ${image}`);
+    const id = await docker([
+        "run", "--rm", "--detach", "--publish", `127.0.0.1::${port}`,
+        ...(mysql57 && engine === "MYSQL" ? ["--platform", "linux/amd64"] : []),
+        ...Object.keys(env).flatMap((name) => ["--env", name]), image, ...command,
+    ], env);
+    if (!/^[0-9a-f]{64}$/.test(id)) throw new Error(`Invalid container ID for ${image}`);
+    containers.push(id);
+    const binding = await docker(["port", id, `${port}/tcp`]);
+    const match = /^127\.0\.0\.1:(\d+)$/.exec(binding);
+    if (!match) throw new Error(`Unexpected port binding for ${image}`);
+    testEnv[`LUMA_DATABASE_TEST_${engine}_PORT`] = match[1];
+}
+
+async function ready({ image, ready }, id) {
+    const deadline = Date.now() + 120_000;
+    while (!interrupted && Date.now() < deadline) {
+        try {
+            await docker(["exec", id, ...ready]);
+            console.log(`Ready ${image}`);
+            return;
+        } catch {
+            if (await docker(["inspect", "-f", "{{.State.Running}}", id]) !== "true") break;
+            await delay(1000);
+        }
+    }
+    throw new Error(`${image} did not become ready`);
+}
+
+try {
+    const host = process.env.DOCKER_CONTEXT || !process.env.DOCKER_HOST
+        ? await docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"])
+        : process.env.DOCKER_HOST;
+    if (!host.startsWith("unix://") && !host.startsWith("npipe:////./pipe/")) {
+        throw new Error("Use a local Docker engine to run database integration tests");
+    }
+    for (const fixture of fixtures) {
+        if (interrupted) throw new Error("Interrupted");
+        await start(fixture);
+    }
+    for (const [index, fixture] of fixtures.entries()) await ready(fixture, containers[index]);
+    if (interrupted) throw new Error("Interrupted");
+    const suites = [["database_core", testEnv.CARGO_TARGET_DIR]];
+    if (process.argv.includes("--ui")) {
+        const postgres = containers[fixtures.findIndex(({ engine }) => engine === "POSTGRES")];
+        await docker([
+            "exec", postgres, "psql", "-U", "luma", "-d", "luma", "-v", "ON_ERROR_STOP=1", "-c",
+            `CREATE PROCEDURE demo_target() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;
+             CREATE PROCEDURE demo_caller() LANGUAGE plpgsql AS $$ BEGIN CALL demo_target(); END $$;
+             CREATE PROCEDURE demo_noise() LANGUAGE plpgsql AS $$ BEGIN
+               /* CALL demo_target(); */
+               PERFORM 'CALL demo_target();';
+             END $$;`,
+        ]);
+        testEnv.LUMA_DATABASE_TEST_ROUTINES = "1";
+        suites.push(["database_ui", "target/database-regression"]);
+    }
+    for (const [name, directory] of suites) {
+        if (interrupted) throw new Error("Interrupted");
+        cargo = spawn("cargo", ["test", "--locked", "-p", name, "--", "--include-ignored", "--skip", "live_routes_"], {
+            cwd: root, env: { ...testEnv, CARGO_TARGET_DIR: directory }, stdio: "inherit",
+        });
+        const [code] = await once(cargo, "close");
+        process.exitCode = code ?? 1;
+        if (code !== 0) break;
+    }
+} catch (error) {
+    console.error(interrupted ? "Interrupted" : error.message);
+    process.exitCode = 1;
+} finally {
+    if (containers.length) {
+        try {
+            await docker(["stop", "--time", "5", ...containers]);
+        } catch {
+            console.error("Check fixture cleanup with docker ps -a for", containers.join(" "));
+            process.exitCode = 1;
+        }
+    }
+}

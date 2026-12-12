@@ -89,7 +89,7 @@ impl BranchDiff {
             let workspace = cx.entity().downgrade();
             window
                 .spawn(cx, async |_cx| {
-                    let result: Result<()> = Err(anyhow!("No active repository"));
+                    let result: Result<()> = Err(anyhow!(ui::t("No active repository")));
                     result
                 })
                 .detach_and_notify_err(workspace, window, cx);
@@ -148,7 +148,7 @@ impl BranchDiff {
             let workspace = cx.entity().downgrade();
             window
                 .spawn(cx, async |_cx| {
-                    let result: Result<()> = Err(anyhow!("No active repository"));
+                    let result: Result<()> = Err(anyhow!(ui::t("No active repository")));
                     result
                 })
                 .detach_and_notify_err(workspace, window, cx);
@@ -255,13 +255,13 @@ impl BranchDiff {
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
         let Some(repo) = project.read(cx).git_store().read(cx).active_repository() else {
-            return Task::ready(Err(anyhow!("No active repository")));
+            return Task::ready(Err(anyhow!(ui::t("No active repository"))));
         };
         let main_branch = repo.update(cx, |repo, _| repo.default_branch(true));
         window.spawn(cx, async move |cx| {
             let base_ref = main_branch
                 .await??
-                .context("Could not determine default branch")?;
+                .context(ui::t("Could not determine default branch"))?;
             cx.update(|window, cx| {
                 let git_store = project.read(cx).git_store().clone();
                 let branch_diff =
@@ -312,7 +312,7 @@ impl BranchDiff {
             DiffMultibuffer::new(
                 branch_diff,
                 Capability::ReadWrite,
-                "No changes",
+                ui::t("No changes"),
                 move |editor, cx| {
                     editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
                     editor.rhs_editor().update(cx, move |rhs_editor, _cx| {
@@ -471,8 +471,13 @@ impl Item for BranchDiff {
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
         match self.diff_base(cx) {
-            DiffBase::Merge { base_ref } => format!("Changes since {}", base_ref).into(),
-            DiffBase::Head | DiffBase::Index | DiffBase::Staged => "Changes".into(),
+            DiffBase::Merge { base_ref } => if ui::is_chinese() {
+                format!("自 {} 以来的更改", base_ref)
+            } else {
+                format!("Changes since {}", base_ref)
+            }
+            .into(),
+            DiffBase::Head | DiffBase::Index | DiffBase::Staged => ui::t("Changes").into(),
         }
     }
 
@@ -768,7 +773,11 @@ impl Render for BranchDiffToolbar {
             return div();
         };
         let selected_base_ref = base_ref.clone();
-        let base_ref_label = format!("Base: {base_ref}");
+        let base_ref_label = if ui::is_chinese() {
+            format!("基准分支：{base_ref}")
+        } else {
+            format!("Base: {base_ref}")
+        };
         let repository = branch_diff.read(cx).repo(cx);
         let workspace = branch_diff.read(cx).workspace.clone();
         let project = branch_diff.read(cx).project.clone();
@@ -864,13 +873,13 @@ impl Render for BranchDiffToolbar {
                                 .size(IconSize::XSmall)
                                 .color(Color::Muted),
                         ),
-                        Tooltip::text("Select Base Branch"),
+                        Tooltip::text(ui::t("Select Base Branch")),
                     ),
             )
             .when(show_review_button, |this| {
                 let focus_handle = focus_handle.clone();
                 this.child(Divider::vertical()).child(
-                    Button::new("review-diff", "Review Diff")
+                    Button::new("review-diff", ui::t("Review Diff"))
                         .start_icon(
                             Icon::new(IconName::ZedAssistant)
                                 .size(IconSize::Small)
@@ -878,9 +887,9 @@ impl Render for BranchDiffToolbar {
                         )
                         .tooltip(move |_, cx| {
                             Tooltip::with_meta_in(
-                                "Review Diff",
+                                ui::t("Review Diff"),
                                 Some(&ReviewDiff),
-                                "Send this diff for your last agent to review.",
+                                ui::t("Send this diff for your last agent to review."),
                                 &focus_handle,
                                 cx,
                             )

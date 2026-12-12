@@ -164,7 +164,7 @@ impl Job {
 }
 
 #[cfg(not(test))]
-pub(crate) static JOBS: LazyLock<[Job; 22]> = LazyLock::new(|| {
+pub(crate) static JOBS: LazyLock<[Job; 24]> = LazyLock::new(|| {
     fn p(value: &str) -> &Path {
         Path::new(value)
     }
@@ -188,6 +188,7 @@ pub(crate) static JOBS: LazyLock<[Job; 22]> = LazyLock::new(|| {
         ),
         //
         Job::move_file(p("conpty.dll"), p("old\\conpty.dll")),
+        Job::move_if_exists(p("code-quality"), p("old\\code-quality")),
         // Copy new files
         Job::move_file(p("install\\Zed.exe"), p("Zed.exe")),
         Job::move_file(p("install\\bin\\Zed.exe"), p("bin\\Zed.exe")),
@@ -205,6 +206,7 @@ pub(crate) static JOBS: LazyLock<[Job; 22]> = LazyLock::new(|| {
         ),
         //
         Job::move_file(p("install\\conpty.dll"), p("conpty.dll")),
+        Job::move_file(p("install\\code-quality"), p("code-quality")),
         // Cleanup installer and updates folder
         Job::rmdir_nofail(p("updates")),
         Job::rmdir_nofail(p("install")),

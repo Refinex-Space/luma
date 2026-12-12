@@ -1,0 +1,30 @@
+[package]
+name = "database_core"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/database_core.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+crc.workspace = true
+futures.workspace = true
+redis.workspace = true
+reqwest.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+sqlparser.workspace = true
+sqlx = { workspace = true, features = ["sqlite", "mysql", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "fs", "io-util", "net", "process"] }
+uuid = { workspace = true, features = ["v4"] }
+zeroize.workspace = true

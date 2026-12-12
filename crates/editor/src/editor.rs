@@ -72,6 +72,8 @@ mod diagnostics;
 mod edit_prediction;
 mod input;
 mod markdown_actions;
+mod markdown_image;
+mod markdown_table;
 mod navigation;
 mod rewrap;
 mod selection;
@@ -654,10 +656,10 @@ pub enum MinimapVisibility {
 }
 
 impl MinimapVisibility {
-    fn for_mode(mode: &EditorMode, cx: &App) -> Self {
+    fn for_mode(mode: &EditorMode, setting_configuration: bool) -> Self {
         if mode.is_full() {
             Self::Enabled {
-                setting_configuration: EditorSettings::get_global(cx).minimap.minimap_enabled(),
+                setting_configuration,
                 toggle_override: false,
             }
         } else {
@@ -768,6 +770,10 @@ impl BufferSerialization {
 
 /// Addons allow storing per-editor state in other crates (e.g. Vim)
 pub trait Addon: 'static {
+    fn render_document_overlay(&self, _: &App) -> Option<AnyElement> {
+        None
+    }
+
     fn extend_key_context(&self, _: &mut KeyContext, _: &App) {}
 
     fn render_buffer_header_controls(
@@ -1116,6 +1122,10 @@ pub struct Editor {
     show_git_blame_inline_delay_task: Option<Task<()>>,
     git_blame_inline_enabled: bool,
     buffer_serialization: Option<BufferSerialization>,
+    markdown_writing_surface: bool,
+    markdown_cell_preedit: Option<String>,
+    pub(crate) markdown_table_source: Option<(WeakEntity<Editor>, markdown_table::RevealSelection)>,
+    markdown_slash_menu: Option<markdown_actions::SlashMenu>,
     show_selection_menu: Option<bool>,
     blame: Option<Entity<GitBlame>>,
     blame_subscription: Option<Subscription>,
@@ -1706,8 +1716,8 @@ enum GutterButtonIntent {
 impl GutterButtonIntent {
     fn as_str(&self) -> &'static str {
         match self {
-            Self::SetBookmark => "Set Bookmark",
-            Self::SetBreakpoint => "Set Breakpoint",
+            Self::SetBookmark => ui::t("Set Bookmark"),
+            Self::SetBreakpoint => ui::t("Set Breakpoint"),
         }
     }
 
@@ -1751,23 +1761,30 @@ impl GutterButtonTooltip {
     }
 
     fn meta_text(&self, cx: &App) -> String {
-        const RIGHT_CLICK_HINT: &str = "right-click for more options";
+        let right_click_hint = ui::t("right-click for more options");
 
         if self.primary == self.secondary {
-            return RIGHT_CLICK_HINT.to_string();
+            return right_click_hint.to_string();
         }
         let modifier_as_text = gpui::Keystroke {
             modifiers: Modifiers::secondary_key(cx),
             ..Default::default()
         };
         let secondary = match self.secondary {
-            GutterButtonIntent::SetBookmark => "bookmark",
-            GutterButtonIntent::SetBreakpoint => "breakpoint",
+            GutterButtonIntent::SetBookmark => ui::t("bookmark"),
+            GutterButtonIntent::SetBreakpoint => ui::t("breakpoint"),
         };
-        format!(
-            "{}-click to add a {secondary}\n{RIGHT_CLICK_HINT}",
-            modifier_as_text.display(cx.platform_info().os)
-        )
+        if ui::is_chinese() {
+            format!(
+                "按住 {} 点击以添加{secondary}\n{right_click_hint}",
+                modifier_as_text.display(cx.platform_info().os)
+            )
+        } else {
+            format!(
+                "{}-click to add a {secondary}\n{right_click_hint}",
+                modifier_as_text.display(cx.platform_info().os)
+            )
+        }
     }
 }
 
@@ -1801,6 +1818,19 @@ impl Render for GutterButtonTooltip {
 }
 
 impl Editor {
+    pub fn set_markdown_table_source(
+        &mut self,
+        source: Option<WeakEntity<Editor>>,
+        reveal: impl Fn(Vec<Range<MultiBufferOffset>>, &mut Window, &mut App) + 'static,
+    ) {
+        self.markdown_table_source = source.map(|source| {
+            (
+                source,
+                std::rc::Rc::new(reveal) as markdown_table::RevealSelection,
+            )
+        });
+    }
+
     pub fn single_line(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let buffer = cx.new(|cx| Buffer::local("", cx));
         let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
@@ -2221,7 +2251,7 @@ impl Editor {
                             Self::open_transaction_for_hidden_buffers(
                                 workspace,
                                 transaction.clone(),
-                                "LSP Edit".to_string(),
+                                ui::t("LSP Edit").to_string(),
                                 window,
                                 cx,
                             );
@@ -2394,7 +2424,7 @@ impl Editor {
                 horizontal: full_mode,
                 vertical: full_mode,
             },
-            minimap_visibility: MinimapVisibility::for_mode(&mode, cx),
+            minimap_visibility: MinimapVisibility::for_mode(&mode, false),
             offset_content: !matches!(mode, EditorMode::SingleLine),
             breadcrumbs_visibility: BreadcrumbsVisibility::from_settings(cx),
             show_gutter: full_mode,
@@ -2504,6 +2534,10 @@ impl Editor {
             custom_context_menu: None,
             show_git_blame_gutter: false,
             show_git_blame_inline: false,
+            markdown_writing_surface: false,
+            markdown_table_source: None,
+            markdown_cell_preedit: None,
+            markdown_slash_menu: None,
             show_selection_menu: None,
             show_git_blame_inline_delay_task: None,
             git_blame_inline_enabled: full_mode
@@ -2722,8 +2756,7 @@ impl Editor {
 
             editor.go_to_active_debug_line(window, cx);
 
-            editor.minimap =
-                editor.create_minimap(EditorSettings::get_global(cx).minimap, window, cx);
+            editor.sync_minimap_settings(window, cx);
             editor.colors = Some(LspColorData::new(cx));
             editor.use_document_folding_ranges = true;
             editor.inlay_hints = Some(LspInlayHintData::new(inlay_hint_settings));
@@ -2778,6 +2811,12 @@ impl Editor {
     ) -> KeyContext {
         let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("Editor");
+        if self.markdown_writing_surface {
+            key_context.add("markdown_writing");
+        }
+        if self.markdown_slash_state(cx).is_some() {
+            key_context.add("markdown_slash_menu");
+        }
         let mode = match self.mode {
             EditorMode::SingleLine => "single_line",
             EditorMode::AutoHeight { .. } => "auto_height",
@@ -2977,7 +3016,7 @@ impl Editor {
         cx: &mut Context<Workspace>,
     ) {
         Self::new_in_workspace(workspace, window, cx).detach_and_prompt_err(
-            "Failed to create buffer",
+            ui::t("Failed to create buffer"),
             window,
             cx,
             |e, _, _| match e.error_code() {
@@ -3065,7 +3104,7 @@ impl Editor {
             })?;
             anyhow::Ok(())
         })
-        .detach_and_prompt_err("Failed to create buffer", window, cx, |e, _, _| {
+        .detach_and_prompt_err(ui::t("Failed to create buffer"), window, cx, |e, _, _| {
             match e.error_code() {
                 ErrorCode::RemoteUpgradeRequired => Some(format!(
                 "The remote instance of Zed does not support this yet. It must be upgraded to {}",
@@ -3521,6 +3560,9 @@ impl Editor {
     }
 
     pub fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_slash_cancel(window, cx) {
+            return;
+        }
         self.selection_mark_mode = false;
         self.selection_drag_state = SelectionDragState::None;
 
@@ -4364,9 +4406,9 @@ impl Editor {
             }))
             .tooltip(move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Remove Bookmark",
+                    ui::t("Remove Bookmark"),
                     Some(&ToggleBookmark),
-                    SharedString::from("Right-click for more options"),
+                    SharedString::from(ui::t("Right-click for more options")),
                     &focus_handle,
                     cx,
                 )
@@ -4451,47 +4493,47 @@ impl Editor {
             .map(|(anchor, bp)| (anchor, Arc::from(bp)));
 
         let log_breakpoint_msg = if breakpoint.as_ref().is_some_and(|bp| bp.1.message.is_some()) {
-            "Edit Log Breakpoint"
+            ui::t("Edit Log Breakpoint")
         } else {
-            "Set Log Breakpoint"
+            ui::t("Set Log Breakpoint")
         };
 
         let condition_breakpoint_msg = if breakpoint
             .as_ref()
             .is_some_and(|bp| bp.1.condition.is_some())
         {
-            "Edit Condition Breakpoint"
+            ui::t("Edit Condition Breakpoint")
         } else {
-            "Set Condition Breakpoint"
+            ui::t("Set Condition Breakpoint")
         };
 
         let hit_condition_breakpoint_msg = if breakpoint
             .as_ref()
             .is_some_and(|bp| bp.1.hit_condition.is_some())
         {
-            "Edit Hit Condition Breakpoint"
+            ui::t("Edit Hit Condition Breakpoint")
         } else {
-            "Set Hit Condition Breakpoint"
+            ui::t("Set Hit Condition Breakpoint")
         };
 
         let set_breakpoint_msg = if breakpoint.as_ref().is_some() {
-            "Unset Breakpoint"
+            ui::t("Unset Breakpoint")
         } else {
-            "Set Breakpoint"
+            ui::t("Set Breakpoint")
         };
 
         let git_blame_msg = if self.show_git_blame_gutter {
-            "Close Git Blame"
+            ui::t("Close Git Blame")
         } else {
-            "Open Git Blame"
+            ui::t("Open Git Blame")
         };
 
         let bookmark = self.bookmark_at_row(row, &snapshot, cx);
 
         let set_bookmark_msg = if bookmark.as_ref().is_some() {
-            "Remove Bookmark"
+            ui::t("Remove Bookmark")
         } else {
-            "Add Bookmark"
+            ui::t("Add Bookmark")
         };
         let has_bookmark = bookmark.as_ref().is_some();
 
@@ -4508,12 +4550,14 @@ impl Editor {
 
         let toggle_state_entry: Option<(&str, Box<dyn Action>)> =
             breakpoint.as_ref().map(|bp| match bp.1.state {
-                BreakpointState::Enabled => {
-                    ("Disable", crate::actions::DisableBreakpoint.boxed_clone())
-                }
-                BreakpointState::Disabled => {
-                    ("Enable", crate::actions::EnableBreakpoint.boxed_clone())
-                }
+                BreakpointState::Enabled => (
+                    ui::t("Disable"),
+                    crate::actions::DisableBreakpoint.boxed_clone(),
+                ),
+                BreakpointState::Disabled => (
+                    ui::t("Enable"),
+                    crate::actions::EnableBreakpoint.boxed_clone(),
+                ),
             });
 
         let (anchor, breakpoint) =
@@ -4525,7 +4569,7 @@ impl Editor {
                 .when_some(
                     clear_runnable_task_status,
                     |this, (buffer_id, buffer_row)| {
-                        this.entry("Clear Run Status", None, {
+                        this.entry(ui::t("Clear Run Status"), None, {
                             let weak_editor = weak_editor.clone();
                             move |_window, cx| {
                                 weak_editor
@@ -4541,7 +4585,7 @@ impl Editor {
                 .when(run_to_cursor, |this| {
                     let weak_editor = weak_editor.clone();
                     this.entry(
-                        "Run to Cursor",
+                        ui::t("Run to Cursor"),
                         Some(RunToCursor.boxed_clone()),
                         move |window, cx| {
                             weak_editor
@@ -4681,7 +4725,7 @@ impl Editor {
                 })
                 .when(has_bookmark, |this| {
                     this.entry(
-                        "Edit Bookmark",
+                        ui::t("Edit Bookmark"),
                         Some(EditBookmark.boxed_clone()),
                         move |window, cx| {
                             weak_editor
@@ -4728,19 +4772,19 @@ impl Editor {
             modifiers: Modifiers::secondary_key(cx),
             ..Default::default()
         };
-        let primary_action_text = "Unset breakpoint";
+        let primary_action_text = ui::t("Unset breakpoint");
         let focus_handle = self.focus_handle.clone();
         let has_context_menu = self.has_mouse_context_menu();
 
         let meta = if is_rejected {
-            SharedString::from("No executable code is associated with this line.")
+            SharedString::from(ui::t("No executable code is associated with this line."))
         } else if !breakpoint.is_disabled() {
             SharedString::from(format!(
                 "{}-click to disable\nright-click for more options",
                 alt_as_text.display(cx.platform_info().os)
             ))
         } else {
-            SharedString::from("Right-click for more options")
+            SharedString::from(ui::t("Right-click for more options"))
         };
         IconButton::new(("breakpoint_indicator", row.0 as usize), icon)
             .icon_size(IconSize::XSmall)
@@ -5370,6 +5414,9 @@ impl Editor {
     }
 
     pub fn tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_slash_accept(window, cx) {
+            return;
+        }
         if self.mode.is_single_line() {
             cx.propagate();
             return;
@@ -6270,13 +6317,13 @@ impl Editor {
         .unwrap_or_default();
 
         let placeholder_text = match edit_action {
-            BreakpointPromptEditAction::Log => {
-                "Message to log when a breakpoint is hit. Expressions within {} are interpolated."
-            }
+            BreakpointPromptEditAction::Log => ui::t(
+                "Message to log when a breakpoint is hit. Expressions within {} are interpolated.",
+            ),
             BreakpointPromptEditAction::Condition => {
-                "Condition when a breakpoint is hit. Expressions within {} are interpolated."
+                ui::t("Condition when a breakpoint is hit. Expressions within {} are interpolated.")
             }
-            BreakpointPromptEditAction::HitCondition => "How many breakpoint hits to ignore",
+            BreakpointPromptEditAction::HitCondition => ui::t("How many breakpoint hits to ignore"),
         };
 
         let breakpoint = breakpoint.clone();
@@ -8388,7 +8435,11 @@ impl Editor {
                 &editor,
                 workspace,
                 project_transaction,
-                format!("Rename: {} → {}", old_name, new_name),
+                if ui::is_chinese() {
+                    format!("重命名：{} → {}", old_name, new_name)
+                } else {
+                    format!("Rename: {} → {}", old_name, new_name)
+                },
                 cx,
             )
             .await?;
@@ -9005,6 +9056,28 @@ impl Editor {
             .text()
     }
 
+    fn sync_minimap_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.minimap_visibility.disabled() {
+            return;
+        }
+        let settings = EditorSettings::get_global(cx).minimap;
+        // Full-sized embedded editors are not workspace items. Only opt them in
+        // when the user explicitly requests the minimap in all editors.
+        let enabled = settings.minimap_enabled()
+            && (self.workspace.is_some() || !settings.on_active_editor());
+        if self.minimap_visibility.settings_visibility() != enabled {
+            self.set_minimap_visibility(
+                MinimapVisibility::for_mode(self.mode(), enabled),
+                window,
+                cx,
+            );
+        } else if let Some(minimap) = &self.minimap {
+            minimap.update(cx, |editor, cx| {
+                editor.update_minimap_configuration(settings, cx)
+            });
+        }
+    }
+
     fn create_minimap(
         &self,
         minimap_settings: MinimapSettings,
@@ -9279,7 +9352,11 @@ impl Editor {
                 Self::open_locations_in_multibuffer(
                     workspace,
                     locations,
-                    format!("Selections for '{title}'"),
+                    if ui::is_chinese() {
+                        format!("“{title}”的选区")
+                    } else {
+                        format!("Selections for '{title}'")
+                    },
                     false,
                     false,
                     MultibufferSelectionMode::All,
@@ -10430,22 +10507,7 @@ impl Editor {
                 self.toggle_git_blame_inline_internal(false, window, cx);
             }
 
-            let minimap_settings = EditorSettings::get_global(cx).minimap;
-            if self.minimap_visibility != MinimapVisibility::Disabled {
-                if self.minimap_visibility.settings_visibility()
-                    != minimap_settings.minimap_enabled()
-                {
-                    self.set_minimap_visibility(
-                        MinimapVisibility::for_mode(self.mode(), cx),
-                        window,
-                        cx,
-                    );
-                } else if let Some(minimap_entity) = self.minimap.as_ref() {
-                    minimap_entity.update(cx, |minimap_editor, cx| {
-                        minimap_editor.update_minimap_configuration(minimap_settings, cx)
-                    })
-                }
-            }
+            self.sync_minimap_settings(window, cx);
 
             if language_settings_changed || accents_changed {
                 self.colorize_brackets(true, cx);
@@ -11051,6 +11113,7 @@ impl Editor {
     }
 
     pub fn handle_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.markdown_slash_menu = None;
         self.cursor_animations.clear();
         self.blink_manager.update(cx, BlinkManager::disable);
         self.buffer
@@ -11651,8 +11714,9 @@ impl Editor {
         let background = match self.mode {
             EditorMode::SingleLine => cx.theme().system().transparent,
             EditorMode::AutoHeight { .. } => cx.theme().system().transparent,
-            EditorMode::Full { .. } => cx.theme().colors().editor_background,
-            EditorMode::Minimap { .. } => cx.theme().colors().editor_background.opacity(0.7),
+            EditorMode::Full { .. } | EditorMode::Minimap { .. } => {
+                cx.theme().colors().editor_background
+            }
         };
 
         EditorStyle {
@@ -12794,7 +12858,22 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        EditorElement::new(&cx.entity(), self.create_style(cx))
+        let editor = EditorElement::new(&cx.entity(), self.create_style(cx));
+        let mut overlays = self
+            .addons
+            .values()
+            .filter_map(|addon| addon.render_document_overlay(cx))
+            .peekable();
+        if overlays.peek().is_some() {
+            div()
+                .relative()
+                .size_full()
+                .child(editor)
+                .children(overlays)
+                .into_any_element()
+        } else {
+            editor.into_any_element()
+        }
     }
 }
 
@@ -13343,7 +13422,7 @@ impl PromptEditor {
             .icon_color(Color::Muted)
             .shape(IconButtonShape::Square)
             .tooltip(move |_window, cx| {
-                Tooltip::for_action_in("Cancel", &menu::Cancel, &focus_handle, cx)
+                Tooltip::for_action_in(ui::t("Cancel"), &menu::Cancel, &focus_handle, cx)
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.cancel(&menu::Cancel, window, cx);
@@ -13356,7 +13435,7 @@ impl PromptEditor {
             .icon_color(Color::Muted)
             .shape(IconButtonShape::Square)
             .tooltip(move |_window, cx| {
-                Tooltip::for_action_in("Confirm", &menu::Confirm, &focus_handle, cx)
+                Tooltip::for_action_in(ui::t("Confirm"), &menu::Confirm, &focus_handle, cx)
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.confirm(&menu::Confirm, window, cx);

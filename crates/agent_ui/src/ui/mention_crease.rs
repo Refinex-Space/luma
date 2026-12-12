@@ -94,12 +94,27 @@ impl RenderOnce for MentionCrease {
         let is_loading = self.is_loading;
         let tooltip = self.tooltip;
         let image_preview = self.image_preview;
+        let selection = match &self.mention_uri {
+            Some(MentionUri::Selection {
+                abs_path: Some(path),
+                line_range,
+                ..
+            }) => path.file_name().map(|filename| {
+                let filename = filename.to_string_lossy();
+                (
+                    replace_control_characters(&filename).into_owned(),
+                    acp_thread::line_range_suffix(line_range),
+                )
+            }),
+            _ => None,
+        };
 
         let button_height = DefiniteLength::Absolute(AbsoluteLength::Pixels(
             px(window.line_height().into()) - px(1.),
         ));
 
         ButtonLike::new(self.id)
+            .aria_label(self.label.clone())
             .style(ButtonStyle::Outlined)
             .size(ButtonSize::Compact)
             .height(button_height)
@@ -124,7 +139,27 @@ impl RenderOnce for MentionCrease {
                             .size(IconSize::XSmall)
                             .color(Color::Muted),
                     )
-                    .child(self.label.clone())
+                    .map(|this| {
+                        if let Some((filename, range)) = selection {
+                            this.child(
+                                div()
+                                    .min_w_0()
+                                    .max_w(rems(12.))
+                                    .overflow_x_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .child(filename),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(cx.theme().colors().text_muted)
+                                    .child(range),
+                            )
+                        } else {
+                            this.child(self.label.clone())
+                        }
+                    })
                     .map(|this| {
                         if is_loading {
                             this.with_animation(
@@ -232,9 +267,9 @@ pub(crate) fn open_migrated_rule(
     workspace.show_toast(
         workspace::Toast::new(
             workspace::notifications::NotificationId::unique::<RulesMigratedToSkillsToast>(),
-            "Rules have been migrated to Skills.",
+            ui::t("Rules have been migrated to Skills."),
         )
-        .on_click("View docs", |_, cx| {
+        .on_click(ui::t("View docs"), |_, cx| {
             cx.open_url("https://zed.dev/docs/ai/skills");
         })
         .autohide(),

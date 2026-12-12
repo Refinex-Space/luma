@@ -1640,7 +1640,7 @@ impl FileFinderDelegate {
                 } => (
                     channel_name.to_string(),
                     string_match.positions.clone(),
-                    "Channel Notes".to_string(),
+                    ui::t("Channel Notes").to_string(),
                     vec![],
                 ),
                 Match::CreateNew(project_path) => (
@@ -2126,7 +2126,7 @@ impl PickerDelegate for FileFinderDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Search project files...".into()
+        ui::t("Search project files...").into()
     }
 
     fn searchbar_trailer(
@@ -2139,9 +2139,9 @@ impl PickerDelegate for FileFinderDelegate {
         // Clicking includes ignored files unless they're already included, in
         // which case it excludes them again (see `handle_toggle_ignored`).
         let tooltip_label = if including_ignored {
-            "Exclude Ignored Files"
+            ui::t("Exclude Ignored Files")
         } else {
-            "Include Ignored Files"
+            ui::t("Include Ignored Files")
         };
 
         let filter_button = IconButton::new("filter-ignored", IconName::FileIgnored)
@@ -2408,7 +2408,7 @@ impl PickerDelegate for FileFinderDelegate {
                     ..Default::default()
                 };
                 let mut message = picker::HighlightedTextBuilder::default();
-                message.push_plain("Create file ");
+                message.push_plain(ui::t("Create file "));
                 message.push_styled(project_path.path.display(path_style), path_highlight);
                 message.push_plain("?");
                 Some(picker::PreviewUpdate::message(message.build()))
@@ -2446,16 +2446,16 @@ impl PickerDelegate for FileFinderDelegate {
         _cx: &mut Context<Picker<Self>>,
     ) -> Vec<picker::PickerAction> {
         let open_label: SharedString = if self.selected_matches.len() > 1 {
-            "Open multiple".into()
+            ui::t("Open multiple").into()
         } else {
-            "Open File".into()
+            ui::t("Open File").into()
         };
         vec![
-            picker::PickerAction::header("Split…"),
-            picker::PickerAction::button("Left", pane::SplitLeft::default().boxed_clone()),
-            picker::PickerAction::button("Right", pane::SplitRight::default().boxed_clone()),
-            picker::PickerAction::button("Up", pane::SplitUp::default().boxed_clone()),
-            picker::PickerAction::button("Down", pane::SplitDown::default().boxed_clone()),
+            picker::PickerAction::header(ui::t("Split…")),
+            picker::PickerAction::button(ui::t("Left"), pane::SplitLeft::default().boxed_clone()),
+            picker::PickerAction::button(ui::t("Right"), pane::SplitRight::default().boxed_clone()),
+            picker::PickerAction::button(ui::t("Up"), pane::SplitUp::default().boxed_clone()),
+            picker::PickerAction::button(ui::t("Down"), pane::SplitDown::default().boxed_clone()),
             picker::PickerAction::separator(),
             picker::PickerAction::button(open_label, menu::Confirm.boxed_clone()),
         ]

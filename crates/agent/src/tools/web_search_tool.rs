@@ -109,7 +109,7 @@ impl AgentTool for WebSearchTool {
                         Ok(response) => response,
                         Err(err) => {
                             event_stream
-                                .update_fields(|update| update.title("Web Search Failed"));
+                                .update_fields(|update| update.title(ui::t("Web Search Failed")));
                             return Err(WebSearchToolOutput::Error { error: err.to_string() });
                         }
                     }

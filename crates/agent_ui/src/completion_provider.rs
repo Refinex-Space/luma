@@ -186,19 +186,19 @@ impl PromptLocalCommand {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::ThumbsUp => "Positive Feedback",
-            Self::ThumbsDown => "Negative Feedback",
+            Self::ThumbsUp => ui::t("Positive Feedback"),
+            Self::ThumbsDown => ui::t("Negative Feedback"),
         }
     }
 
     pub fn description(&self) -> &'static str {
         match self {
-            Self::ThumbsUp => {
-                "Rate this response as helpful. Sends the current conversation to the Zed team."
-            }
-            Self::ThumbsDown => {
-                "Rate this response as not helpful. Sends the current conversation to the Zed team."
-            }
+            Self::ThumbsUp => ui::t(
+                "Rate this response as helpful. Sends the current conversation to the Zed team.",
+            ),
+            Self::ThumbsDown => ui::t(
+                "Rate this response as not helpful. Sends the current conversation to the Zed team.",
+            ),
         }
     }
 
@@ -242,13 +242,13 @@ impl PromptContextType {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::File => "Files & Directories",
-            Self::Symbol => "Symbols",
-            Self::Fetch => "Fetch",
-            Self::Thread => "Threads",
-            Self::Skill => "Skills",
-            Self::Diagnostics => "Diagnostics",
-            Self::BranchDiff => "Branch Diff",
+            Self::File => ui::t("Files & Directories"),
+            Self::Symbol => ui::t("Symbols"),
+            Self::Fetch => ui::t("Fetch"),
+            Self::Thread => ui::t("Threads"),
+            Self::Skill => ui::t("Skills"),
+            Self::Diagnostics => ui::t("Diagnostics"),
+            Self::BranchDiff => ui::t("Branch Diff"),
         }
     }
 
@@ -370,9 +370,11 @@ impl AvailableCommand {
     /// Completion group key and header label for this command's category.
     fn group(&self) -> CompletionGroup {
         let (key, label) = match self.category {
-            Some(acp_thread::CommandCategory::Native) => ("commands", "Commands"),
-            Some(acp_thread::CommandCategory::Mcp) => ("mcp-commands", "MCP Server Commands"),
-            None => ("acp-commands", "Commands"),
+            Some(acp_thread::CommandCategory::Native) => ("commands", ui::t("Commands")),
+            Some(acp_thread::CommandCategory::Mcp) => {
+                ("mcp-commands", ui::t("MCP Server Commands"))
+            }
+            None => ("acp-commands", ui::t("Commands")),
         };
         CompletionGroup {
             key: key.into(),
@@ -885,7 +887,7 @@ impl PromptCompletionProvider {
             SlashCompletionCandidate::Skill(skill) => Completion {
                 group: show_section_headers.then(|| CompletionGroup {
                     key: "skills".into(),
-                    label: Some("Skills".into()),
+                    label: Some(ui::t("Skills").into()),
                 }),
                 ..Self::completion_for_skill(skill, source_range, message_editor, cx)
             },
@@ -926,7 +928,7 @@ impl PromptCompletionProvider {
             SlashCompletionCandidate::LocalCommand(command) => {
                 let group = show_section_headers.then(|| CompletionGroup {
                     key: "local-commands".into(),
-                    label: Some("Actions".into()),
+                    label: Some(ui::t("Actions").into()),
                 });
 
                 Completion {
@@ -1877,7 +1879,7 @@ fn diagnostics_label(
     }
 
     if parts.is_empty() {
-        return "Diagnostics".into();
+        return ui::t("Diagnostics").into();
     }
 
     let body = if parts.len() == 2 {
@@ -1914,7 +1916,7 @@ fn diagnostics_submenu_label(
             summary.warning_count,
             pluralize("warning", summary.warning_count)
         ),
-        _ => "Diagnostics".into(),
+        _ => ui::t("Diagnostics").into(),
     }
 }
 

@@ -5,14 +5,13 @@ mod reliability;
 mod watcher_debug;
 mod zed;
 
-// Ensure the binary name stays in sync with APP_NAME so that the paths used
-// at runtime (data dir, config dir, etc.) match what the binary is called.
+// Keep the upstream binary name for build and launch tooling, but never
+// inherit its user directories when syncing changes from upstream.
 const _: () = assert!(
-    paths::APP_NAME_LOWERCASE
+    !paths::APP_NAME_LOWERCASE
         .as_bytes()
-        .eq_ignore_ascii_case(env!("CARGO_BIN_NAME").as_bytes()),
-    "paths::APP_NAME_LOWERCASE must match the binary name. \
-     Forks: update APP_NAME in crates/paths/src/paths.rs when renaming the binary.",
+        .eq_ignore_ascii_case(b"zed"),
+    "Luma must not share Zed's user directories",
 );
 
 use agent_ui::AgentPanel;
@@ -100,7 +99,7 @@ fn build_application() -> Application {
 }
 
 fn files_not_created_on_launch(errors: HashMap<io::ErrorKind, Vec<&Path>>) {
-    let message = "Zed failed to launch";
+    let message = "Luma failed to launch";
     let error_details = errors
         .into_iter()
         .flat_map(|(kind, paths)| {
@@ -141,7 +140,7 @@ fn files_not_created_on_launch(errors: HashMap<io::ErrorKind, Vec<&Path>>) {
                                 gpui::PromptLevel::Critical,
                                 &message,
                                 Some(&error_details),
-                                &["Exit"],
+                                &[ui::t("Exit")],
                                 cx,
                             );
 
@@ -386,7 +385,7 @@ fn main() {
         }
     };
     if failed_single_instance_check {
-        println!("zed is already running");
+        println!("Luma is already running");
         return;
     }
 
@@ -508,6 +507,10 @@ fn main() {
         settings::init(cx);
         zlog_settings::init(cx);
         zed::watch_settings_files(fs.clone(), cx);
+        ui::i18n::init(match settings::UiLanguageSetting::get_global(cx).0 {
+            settings::UiLanguage::English => ui::i18n::Locale::English,
+            settings::UiLanguage::SimplifiedChinese => ui::i18n::Locale::SimplifiedChinese,
+        });
         handle_keymap_file_changes(user_keymap_file_rx, user_keymap_watcher, cx);
 
         let user_agent = format!(
@@ -719,6 +722,7 @@ fn main() {
         image_viewer::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
+        diagnostics::set_quality_agent(agent_ui::AgentPanel::add_quality_context, cx);
 
         audio::init(cx);
         workspace::init(app_state.clone(), cx);
@@ -2153,12 +2157,12 @@ struct Args {
     #[arg(long, action = clap::ArgAction::Append, num_args = 2, value_names = ["OLD_PATH", "NEW_PATH"])]
     diff: Vec<String>,
 
-    /// Sets a custom directory for all user data (e.g., database, extensions, logs).
+    /// Sets the data directory (database, extensions, and the config subdirectory).
     ///
     /// This overrides the default platform-specific data directory location.
-    /// On macOS, the default is `~/Library/Application Support/Zed`.
-    /// On Linux/FreeBSD, the default is `$XDG_DATA_HOME/zed`.
-    /// On Windows, the default is `%LOCALAPPDATA%\Zed`.
+    /// On macOS, the default is `~/Library/Application Support/Luma`.
+    /// On Linux/FreeBSD, the default is `$XDG_DATA_HOME/luma`.
+    /// On Windows, the default is `%LOCALAPPDATA%\Luma`.
     #[arg(long, value_name = "DIR", verbatim_doc_comment)]
     user_data_dir: Option<String>,
 

@@ -1,3 +1,10 @@
+mod image_inspector;
+mod language_picker;
+mod outline;
+use outline::OutlineHost as _;
+
+mod writing;
+
 use std::any::TypeId;
 use std::borrow::Cow;
 use std::cmp::min;
@@ -69,6 +76,7 @@ fn reset_persisted_font_size(settings: &mut settings::SettingsContent) {
 }
 
 pub struct MarkdownPreviewView {
+    outline: outline::Outline,
     workspace: WeakEntity<Workspace>,
     self_handle: WeakEntity<Self>,
     active_editor: Option<EditorState>,
@@ -77,9 +85,12 @@ pub struct MarkdownPreviewView {
     _markdown_subscription: Subscription,
     active_source_index: Option<usize>,
     scroll_handle: ScrollHandle,
+    show_back_to_top: bool,
     image_cache: Entity<RetainAllImageCache>,
     base_directory: Option<PathBuf>,
     pending_update_task: Option<Task<Result<()>>>,
+    writing: writing::WritingState,
+    reader_selection: Option<markdown::MarkdownSelection>,
     hovered_url: Option<SharedString>,
     mode: MarkdownPreviewMode,
     /// Search results depend on the parsed markdown, which lags behind the source while a
@@ -126,6 +137,8 @@ impl Global for SuppressedAutoPreviews {}
 pub enum MarkdownPreviewEvent {
     SourceEditorChanged,
     SourceFileHandleChanged,
+    SourceEdited,
+    SourceDirtyChanged,
 }
 
 enum PreviewLinkTarget {
@@ -144,6 +157,11 @@ impl MarkdownPreviewView {
                 let workspace::Event::ItemAdded { item } = event else {
                     return;
                 };
+                if let Some(editor) = item.downcast::<Editor>()
+                    && Self::is_markdown_editor(workspace, &editor, cx)
+                {
+                    outline::install_source_outline(&editor, window, cx);
+                }
                 if cx
                     .global_mut::<SuppressedAutoPreviews>()
                     .0
@@ -196,6 +214,15 @@ impl MarkdownPreviewView {
             },
         )
         .detach();
+
+        workspace.register_action(|workspace, _: &crate::ShowTableOfContents, window, cx| {
+            if let Some(editor) = workspace
+                .item_for_action(window, cx)
+                .and_then(|item| item.downcast::<Editor>())
+            {
+                outline::open_source_outline(&editor, window, cx);
+            }
+        });
 
         workspace.register_action(move |workspace, _: &OpenPreview, window, cx| {
             if let Some(item) = workspace.item_for_action(window, cx)
@@ -395,6 +422,7 @@ impl MarkdownPreviewView {
                     None,
                     MarkdownOptions {
                         parse_html: true,
+                        document_extensions: true,
                         render_mermaid_diagrams: true,
                         parse_heading_slugs: true,
                         render_metadata_blocks: true,
@@ -404,16 +432,21 @@ impl MarkdownPreviewView {
                 )
             });
             let mut this = Self {
+                outline: outline::Outline::new(window, cx),
                 active_editor: None,
                 focus_handle: cx.focus_handle(),
                 workspace: workspace.clone(),
                 self_handle: cx.weak_entity(),
-                _markdown_subscription: cx.observe(
+                _markdown_subscription: cx.observe_in(
                     &markdown,
-                    |this: &mut Self, markdown: Entity<Markdown>, cx| {
+                    window,
+                    |this: &mut Self, markdown: Entity<Markdown>, window, cx| {
                         this.sync_active_root_block(cx);
+                        this.release_hidden_code_editor(window, cx);
                         let is_parsing = markdown.read(cx).is_parsing();
                         if this.markdown_parse_pending && !is_parsing {
+                            this.refresh_writing_decorations(window, cx);
+                            cx.notify();
                             cx.emit(SearchEvent::MatchesInvalidated);
                         }
                         this.markdown_parse_pending = is_parsing;
@@ -422,9 +455,15 @@ impl MarkdownPreviewView {
                 markdown,
                 active_source_index: None,
                 scroll_handle: ScrollHandle::new(),
+                show_back_to_top: false,
                 image_cache: RetainAllImageCache::new(cx),
                 base_directory: None,
                 pending_update_task: None,
+                reader_selection: None,
+                writing: writing::WritingState::new(
+                    MarkdownPreviewSettings::get_global(cx).start_in_writing_mode
+                        && mode == MarkdownPreviewMode::Default,
+                ),
                 hovered_url: None,
                 mode,
                 markdown_parse_pending: false,
@@ -557,6 +596,14 @@ impl MarkdownPreviewView {
             return;
         }
 
+        let same_buffer = self.active_editor.as_ref().is_some_and(|state| {
+            state.editor.read(cx).buffer().read(cx).as_singleton()
+                == editor.read(cx).buffer().read(cx).as_singleton()
+        });
+        if !same_buffer {
+            self.set_outline_open(false, cx);
+            self.writing.reset_document();
+        }
         let had_active_editor = self.active_editor.is_some();
         let subscription = cx.subscribe_in(
             &editor,
@@ -567,7 +614,23 @@ impl MarkdownPreviewView {
                     | EditorEvent::BufferEdited { .. }
                     | EditorEvent::DirtyChanged
                     | EditorEvent::BuffersEdited { .. } => {
+                        if matches!(event, EditorEvent::DirtyChanged) {
+                            cx.emit(MarkdownPreviewEvent::SourceDirtyChanged);
+                        } else if this.writing.owns_edits {
+                            cx.emit(MarkdownPreviewEvent::SourceEdited);
+                        }
                         this.update_markdown_from_active_editor(true, false, window, cx);
+                    }
+                    EditorEvent::CapabilityChanged => {
+                        this.enforce_read_only(window, cx);
+                        let read_only = editor.read(cx).read_only(cx);
+                        for writer in this.writing.editor.iter().chain(this.writing.source.iter()) {
+                            writer.update(cx, |writer, cx| {
+                                writer.set_read_only(read_only);
+                                cx.notify();
+                            });
+                        }
+                        cx.notify();
                     }
                     EditorEvent::FileHandleChanged => {
                         this.base_directory =
@@ -599,6 +662,7 @@ impl MarkdownPreviewView {
             editor,
             _subscription: subscription,
         });
+        self.enforce_read_only(window, cx);
         self.update_markdown_from_active_editor(false, true, window, cx);
         if had_active_editor {
             cx.emit(MarkdownPreviewEvent::SourceEditorChanged);
@@ -691,21 +755,25 @@ impl MarkdownPreviewView {
                 }
 
                 editor.update(cx, |editor, cx| {
-                    let contents = editor
+                    let snapshot = editor
                         .buffer()
                         .read(cx)
                         .as_singleton()?
                         .read(cx)
-                        .as_rope()
-                        .to_string()
-                        .into();
+                        .text_snapshot();
+                    let contents: SharedString = snapshot.as_rope().to_string().into();
                     let selection_start = Self::selected_source_index(editor, cx)?;
-                    Some((contents, selection_start))
+                    Some((contents, selection_start, snapshot))
                 })
             })?;
 
             view.update(cx, move |view, cx| {
-                if let Some((contents, selection_start)) = update {
+                if let Some((contents, selection_start, snapshot)) = update {
+                    view.writing.remember_snapshot(
+                        &view.markdown.read(cx).parsed_markdown_snapshot(),
+                        contents.clone(),
+                        snapshot,
+                    );
                     view.hovered_url = None;
                     view.markdown.update(cx, |markdown, cx| {
                         markdown.reset(contents, cx);
@@ -1001,7 +1069,7 @@ impl MarkdownPreviewView {
     }
 
     fn scroll_to_top(&mut self, _: &ScrollToTop, _window: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_handle.scroll_to_item(0);
+        self.scroll_handle.set_offset(Default::default());
         cx.notify();
     }
 
@@ -1113,13 +1181,43 @@ impl MarkdownPreviewView {
             MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
 
         let mut markdown_element = MarkdownElement::new(self.markdown.clone(), markdown_style)
+            .with_document_code_cards()
             .input_focus_handle(self.focus_handle.clone())
             .code_block_renderer(CodeBlockRenderer::Default {
                 copy_button_visibility: CopyButtonVisibility::VisibleOnHover,
-                wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+                wrap_button_visibility: markdown::WrapButtonVisibility::VisibleOnHover,
                 border: false,
             })
             .scroll_handle(self.scroll_handle.clone())
+            .on_viewport_anchor({
+                let view = cx.weak_entity();
+                move |offset, _, cx| {
+                    let Some(handle) = view.upgrade() else { return };
+                    let preview = handle.read(cx);
+                    let headings = &preview.outline.headings;
+                    let active = headings
+                        .partition_point(|heading| heading.source_offset <= offset)
+                        .saturating_sub(1);
+                    let size = preview.scroll_handle.bounds().size;
+                    let show_back_to_top = preview.scroll_handle.offset().y < -px(48.);
+                    if preview.outline.active != active
+                        || preview.outline.viewport != size
+                        || preview.show_back_to_top != show_back_to_top
+                    {
+                        let view = view.clone();
+                        cx.defer(move |cx| {
+                            if let Some(view) = view.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.show_back_to_top = show_back_to_top;
+                                    view.outline.active = active;
+                                    view.outline.viewport = size;
+                                    cx.notify();
+                                });
+                            }
+                        });
+                    }
+                }
+            })
             .show_root_block_markers()
             .image_resolver({
                 let base_directory = self.base_directory.clone();
@@ -1133,6 +1231,18 @@ impl MarkdownPreviewView {
                         PathStyle::local(),
                         cx,
                     )
+                }
+            })
+            .on_image_click({
+                let workspace = self.workspace.clone();
+                move |source, title, window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.toggle_modal(window, cx, |_, cx| {
+                                image_inspector::ImageInspector::new(source, title, cx)
+                            });
+                        })
+                        .log_err();
                 }
             })
             .on_url_click({
@@ -1164,11 +1274,111 @@ impl MarkdownPreviewView {
                 }
             });
 
+        if MarkdownPreviewSettings::get_global(cx).show_selection_toolbar && !self.writing.enabled {
+            let view = cx.weak_entity();
+            markdown_element = markdown_element.on_selection_finished(move |selection, cx| {
+                view.update(cx, |view, cx| {
+                    view.reader_selection = selection;
+                    cx.notify();
+                })
+                .log_err();
+            });
+            if let Some(toolbar) = self.render_reader_selection(cx) {
+                markdown_element = markdown_element.selection_toolbar(toolbar);
+            }
+        }
         if let Some(active_editor) = active_editor {
+            markdown_element = self.render_writing_block(markdown_element, cx);
+            if self.writing.enabled && !active_editor.read(cx).read_only(cx) {
+                let source = active_editor.downgrade();
+                let parsed = self.markdown.read(cx).parsed_markdown_snapshot();
+                let view = cx.weak_entity();
+                let formula_document = parsed.clone();
+                markdown_element =
+                    markdown_element.on_formula_edit(move |range, display, window, cx| {
+                        view.update(cx, |view, cx| {
+                            view.edit_formula(range, display, &formula_document, window, cx);
+                        })
+                        .log_err();
+                    });
+                let selection_host = cx.weak_entity();
+                let drag_source = source.clone();
+                let drag_snapshot = parsed.clone();
+                markdown_element = markdown_element
+                    .on_move_table_axis(move |from, to, axis, window, cx| {
+                        let Some(editor) = drag_source.upgrade() else {
+                            return;
+                        };
+                        if editor.read(cx).text(cx) == drag_snapshot.source.as_ref() {
+                            editor.update(cx, |editor, cx| {
+                                editor.move_markdown_table_axis(from, to, axis, window, cx)
+                            });
+                        }
+                    })
+                    .table_menu(move |offset, axis, window, cx| {
+                        let editor = source.upgrade()?;
+                        if editor.read(cx).text(cx) != parsed.source.as_ref() {
+                            return None;
+                        }
+                        editor.update(cx, |editor, cx| {
+                            let host = selection_host.clone();
+                            editor.markdown_table_axis_menu(
+                                offset,
+                                axis,
+                                move |selection, window, cx| {
+                                    if let Some(host) = host.upgrade() {
+                                        host.update(cx, |view, cx| {
+                                            view.reveal_source_selection(selection, window, cx)
+                                        });
+                                    }
+                                },
+                                window,
+                                cx,
+                            )
+                        })
+                    });
+            }
+            let edit_click = self.writing.enabled && !active_editor.read(cx).read_only(cx);
+            let writing_view = cx.weak_entity();
+            let parsed = self.markdown.read(cx).parsed_markdown_snapshot();
+            if edit_click {
+                let view = writing_view.clone();
+                let parsed = parsed.clone();
+                markdown_element =
+                    markdown_element.on_edit_code_language(move |range, window, cx| {
+                        view.update(cx, |view, cx| {
+                            view.open_language_picker(range, &parsed, window, cx);
+                        })
+                        .log_err();
+                    });
+                if let Some((range, picker)) = self.render_language_picker(window, cx) {
+                    markdown_element = markdown_element.editing_language(range, picker);
+                }
+            }
+            if edit_click {
+                let view = writing_view.clone();
+                let parsed = parsed.clone();
+                markdown_element =
+                    markdown_element.on_edit_empty_cell(move |offset, window, cx| {
+                        view.update(cx, |view, cx| view.edit_block(offset, &parsed, window, cx))
+                            .log_err();
+                    });
+            }
             let editor_for_checkbox = active_editor.clone();
             let view_handle = cx.entity().downgrade();
             markdown_element = markdown_element
                 .on_source_click(move |source_index, click_count, window, cx| {
+                    if edit_click && click_count == 1 {
+                        let view = writing_view.clone();
+                        let parsed = parsed.clone();
+                        window.defer(cx, move |window, cx| {
+                            view.update(cx, |view, cx| {
+                                view.edit_block(source_index, &parsed, window, cx)
+                            })
+                            .log_err();
+                        });
+                        return true;
+                    }
                     if click_count == 1 {
                         Self::change_selection_to_source_index(
                             &active_editor,
@@ -1194,6 +1404,180 @@ impl MarkdownPreviewView {
         markdown_element
     }
 
+    fn document_context_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ContextMenu>> {
+        let source = self.active_editor.as_ref()?.editor.clone();
+        let writer_range = self.writing.active_editor().and_then(|writer| {
+            writer.update(cx, |editor, cx| {
+                editor.markdown_context_range(window.mouse_position(), cx)
+            })
+        });
+        let snapshot = source.read(cx).buffer().read(cx).snapshot(cx);
+        let buffer = snapshot.as_singleton()?;
+        let target = if let Some(range) = writer_range {
+            markdown::MarkdownMenuTarget {
+                range,
+                ..Default::default()
+            }
+        } else {
+            let markdown = self.markdown.read(cx);
+            let parsed = self
+                .writing
+                .snapshot(&markdown.parsed_markdown_snapshot())?;
+            if parsed.remote_id() != buffer.remote_id() || parsed.version() != buffer.version() {
+                return None;
+            }
+            markdown.context_menu_target()
+        };
+        if target.range.end > buffer.len() {
+            return None;
+        }
+        self.reader_selection = None;
+        if self.mode == MarkdownPreviewMode::Default && !source.read(cx).read_only(cx) {
+            self.writing.owns_edits = true;
+        }
+        cx.notify();
+        let view = cx.weak_entity();
+        let selection = snapshot.anchor_before(MultiBufferOffset(target.range.start))
+            ..snapshot.anchor_after(MultiBufferOffset(target.range.end));
+        Some(source.update(cx, |editor, cx| {
+            editor.rendered_markdown_menu(
+                target,
+                move |action, window, cx| {
+                    let selection = selection.clone();
+                    let view = view.clone();
+                    // Dismiss the menu before transferring focus to the source editor.
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |view, cx| {
+                            view.dispatch_source_action(selection, action, window, cx);
+                        })
+                        .log_err();
+                    });
+                },
+                window,
+                cx,
+            )
+        }))
+    }
+
+    fn dispatch_source_action(
+        &mut self,
+        selection: Range<editor::Anchor>,
+        action: Box<dyn Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use editor::ToOffset as _;
+        let Some(state) = &self.active_editor else {
+            return;
+        };
+        let snapshot = state.editor.read(cx).buffer().read(cx).snapshot(cx);
+        if !snapshot.can_resolve(&selection.start) || !snapshot.can_resolve(&selection.end) {
+            return;
+        }
+        let range = selection.start.to_offset(&snapshot)..selection.end.to_offset(&snapshot);
+        let dispatch = move |editor: Entity<Editor>, window: &mut Window| {
+            window.on_next_frame(move |window, cx| {
+                editor
+                    .focus_handle(cx)
+                    .dispatch_action(action.as_ref(), window, cx);
+            });
+        };
+        match self.mode {
+            MarkdownPreviewMode::Default => {
+                self.reveal_source_selection(vec![range], window, cx);
+                if let Some(source) = self.writing.source.clone() {
+                    dispatch(source, window);
+                }
+            }
+            MarkdownPreviewMode::Follow => {
+                let source = state.editor.clone();
+                let Some(workspace) = self.workspace.upgrade() else {
+                    return;
+                };
+                // Activating the source deactivates this view and needs a fresh entity borrow.
+                window.defer(cx, move |window, cx| {
+                    if !workspace.update(cx, |workspace, cx| {
+                        workspace.activate_item(&source, true, true, window, cx)
+                    }) {
+                        return;
+                    }
+                    source.update(cx, |editor, cx| {
+                        editor.change_selections(
+                            SelectionEffects::scroll(Autoscroll::fit()),
+                            window,
+                            cx,
+                            |selections| selections.select_ranges([range]),
+                        )
+                    });
+                    dispatch(source, window);
+                });
+            }
+        }
+    }
+
+    fn render_reader_selection(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        self.reader_selection.as_ref()?;
+        Some(
+            h_flex()
+                .id("markdown-reader-selection")
+                .debug_selector(|| "markdown-reader-selection".into())
+                .p_1()
+                .gap_1()
+                .rounded_md()
+                .elevation_2(cx)
+                .occlude()
+                .children(
+                    [
+                        (IconName::Copy, ui::t("Copy text")),
+                        (IconName::Code, ui::t("Copy as Markdown")),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (icon, label))| {
+                        IconButton::new(("copy-reading-selection", index), icon)
+                            .tooltip(ui::Tooltip::text(label))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                if let Some(selected) = view.reader_selection.take() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        if index == 0 {
+                                            selected.text
+                                        } else {
+                                            selected.markdown
+                                        },
+                                    ));
+                                    cx.notify();
+                                }
+                            }))
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn reveal_source_selection(
+        &mut self,
+        selection: Vec<Range<MultiBufferOffset>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_document_mode(0, window, cx);
+        if let Some(source) = &self.writing.source {
+            source.update(cx, |editor, cx| {
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::fit()),
+                    window,
+                    cx,
+                    |s| s.select_ranges(selection),
+                );
+                window.focus(&editor.focus_handle(cx), cx);
+            });
+        }
+    }
+
     fn apply_checkbox_toggle_to_editor(
         editor: &Entity<Editor>,
         source_range: std::ops::Range<usize>,
@@ -1204,16 +1588,23 @@ impl MarkdownPreviewView {
         let expected_existing_marker = if new_checked { "[ ]" } else { "[x]" };
 
         editor.update(cx, |editor, cx| {
-            let existing_marker: String = editor
-                .buffer()
-                .read(cx)
-                .snapshot(cx)
-                .text_for_range(
-                    MultiBufferOffset(source_range.start)..MultiBufferOffset(source_range.end),
-                )
-                .collect();
-
-            debug_assert_eq!(existing_marker, expected_existing_marker);
+            if editor.read_only(cx) {
+                return;
+            }
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let start = MultiBufferOffset(source_range.start);
+            let end = MultiBufferOffset(source_range.end);
+            if source_range.len() != 3
+                || end > snapshot.len()
+                || snapshot.clip_offset(start, language::Bias::Left) != start
+                || snapshot.clip_offset(end, language::Bias::Right) != end
+            {
+                return;
+            }
+            let existing_marker: String = snapshot.text_for_range(start..end).collect();
+            if !existing_marker.eq_ignore_ascii_case(expected_existing_marker) {
+                return;
+            }
 
             editor.edit(
                 [(
@@ -1657,7 +2048,11 @@ impl Item for MarkdownPreviewView {
     }
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::FileDoc))
+        Some(Icon::new(if self.writing.enabled {
+            IconName::Pencil
+        } else {
+            IconName::FileDoc
+        }))
     }
 
     fn tab_content(&self, params: TabContentParams, _window: &Window, cx: &App) -> AnyElement {
@@ -1671,13 +2066,14 @@ impl Item for MarkdownPreviewView {
         // Like editor tabs, the title is only the file name, since `tab_content_text` can be a
         // full path for files outside the project. The directories needed to tell apart files
         // with the same name are shown in the description.
+        let mode = self.writing.mode_name();
         let title = match editor {
-            Some(editor) if params.truncate_title_middle => format!("Preview {}", editor.title(cx)),
+            Some(editor) if params.truncate_title_middle => format!("{mode} {}", editor.title(cx)),
             Some(editor) => format!(
-                "Preview {}",
+                "{mode} {}",
                 util::truncate_and_trailoff(&editor.title(cx), max_title_len)
             ),
-            None => "Markdown Preview".to_string(),
+            None => ui::t("Markdown Preview").to_string(),
         };
         let description = editor
             .zip(params.detail)
@@ -1724,9 +2120,10 @@ impl Item for MarkdownPreviewView {
             .as_ref()
             .map(|editor_state| {
                 let title = editor_state.editor.read(cx).tab_content_text(detail, cx);
-                format!("Preview {title}").into()
+                let mode = self.writing.mode_name();
+                format!("{mode} {title}").into()
             })
-            .unwrap_or_else(|| SharedString::from("Markdown Preview"))
+            .unwrap_or_else(|| SharedString::from(ui::t("Markdown Preview")))
     }
 
     // Save As writes the source file, so suggest its name rather than the tab text, which can be a
@@ -1735,7 +2132,7 @@ impl Item for MarkdownPreviewView {
         self.active_editor
             .as_ref()
             .map(|editor_state| editor_state.editor.read(cx).suggested_filename(cx))
-            .unwrap_or_else(|| SharedString::from("Markdown Preview"))
+            .unwrap_or_else(|| SharedString::from(ui::t("Markdown Preview")))
     }
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
@@ -1755,7 +2152,10 @@ impl Item for MarkdownPreviewView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<(SharedString, Box<dyn Action>)> {
-        vec![("Show Source".into(), Box::new(CloseAndReturnToEditor))]
+        vec![(
+            ui::t("Show Source").into(),
+            Box::new(CloseAndReturnToEditor),
+        )]
     }
 
     fn added_to_workspace(
@@ -1777,6 +2177,48 @@ impl Item for MarkdownPreviewView {
         }
     }
 
+    fn for_each_project_item(
+        &self,
+        cx: &App,
+        visit: &mut dyn FnMut(EntityId, &dyn project::ProjectItem),
+    ) {
+        if self.writing.owns_edits
+            && let Some(state) = &self.active_editor
+        {
+            state.editor.read(cx).for_each_project_item(cx, visit);
+        }
+    }
+
+    fn capability(&self, cx: &App) -> language::Capability {
+        self.active_editor
+            .as_ref()
+            .map_or(language::Capability::ReadOnly, |state| {
+                state.editor.read(cx).capability(cx)
+            })
+    }
+
+    fn has_deleted_file(&self, cx: &App) -> bool {
+        self.active_editor
+            .as_ref()
+            .is_some_and(|state| state.editor.read(cx).has_deleted_file(cx))
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.writing.owns_edits
+            && self
+                .active_editor
+                .as_ref()
+                .is_some_and(|state| state.editor.read(cx).is_dirty(cx))
+    }
+
+    fn has_conflict(&self, cx: &App) -> bool {
+        self.writing.owns_edits
+            && self
+                .active_editor
+                .as_ref()
+                .is_some_and(|state| state.editor.read(cx).has_conflict(cx))
+    }
+
     fn can_save(&self, cx: &App) -> bool {
         self.active_editor
             .as_ref()
@@ -1796,6 +2238,7 @@ impl Item for MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.flush_language_picker(window, cx);
         self.active_editor
             .as_ref()
             .map(|editor_state| {
@@ -1813,6 +2256,7 @@ impl Item for MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.flush_language_picker(window, cx);
         self.active_editor
             .as_ref()
             .map(|editor_state| {
@@ -1825,16 +2269,37 @@ impl Item for MarkdownPreviewView {
 
     fn reload(
         &mut self,
-        _project: Entity<Project>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        project: Entity<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        // The preview is not the owner of the source editor's buffer, so force-closing it should not discard editor changes.
+        if self.writing.owns_edits
+            && let Some(state) = &self.active_editor
+        {
+            let buffer = state.editor.read(cx).buffer().read(cx).as_singleton();
+            let source_is_open = self.workspace.upgrade().is_some_and(|workspace| {
+                workspace.read(cx).items(cx).any(|item| {
+                    item.item_id() != cx.entity_id()
+                        && item.buffer_kind(cx) == ItemBufferKind::Singleton
+                        && buffer.as_ref().is_some_and(|buffer| {
+                            item.project_item_model_ids(cx)
+                                .contains(&buffer.entity_id())
+                        })
+                })
+            });
+            if !source_is_open {
+                return state
+                    .editor
+                    .update(cx, |editor, cx| editor.reload(project, window, cx));
+            }
+        }
         Task::ready(Ok(()))
     }
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(workspace::item::ItemEvent)) {
         match event {
+            MarkdownPreviewEvent::SourceEdited => f(workspace::item::ItemEvent::Edit),
+            MarkdownPreviewEvent::SourceDirtyChanged => f(workspace::item::ItemEvent::UpdateTab),
             MarkdownPreviewEvent::SourceEditorChanged
             | MarkdownPreviewEvent::SourceFileHandleChanged => {
                 f(workspace::item::ItemEvent::UpdateTab);
@@ -1904,8 +2369,47 @@ impl Item for MarkdownPreviewView {
     }
 }
 
+fn back_to_top_button(
+    cx: &App,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id("markdown-back-to-top-surface")
+        .absolute()
+        .bottom_3()
+        .right_4()
+        .rounded_full()
+        .size(px(30.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|style| style.bg(cx.theme().colors().element_hover))
+        .active(|style| style.bg(cx.theme().colors().element_active))
+        .bg(cx.theme().colors().elevated_surface_background)
+        .border_1()
+        .border_color(cx.theme().colors().border_variant)
+        .shadow_sm()
+        .occlude()
+        .debug_selector(|| "markdown-back-to-top".into())
+        .role(gpui::Role::Button)
+        .aria_label(ui::t("Back to top"))
+        .tooltip(ui::Tooltip::text(ui::t("Back to top")))
+        .on_click(on_click)
+        .child(Icon::new(IconName::ArrowUp).size(IconSize::Small))
+}
+
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.enforce_read_only(window, cx);
+        if self.writing.needs_initial_block && self.focus_handle.contains_focused(window, cx) {
+            let parsed = self.markdown.read(cx).parsed_markdown_snapshot();
+            let offset = self
+                .active_source_index
+                .unwrap_or(0)
+                .min(parsed.source.len());
+            self.edit_block(offset, &parsed, window, cx);
+        }
         let theme = self.resolve_preview_theme(cx);
         let bg_color = theme.colors().editor_background;
         let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
@@ -1913,6 +2417,8 @@ impl Render for MarkdownPreviewView {
         div()
             .image_cache(self.image_cache.clone())
             .id("MarkdownPreview")
+            .debug_selector(|| "document-pane".into())
+            .group("markdown-document")
             .key_context("MarkdownPreview")
             .track_focus(&self.focus_handle(cx))
             .on_hover(cx.listener(|view, hovered, _window, cx| {
@@ -1920,6 +2426,20 @@ impl Render for MarkdownPreviewView {
                     cx.notify();
                 }
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::ShowTableOfContents, window, cx| {
+                    if let Some(source) = &this.writing.source {
+                        outline::open_source_outline(source, window, cx);
+                    } else {
+                        this.open_outline(window, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|view, _: &writing::ToggleWritingMode, window, cx| {
+                    view.toggle_writing_mode(window, cx)
+                }),
+            )
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_up))
             .on_action(cx.listener(MarkdownPreviewView::scroll_page_down))
             .on_action(cx.listener(MarkdownPreviewView::scroll_up))
@@ -1937,88 +2457,131 @@ impl Render for MarkdownPreviewView {
             .min_h_0()
             .relative()
             .bg(bg_color)
-            .child(
-                WithRemSize::new(preview_font_size).size_full().child(
-                    div()
-                        .id("markdown-preview-scroll-container")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll_handle)
-                        .restrict_scroll_to_axis()
-                        .p_4()
-                        .child({
-                            let markdown_element = self.render_markdown_element(&theme, window, cx);
-                            let markdown = self.markdown.clone();
-                            let max_width = MarkdownPreviewSettings::get_global(cx).max_width;
-                            let content = right_click_menu("markdown-preview-context-menu")
-                                .trigger(move |_, _, _| markdown_element)
-                                .maybe_menu(move |window, cx| {
-                                    let focus = window.focused(cx);
-                                    let markdown = markdown.read(cx);
-                                    let context_menu_link = markdown.context_menu_link().cloned();
-                                    let selected_text =
-                                        markdown.context_menu_selected_text().cloned();
-                                    let selected_markdown =
-                                        markdown.context_menu_selected_markdown().cloned();
-                                    if context_menu_link.is_none()
-                                        && selected_text.is_none()
-                                        && selected_markdown.is_none()
-                                    {
-                                        return None;
-                                    }
-                                    Some(ContextMenu::build(window, cx, move |menu, _, _cx| {
-                                        menu.when_some(focus, |menu, focus| menu.context(focus))
-                                            .when_some(selected_text, |menu, text| {
-                                                menu.entry(
-                                                    "Copy",
-                                                    Some(Box::new(markdown::Copy)),
-                                                    move |_, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                text.to_string(),
-                                                            ),
-                                                        );
-                                                    },
-                                                )
-                                            })
-                                            .when_some(selected_markdown, |menu, text| {
-                                                menu.entry(
-                                                    "Copy as Markdown",
-                                                    Some(Box::new(markdown::CopyAsMarkdown)),
-                                                    move |_, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                text.to_string(),
-                                                            ),
-                                                        );
-                                                    },
-                                                )
-                                            })
-                                            .when_some(context_menu_link, |menu, url| {
-                                                menu.entry("Copy Link", None, move |_, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(url.to_string()),
-                                                    );
-                                                })
-                                            })
-                                    }))
-                                });
+            .flex()
+            .flex_col()
+            .children(self.render_writing_toggle(cx))
+            .child(if let Some(source) = self.writing.source.as_ref() {
+                div()
+                    .size_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(source.clone())
+                    .into_any_element()
+            } else {
+                div()
+                    .relative()
+                    .w_full()
+                    .min_h_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        WithRemSize::new(preview_font_size).size_full().child(
                             div()
-                                .w_full()
-                                .when_some(max_width, |this, max_width| {
-                                    this.max_w(max_width).mx_auto()
-                                })
-                                .child(content)
+                                .id("markdown-preview-scroll-container")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll_handle)
+                                .restrict_scroll_to_axis()
+                                .p_4()
+                                .pb(px(56.))
+                                .when(
+                                    MarkdownPreviewSettings::get_global(cx).show_table_of_contents
+                                        && !self
+                                            .markdown
+                                            .read(cx)
+                                            .parsed_markdown_snapshot()
+                                            .headings
+                                            .is_empty(),
+                                    |element| element.pr(px(40.)),
+                                )
+                                .child({
+                                    let markdown_element =
+                                        self.render_markdown_element(&theme, window, cx);
+                                    let max_width =
+                                        MarkdownPreviewSettings::get_global(cx).max_width;
+                                    let view = cx.weak_entity();
+                                    let content = right_click_menu("markdown-preview-context-menu")
+                                        .trigger(move |_, _, _| markdown_element)
+                                        .maybe_menu(move |window, cx| {
+                                            view.update(cx, |view, cx| {
+                                                view.document_context_menu(window, cx)
+                                            })
+                                            .log_err()
+                                            .flatten()
+                                        });
+                                    div()
+                                        .debug_selector(|| "markdown-document-content".into())
+                                        .w_full()
+                                        .when_some(max_width, |this, max_width| {
+                                            this.max_w(max_width).mx_auto()
+                                        })
+                                        .child(content)
+                                }),
+                        ),
+                    )
+                    .custom_scrollbars(
+                        Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
+                            .show_along(ScrollAxes::Vertical)
+                            .tracked_scroll_handle(&self.scroll_handle),
+                        window,
+                        cx,
+                    )
+                    .into_any_element()
+            })
+            .when_some(
+                self.workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).pane_for_item_id(cx.entity_id())),
+                |view, pane| {
+                    let zoomed = pane.read(cx).is_zoomed();
+                    view.child(
+                        div()
+                            .absolute()
+                            .top(if self.mode == MarkdownPreviewMode::Default {
+                                px(40.)
+                            } else {
+                                px(8.)
+                            })
+                            .right_3()
+                            .invisible()
+                            .group_hover("markdown-document", |el| el.visible())
+                            .child(
+                                IconButton::new(
+                                    "expand-markdown-document",
+                                    if zoomed {
+                                        IconName::Minimize
+                                    } else {
+                                        IconName::Maximize
+                                    },
+                                )
+                                .tooltip(ui::Tooltip::text(if zoomed {
+                                    ui::t("Restore document pane")
+                                } else {
+                                    ui::t("Expand document pane")
+                                }))
+                                .on_click(move |_, window, cx| {
+                                    pane.update(cx, |pane, cx| {
+                                        pane.toggle_zoom(&workspace::ToggleZoom, window, cx)
+                                    })
+                                }),
+                            ),
+                    )
+                },
+            )
+            .when(
+                self.writing.source.is_none() && self.show_back_to_top,
+                |view| {
+                    view.child(back_to_top_button(
+                        cx,
+                        cx.listener(|view, _, window, cx| {
+                            view.scroll_to_top(&ScrollToTop, window, cx);
                         }),
-                ),
+                    ))
+                },
             )
-            .custom_scrollbars(
-                Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
-                    .show_along(ScrollAxes::Vertical)
-                    .tracked_scroll_handle(&self.scroll_handle),
-                window,
-                cx,
-            )
+            .when(self.writing.source.is_none(), |this| {
+                this.children(self.render_outline(window, cx))
+            })
             .when_some(hovered_url, |this, hovered_url| {
                 this.child(
                     div()
@@ -2330,6 +2893,7 @@ mod persistence {
 
 #[cfg(test)]
 mod tests {
+    mod task_items;
     use crate::CloseAndReturnToEditor;
     use crate::markdown_preview_view::ImageSource;
     use crate::markdown_preview_view::Resource;
@@ -2363,6 +2927,637 @@ mod tests {
     };
 
     use super::{MarkdownPreviewView, open_preview_url, reset_persisted_font_size};
+
+    #[gpui::test]
+    async fn document_tables_fill_the_page_and_standalone_images_are_centered(
+        cx: &mut TestAppContext,
+    ) {
+        let contents = "![Diagram](data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMjAiIGhlaWdodD0iNjQiPjxyZWN0IHdpZHRoPSIxMjAiIGhlaWdodD0iNjQiIGZpbGw9ImJsdWUiLz48L3N2Zz4=)\n\n| Key | Description |\n| --- | --- |\n| ID | 这是一段很长的中文文本，长列应该得到更多可用空间。 |";
+        let (window, _) = open_markdown_file(cx, "layout.md", contents).await;
+        let _preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let content = visual
+            .debug_bounds("markdown-document-content")
+            .expect("content");
+        let grid = visual.debug_bounds("markdown_table").expect("table");
+        let key = visual
+            .debug_bounds("markdown_table_header_cell_0")
+            .expect("key");
+        let description = visual
+            .debug_bounds("markdown_table_header_cell_1")
+            .expect("description");
+        assert!(
+            (content.size.width - grid.size.width).abs() < px(32.),
+            "grid {grid:?}, content {content:?}"
+        );
+        assert!(
+            description.size.width > key.size.width * 1.5,
+            "columns {key:?}, {description:?}"
+        );
+        let image = visual.debug_bounds("markdown_image_0").expect("image");
+        assert!(
+            (image.center().x - grid.center().x).abs() < px(6.),
+            "image {image:?}, table {grid:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn formula_edits_in_place_with_preview_and_shared_undo(cx: &mut TestAppContext) {
+        for original in ["$$x^2$$\n", "$$\nx^2\n$$\n", "```math\nx^2\n```\n"] {
+            let mut context = cx.new_app();
+            let cx = &mut context;
+            let (window, source) = open_markdown_file(cx, "formula.md", original).await;
+            let preview = open_preview_for_active_editor(cx, &window);
+            cx.run_until_parked();
+            window
+                .update(cx, |_, window, cx| {
+                    preview.update(cx, |view, cx| view.toggle_writing_mode(window, cx))
+                })
+                .unwrap();
+            let visual = &mut VisualTestContext::from_window(window.into(), cx);
+            visual.run_until_parked();
+            let formula = visual
+                .debug_bounds("markdown-equation")
+                .expect("rendered equation");
+            visual.simulate_click(formula.center(), Modifiers::default());
+            visual.run_until_parked();
+            let editor = preview.read_with(visual, |view, _| {
+                view.writing.editor.clone().expect("embedded editor")
+            });
+            assert_eq!(
+                editor.read_with(visual, |editor, cx| editor.text(cx)),
+                "x^2"
+            );
+            assert!(visual.debug_bounds("markdown-formula-result").is_some());
+            visual.simulate_keystrokes("a");
+            visual.executor().advance_clock(super::REPARSE_DEBOUNCE);
+            visual.run_until_parked();
+            preview.read_with(visual, |view,cx| {
+                let parsed = view.markdown.read(cx).parsed_markdown_snapshot();
+                assert!(parsed.events.iter().any(|(_,event)| matches!(event, markdown::parser::MarkdownEvent::Math { tex,display:true } if tex.trim()=="ax^2")));
+            });
+            assert_eq!(
+                source.read_with(visual, |source, cx| source.text(cx)),
+                original.replace("x^2", "ax^2")
+            );
+            visual.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.undo(&Default::default(), window, cx)
+                })
+            });
+            visual.run_until_parked();
+            assert_eq!(
+                source.read_with(visual, |source, cx| source.text(cx)),
+                original
+            );
+            visual.simulate_keystrokes("escape");
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("markdown-equation").is_some());
+            assert!(visual.debug_bounds("markdown-formula-result").is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn markdown_image_expands_and_escape_returns_to_document(cx: &mut TestAppContext) {
+        let contents = "![Diagram](data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMjAiIGhlaWdodD0iNjQiPjxyZWN0IHdpZHRoPSIxMjAiIGhlaWdodD0iNjQiIGZpbGw9ImJsdWUiLz48L3N2Zz4=)";
+        let (window, _) = open_markdown_file(cx, "diagram.md", contents).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let bounds = visual
+            .debug_bounds("markdown_image_0")
+            .expect("rendered image");
+        visual.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        visual.run_until_parked();
+        let expand = visual
+            .debug_bounds("expand-document-image")
+            .expect("enlarge control");
+        assert!(expand.top() - bounds.top() >= px(8.));
+        assert!(bounds.right() - expand.right() >= px(8.));
+        visual.simulate_click(expand.center(), Modifiers::default());
+        visual.run_until_parked();
+        let modal = window
+            .read_with(visual, |multi, cx| {
+                multi.active_modal::<super::image_inspector::ImageInspector>(cx)
+            })
+            .unwrap();
+        let inspector = modal.expect("image inspector");
+        visual.simulate_keystrokes("=");
+        visual.run_until_parked();
+        let offset = inspector.read_with(visual, |viewer, _| {
+            assert_eq!(viewer.zoom, 1.5);
+            viewer.scroll.offset()
+        });
+        let center = visual
+            .debug_bounds("inspector-viewport")
+            .expect("viewport")
+            .center();
+        let end = center - gpui::point(px(24.), px(18.));
+        visual.simulate_mouse_down(center, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        inspector.read_with(visual, |viewer, _| {
+            assert_ne!(viewer.scroll.offset(), offset)
+        });
+        visual.simulate_keystrokes("0");
+        visual.run_until_parked();
+        inspector.read_with(visual, |viewer, _| {
+            assert_eq!(viewer.zoom, 1.);
+            assert_eq!(viewer.scroll.offset(), gpui::point(px(0.), px(0.)));
+        });
+        visual.update(|_, cx| cx.bind_keys([gpui::KeyBinding::new("escape", menu::Cancel, None)]));
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(
+            window
+                .read_with(visual, |multi, cx| multi
+                    .active_modal::<super::image_inspector::ImageInspector>(
+                    cx
+                ))
+                .unwrap()
+                .is_none()
+        );
+        visual.update(|window, cx| assert!(preview.focus_handle(cx).contains_focused(window, cx)));
+        assert!(preview.read_with(visual, |view, cx| {
+            view.active_editor
+                .as_ref()
+                .is_some_and(|state| !state.editor.read(cx).is_dirty(cx))
+        }));
+    }
+
+    #[gpui::test]
+    async fn table_selection_reveals_native_source_and_copies_column(cx: &mut TestAppContext) {
+        let text = "| First | Second |\n| --- | --- |\n| apple | pear |";
+        let (window, _) = open_markdown_file(cx, "grid.md", text).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let ranges = ["Second", "pear"].map(|word| {
+            let from = text.find(word).expect("column cell");
+            editor::MultiBufferOffset(from)..editor::MultiBufferOffset(from + word.len())
+        });
+        preview.update_in(cx, |preview, window, cx| {
+            preview.reveal_source_selection(ranges.to_vec(), window, cx);
+            let visible = preview.writing.source.as_ref().expect("source visible");
+            assert_eq!(visible.read(cx).selections.count(), 2);
+            assert!(visible.focus_handle(cx).is_focused(window));
+        });
+        cx.dispatch_action(editor::actions::Copy);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("Second\npear")
+        );
+    }
+
+    #[gpui::test]
+    async fn reader_selection_centers_on_text_in_either_direction(cx: &mut TestAppContext) {
+        let source = "示例文本 Markdown text ".repeat(80);
+        let (window, _) = open_markdown_file(cx, "selection.md", &source).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(480.), px(420.)));
+        visual.run_until_parked();
+        let page = visual
+            .debug_bounds("markdown-document-content")
+            .expect("page");
+        let left = page.origin + gpui::point(px(40.), px(9.));
+        let right = left + gpui::point(px(144.), px(0.));
+        for (start, end) in [(left, right), (right, left)] {
+            visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+            visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+            visual.run_until_parked();
+            let toolbar = visual
+                .debug_bounds("markdown-reader-selection")
+                .expect("selection toolbar");
+            let viewport = preview.read_with(visual, |view, _| view.scroll_handle.bounds());
+            assert!(toolbar.is_contained_within(&viewport));
+            assert!(toolbar.top() > left.y, "selection near top must flip below");
+            assert!((toolbar.center().x - (left.x + right.x) / 2.).abs() < px(12.));
+        }
+
+        let first = left + gpui::point(px(0.), px(125.));
+        let last = right + gpui::point(px(0.), px(176.));
+        visual.simulate_mouse_down(first, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::default());
+        visual.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        let toolbar = visual
+            .debug_bounds("markdown-reader-selection")
+            .expect("multi-line toolbar");
+        assert!(toolbar.bottom() < first.y);
+        preview.update(visual, |view, cx| {
+            view.scroll_by_amount(px(32.));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let moved = visual
+            .debug_bounds("markdown-reader-selection")
+            .expect("scrolled toolbar");
+        assert!((toolbar.top() - moved.top() - px(32.)).abs() <= px(1.));
+        visual.simulate_resize(gpui::size(px(360.), px(420.)));
+        visual.run_until_parked();
+        let resized = visual
+            .debug_bounds("markdown-reader-selection")
+            .expect("rewrapped selection");
+        let viewport = preview.read_with(visual, |view, _| view.scroll_handle.bounds());
+        assert!(resized.is_contained_within(&viewport));
+        let expected = preview.read_with(visual, |view, _| {
+            view.reader_selection
+                .as_ref()
+                .expect("selected text")
+                .text
+                .clone()
+        });
+        visual.simulate_click(
+            gpui::point(resized.left() + resized.size.width / 4., resized.center().y),
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        assert_eq!(
+            visual.read_from_clipboard().and_then(|item| item.text()),
+            Some(expected)
+        );
+    }
+
+    #[gpui::test]
+    async fn rendered_context_menu_includes_format_commands_on_active_and_inactive_blocks(
+        cx: &mut TestAppContext,
+    ) {
+        let text = "First paragraph\n\nSecond paragraph";
+        let (project, _, window) = markdown_workspace(cx, json!({"guide.md": text}), false).await;
+        cx.update(|cx| set_auto_preview_enabled(cx, false));
+        let item = open_project_file(cx, &project, &window, "guide.md", None, true).await;
+        let source = item.downcast::<Editor>().expect("source");
+        let preview = open_preview_for_active_editor(cx, &window);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1100.), px(980.)));
+        visual.run_until_parked();
+        let page = visual
+            .debug_bounds("markdown-document-content")
+            .expect("page");
+        let left = page.origin + gpui::point(px(24.), px(8.));
+        let right = left + gpui::point(px(60.), px(0.));
+        visual.simulate_mouse_down(left, MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(right, Some(MouseButton::Left), Default::default());
+        visual.simulate_mouse_up(right, MouseButton::Left, Default::default());
+        visual.run_until_parked();
+        let selected = preview.read_with(visual, |view, cx| {
+            view.markdown
+                .read(cx)
+                .selected_source()
+                .expect("selection")
+                .to_owned()
+        });
+        let open = |visual: &mut VisualTestContext, position| {
+            visual.simulate_mouse_move(position, None, Default::default());
+            visual.simulate_mouse_down(position, MouseButton::Right, Default::default());
+            visual.simulate_mouse_up(position, MouseButton::Right, Default::default());
+            visual.run_until_parked();
+            assert!(
+                visual.debug_bounds("MENU_ITEM-Go to Definition").is_some(),
+                "project commands missing at {position:?}"
+            );
+            let format = position + gpui::point(px(30.), px(16.));
+            visual.simulate_mouse_move(format, None, Default::default());
+            visual.executor().advance_clock(Duration::from_millis(400));
+            visual.run_until_parked();
+            visual
+                .debug_bounds("MENU_ITEM-Bold")
+                .expect("format submenu")
+        };
+        let bold = open(visual, left + gpui::point(px(14.), px(0.)));
+        visual.simulate_click(bold.center(), Default::default());
+        visual.run_until_parked();
+        assert_eq!(
+            source.read_with(visual, |editor, cx| editor.text(cx)),
+            text.replacen(&selected, &format!("**{selected}**"), 1)
+        );
+        visual.executor().advance_clock(Duration::from_millis(300));
+        visual.run_until_parked();
+        preview.update_in(visual, |view, window, cx| {
+            view.set_document_mode(1, window, cx)
+        });
+        visual.run_until_parked();
+        let position = preview.read_with(visual, |view, cx| {
+            view.writing
+                .active_editor()
+                .expect("writer")
+                .read(cx)
+                .last_bounds()
+                .expect("bounds")
+                .origin
+                + gpui::point(px(24.), px(8.))
+        });
+        open(visual, position);
+    }
+
+    #[gpui::test]
+    async fn rendered_context_menu_respects_read_only_followed_source(cx: &mut TestAppContext) {
+        let text = "First paragraph\n\nSecond paragraph";
+        let (project, workspace, window) =
+            markdown_workspace(cx, json!({"guide.md": text}), false).await;
+        cx.update(|cx| set_auto_preview_enabled(cx, false));
+        let item = open_project_file(cx, &project, &window, "guide.md", None, true).await;
+        let source = item.downcast::<Editor>().expect("source");
+        source.update(cx, |editor, _| editor.set_read_only(true));
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let preview = workspace.update_in(visual, |workspace, window, cx| {
+            let preview = MarkdownPreviewView::create_following_markdown_view(
+                workspace,
+                source.clone(),
+                window,
+                cx,
+            );
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.add_item(Box::new(preview.clone()), true, true, None, window, cx)
+            });
+            preview
+        });
+        visual.simulate_resize(gpui::size(px(1100.), px(980.)));
+        visual.run_until_parked();
+        let page = visual
+            .debug_bounds("markdown-document-content")
+            .expect("page");
+        let position = gpui::point(page.left() + px(36.), page.bottom() - px(8.));
+        visual.simulate_mouse_move(position, None, Default::default());
+        visual.simulate_mouse_down(position, MouseButton::Right, Default::default());
+        visual.simulate_mouse_up(position, MouseButton::Right, Default::default());
+        visual.run_until_parked();
+        let definition = visual
+            .debug_bounds("MENU_ITEM-Go to Definition")
+            .expect("navigation");
+        assert!(visual.debug_bounds("MENU_ITEM-Copy").is_some());
+        assert!(
+            definition.top() < position.y + px(12.),
+            "editing commands appeared above navigation"
+        );
+        visual.simulate_click(definition.center(), Default::default());
+        visual.run_until_parked();
+        assert!(
+            workspace.read_with(visual, |workspace, cx| workspace
+                .active_item_as::<Editor>(cx))
+                == Some(source.clone())
+        );
+        assert!(
+            preview.read_with(visual, |view, _| view.writing.source.is_none()
+                && !view.writing.owns_edits)
+        );
+        source.update(visual, |editor, cx| {
+            assert!(editor.read_only(cx));
+            assert_eq!(editor.text(cx), text);
+            let index =
+                MarkdownPreviewView::selected_source_index(editor, cx).expect("source index");
+            assert!(index > "First paragraph\n\n".len());
+        });
+    }
+
+    #[gpui::test]
+    async fn rendered_context_menu_targets_selection_and_clicked_paragraph(
+        cx: &mut TestAppContext,
+    ) {
+        let text = "First paragraph\n\nSecond paragraph";
+        let (window, source) = open_markdown_file(cx, "menu.md", text).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1080.), px(980.)));
+        visual.run_until_parked();
+        let page = visual
+            .debug_bounds("markdown-document-content")
+            .expect("page");
+        let start = page.origin + gpui::point(px(24.), px(9.));
+        let end = start + gpui::point(px(70.), px(0.));
+        visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        visual.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        visual.run_until_parked();
+        let click = |visual: &mut VisualTestContext, position| {
+            visual.simulate_mouse_move(position, None, Modifiers::default());
+            visual.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+            visual.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+            visual.run_until_parked();
+            for selector in [
+                "MENU_ITEM-Go to Definition",
+                "MENU_ITEM-Format Buffer",
+                "MENU_ITEM-Copy",
+                "MENU_ITEM-Paste",
+            ] {
+                assert!(
+                    visual.debug_bounds(selector).is_some(),
+                    "missing {selector}"
+                );
+            }
+        };
+        click(visual, start + gpui::point(px(15.), px(0.)));
+        let copy = visual
+            .debug_bounds("MENU_ITEM-Copy as Markdown")
+            .expect("selection copy");
+        visual.simulate_click(copy.center(), Modifiers::default());
+        visual.run_until_parked();
+        let copied = visual
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .expect("selected text");
+        assert!(!copied.is_empty() && text.contains(&copied));
+        preview.update_in(visual, |preview, window, cx| {
+            preview.set_document_mode(1, window, cx)
+        });
+        visual.run_until_parked();
+        let page = visual
+            .debug_bounds("markdown-document-content")
+            .expect("page");
+        click(visual, gpui::point(start.x, page.bottom() - px(8.)));
+        let paste = visual.debug_bounds("MENU_ITEM-Paste").expect("paste");
+        visual.simulate_click(paste.center(), Modifiers::default());
+        visual.run_until_parked();
+        let edited = source.read_with(visual, |editor, cx| editor.text(cx));
+        assert_ne!(edited, text);
+        assert!(edited.starts_with("First paragraph\n\n"));
+    }
+
+    #[gpui::test]
+    async fn document_reaches_last_line_and_returns_to_top(cx: &mut TestAppContext) {
+        let contents = format!(
+            "{}\n## Final section\n\nLast visible paragraph.",
+            "### Heading\n\n正文内容。\n\n".repeat(32)
+        );
+        let (window, _) = open_markdown_file(cx, "long.md", &contents).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        for (mode, height) in [(2, 580.), (1, 360.)] {
+            visual.simulate_resize(gpui::size(px(720.), px(height)));
+            visual.run_until_parked();
+            preview.update_in(visual, |view, window, cx| {
+                view.set_document_mode(mode, window, cx)
+            });
+            visual.run_until_parked();
+            preview.update_in(visual, |view, window, cx| {
+                view.scroll_to_bottom(&crate::ScrollToBottom, window, cx)
+            });
+            visual.run_until_parked();
+            let pane = visual.debug_bounds("document-pane").expect("pane");
+            let page = visual
+                .debug_bounds("markdown-document-content")
+                .expect("page");
+            let viewport = preview.read_with(visual, |view, _| view.scroll_handle.bounds());
+            assert!(
+                viewport.bottom() <= pane.bottom() + px(1.),
+                "scroll viewport {viewport:?} extends below pane {pane:?}"
+            );
+            assert!(
+                page.bottom() <= pane.bottom() - px(8.),
+                "last line clipped at {page:?} in {pane:?}"
+            );
+            let button = visual
+                .debug_bounds("markdown-back-to-top")
+                .expect("return to top");
+            visual.simulate_click(button.center(), Modifiers::default());
+            visual.run_until_parked();
+            assert_eq!(
+                preview.read_with(visual, |view, _| view.scroll_handle.offset().y),
+                px(0.)
+            );
+            assert!(visual.debug_bounds("markdown-back-to-top").is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn markdown_source_returns_to_top_without_headings(cx: &mut TestAppContext) {
+        let (window, _) =
+            open_markdown_file(cx, "source-scroll.md", &"A paragraph.\n\n".repeat(90)).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let source = preview.update_in(visual, |view, window, cx| {
+            view.set_document_mode(0, window, cx);
+            view.writing.source.clone().expect("source editor")
+        });
+        visual.run_until_parked();
+        source.update_in(visual, |editor, window, cx| {
+            editor.set_scroll_position(gpui::point(0., 70.), window, cx);
+        });
+        visual.run_until_parked();
+        let button = visual
+            .debug_bounds("markdown-back-to-top")
+            .expect("source scroll action");
+        visual.simulate_click(button.center(), Modifiers::default());
+        visual.run_until_parked();
+        source.update_in(visual, |editor, _, cx| {
+            assert_eq!(editor.scroll_position(cx).y, 0.)
+        });
+    }
+
+    #[gpui::test]
+    async fn outline_rail_keeps_slow_diagonal_motion_inside_the_popup(cx: &mut TestAppContext) {
+        let contents = (0..32)
+            .map(|index| format!("## Chapter {index}\n\nText.\n\n"))
+            .collect::<String>();
+        let (window, _) = open_markdown_file(cx, "headings.md", &contents).await;
+        open_preview_for_active_editor(cx, &window);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        for width in [960., 480.] {
+            cx.simulate_resize(gpui::size(px(width), px(620.)));
+            cx.run_until_parked();
+            let rail = cx
+                .debug_bounds("markdown-outline-marks")
+                .expect("rail")
+                .center();
+            cx.simulate_mouse_move(rail, None, Modifiers::default());
+            cx.run_until_parked();
+            let row = cx
+                .debug_bounds("markdown-outline-row-0")
+                .expect("open list")
+                .center();
+            for step in 1..=6 {
+                let fraction = step as f32 / 6.;
+                let position = gpui::point(
+                    rail.x + (row.x - rail.x) * fraction,
+                    rail.y + (row.y - rail.y) * fraction,
+                );
+                cx.simulate_mouse_move(position, None, Modifiers::default());
+                cx.executor().advance_clock(Duration::from_millis(230));
+                cx.run_until_parked();
+                assert!(
+                    cx.debug_bounds("markdown-outline-row-0").is_some(),
+                    "width {width}, step {step}"
+                );
+            }
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("markdown-outline-row-0").is_none());
+            cx.simulate_mouse_move(rail, None, Modifiers::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("markdown-outline-row-0").is_some());
+            cx.simulate_mouse_move(gpui::point(px(2.), px(2.)), None, Modifiers::default());
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("markdown-outline-row-0").is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn outline_rail_in_source_mode_navigates_shared_buffer(cx: &mut TestAppContext) {
+        let contents = "# Overview\n\n~~~md\n# Example\n~~~\n\n## 第二节\n";
+        let (project, _, window) =
+            markdown_workspace(cx, json!({"source.md": contents}), false).await;
+        cx.update(|cx| set_auto_preview_enabled(cx, false));
+        let item = open_project_file(cx, &project, &window, "source.md", None, true).await;
+        let source = item.downcast::<Editor>().expect("source editor");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let rail = cx
+            .debug_bounds("markdown-outline-marks")
+            .expect("source outline")
+            .center();
+        cx.simulate_mouse_move(rail, None, Modifiers::default());
+        cx.run_until_parked();
+        let heading = cx
+            .debug_bounds("markdown-outline-row-1")
+            .expect("second heading")
+            .center();
+        assert!(cx.debug_bounds("markdown-outline-row-2").is_none());
+        cx.simulate_click(heading, Modifiers::default());
+        cx.run_until_parked();
+        source.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            assert_eq!(
+                editor.selections.newest::<Point>(&snapshot).head(),
+                Point::new(6, 3)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn outline_rail_opens_on_hover_and_jumps_to_duplicate_heading(cx: &mut TestAppContext) {
+        let contents = format!(
+            "# Guide\n\n## Details\n\n{}\n## Details\n",
+            "line\n\n".repeat(100)
+        );
+        let (window, _) = open_markdown_file(cx, "guide.md", &contents).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let rail = cx
+            .debug_bounds("markdown-outline-marks")
+            .expect("rail")
+            .center();
+        cx.simulate_mouse_move(rail, None, Modifiers::default());
+        cx.run_until_parked();
+        let last = cx
+            .debug_bounds("markdown-outline-row-2")
+            .expect("second Details")
+            .center();
+        cx.simulate_click(last, Modifiers::default());
+        cx.run_until_parked();
+        preview.read_with(cx, |preview, _| {
+            assert_eq!(preview.outline.active, 2);
+            assert!(preview.scroll_handle.offset().y < px(0.));
+        });
+    }
 
     #[gpui::test]
     async fn preview_tab_tooltip_matches_source_file_path(cx: &mut TestAppContext) {
@@ -4277,18 +5472,18 @@ mod tests {
             let quads = window.painted_quads();
             let preview_bg = Background::from(preview_colors.editor_background);
             let header_bg = Background::from(preview_colors.title_bar_background);
-            let striped_bg = Background::from(preview_colors.panel_background);
+            let metadata_bg = Background::from(preview_colors.panel_background);
 
             // One cell per distinct paint path (keeping the missing HTML cell branch).
             for (bounds, expected) in [
                 (md_header, header_bg),
                 (md_row1, preview_bg),
-                (md_row2, striped_bg),
+                (md_row2, preview_bg),
                 (html_header, header_bg),
-                (html_row1, striped_bg),
-                (html_row1_missing, striped_bg),
+                (html_row1, preview_bg),
+                (html_row1_missing, preview_bg),
                 (html_row2, preview_bg),
-                (metadata_key, striped_bg),
+                (metadata_key, metadata_bg),
                 (metadata_value, preview_bg),
             ] {
                 let position = bounds.center().scale(scale_factor);
@@ -4429,6 +5624,613 @@ mod tests {
                 .map(|coordinate| px(coordinate.as_f32() / scale_factor))
         });
         assert_thumb_interaction(visual_cx, table_thumb_bounds);
+    }
+
+    #[gpui::test]
+    async fn writing_preserves_rendered_blocks_and_limits_edits_to_content(
+        cx: &mut TestAppContext,
+    ) {
+        let original = "```mermaid\nflowchart LR\nA-->B\n```\n\n$$a+b$$\n\n![img](test.png)\n\n> [!NOTE]\n> 内容\n\n```rust\nlet x = 1;\n```\n";
+        let (window, source) = open_markdown_file(cx, "rich.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| {
+                    let parsed = view.markdown.read(cx).parsed_markdown_snapshot();
+                    view.toggle_writing_mode(window, cx);
+                    for target in ["flowchart", "a+b", "img"] {
+                        view.edit_block(original.find(target).unwrap(), &parsed, window, cx);
+                        assert!(
+                            view.writing.editor.is_none(),
+                            "unexpected source for {target}"
+                        );
+                    }
+                    view.edit_block(original.find("内容").unwrap(), &parsed, window, cx);
+                    let editor = view.writing.editor.as_ref().unwrap().clone();
+                    assert_eq!(editor.read(cx).text(cx), "内容");
+                    editor.update(cx, |editor, cx| editor.insert("新", window, cx));
+                    view.edit_block(original.find("let x").unwrap(), &parsed, window, cx);
+                    assert_eq!(editor.read(cx).text(cx), "let x = 1;");
+                    editor.update(cx, |editor, cx| editor.insert("pub ", window, cx));
+                    assert_eq!(
+                        source.read(cx).text(cx),
+                        original
+                            .replace("内容", "新内容")
+                            .replace("let x", "pub let x")
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn writing_code_card_accepts_edits_in_an_empty_fence(cx: &mut TestAppContext) {
+        let original = "```rust\n```\n";
+        let (window, source) = open_markdown_file(cx, "empty-code.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| {
+                    view.toggle_writing_mode(window, cx);
+                    let editor = view.writing.editor.as_ref().unwrap().clone();
+                    assert_eq!(editor.read(cx).text(cx), "");
+                    editor.update(cx, |editor, cx| editor.insert("fn main() {}", window, cx));
+                    assert_eq!(source.read(cx).text(cx), "```rust\nfn main() {}\n```\n");
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn writing_code_card_keeps_typing_on_the_first_line(cx: &mut TestAppContext) {
+        let (window, source) = open_markdown_file(cx, "empty-fence.md", "```rust\n```\n").await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| view.toggle_writing_mode(window, cx));
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_keystrokes("a b");
+        visual.run_until_parked();
+        assert_eq!(
+            source.read_with(visual, |editor, cx| editor.text(cx)),
+            "```rust\nab\n```\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn writing_mermaid_edit_requires_an_explicit_source_selection(cx: &mut TestAppContext) {
+        let original = "```mermaid\nflowchart LR\nA --> B\n```\n";
+        let (window, source) = open_markdown_file(cx, "mermaid.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| view.toggle_writing_mode(window, cx));
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        let source_button = visual
+            .debug_bounds("mermaid-source-0")
+            .expect("source button");
+        let body = gpui::point(source_button.left(), source_button.bottom() + px(16.));
+        visual.simulate_click(body, Modifiers::default());
+        visual.run_until_parked();
+        assert!(preview.read_with(visual, |view, _| view.writing.editor.is_none()));
+        visual.simulate_click(source_button.center(), Modifiers::default());
+        visual.run_until_parked();
+        let tab = visual
+            .debug_bounds("mermaid-diagram-0")
+            .expect("diagram button");
+        visual.simulate_click(
+            gpui::point(tab.left() + px(4.), tab.bottom() + px(18.)),
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        let code = preview.read_with(visual, |view, cx| {
+            view.writing
+                .editor
+                .as_ref()
+                .map(|editor| editor.read(cx).text(cx))
+        });
+        assert_eq!(code.as_deref(), Some("flowchart LR\nA --> B"));
+        visual.simulate_click(tab.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert!(preview.read_with(visual, |view, cx| {
+            !view.markdown.read(cx).code_body_visible(0)
+        }));
+        assert_eq!(
+            source.read_with(visual, |editor, cx| editor.text(cx)),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn writing_quote_continuation_preserves_the_alert(cx: &mut TestAppContext) {
+        let original = "> [!NOTE]\n> One\n";
+        let (window, source) = open_markdown_file(cx, "alert.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| {
+                    let parsed = view.markdown.read(cx).parsed_markdown_snapshot();
+                    view.writing.enabled = true;
+                    view.edit_block(original.len() - 1, &parsed, window, cx);
+                    let editor = view.writing.editor.as_ref().unwrap();
+                    editor.update(cx, |editor, cx| editor.insert("\nTwo", window, cx));
+                });
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.executor().advance_clock(Duration::from_millis(500));
+        visual.run_until_parked();
+        assert_eq!(
+            source.read_with(visual, |editor, cx| editor.text(cx)),
+            "> [!NOTE]\n> One\n> Two\n"
+        );
+        assert!(visual.debug_bounds("writing-quote-paragraph").is_some());
+        assert!(visual.debug_bounds("markdown-block-quote").is_some());
+    }
+
+    #[gpui::test]
+    async fn code_language_picker_keeps_header_size_and_commits_one_edit(cx: &mut TestAppContext) {
+        let original = "~~~rust ignore\nfn main() {}\n~~~\n";
+        let (window, source) = open_markdown_file(cx, "languages.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| {
+                    view.writing.enabled = true;
+                    window.focus(&view.focus_handle, cx);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let open = |visual: &mut VisualTestContext| {
+            let header = visual
+                .debug_bounds("markdown-code-language-0")
+                .expect("language label");
+            visual.simulate_click(
+                gpui::point(header.left() + px(14.), header.center().y),
+                Modifiers::default(),
+            );
+            visual.run_until_parked();
+            let input = visual
+                .debug_bounds("markdown-language-input")
+                .expect("compact input");
+            assert!(input.size.height <= header.size.height);
+            assert_eq!(
+                header,
+                visual
+                    .debug_bounds("markdown-code-language-0")
+                    .expect("same header")
+            );
+        };
+        open(visual);
+        visual.simulate_input("j");
+        visual.run_until_parked();
+        visual.simulate_input("a");
+        visual.run_until_parked();
+        assert_eq!(source.read_with(visual, |s, cx| s.text(cx)), original);
+        assert!(
+            visual
+                .debug_bounds("markdown-language-option-json")
+                .is_none()
+        );
+        let java = visual
+            .debug_bounds("markdown-language-option-java")
+            .expect("java");
+        let js = visual
+            .debug_bounds("markdown-language-option-javascript")
+            .expect("javascript");
+        assert!(js.top() > java.top());
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert_eq!(source.read_with(visual, |s, cx| s.text(cx)), original);
+        assert!(visual.debug_bounds("markdown-language-input").is_none());
+        open(visual);
+        visual.simulate_input("ja");
+        visual.simulate_keystrokes("down enter");
+        visual.run_until_parked();
+        assert_eq!(
+            source.read_with(visual, |s, cx| s.text(cx)),
+            original.replace("rust", "javascript")
+        );
+        visual.update(|window, cx| {
+            source.update(cx, |s, cx| s.undo(&Default::default(), window, cx))
+        });
+        assert_eq!(source.read_with(visual, |s, cx| s.text(cx)), original);
+    }
+
+    #[gpui::test]
+    async fn code_language_picker_clicks_on_an_unlabelled_fence(cx: &mut TestAppContext) {
+        let original = "```\nhello\n```\n";
+        let (window, source) = open_markdown_file(cx, "plain.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| {
+                    view.writing.enabled = true;
+                    window.focus(&view.focus_handle, cx);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let header = visual
+            .debug_bounds("markdown-code-language-0")
+            .expect("empty language");
+        visual.simulate_click(
+            gpui::point(header.left() + px(14.), header.center().y),
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        visual.simulate_input("py");
+        visual.run_until_parked();
+        let python = visual
+            .debug_bounds("markdown-language-option-python")
+            .expect("python");
+        visual.simulate_mouse_move(python.center(), None, Modifiers::default());
+        visual.simulate_click(python.center(), Modifiers::default());
+        visual.run_until_parked();
+        assert_eq!(
+            source.read_with(visual, |s, cx| s.text(cx)),
+            "```python\nhello\n```\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn writing_click_preserves_the_code_card_and_quote_header(cx: &mut TestAppContext) {
+        let original = "```rust\nlet a = 1;\n```\n\n> [!NOTE]\n> 说明\n";
+        let (window, source) = open_markdown_file(cx, "cards.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| {
+                    view.writing.enabled = true;
+                    window.focus(&view.focus_handle, cx);
+                    cx.notify();
+                });
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        let code = visual
+            .debug_bounds("markdown_code_block_0")
+            .expect("code card");
+        visual.simulate_click(
+            gpui::point(code.left() + px(20.), code.bottom() - px(16.)),
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("writing-code-body").is_some());
+        assert!(visual.debug_bounds("markdown-code-language-0").is_some());
+        assert!(
+            visual
+                .debug_bounds("markdown-code-source-toggle-0")
+                .is_none()
+        );
+        let quote = visual.debug_bounds("markdown-block-quote").expect("quote");
+        visual.simulate_click(
+            gpui::point(quote.left() + px(18.), quote.bottom() - px(10.)),
+            Modifiers::default(),
+        );
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("writing-quote-paragraph").is_some());
+        assert!(visual.debug_bounds("markdown-block-quote").is_some());
+        assert_eq!(
+            source.read_with(visual, |editor, cx| editor.text(cx)),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn writing_edits_shared_buffer_and_undo_survives_a_block_switch(cx: &mut TestAppContext) {
+        let original = "# Title\n\nA **word**.\n\n尾部\n";
+        let (window, source) = open_markdown_file(cx, "writing.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |preview, cx| {
+                    let parsed = preview.markdown.read(cx).parsed_markdown_snapshot();
+                    preview.writing.enabled = true;
+                    let offset = original.find("word").unwrap();
+                    preview.edit_block(offset, &parsed, window, cx);
+                    let block = preview.writing.editor.as_ref().unwrap().clone();
+                    assert_eq!(block.read(cx).text(cx), "A **word**.");
+                    block.update(cx, |editor, cx| editor.insert("新", window, cx));
+                    assert_eq!(source.read(cx).text(cx), original.replace("word", "新word"));
+                    assert!(preview.is_dirty(cx));
+                    // The displayed parse still precedes the insertion, so switching targets
+                    // must map the old CJK offset into the current buffer.
+                    preview.edit_block(original.find("尾部").unwrap(), &parsed, window, cx);
+                    assert_eq!(block.read(cx).text(cx), "尾部");
+                    block.update(cx, |editor, cx| {
+                        editor.undo(&Default::default(), window, cx)
+                    });
+                    assert_eq!(source.read(cx).text(cx), original);
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn writing_respects_read_only_and_can_start_an_empty_document(cx: &mut TestAppContext) {
+        let (window, source) = open_markdown_file(cx, "empty.md", "").await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |preview, cx| {
+                    let parsed = preview.markdown.read(cx).parsed_markdown_snapshot();
+                    source.update(cx, |source, _| source.set_read_only(true));
+                    preview.toggle_writing_mode(window, cx);
+                    assert!(!preview.writing.enabled);
+                    assert!(preview.writing.editor.is_none());
+                    source.update(cx, |source, _| source.set_read_only(false));
+                    preview.toggle_writing_mode(window, cx);
+                    preview.edit_block(0, &parsed, window, cx);
+                    let block = preview.writing.editor.as_ref().unwrap();
+                    block.update(cx, |editor, cx| editor.insert("# 中文\n\n正文", window, cx));
+                    assert_eq!(source.read(cx).text(cx), "# 中文\n\n正文");
+                    source.update(cx, |source, _| source.set_read_only(true));
+                    preview.enforce_read_only(window, cx);
+                    assert!(!preview.writing.enabled);
+                    assert!(
+                        preview
+                            .writing
+                            .editor
+                            .as_ref()
+                            .unwrap()
+                            .read(cx)
+                            .read_only(cx)
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn writing_ime_keyboard_navigation_and_save(cx: &mut TestAppContext) {
+        let original = "Top\n\nA **strong** line.\n";
+        let (window, source) = open_markdown_file(cx, "keys.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |preview, cx| {
+                    preview.toggle_writing_mode(window, cx);
+                    let parsed = preview.markdown.read(cx).parsed_markdown_snapshot();
+                    preview.edit_block(3, &parsed, window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_action(Box::new(editor::actions::MoveRight), cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                let editor = preview.read(cx).writing.editor.as_ref().unwrap().clone();
+                assert_eq!(editor.read(cx).text(cx), "A **strong** line.");
+                editor.update(cx, |editor, cx| {
+                    let display = editor.display_snapshot(cx);
+                    assert_eq!(
+                        display
+                            .folds_in_range(
+                                editor::MultiBufferOffset(0)..display.buffer_snapshot().len()
+                            )
+                            .count(),
+                        2
+                    );
+                    gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                        editor,
+                        None,
+                        "zhong",
+                        Some(5..5),
+                        window,
+                        cx,
+                    );
+                    gpui::EntityInputHandler::replace_text_in_range(editor, None, "中", window, cx);
+                    editor.newline(&Default::default(), window, cx);
+                });
+            })
+            .unwrap();
+        let save = window
+            .update(cx, |multi, window, cx| {
+                multi.workspace().update(cx, |workspace, cx| {
+                    workspace.save_active_item(SaveIntent::Save, window, cx)
+                })
+            })
+            .unwrap();
+        save.await.unwrap();
+        let fs = source.read_with(cx, |source, cx| {
+            source.project().unwrap().read(cx).fs().clone()
+        });
+        assert_eq!(
+            fs.load(path!("/dir/keys.md").as_ref()).await.unwrap(),
+            "Top\n\n中\nA **strong** line.\n"
+        );
+        assert!(!preview.read_with(cx, |preview, cx| preview.is_dirty(cx)));
+    }
+
+    #[gpui::test]
+    async fn writing_cell_edits_keep_grid_and_share_history(cx: &mut TestAppContext) {
+        let original = "| A | B |\n| - | - |\n| 一 | 二 |\n";
+        let (window, source) = open_markdown_file(cx, "grid.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |preview, cx| {
+                    let parsed = preview.markdown.read(cx).parsed_markdown_snapshot();
+                    preview.writing.enabled = true;
+                    let offset = original.find('一').unwrap();
+                    preview.edit_block(offset, &parsed, window, cx);
+                    let cell = preview.writing.editor.as_ref().unwrap().clone();
+                    assert_eq!(cell.read(cx).text(cx), "一");
+                    cell.update(cx, |editor, cx| editor.insert("x|y\nz", window, cx));
+                    assert_eq!(
+                        source.read(cx).text(cx),
+                        original.replace("一", "x\\|y<br>z一")
+                    );
+                    preview.next_cell(true, window, cx);
+                    assert_eq!(cell.read(cx).text(cx), "二");
+                    preview.next_cell(false, window, cx);
+                    assert_eq!(cell.read(cx).text(cx), "x\\|y<br>z一");
+                    cell.update(cx, |editor, cx| {
+                        editor.undo(&Default::default(), window, cx)
+                    });
+                    assert_eq!(source.read(cx).text(cx), original);
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn writing_source_mode_preserves_the_document(cx: &mut TestAppContext) {
+        let (window, original) = open_markdown_file(cx, "modes.md", "# Heading\n\n正文").await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |preview, cx| {
+                    preview.set_document_mode(0, window, cx);
+                    let source = preview.writing.source.as_ref().unwrap().clone();
+                    assert_eq!(source.read(cx).buffer(), original.read(cx).buffer());
+                    source.update(cx, |editor, cx| editor.insert("前言\n\n", window, cx));
+                    preview.set_document_mode(2, window, cx);
+                    assert!(preview.writing.source.is_none());
+                    assert!(!preview.writing.enabled);
+                    assert!(preview.is_dirty(cx));
+                    preview.set_document_mode(0, window, cx);
+                    assert_eq!(
+                        preview.writing.source.as_ref().unwrap().read(cx).text(cx),
+                        "前言\n\n# Heading\n\n正文"
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn writing_undo_uses_one_document_history_in_every_mode(cx: &mut TestAppContext) {
+        let original = "| A | B |\n| --- | --- |\n| one | two |\n";
+        let (window, source) = open_markdown_file(cx, "history.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| {
+                    let parsed = view.markdown.read(cx).parsed_markdown_snapshot();
+                    let last = editor::MultiBufferOffset(original.len());
+                    source.update(cx, |editor, cx| editor.edit([(last..last, "tail")], cx));
+                    view.writing.enabled = true;
+                    view.edit_block(original.find("one").unwrap(), &parsed, window, cx);
+                    let cell = view.writing.editor.as_ref().unwrap().clone();
+                    cell.update(cx, |editor, cx| {
+                        editor.undo(&Default::default(), window, cx)
+                    });
+                    assert_eq!(source.read(cx).text(cx), original);
+                    cell.update(cx, |editor, cx| {
+                        editor.redo(&Default::default(), window, cx)
+                    });
+                    assert_eq!(source.read(cx).text(cx), format!("{original}tail"));
+                    cell.update(cx, |editor, cx| {
+                        editor.finalize_last_transaction(cx);
+                        editor.insert("cell-", window, cx);
+                    });
+                    let with_cell = original.replace("one", "cell-one");
+                    let after_table = editor::MultiBufferOffset(with_cell.len());
+                    source.update(cx, |editor, cx| {
+                        editor.finalize_last_transaction(cx);
+                        editor.edit([(after_table..after_table, "| 3 | 4 |\n")], cx);
+                        editor.finalize_last_transaction(cx);
+                    });
+                    cell.update(cx, |editor, cx| {
+                        editor.undo(&Default::default(), window, cx)
+                    });
+                    assert_eq!(source.read(cx).text(cx), format!("{with_cell}tail"));
+                    cell.update(cx, |editor, cx| {
+                        editor.undo(&Default::default(), window, cx)
+                    });
+                    assert_eq!(source.read(cx).text(cx), format!("{original}tail"));
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    async fn writing_cell_sequential_escapes_and_ime_offsets(cx: &mut TestAppContext) {
+        let original = "| X | Y |\n| --- | --- |\n| a |b|\n";
+        let (window, source) = open_markdown_file(cx, "escape.md", original).await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                preview.update(cx, |view, cx| {
+                    let parsed = view.markdown.read(cx).parsed_markdown_snapshot();
+                    view.writing.enabled = true;
+                    view.edit_block(original.find(" a ").unwrap() + 2, &parsed, window, cx);
+                    let cell = view.writing.editor.as_ref().unwrap().clone();
+                    cell.update(cx, |editor, cx| {
+                        editor.set_use_autoclose(false);
+                        for text in ["\\", "*", "word", "\\", "*"] {
+                            editor.handle_input(text, window, cx);
+                        }
+                    });
+                    assert!(source.read(cx).text(cx).ends_with("| a\\*word\\* |b|\n"));
+                    view.edit_block(original.find("b|").unwrap() + 1, &parsed, window, cx);
+                    cell.update(cx, |editor, cx| {
+                        for text in ["\\", "*"] {
+                            editor.handle_input(text, window, cx);
+                        }
+                        assert_eq!(editor.text(cx), "b\\* ");
+                        gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                            editor,
+                            None,
+                            "🙂|z",
+                            Some(3..3),
+                            window,
+                            cx,
+                        );
+                        let selected = gpui::EntityInputHandler::selected_text_range(
+                            editor, false, window, cx,
+                        )
+                        .unwrap()
+                        .range;
+                        assert_eq!(selected, 7..7);
+                        gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                            editor,
+                            Some(3..4),
+                            "中",
+                            Some(1..1),
+                            window,
+                            cx,
+                        );
+                        assert_eq!(editor.text(cx), "b\\*🙂\\|中 ");
+                        gpui::EntityInputHandler::replace_text_in_range(
+                            editor, None, "", window, cx,
+                        );
+                        assert_eq!(editor.text(cx), "b\\*🙂\\| ");
+                    });
+                    assert!(source.read(cx).text(cx).ends_with("|b\\*🙂\\| |\n"));
+                });
+            })
+            .unwrap();
     }
 
     async fn open_markdown_file(

@@ -148,6 +148,13 @@ impl SessionCapabilities {
 
 pub type SharedSessionCapabilities = Arc<RwLock<SessionCapabilities>>;
 
+pub(crate) struct QualityContext {
+    pub buffer: Entity<Buffer>,
+    pub uri: MentionUri,
+    pub content: String,
+    pub summary: String,
+}
+
 pub struct MessageEditor {
     mention_set: Entity<MentionSet>,
     editor: Entity<Editor>,
@@ -588,14 +595,14 @@ impl MessageEditor {
                 let has_selection = editor.has_non_empty_selection(&editor.display_snapshot(cx));
 
                 Some(ContextMenu::build(window, cx, |menu, _, _| {
-                    menu.action("Cut", Box::new(editor::actions::Cut))
+                    menu.action(ui::t("Cut"), Box::new(editor::actions::Cut))
                         .action_disabled_when(
                             !has_selection,
-                            "Copy",
+                            ui::t("Copy"),
                             Box::new(editor::actions::Copy),
                         )
-                        .action("Paste", Box::new(editor::actions::Paste))
-                        .action("Paste as Plain Text", Box::new(PasteRaw))
+                        .action(ui::t("Paste"), Box::new(editor::actions::Paste))
+                        .action(ui::t("Paste as Plain Text"), Box::new(PasteRaw))
                 }))
             });
 
@@ -1731,7 +1738,7 @@ impl MessageEditor {
         Completion {
             replace_range: source_range,
             new_text,
-            label: CodeLabel::plain("Selection".into(), None),
+            label: CodeLabel::plain(ui::t("Selection").into(), None),
             icon_path: Some(IconName::Reader.path().into()),
             icon_color: None,
             documentation: None,
@@ -1757,7 +1764,7 @@ impl MessageEditor {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Select Images".into()),
+            prompt: Some(ui::t("Select Images").into()),
         });
 
         window
@@ -1966,6 +1973,43 @@ impl MessageEditor {
             }
         }
 
+        self.insert_text_with_mentions(text, mentions, append_to_existing, window, cx);
+    }
+
+    pub(crate) fn append_quality_context(
+        &mut self,
+        context: QualityContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let end = self.text(cx).len();
+        self.set_cursor_offset(end, window, cx);
+        let mut text = if end == 0 {
+            String::new()
+        } else {
+            "\n\n".to_owned()
+        };
+        let start = text.len();
+        text.push_str(&context.uri.as_link().to_string());
+        let range = start..text.len();
+        text.push(' ');
+        text.push_str(&context.summary);
+        LineEnding::normalize(&mut text);
+        let mention = Mention::Text {
+            content: context.content,
+            tracked_buffers: vec![context.buffer],
+        };
+        self.insert_text_with_mentions(text, vec![(range, context.uri, mention)], true, window, cx);
+    }
+
+    fn insert_text_with_mentions(
+        &mut self,
+        text: String,
+        mentions: Vec<(Range<usize>, MentionUri, Mention)>,
+        append_to_existing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if text.is_empty() && mentions.is_empty() {
             return;
         }

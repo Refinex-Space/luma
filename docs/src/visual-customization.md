@@ -289,6 +289,10 @@ TBD: Centered layout related settings
 
 ### Editor Scrollbar and Minimap {#editor-scrollbar}
 
+The minimap appears on the right of the active editor. Click a location to scroll there or drag the shaded area to browse the file without moving the cursor. The minimap shrinks and then hides in narrow panes to leave room for code.
+
+Use the editor controls menu to toggle the minimap for one editor. To hide it everywhere, set `minimap.show` to `"never"`.
+
 ```json [settings]
   // Scrollbar related settings
   "scrollbar": {
@@ -308,10 +312,10 @@ TBD: Centered layout related settings
 
   // Minimap related settings
   "minimap": {
-    "show": "never",                // When to show (auto, always, never)
+    "show": "always",               // When to show (auto, always, never)
     "display_in": "active_editor",  // Where to show (active_editor, all_editors)
     "thumb": "always",              // When to show thumb (always, hover)
-    "thumb_border": "left_open",    // Thumb border (left_open, right_open, full, none)
+    "thumb_border": "none",         // Thumb border (left_open, right_open, left_only, full, none)
     "max_width_columns": 80,        // Maximum width of minimap
     "current_line_highlight": null  // Highlight current line (null, line, gutter)
   },

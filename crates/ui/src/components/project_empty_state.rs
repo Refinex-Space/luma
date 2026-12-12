@@ -47,7 +47,11 @@ impl ProjectEmptyState {
 impl RenderOnce for ProjectEmptyState {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let id = format!("empty-state-{}", self.label);
-        let label = format!("Choose one of the options below to use the {}", self.label);
+        let label = if crate::is_chinese() {
+            format!("打开或克隆项目以使用{}", crate::t(&self.label))
+        } else {
+            format!("Choose one of the options below to use the {}", self.label)
+        };
 
         v_flex()
             .id(id)
@@ -68,7 +72,7 @@ impl RenderOnce for ProjectEmptyState {
                             .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
                     )
                     .child(
-                        Button::new("open_project", "Open Project")
+                        Button::new("open_project", crate::t("Open Project"))
                             .full_width()
                             .key_binding(self.open_project_key_binding)
                             .wrap_key_binding(true)
@@ -80,11 +84,15 @@ impl RenderOnce for ProjectEmptyState {
                         h_flex()
                             .gap_2()
                             .child(Divider::horizontal().color(DividerColor::Border))
-                            .child(Label::new("or").size(LabelSize::XSmall).color(Color::Muted))
+                            .child(
+                                Label::new(crate::t("or"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
                             .child(Divider::horizontal().color(DividerColor::Border)),
                     )
                     .child(
-                        Button::new("clone_repo", "Clone Repository")
+                        Button::new("clone_repo", crate::t("Clone Repository"))
                             .full_width()
                             .when_some(self.on_clone_repo, |button, handler| {
                                 button.on_click(handler)

@@ -660,7 +660,7 @@ impl StackFrameList {
                                     }
                                 }))
                                 .tooltip(move |window, cx| {
-                                    Tooltip::text("Restart Stack Frame")(window, cx)
+                                    Tooltip::text(ui::t("Restart Stack Frame"))(window, cx)
                                 }),
                             ),
                     )
@@ -908,8 +908,8 @@ impl StackFrameList {
 
     pub(crate) fn render_control_strip(&self) -> AnyElement {
         let tooltip_title = match self.list_filter {
-            StackFrameFilter::All => "Show stack frames from your project",
-            StackFrameFilter::OnlyUserFrames => "Show all stack frames",
+            StackFrameFilter::All => ui::t("Show stack frames from your project"),
+            StackFrameFilter::OnlyUserFrames => ui::t("Show all stack frames"),
         };
 
         h_flex()

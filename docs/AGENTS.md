@@ -476,17 +476,16 @@ When documenting rules/instructions for AI, note that Zed recognizes these files
 - `CLAUDE.md`
 - `GEMINI.md`
 
-### Settings File Locations
+### Luma settings and keymaps
 
-- macOS: `~/.config/zed/settings.json`
-- Linux: `~/.config/zed/settings.json`
-- Windows: `%AppData%\Zed\settings.json`
+Both `settings.json` and `keymap.json` live in the user configuration directory.
 
-### Keymap File Locations
+- macOS uses `~/.config/luma/`.
+- Linux and FreeBSD use `$XDG_CONFIG_HOME/luma/` (normally `~/.config/luma/`). Flatpak honors `FLATPAK_XDG_CONFIG_HOME` first.
+- Windows uses `%APPDATA%\Luma\`.
+- With `--user-data-dir <dir>`, use `<dir>/config/`.
 
-- macOS: `~/.config/zed/keymap.json`
-- Linux: `~/.config/zed/keymap.json`
-- Windows: `%AppData%\Zed\keymap.json`
+Keep project settings at `.zed/settings.json`. Use Zed's original paths when documenting upstream Zed.
 
 ## Safety Constraints
 

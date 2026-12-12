@@ -399,7 +399,7 @@ impl TitleBar {
                     .gap_1()
                     .child(
                         IconButton::new("leave-call", IconName::Exit)
-                            .tooltip(Tooltip::text("Leave Call"))
+                            .tooltip(Tooltip::text(ui::t("Leave Call")))
                             .icon_size(IconSize::Small)
                             .on_click(move |_, _window, cx| {
                                 ActiveCall::global(cx)
@@ -471,16 +471,16 @@ impl TitleBar {
                         if is_muted {
                             if is_deafened {
                                 Tooltip::with_meta(
-                                    "Unmute Microphone",
+                                    ui::t("Unmute Microphone"),
                                     None,
                                     "Audio will be unmuted",
                                     cx,
                                 )
                             } else {
-                                Tooltip::simple("Unmute Microphone", cx)
+                                Tooltip::simple(ui::t("Unmute Microphone"), cx)
                             }
                         } else {
-                            Tooltip::simple("Mute Microphone", cx)
+                            Tooltip::simple(ui::t("Mute Microphone"), cx)
                         }
                     })
                     .icon_size(IconSize::Small)
@@ -581,7 +581,7 @@ impl TitleBar {
                                 if is_shared {
                                     this.tooltip(move |_, cx| {
                                         Tooltip::with_meta(
-                                            "Unshare Project",
+                                            ui::t("Unshare Project"),
                                             None,
                                             unshare_meta.clone(),
                                             cx,
@@ -593,13 +593,13 @@ impl TitleBar {
                                         },
                                     ))
                                 } else if is_sharing_disabled {
-                                    this.disabled(true).tooltip(Tooltip::text(
+                                    this.disabled(true).tooltip(Tooltip::text(ui::t(
                                         "This project may not be shared in a public channel.",
-                                    ))
+                                    )))
                                 } else {
                                     this.tooltip(move |_, cx| {
                                         Tooltip::with_meta(
-                                            "Share Project",
+                                            ui::t("Share Project"),
                                             None,
                                             share_meta.clone(),
                                             cx,

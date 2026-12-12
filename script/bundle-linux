@@ -188,6 +188,7 @@ zed_dir="${temp_dir}/zed$suffix.app"
 # Cargo may reuse its outputs on the next invocation. Strip packaging copies
 # so reruns still upload full ELFs and extract complete debug companions.
 mkdir -p "${zed_dir}/bin" "${zed_dir}/libexec"
+python3 script/prepare-code-quality --target "$target_triple" --output "$zed_dir/libexec/code-quality"
 llvm-objcopy --strip-unneeded "${target_dir}/${target_triple}/release/zed" "${zed_dir}/libexec/zed-editor"
 llvm-objcopy --strip-debug --discard-all "${target_dir}/${target_triple}/release/cli" "${zed_dir}/bin/zed"
 llvm-objcopy --strip-debug --discard-all "${target_dir}/${remote_server_triple}/release/remote-server" "${temp_dir}/remote_server"

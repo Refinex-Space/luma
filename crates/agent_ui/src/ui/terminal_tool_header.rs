@@ -54,7 +54,7 @@ impl TerminalToolHeader {
             sandbox_warning: None,
             on_toggle_expand: None,
             on_stop: None,
-            stop_description: "Also possible by placing your cursor inside the terminal and using regular terminal bindings.".into(),
+            stop_description: ui::t("Also possible by placing your cursor inside the terminal and using regular terminal bindings.").into(),
             command_slot: None,
             rounded_top: false,
             rounded_bottom: false,
@@ -207,7 +207,7 @@ impl RenderOnce for TerminalToolHeader {
                                     .icon_color(Color::Error)
                                     .tooltip(move |_window, cx| {
                                         Tooltip::with_meta(
-                                            "Stop This Command",
+                                            ui::t("Stop This Command"),
                                             None,
                                             stop_description.clone(),
                                             cx,

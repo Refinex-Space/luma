@@ -192,9 +192,9 @@ impl BreakpointList {
     ) {
         self.strip_mode = Some(prop);
         let placeholder = match prop {
-            ActiveBreakpointStripMode::Log => "Set Log Message",
-            ActiveBreakpointStripMode::Condition => "Set Condition",
-            ActiveBreakpointStripMode::HitCondition => "Set Hit Condition",
+            ActiveBreakpointStripMode::Log => ui::t("Set Log Message"),
+            ActiveBreakpointStripMode::Condition => ui::t("Set Condition"),
+            ActiveBreakpointStripMode::HitCondition => ui::t("Set Hit Condition"),
         };
         let mut is_exception_breakpoint = true;
         let active_value = self.selected_ix.and_then(|ix| {
@@ -580,21 +580,21 @@ impl BreakpointList {
         let focus_handle = self.focus_handle.clone();
 
         let remove_breakpoint_tooltip = selection_kind.map(|(kind, _)| match kind {
-            SelectedBreakpointKind::Source => "Remove breakpoint from a breakpoint list",
+            SelectedBreakpointKind::Source => ui::t("Remove breakpoint from a breakpoint list"),
             SelectedBreakpointKind::Exception => {
-                "Exception Breakpoints cannot be removed from the breakpoint list"
+                ui::t("Exception Breakpoints cannot be removed from the breakpoint list")
             }
-            SelectedBreakpointKind::Data => "Remove data breakpoint from a breakpoint list",
+            SelectedBreakpointKind::Data => ui::t("Remove data breakpoint from a breakpoint list"),
         });
 
         let toggle_label = selection_kind.map(|(_, is_enabled)| {
             if is_enabled {
                 (
-                    "Disable Breakpoint",
-                    "Disable a breakpoint without removing it from the list",
+                    ui::t("Disable Breakpoint"),
+                    ui::t("Disable a breakpoint without removing it from the list"),
                 )
             } else {
-                ("Enable Breakpoint", "Re-enable a breakpoint")
+                (ui::t("Enable Breakpoint"), ui::t("Re-enable a breakpoint"))
             }
         });
 
@@ -636,7 +636,7 @@ impl BreakpointList {
                             let focus_handle = focus_handle.clone();
                             move |_window, cx| {
                                 Tooltip::with_meta_in(
-                                    "Remove Breakpoint",
+                                    ui::t("Remove Breakpoint"),
                                     Some(&UnsetBreakpoint),
                                     tooltip,
                                     &focus_handle,
@@ -851,9 +851,9 @@ impl LineBreakpoint {
                 move |_window, cx| {
                     Tooltip::for_action_in(
                         if is_enabled {
-                            "Disable Breakpoint"
+                            ui::t("Disable Breakpoint")
                         } else {
-                            "Enable Breakpoint"
+                            ui::t("Enable Breakpoint")
                         },
                         &ToggleEnableBreakpoint,
                         &focus_handle,
@@ -1004,9 +1004,9 @@ impl DataBreakpoint {
                     move |_window, cx| {
                         Tooltip::for_action_in(
                             if is_enabled {
-                                "Disable Data Breakpoint"
+                                ui::t("Disable Data Breakpoint")
                             } else {
-                                "Enable Data Breakpoint"
+                                ui::t("Enable Data Breakpoint")
                             },
                             &ToggleEnableBreakpoint,
                             &focus_handle,
@@ -1108,9 +1108,9 @@ impl ExceptionBreakpoint {
                     move |_window, cx| {
                         Tooltip::for_action_in(
                             if is_enabled {
-                                "Disable Exception Breakpoint"
+                                ui::t("Disable Exception Breakpoint")
                             } else {
-                                "Enable Exception Breakpoint"
+                                ui::t("Enable Exception Breakpoint")
                             },
                             &ToggleEnableBreakpoint,
                             &focus_handle,
@@ -1424,9 +1424,9 @@ impl RenderOnce for BreakpointOptionsStrip {
                         .on_click(self.on_click_callback(ActiveBreakpointStripMode::Log))
                         .tooltip(|_window, cx|  {
                             Tooltip::with_meta(
-                                "Set Log Message",
+                                ui::t("Set Log Message"),
                                 None,
-                                "Set log message to display (instead of stopping) when a breakpoint is hit.",
+                                ui::t("Set log message to display (instead of stopping) when a breakpoint is hit."),
                                 cx,
                             )
                         }),
@@ -1460,9 +1460,9 @@ impl RenderOnce for BreakpointOptionsStrip {
                             .on_click(self.on_click_callback(ActiveBreakpointStripMode::Condition))
                             .tooltip(|_window, cx|  {
                                 Tooltip::with_meta(
-                                    "Set Condition",
+                                    ui::t("Set Condition"),
                                     None,
-                                    "Set condition to evaluate when a breakpoint is hit. Program execution will stop only when the condition is met.",
+                                    ui::t("Set condition to evaluate when a breakpoint is hit. Program execution will stop only when the condition is met."),
                                     cx,
                                 )
                             }),
@@ -1495,9 +1495,9 @@ impl RenderOnce for BreakpointOptionsStrip {
                         .on_click(self.on_click_callback(ActiveBreakpointStripMode::HitCondition))
                         .tooltip(|_window, cx|  {
                             Tooltip::with_meta(
-                                "Set Hit Condition",
+                                ui::t("Set Hit Condition"),
                                 None,
-                                "Set expression that controls how many hits of the breakpoint are ignored.",
+                                ui::t("Set expression that controls how many hits of the breakpoint are ignored."),
                                 cx,
                             )
                         }),

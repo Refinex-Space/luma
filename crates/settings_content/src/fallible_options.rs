@@ -181,6 +181,30 @@ mod tests {
     }
 
     #[test]
+    fn ui_language_preserves_other_settings() {
+        use crate::{RootUserSettings, SettingsContent, UiLanguage};
+
+        for (code, expected) in [
+            ("en", Some(UiLanguage::English)),
+            ("zh-CN", Some(UiLanguage::SimplifiedChinese)),
+            ("unknown", None),
+        ] {
+            let json = format!(r#"{{"ui_language":"{code}","auto_update":false}}"#);
+            let (settings, _) = SettingsContent::parse_json(&json);
+            let settings = settings.expect("invalid language should not discard other settings");
+            assert_eq!(settings.ui_language, expected);
+            assert_eq!(settings.auto_update, Some(false));
+            if let Some(language) = expected {
+                assert_eq!(
+                    serde_json::to_value(language).expect("serialize language"),
+                    code
+                );
+            }
+        }
+        assert_eq!(UiLanguage::default(), UiLanguage::English);
+    }
+
+    #[test]
     fn test_fallible() {
         let input = r#"
             {"foo": "bar",

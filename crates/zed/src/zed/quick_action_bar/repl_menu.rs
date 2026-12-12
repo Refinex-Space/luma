@@ -135,9 +135,9 @@ impl QuickActionBar {
                     .custom_entry(
                         move |_window, _cx| {
                             Label::new(if has_nonempty_selection {
-                                "Run Selection"
+                                ui::t("Run Selection")
                             } else {
-                                "Run Line"
+                                ui::t("Run Line")
                             })
                             .into_any_element()
                         },
@@ -150,7 +150,7 @@ impl QuickActionBar {
                     )
                     .custom_entry(
                         move |_window, _cx| {
-                            Label::new("Interrupt")
+                            Label::new(ui::t("Interrupt"))
                                 .size(LabelSize::Small)
                                 .color(Color::Error)
                                 .into_any_element()
@@ -164,7 +164,7 @@ impl QuickActionBar {
                     )
                     .custom_entry(
                         move |_window, _cx| {
-                            Label::new("Clear Outputs")
+                            Label::new(ui::t("Clear Outputs"))
                                 .size(LabelSize::Small)
                                 .color(Color::Muted)
                                 .into_any_element()
@@ -179,7 +179,7 @@ impl QuickActionBar {
                     .separator()
                     .custom_entry(
                         move |_window, _cx| {
-                            Label::new("Shut Down Kernel")
+                            Label::new(ui::t("Shut Down Kernel"))
                                 .size(LabelSize::Small)
                                 .color(Color::Error)
                                 .into_any_element()
@@ -193,7 +193,7 @@ impl QuickActionBar {
                     )
                     .custom_entry(
                         move |_window, _cx| {
-                            Label::new("Restart Kernel")
+                            Label::new(ui::t("Restart Kernel"))
                                 .size(LabelSize::Small)
                                 .color(Color::Error)
                                 .into_any_element()
@@ -205,7 +205,7 @@ impl QuickActionBar {
                         },
                     )
                     .separator()
-                    .action("View Sessions", Box::new(repl::Sessions))
+                    .action(ui::t("View Sessions"), Box::new(repl::Sessions))
                     // TODO: Add shut down all kernels action
                     // .action("Shut Down all Kernels", Box::new(gpui::NoAction))
                 })
@@ -220,7 +220,7 @@ impl QuickActionBar {
                     )
                     .width(rems(1.))
                     .disabled(menu_state.popover_disabled),
-                Tooltip::text("REPL Menu"),
+                Tooltip::text(ui::t("REPL Menu")),
             );
 
         let button = ButtonLike::new_rounded_left("toggle_repl_icon")
@@ -256,8 +256,11 @@ impl QuickActionBar {
         kernel_specification: KernelSpecification,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let tooltip: SharedString =
-            SharedString::from(format!("Start REPL for {}", kernel_specification.name()));
+        let tooltip: SharedString = SharedString::from(if ui::is_chinese() {
+            format!("启动 {} 的 REPL", kernel_specification.name())
+        } else {
+            format!("Start REPL for {}", kernel_specification.name())
+        });
 
         Some(
             h_flex()
@@ -350,7 +353,7 @@ impl QuickActionBar {
                                     Label::new(if let Some(name) = current_kernel_name {
                                         name
                                     } else {
-                                        SharedString::from("Select Kernel")
+                                        SharedString::from(ui::t("Select Kernel"))
                                     })
                                     .size(LabelSize::Small)
                                     .color(if current_kernelspec.is_some() {
@@ -367,14 +370,18 @@ impl QuickActionBar {
                                 .size(IconSize::XSmall),
                         ),
                 ),
-            Tooltip::text("Select Kernel"),
+            Tooltip::text(ui::t("Select Kernel")),
         )
         .with_handle(menu_handle)
         .into_any_element()
     }
 
     pub fn render_repl_setup(&self, language: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let tooltip: SharedString = SharedString::from(format!("Setup Zed REPL for {}", language));
+        let tooltip: SharedString = SharedString::from(if ui::is_chinese() {
+            format!("为 {} 配置 Zed REPL", language)
+        } else {
+            format!("Setup Zed REPL for {}", language)
+        });
         Some(
             h_flex()
                 .gap(DynamicSpacing::Base06.rems(cx))
@@ -403,7 +410,7 @@ fn session_state(session: Entity<Session>, cx: &mut App) -> ReplMenuState {
 
     let fill_fields = || {
         ReplMenuState {
-            tooltip: "Nothing running".into(),
+            tooltip: ui::t("Nothing running").into(),
             icon: IconName::ReplNeutral,
             icon_color: Color::Default,
             icon_is_animating: false,
@@ -428,33 +435,81 @@ fn session_state(session: Entity<Session>, cx: &mut App) -> ReplMenuState {
             ..fill_fields()
         };
 
-    let starting = || transitional(format!("{} is starting", kernel_name).into(), true, true);
-    let restarting = || transitional(format!("Restarting {}", kernel_name).into(), true, true);
+    let starting = || {
+        transitional(
+            if ui::is_chinese() {
+                format!("正在启动 {}", kernel_name)
+            } else {
+                format!("{} is starting", kernel_name)
+            }
+            .into(),
+            true,
+            true,
+        )
+    };
+    let restarting = || {
+        transitional(
+            if ui::is_chinese() {
+                format!("正在重启 {}", kernel_name)
+            } else {
+                format!("Restarting {}", kernel_name)
+            }
+            .into(),
+            true,
+            true,
+        )
+    };
     let shutting_down = || {
         transitional(
-            format!("{} is shutting down", kernel_name).into(),
+            if ui::is_chinese() {
+                format!("正在关闭 {}", kernel_name)
+            } else {
+                format!("{} is shutting down", kernel_name)
+            }
+            .into(),
             false,
             true,
         )
     };
     let auto_restarting = || {
         transitional(
-            format!("Auto-restarting {}", kernel_name).into(),
+            if ui::is_chinese() {
+                format!("正在自动重启 {}", kernel_name)
+            } else {
+                format!("Auto-restarting {}", kernel_name)
+            }
+            .into(),
             true,
             true,
         )
     };
-    let unknown = || transitional(format!("{} state unknown", kernel_name).into(), false, true);
+    let unknown = || {
+        transitional(
+            if ui::is_chinese() {
+                format!("{} 状态未知", kernel_name)
+            } else {
+                format!("{} state unknown", kernel_name)
+            }
+            .into(),
+            false,
+            true,
+        )
+    };
     let other = |state: &str| {
         transitional(
-            format!("{} state: {}", kernel_name, state).into(),
+            if ui::is_chinese() {
+                format!("{} 状态为 {}", kernel_name, state)
+            } else {
+                format!("{} state: {}", kernel_name, state)
+            }
+            .into(),
             false,
             true,
         )
     };
 
     let shutdown = || ReplMenuState {
-        tooltip: "Nothing running".into(),
+        tooltip: ui::t("Nothing running").into(),
         icon: IconName::ReplNeutral,
         icon_color: Color::Default,
         icon_is_animating: false,
@@ -468,13 +523,23 @@ fn session_state(session: Entity<Session>, cx: &mut App) -> ReplMenuState {
         Kernel::Restarting => restarting(),
         Kernel::RunningKernel(kernel) => match &kernel.execution_state() {
             ExecutionState::Idle => ReplMenuState {
-                tooltip: format!("Run code on {} ({})", kernel_name, kernel_language).into(),
+                tooltip: if ui::is_chinese() {
+                    format!("在 {}（{}）上运行代码", kernel_name, kernel_language)
+                } else {
+                    format!("Run code on {} ({})", kernel_name, kernel_language)
+                }
+                .into(),
                 indicator: Some(Indicator::dot().color(Color::Success)),
                 status: session.kernel.status(),
                 ..fill_fields()
             },
             ExecutionState::Busy => ReplMenuState {
-                tooltip: format!("Interrupt {} ({})", kernel_name, kernel_language).into(),
+                tooltip: if ui::is_chinese() {
+                    format!("中断 {}（{}）", kernel_name, kernel_language)
+                } else {
+                    format!("Interrupt {} ({})", kernel_name, kernel_language)
+                }
+                .into(),
                 icon_is_animating: true,
                 popover_disabled: false,
                 indicator: None,
@@ -491,7 +556,12 @@ fn session_state(session: Entity<Session>, cx: &mut App) -> ReplMenuState {
         },
         Kernel::StartingKernel(_) => starting(),
         Kernel::ErroredLaunch(e) => ReplMenuState {
-            tooltip: format!("Error with kernel {}: {}", kernel_name, e).into(),
+            tooltip: if ui::is_chinese() {
+                format!("内核 {} 出错，{}", kernel_name, e)
+            } else {
+                format!("Error with kernel {}: {}", kernel_name, e)
+            }
+            .into(),
             popover_disabled: false,
             indicator: Some(Indicator::dot().color(Color::Error)),
             status: session.kernel.status(),

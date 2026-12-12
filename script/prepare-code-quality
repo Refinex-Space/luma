@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Build the pinned offline code quality bundle with Python 3.8+, curl and JDK 17+."""
+
+import argparse
+import hashlib
+import json
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path, PurePosixPath
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCES = ROOT / "tooling" / "code_quality"
+CACHE = ROOT / "target" / "code-quality-cache"
+
+
+def host_target():
+    machine = platform.machine().lower()
+    architecture = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
+    system = {"Darwin": "apple-darwin", "Linux": "unknown-linux-gnu",
+              "Windows": "pc-windows-msvc"}.get(platform.system(), platform.system())
+    return f"{architecture}-{system}"
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def artifact(url, checksum, offline):
+    cached = CACHE / checksum
+    if not cached.exists():
+        if offline:
+            raise SystemExit(f"Missing cached artifact for {url}")
+        print(f"Fetching {url}", flush=True)
+        CACHE.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=CACHE) as temp:
+            download = Path(temp) / "download"
+            subprocess.run([
+                "curl", "--disable", "--proto", "=https", "--fail", "--location",
+                "--silent", "--show-error", "--retry", "2", "--max-time", "600",
+                "--output", download, url,
+            ], check=True)
+            if digest(download) != checksum:
+                raise SystemExit(f"SHA-256 mismatch for {url}")
+            download.replace(cached)
+    if cached.is_symlink() or digest(cached) != checksum:
+        raise SystemExit(f"Invalid cache entry {cached} for {url}")
+    return cached
+
+
+def maven_url(component):
+    group = component["groupId"].replace(".", "/")
+    name = component["artifactId"]
+    version = component["version"]
+    return f"https://repo.maven.apache.org/maven2/{group}/{name}/{version}/{name}-{version}.jar"
+
+
+def runtime_path(name, runtime, target):
+    # Only materialize regular files. Never let an archive populate arbitrary paths.
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name:
+        raise SystemExit(f"Unsafe archive path {name}")
+    relative = PurePosixPath(*path.parts[1:])
+    if runtime == "node":
+        return {"bin/node": "bin/node", "node.exe": "bin/node.exe",
+                "LICENSE": "LICENSE"}.get(str(relative))
+    if target.endswith("-darwin"):
+        if relative.parts[:2] != ("Contents", "Home"):
+            return None
+        relative = relative.relative_to("Contents/Home")
+    return relative
+
+
+def unpack(runtime, archive, root, target):
+    destination = root / runtime
+
+    def write(relative, source, executable):
+        path = destination / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with source, path.open("xb") as output:
+            shutil.copyfileobj(source, output)
+        if executable:
+            path.chmod(0o755)
+
+    windows = target.endswith("-windows-msvc")
+    if windows:
+        with zipfile.ZipFile(archive) as bundle:
+            for entry in bundle.infolist():
+                relative = runtime_path(entry.filename, runtime, target)
+                if relative and not entry.is_dir():
+                    write(relative, bundle.open(entry), False)
+    else:
+        with tarfile.open(archive) as bundle:
+            for entry in bundle:
+                relative = runtime_path(entry.name, runtime, target)
+                if relative and (entry.isfile() or entry.islnk() or entry.issym()):
+                    write(relative, bundle.extractfile(entry), entry.mode & 0o111)
+    executable = "java" if runtime == "jre" else "node"
+    binary = destination / "bin" / (executable + (".exe" if windows else ""))
+    license_path = "legal/java.base/LICENSE" if runtime == "jre" else "LICENSE"
+    if not binary.is_file() or not (destination / license_path).is_file():
+        raise SystemExit(f"Missing runtime files for {runtime} on {target}")
+
+
+def compile_bridge(root, classes):
+    subprocess.run([
+        "javac", "--release", "17", "-encoding", "UTF-8", "-proc:none",
+        "-cp", root / "server/sonarlint-ls.jar", "-d", classes,
+        *sorted(SOURCES.glob("*.java")),
+    ], check=True)
+    with zipfile.ZipFile(root / "bridge.jar", "w") as jar:
+        for path in sorted(classes.rglob("*.class")):
+            entry = zipfile.ZipInfo(path.relative_to(classes).as_posix())
+            jar.writestr(entry, path.read_bytes())
+
+
+def bundle_files(root):
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise SystemExit(f"Unexpected symlink in bundle: {path}")
+        if path.is_file() and path != root / "manifest.json":
+            yield path.relative_to(root).as_posix()
+
+
+def validate_output(root):
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise SystemExit(f"Invalid output path {root}")
+    if not root.exists() or not any(root.iterdir()):
+        return
+    manifest = root / "manifest.json"
+    if manifest.is_file() and not manifest.is_symlink():
+        files = json.loads(manifest.read_text())["files"]
+        if "bridge.jar" in files and set(bundle_files(root)) <= files.keys():
+            return
+    raise SystemExit(f"Refusing to replace unrelated output {root}")
+
+
+def build(args, root, runtimes):
+    licenses = root / "licenses"
+    licenses.mkdir(parents=True)
+    for path in [ROOT / "LICENSE-GPL", ROOT / "LICENSE-APACHE",
+                 SOURCES / "LICENSE-LGPL", SOURCES / "NOTICE.txt"]:
+        shutil.copyfile(path, licenses / path.name)
+
+    components = json.loads((SOURCES / "components.json").read_text())
+    included = []
+    for component in components:
+        if component.get("optional") and not args.include_experimental:
+            continue
+        url = maven_url(component)
+        jar = root / component["output"]
+        jar.parent.mkdir(exist_ok=True)
+        shutil.copyfile(artifact(url, component["sha256"], args.offline), jar)
+        included.append(dict(component, url=url))
+
+    compile_bridge(root, root.parent / "classes")
+    selected = {} if args.local_runtime else runtimes[args.target]
+    for runtime, package in selected.items():
+        archive = artifact(package["url"], package["sha256"], args.offline)
+        unpack(runtime, archive, root, args.target)
+    inventory = dict(components=included, runtimes=selected)
+    (licenses / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
+    files = {name: digest(root / name) for name in bundle_files(root)}
+    for component in included:
+        if files[component["output"]] != component["sha256"]:
+            raise SystemExit(f"Modified artifact {component['output']}")
+    manifest = dict(version=1, files=files)
+    (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def main():
+    runtimes = json.loads((SOURCES / "runtimes.json").read_text())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--target", choices=sorted(runtimes), default=host_target())
+    parser.add_argument("--local-runtime", action="store_true", help="Debug only, omit Java and Node")
+    parser.add_argument("--include-experimental", action="store_true",
+                        help="Local evaluation only, include HTML, IaC and Text artifacts")
+    parser.add_argument("--offline", action="store_true", help="Use only previously verified downloads")
+    parser.add_argument("--verify-only", action="store_true", help="Check the installed files against their manifest")
+    args = parser.parse_args()
+    if not args.local_runtime and args.target not in runtimes:
+        parser.error(f"Unsupported target {args.target}")
+    output = args.output.absolute()
+    validate_output(output)
+    if args.verify_only:
+        manifest = json.loads((output / "manifest.json").read_text())
+        if manifest["version"] != 1 or set(bundle_files(output)) != manifest["files"].keys():
+            raise SystemExit("Unexpected code quality bundle contents")
+        for name, expected in manifest["files"].items():
+            if digest(output / name) != expected:
+                raise SystemExit(f"Code quality file changed after packaging: {name}")
+        print(f"Verified {output}")
+        return
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        root = Path(temp) / "code-quality"
+        build(args, root, runtimes)
+        previous = Path(temp) / "previous"
+        if output.exists():
+            output.rename(previous)
+        try:
+            root.rename(output)
+        except OSError:
+            if previous.exists():
+                previous.rename(output)
+            raise
+    print(f"Prepared {output} for {args.target}")
+
+
+if __name__ == "__main__":
+    main()

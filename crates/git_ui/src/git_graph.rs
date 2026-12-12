@@ -198,7 +198,7 @@ impl PickerDelegate for CommitTagPickerDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Copy Tag".into()
+        ui::t("Copy Tag").into()
     }
 
     fn match_count(&self) -> usize {
@@ -357,7 +357,7 @@ impl ChangedFileEntry {
                 } else {
                     format!("{}/{}", dir_path, file_name).into()
                 };
-                move |_, cx| Tooltip::with_meta("View Changes", None, meta.clone(), cx)
+                move |_, cx| Tooltip::with_meta(ui::t("View Changes"), None, meta.clone(), cx)
             })
             .on_click({
                 let entry = self.clone();
@@ -438,7 +438,7 @@ impl ChangedFileDirectoryEntry {
             )
             .tooltip({
                 let name = self.name.clone();
-                move |_, cx| Tooltip::with_meta("Toggle Folder", None, name.clone(), cx)
+                move |_, cx| Tooltip::with_meta(ui::t("Toggle Folder"), None, name.clone(), cx)
             })
             .on_click(move |_, _, cx| {
                 git_graph
@@ -670,8 +670,17 @@ impl Settings for GitGraphSettings {
 }
 
 fn format_timestamp(timestamp: i64, date_style: GitDateStyle, cx: &App) -> String {
+    format_timestamp_with_default(timestamp, date_style, timestamp_format(), cx)
+}
+
+fn format_timestamp_with_default(
+    timestamp: i64,
+    date_style: GitDateStyle,
+    default_format: &[BorrowedFormatItem<'_>],
+    cx: &App,
+) -> String {
     let Ok(datetime) = OffsetDateTime::from_unix_timestamp(timestamp) else {
-        return "Unknown".to_string();
+        return ui::t("Unknown").to_string();
     };
 
     if date_style == GitDateStyle::Relative {
@@ -684,11 +693,7 @@ fn format_timestamp(timestamp: i64, date_style: GitDateStyle, cx: &App) -> Strin
         .git
         .date_format
         .format(local_datetime)
-        .unwrap_or_else(|| {
-            local_datetime
-                .format(timestamp_format())
-                .unwrap_or_default()
-        })
+        .unwrap_or_else(|| local_datetime.format(default_format).unwrap_or_default())
 }
 
 fn accent_colors_count(accents: &AccentColors) -> usize {
@@ -1450,16 +1455,16 @@ impl RefMenuEntry {
         window: &mut Window,
     ) -> ContextMenu {
         if let Some(ref_name) = self.ref_name {
-            menu = menu.entry("Copy Ref Name", None, move |_window, cx| {
+            menu = menu.entry(ui::t("Copy Ref Name"), None, move |_window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));
             });
         }
 
-        menu = menu.separator().header("Custom Commands");
+        menu = menu.separator().header(ui::t("Custom Commands"));
 
         if self.git_tasks.is_empty() {
             return menu.item(
-                ContextMenuEntry::new("Learn More")
+                ContextMenuEntry::new(ui::t("Learn More"))
                     .icon(IconName::ArrowUpRight)
                     .icon_color(Color::Muted)
                     .icon_position(IconPosition::End)
@@ -1523,6 +1528,7 @@ pub struct GitGraph {
     selected_commit_message: Option<DetailPanelCommitMessage>,
     _selected_commit_message_task: Option<Task<()>>,
     commit_details_split_state: Entity<SplitState>,
+    in_log_panel: bool,
     repo_id: RepositoryId,
     changed_files_scroll_handle: UniformListScrollHandle,
     changed_files_view_mode: ChangedFilesViewMode,
@@ -1692,13 +1698,50 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_layout(
+            repo_id,
+            git_store,
+            workspace,
+            log_source.unwrap_or_default(),
+            false,
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn new_for_log_panel(
+        repo_id: RepositoryId,
+        git_store: Entity<GitStore>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_layout(
+            repo_id,
+            git_store,
+            workspace,
+            LogSource::All,
+            true,
+            window,
+            cx,
+        )
+    }
+
+    fn new_with_layout(
+        repo_id: RepositoryId,
+        git_store: Entity<GitStore>,
+        workspace: WeakEntity<Workspace>,
+        log_source: LogSource,
+        in_log_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         cx.on_focus(&focus_handle, window, |_, _, cx| cx.notify())
             .detach();
 
         let accent_colors = cx.theme().accents();
         let graph = GraphData::new(accent_colors_count(accent_colors));
-        let log_source = log_source.unwrap_or_default();
         let log_order = LogOrder::default();
 
         cx.subscribe(&git_store, |this, _, event, cx| match event {
@@ -1715,9 +1758,25 @@ impl GitGraph {
 
         let search_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Search commits…", window, cx);
+            editor.set_placeholder_text(ui::t("Search commits…"), window, cx);
             editor
         });
+        if in_log_panel {
+            cx.subscribe(&search_editor, |graph, editor, event, cx| {
+                if let editor::EditorEvent::BufferEdited = event {
+                    let current = editor.read(cx).text(cx);
+                    match &graph.search_state.state {
+                        QueryState::Confirmed((query, _)) | QueryState::Pending(query)
+                            if query.as_str() != current =>
+                        {
+                            graph.search(SharedString::default(), cx);
+                        }
+                        _ => cx.notify(),
+                    }
+                }
+            })
+            .detach();
+        }
 
         let table_interaction_state = cx.new(|cx| {
             let mut state = TableInteractionState::new(cx);
@@ -1725,46 +1784,28 @@ impl GitGraph {
             state
         });
 
-        let column_widths = if matches!(log_source, LogSource::Path(_)) {
-            cx.new(|_cx| {
-                RedistributableColumnsState::new(
-                    4,
-                    vec![
-                        DefiniteLength::Fraction(0.64),
-                        DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.12),
-                        DefiniteLength::Fraction(0.10),
-                    ],
-                    vec![TableResizeBehavior::Resizable; 4],
-                )
-            })
+        let fractions = if matches!(log_source, LogSource::Path(_)) {
+            vec![0.64, 0.14, 0.12, 0.10]
+        } else if in_log_panel {
+            vec![0.12, 0.065, 0.40, 0.15, 0.165, 0.10]
         } else {
-            cx.new(|_cx| {
-                RedistributableColumnsState::new(
-                    GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT,
-                    vec![
-                        DefiniteLength::Fraction(0.18),
-                        DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.35),
-                        DefiniteLength::Fraction(0.13),
-                        DefiniteLength::Fraction(0.11),
-                        DefiniteLength::Fraction(0.09),
-                    ],
-                    vec![
-                        TableResizeBehavior::Resizable;
-                        GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
-                    ],
-                )
-            })
+            vec![0.18, 0.14, 0.35, 0.13, 0.11, 0.09]
         };
-        let column_visibility = TableRow::from_element(
-            false,
-            if matches!(log_source, LogSource::Path(_)) {
-                TABLE_COLUMN_COUNT
-            } else {
-                GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
-            },
-        );
+        let column_count = fractions.len();
+        let column_widths = cx.new(|_| {
+            RedistributableColumnsState::new(
+                column_count,
+                fractions
+                    .into_iter()
+                    .map(DefiniteLength::Fraction)
+                    .collect(),
+                vec![TableResizeBehavior::Resizable; column_count],
+            )
+        });
+        let mut column_visibility = TableRow::from_element(false, column_count);
+        if in_log_panel && let Some(commit) = column_visibility.as_mut_slice().last_mut() {
+            *commit = true;
+        }
         let mut row_height = Self::row_height(window, cx);
         let mut was_date_style = GitGraphSettings::get_global(cx).date_style;
         let mut was_date_format = ProjectSettings::get_global(cx).git.date_format.clone();
@@ -1820,10 +1861,11 @@ impl GitGraph {
             log_source,
             log_order,
             commit_details_split_state: cx.new(|_cx| SplitState::new()),
+            in_log_panel,
             repo_id,
             changed_files_scroll_handle: UniformListScrollHandle::new(),
             changed_files_view_mode: ChangedFilesViewMode::default(),
-            commit_details_metadata_collapsed: false,
+            commit_details_metadata_collapsed: in_log_panel,
             commit_details_message_collapsed: false,
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
@@ -1832,6 +1874,38 @@ impl GitGraph {
 
         this.fetch_initial_graph_data(cx);
         this
+    }
+
+    pub(super) fn log_filter(&self) -> &LogSource {
+        &self.log_source
+    }
+
+    pub(super) fn set_log_filter(&mut self, source: LogSource, cx: &mut Context<Self>) {
+        if self.log_source != source {
+            self.log_source = source;
+            self.clear_selection();
+            self.invalidate_state(cx);
+            self.table_interaction_state
+                .read(cx)
+                .scroll_handle
+                .scroll_to_item(0, ScrollStrategy::Top);
+        }
+    }
+
+    pub(super) fn reveal_log_commit(
+        &mut self,
+        sha: Oid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A pending search would select its first match over the requested commit.
+        self.clear_log_search(window, cx);
+        self.set_log_filter(LogSource::All, cx);
+        self.clear_selection();
+        // The repository may already have the full graph cached before our first render.
+        self.commit_count_and_loading_state(cx);
+        self.select_commit_by_sha(sha, cx);
+        cx.notify();
     }
 
     fn on_repository_event(
@@ -2256,13 +2330,18 @@ impl GitGraph {
                     author_name = data.author_name.clone();
                     author_email =
                         (!data.author_email.is_empty()).then(|| data.author_email.clone());
-                    formatted_time = format_timestamp(
+                    formatted_time = format_timestamp_with_default(
                         data.commit_timestamp,
                         GitGraphSettings::get_global(cx).date_style,
+                        if self.in_log_panel {
+                            time::macros::format_description!("[day] [month repr:short] [year]")
+                        } else {
+                            timestamp_format()
+                        },
                         cx,
                     );
                 } else {
-                    subject = "Loading…".into();
+                    subject = ui::t("Loading…").into();
                     author_name = SharedString::default();
                     author_email = None;
                 }
@@ -2493,6 +2572,13 @@ impl GitGraph {
     fn confirm_search(&mut self, _: &menu::Confirm, _window: &mut Window, cx: &mut Context<Self>) {
         let query = self.search_state.editor.read(cx).text(cx).into();
         self.search(query, cx);
+    }
+
+    fn clear_log_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_state
+            .editor
+            .update(cx, |editor, cx| editor.set_text("", window, cx));
+        self.search(SharedString::default(), cx);
     }
 
     fn activate_search_editor_if_focused(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2879,8 +2965,12 @@ impl GitGraph {
         let ref_entry = self.ref_menu_entry(commit.data.sha, &name, cx);
         let git_graph = cx.entity();
         let context_menu = ContextMenu::build(window, cx, move |menu, window, _| {
-            menu.header(format!("Ref {name}"))
-                .map(|menu| ref_entry.add_entries(menu, &git_graph, window))
+            menu.header(if ui::is_chinese() {
+                format!("引用 {name}")
+            } else {
+                format!("Ref {name}")
+            })
+            .map(|menu| ref_entry.add_entries(menu, &git_graph, window))
         });
 
         self.set_context_menu(context_menu, position, Some(index), window, cx);
@@ -2908,7 +2998,7 @@ impl GitGraph {
 
         let git_graph = cx.entity();
         let context_menu = ContextMenu::build(window, cx, move |mut menu, _window, _| {
-            menu = menu.header("Refs");
+            menu = menu.header(ui::t("Refs"));
             for (ref_entry, name) in ref_entries {
                 let git_graph = git_graph.clone();
                 menu = menu.submenu(name, move |submenu, window, _cx| {
@@ -3027,9 +3117,21 @@ impl GitGraph {
     ) {
         let is_path_history = matches!(self.log_source, LogSource::Path(_));
         let columns: &[&str] = if is_path_history {
-            &["Description", "Date", "Author", "Commit"]
+            &[
+                ui::t("Description"),
+                ui::t("Date"),
+                ui::t("Author"),
+                ui::t("Commit"),
+            ]
         } else {
-            &["Refs", "Graph", "Description", "Date", "Author", "Commit"]
+            &[
+                ui::t("Refs"),
+                ui::t("Graph"),
+                ui::t("Description"),
+                ui::t("Date"),
+                ui::t("Author"),
+                ui::t("Commit"),
+            ]
         };
 
         let filter = self.column_visibility.clone();
@@ -3042,7 +3144,7 @@ impl GitGraph {
         let focus_handle = self.focus_handle.clone();
         let git_graph = cx.entity();
         let context_menu = ContextMenu::build(window, cx, |mut context_menu, _window, _cx| {
-            context_menu = context_menu.context(focus_handle).header("Columns");
+            context_menu = context_menu.context(focus_handle).header(ui::t("Columns"));
             for (col_idx, label) in columns.iter().enumerate() {
                 let is_visible = !filter.get(col_idx).copied().unwrap_or(false);
                 // Disable hiding the last remaining visible column.
@@ -3100,7 +3202,33 @@ impl GitGraph {
                     .rounded_md()
                     .bg(color.toolbar_background)
                     .on_action(cx.listener(Self::confirm_search))
+                    .when(self.in_log_panel, |bar| {
+                        bar.child(
+                            IconButton::new("search-log", IconName::MagnifyingGlass)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text(ui::t("Search Commits (Enter)")))
+                                .on_click(cx.listener(|graph, _, window, cx| {
+                                    window.focus(&graph.search_state.editor.focus_handle(cx), cx);
+                                    graph.confirm_search(&menu::Confirm, window, cx);
+                                })),
+                        )
+                    })
                     .child(self.search_state.editor.clone())
+                    .when(
+                        self.in_log_panel && !self.search_state.editor.read(cx).text(cx).is_empty(),
+                        |bar| {
+                            bar.child(
+                                IconButton::new("clear-log-search", IconName::Close)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text(ui::t("Clear Commit Search")))
+                                    .on_click(cx.listener(|graph, _, window, cx| {
+                                        graph.clear_log_search(window, cx);
+                                        window
+                                            .focus(&graph.search_state.editor.focus_handle(cx), cx);
+                                    })),
+                            )
+                        },
+                    )
                     .child({
                         let focus_handle = query_focus_handle.clone();
                         IconButton::new("git-graph-search-case-sensitive", IconName::CaseSensitive)
@@ -3117,7 +3245,7 @@ impl GitGraph {
                             })
                             .tooltip(move |_window, cx| {
                                 Tooltip::for_action_in(
-                                    "Match Case Sensitivity",
+                                    ui::t("Match Case Sensitivity"),
                                     &ToggleCaseSensitive,
                                     &focus_handle,
                                     cx,
@@ -3127,7 +3255,7 @@ impl GitGraph {
             )
             .child(
                 h_flex()
-                    .min_w_64()
+                    .when(!self.in_log_panel, |this| this.min_w_64())
                     .gap_1()
                     .child({
                         let focus_handle = self.focus_handle.clone();
@@ -3136,7 +3264,7 @@ impl GitGraph {
                             .icon_size(IconSize::Small)
                             .tooltip(move |_, cx| {
                                 Tooltip::for_action_in(
-                                    "Select Previous Match",
+                                    ui::t("Select Previous Match"),
                                     &SelectPreviousMatch,
                                     &focus_handle,
                                     cx,
@@ -3159,7 +3287,7 @@ impl GitGraph {
                             .icon_size(IconSize::Small)
                             .tooltip(move |_, cx| {
                                 Tooltip::for_action_in(
-                                    "Select Next Match",
+                                    ui::t("Select Next Match"),
                                     &SelectNextMatch,
                                     &focus_handle,
                                     cx,
@@ -3266,7 +3394,7 @@ impl GitGraph {
                 data.author_email.clone(),
                 Some(data.commit_timestamp),
             ),
-            CommitDataState::Loading(_) => ("Loading…".into(), "".into(), None),
+            CommitDataState::Loading(_) => (ui::t("Loading…").into(), "".into(), None),
         };
 
         let date_string = commit_timestamp
@@ -3336,9 +3464,9 @@ impl GitGraph {
             .toggle_state(self.changed_files_view_mode.is_tree())
             .tooltip({
                 let tooltip = if is_tree_view {
-                    "Show Flat View"
+                    ui::t("Show Flat View")
                 } else {
-                    "Show Tree View"
+                    ui::t("Show Tree View")
                 };
                 move |_, cx| Tooltip::for_action(tooltip, &ToggleChangedFilesView, cx)
             })
@@ -3369,7 +3497,7 @@ impl GitGraph {
                                     let focus_handle = self.focus_handle.clone();
                                     move |_window, cx: &mut App| {
                                         Tooltip::for_action_in(
-                                            "Close Details Panel",
+                                            ui::t("Close Details Panel"),
                                             &Cancel,
                                             &focus_handle,
                                             cx,
@@ -3391,9 +3519,9 @@ impl GitGraph {
                             )
                             .tooltip({
                                 let label = if self.commit_details_metadata_collapsed {
-                                    "Show Commit Details"
+                                    ui::t("Show Commit Details")
                                 } else {
-                                    "Hide Commit Details"
+                                    ui::t("Hide Commit Details")
                                 };
                                 move |_window, cx: &mut App| Tooltip::simple(label, cx)
                             })
@@ -3465,9 +3593,9 @@ impl GitGraph {
                                     let is_copied = copied_state.read(cx).is_copied();
 
                                     let (icon, icon_color, tooltip_label) = if is_copied {
-                                        (IconName::Check, Color::Success, "Email Copied!")
+                                        (IconName::Check, Color::Success, ui::t("Email Copied!"))
                                     } else {
-                                        (IconName::Envelope, Color::Muted, "Copy Email")
+                                        (IconName::Envelope, Color::Muted, ui::t("Copy Email"))
                                     };
 
                                     let copy_email = author_email.clone();
@@ -3518,9 +3646,13 @@ impl GitGraph {
                                     let is_copied = copied_state.read(cx).is_copied();
 
                                     let (icon, icon_color, tooltip_label) = if is_copied {
-                                        (IconName::Check, Color::Success, "Commit SHA Copied!")
+                                        (
+                                            IconName::Check,
+                                            Color::Success,
+                                            ui::t("Commit SHA Copied!"),
+                                        )
                                     } else {
-                                        (IconName::Hash, Color::Muted, "Copy Commit SHA")
+                                        (IconName::Hash, Color::Muted, ui::t("Copy Commit SHA"))
                                     };
 
                                     Button::new("sha-button", &full_sha)
@@ -3579,11 +3711,15 @@ impl GitGraph {
                                     this.child(
                                         Button::new(
                                             "view-on-provider",
-                                            format!("View on {}", provider_name),
+                                            if ui::is_chinese() {
+                                                format!("在 {} 上查看", provider_name)
+                                            } else {
+                                                format!("View on {}", provider_name)
+                                            },
                                         )
                                         .tooltip({
                                             move |_window, cx: &mut App| {
-                                                Tooltip::simple("Open In Browser", cx)
+                                                Tooltip::simple(ui::t("Open In Browser"), cx)
                                             }
                                         })
                                         .start_icon(
@@ -3624,15 +3760,19 @@ impl GitGraph {
                                 h_flex()
                                     .gap_1()
                                     .child(
-                                        Label::new(format!(
-                                            "{} Changed {}",
-                                            changed_files_count,
-                                            if changed_files_count == 1 {
-                                                "File"
-                                            } else {
-                                                "Files"
-                                            }
-                                        ))
+                                        Label::new(if ui::is_chinese() {
+                                            format!("已更改 {changed_files_count} 个文件")
+                                        } else {
+                                            format!(
+                                                "{} Changed {}",
+                                                changed_files_count,
+                                                if changed_files_count == 1 {
+                                                    ui::t("File")
+                                                } else {
+                                                    ui::t("Files")
+                                                }
+                                            )
+                                        })
                                         .size(LabelSize::Small)
                                         .color(Color::Muted),
                                     )
@@ -3742,7 +3882,7 @@ impl GitGraph {
             .child(Divider::horizontal())
             .child(
                 h_flex().p_1p5().w_full().child(
-                    Button::new("view-commit", "View Commit")
+                    Button::new("view-commit", ui::t("View Commit"))
                         .full_width()
                         .start_icon(
                             Icon::new(IconName::GitCommit)
@@ -4492,16 +4632,16 @@ impl GitGraph {
                             }))
                             .tooltip({
                                 let label = if !collapsed {
-                                    "Hide Commit Message"
+                                    ui::t("Hide Commit Message")
                                 } else {
-                                    "Show Commit Message"
+                                    ui::t("Show Commit Message")
                                 };
 
                                 move |_window, cx: &mut App| Tooltip::simple(label, cx)
                             }),
                     )
                     .child(
-                        Label::new("Message")
+                        Label::new(ui::t("Message"))
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     ),
@@ -4516,7 +4656,7 @@ impl GitGraph {
                                 .id("commit-message")
                                 .text_sm()
                                 .w_full()
-                                .max_h(line_height * 12.)
+                                .max_h(line_height * if self.in_log_panel { 3. } else { 12. })
                                 .overflow_y_scroll()
                                 .track_scroll(scroll_handle)
                                 .child(MarkdownElement::new(message.clone(), message_style)),
@@ -4546,11 +4686,15 @@ impl Render for GitGraph {
 
         let content = if commit_count == 0 {
             let message = if let Some(error) = &error {
-                format!("Error loading: {}", error)
+                if ui::is_chinese() {
+                    format!("加载失败：{}", error)
+                } else {
+                    format!("Error loading: {}", error)
+                }
             } else if is_loading {
-                "Loading".to_string()
+                ui::t("Loading").to_string()
             } else {
-                "No commits found".to_string()
+                ui::t("No commits found").to_string()
             };
             let label = Label::new(message)
                 .color(Color::Muted)
@@ -4626,24 +4770,24 @@ impl Render for GitGraph {
                                     if !is_path_history {
                                         TableRow::from_vec(
                                             vec![
-                                                Label::new("Refs")
+                                                Label::new(ui::t("Refs"))
                                                     .color(Color::Muted)
                                                     .truncate()
                                                     .into_any_element(),
-                                                Label::new("Graph")
+                                                Label::new(ui::t("Graph"))
                                                     .color(Color::Muted)
                                                     .truncate()
                                                     .into_any_element(),
-                                                Label::new("Description")
+                                                Label::new(ui::t("Description"))
                                                     .color(Color::Muted)
                                                     .into_any_element(),
-                                                Label::new("Date")
+                                                Label::new(ui::t("Date"))
                                                     .color(Color::Muted)
                                                     .into_any_element(),
-                                                Label::new("Author")
+                                                Label::new(ui::t("Author"))
                                                     .color(Color::Muted)
                                                     .into_any_element(),
-                                                Label::new("Commit")
+                                                Label::new(ui::t("Commit"))
                                                     .color(Color::Muted)
                                                     .into_any_element(),
                                             ],
@@ -4652,16 +4796,16 @@ impl Render for GitGraph {
                                     } else {
                                         TableRow::from_vec(
                                             vec![
-                                                Label::new("Description")
+                                                Label::new(ui::t("Description"))
                                                     .color(Color::Muted)
                                                     .into_any_element(),
-                                                Label::new("Date")
+                                                Label::new(ui::t("Date"))
                                                     .color(Color::Muted)
                                                     .into_any_element(),
-                                                Label::new("Author")
+                                                Label::new(ui::t("Author"))
                                                     .color(Color::Muted)
                                                     .into_any_element(),
-                                                Label::new("Commit")
+                                                Label::new(ui::t("Commit"))
                                                     .color(Color::Muted)
                                                     .into_any_element(),
                                             ],
@@ -4961,9 +5105,9 @@ impl Item for GitGraph {
             move |_, _| {
                 v_flex()
                     .child(Label::new(if path_history_path.is_some() {
-                        "Path History"
+                        ui::t("Path History")
                     } else {
-                        "Git Graph"
+                        ui::t("Git Graph")
                     }))
                     .when_some(path_history_path.clone(), |this, path| {
                         this.child(Label::new(path).color(Color::Muted).size(LabelSize::Small))
@@ -4992,7 +5136,10 @@ impl Item for GitGraph {
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
             })
-            .map_or_else(|| "Git Graph".into(), |name| SharedString::from(name))
+            .map_or_else(
+                || ui::t("Git Graph").into(),
+                |name| SharedString::from(name),
+            )
     }
 
     fn show_toolbar(&self) -> bool {
@@ -6724,6 +6871,38 @@ mod tests {
     fn selected_row_sha(graph: &GitGraph) -> Option<Oid> {
         let index = graph.selected_entry_idx?;
         Some(graph.graph_data.commits.get(index)?.data.sha)
+    }
+
+    #[gpui::test]
+    async fn test_log_panel_reveals_history_commit_after_branch_filter(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let [first, second] = [1, 2].map(test_oid);
+        let (_project, graph, cx) = open_git_graph_with_history(&fs, &[second, first], cx).await;
+        graph.update(cx, |graph, cx| {
+            graph.select_commit_by_sha(first, cx);
+            graph.set_log_filter(LogSource::Branch("HEAD".into()), cx);
+            assert_eq!(selected_row_sha(graph), None);
+            assert!(graph.selected_commit_diff.is_none());
+        });
+        cx.run_until_parked();
+        graph.update_in(cx, |graph, window, cx| {
+            graph.search_state.state = QueryState::Pending("old search".into());
+            graph.reveal_log_commit(second, window, cx);
+        });
+        cx.run_until_parked();
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(graph.log_source, LogSource::All);
+            assert!(matches!(graph.search_state.state, QueryState::Empty));
+            assert_eq!(selected_row_sha(graph), Some(second));
+            assert_eq!(
+                graph
+                    .selected_commit_message
+                    .as_ref()
+                    .map(|message| message.sha),
+                Some(second)
+            );
+        });
     }
 
     #[gpui::test]

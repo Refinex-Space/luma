@@ -1,0 +1,1673 @@
+mod completion;
+mod edit;
+mod execution;
+pub(super) mod history;
+mod navigation;
+mod sql;
+
+use super::DatabasePanel;
+use database_core::{Engine, MAX_CELL, MAX_ROWS, Operation, Page, Source};
+use editor::{Editor, MinimapVisibility};
+use gpui::{
+    ClipboardItem, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ScrollStrategy,
+    Task, actions, point,
+};
+use language::Buffer;
+use multi_buffer::MultiBufferOffset;
+use std::{ops::Range, sync::Arc, time::Instant};
+use ui::{
+    ColumnWidthConfig, ResizableColumnsState, SpinnerLabel, Table, TableInteractionState,
+    TableResizeBehavior, TintColor, Tooltip, prelude::*,
+};
+use util::ResultExt as _;
+use workspace::item::Item;
+
+actions!(
+    database,
+    [
+        RunQuery,
+        StopQuery,
+        RunScript,
+        GoToDefinition,
+        FindReferences
+    ]
+);
+
+pub(super) fn open(
+    panel: Entity<DatabasePanel>,
+    source: Source,
+    initial: Operation,
+    result: Option<Page>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_at(panel, source, initial, result, None, window, cx);
+}
+
+fn open_at(
+    panel: Entity<DatabasePanel>,
+    source: Source,
+    initial: Operation,
+    result: Option<Page>,
+    target: Option<navigation::DefinitionAt>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.defer(cx, move |window, cx| {
+        let Some(workspace) = panel.read(cx).workspace.upgrade() else {
+            return;
+        };
+        let (field, jump) = match target {
+            Some(navigation::DefinitionAt::Column(name)) => (Some(name), None),
+            Some(navigation::DefinitionAt::Call {
+                origin,
+                search,
+                range,
+            }) => {
+                let Some(origin) = origin.upgrade() else {
+                    return;
+                };
+                if origin.read(cx).source != source || !origin.read(cx).current_search(search, cx) {
+                    return;
+                }
+                (None, Some(range))
+            }
+            None => (None, None),
+        };
+        let text = initial_text(source.engine, &initial);
+        let buffer = cx.new(|cx| Buffer::local(text, cx));
+        if source.engine.is_sql() {
+            let languages = workspace.read(cx).project().read(cx).languages().clone();
+            if languages.available_language_for_name("SQL").is_some() {
+                let language = languages.language_for_name("SQL");
+                let buffer = buffer.downgrade();
+                cx.spawn(async move |cx| {
+                    if let Some(language) = language.await.log_err()
+                        && let Some(buffer) = buffer.upgrade()
+                    {
+                        buffer.update(cx, |buffer, cx| buffer.set_language(Some(language), cx));
+                    }
+                })
+                .detach();
+            }
+        }
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::for_buffer(buffer, None, window, cx);
+            editor.set_read_only(matches!(initial, Operation::Routine(_)));
+            editor.set_show_edit_predictions(Some(false), window, cx);
+            editor.set_minimap_visibility(MinimapVisibility::Disabled, window, cx);
+            editor.set_show_git_diff_gutter(false, cx);
+            editor.set_show_breakpoints(false, cx);
+            editor.set_show_runnables(false, cx);
+            editor.set_placeholder_text(
+                match source.engine {
+                    Engine::Redis => "SCAN 0 MATCH * COUNT 100",
+                    Engine::Elasticsearch => "GET /_cluster/health",
+                    _ => "SELECT 1",
+                },
+                window,
+                cx,
+            );
+            editor
+        });
+        let console = cx.new(|cx| {
+            let object = match &initial {
+                Operation::Browse { object, .. } | Operation::Describe(object) => {
+                    Some(object.clone())
+                }
+                _ => None,
+            };
+            let sql = source
+                .engine
+                .is_sql()
+                .then(|| sql::SqlEditor::new(&editor, &panel, window, cx));
+            let mut console = Console {
+                sql,
+                execution: Default::default(),
+                navigation: Default::default(),
+                field,
+                panel,
+                source,
+                editor,
+                object,
+                operation: initial.clone(),
+                page: None,
+                interaction: cx.new(|cx| TableInteractionState::new(cx)),
+                widths: None,
+                previous: Vec::new(),
+                column_start: 0,
+                selection: None,
+                detail: None,
+                edit: None,
+                running: None,
+                elapsed: None,
+                error: None,
+                exporting: false,
+            };
+            if !console.is_definition() {
+                console.install_completions(cx);
+            }
+            console.refresh_sql(window, cx);
+            if let Some(page) = result {
+                console.present(page, window, cx);
+            } else {
+                if !matches!(initial, Operation::Query(_)) {
+                    console.execute(initial, window, cx);
+                }
+            }
+            console
+        });
+        if let Some(range) = jump {
+            console.update(cx, |console, cx| console.reveal(range, window, cx));
+        }
+        workspace.update(cx, |workspace, cx| {
+            workspace.add_item_to_active_pane(Box::new(console), None, true, window, cx);
+        });
+    });
+}
+
+fn tool(id: &'static str, icon: IconName, label: &'static str) -> IconButton {
+    IconButton::new(id, icon)
+        .shape(ui::IconButtonShape::Square)
+        .icon_size(IconSize::Small)
+        .aria_label(label)
+        .tooltip(Tooltip::text(label))
+}
+
+fn result_object(operation: &Operation) -> Option<&String> {
+    match operation {
+        Operation::Browse { object, .. } | Operation::Describe(object) => Some(object),
+        _ => None,
+    }
+}
+
+fn row_count_label(page: &Page) -> String {
+    if page.columns.is_empty() {
+        format!(
+            "{} {}",
+            page.affected,
+            if page.affected == 1 {
+                ui::t("row affected")
+            } else {
+                ui::t("rows affected")
+            }
+        )
+    } else {
+        format!(
+            "{} {}",
+            page.rows.len(),
+            if page.rows.len() == 1 {
+                ui::t("row")
+            } else {
+                ui::t("rows")
+            }
+        )
+    }
+}
+
+fn sqlite_target(name: &str, database: &str) -> String {
+    let file = std::path::Path::new(database)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(database);
+    if file == name {
+        file.to_owned()
+    } else {
+        format!("{name} · {file}")
+    }
+}
+
+fn current_statement(engine: Engine, text: &str, offset: usize) -> Result<String, &'static str> {
+    let ranges = database_core::sql_statement_ranges(engine, text)
+        .map_err(|_| ui::t("Invalid SQL syntax"))?;
+    let range = ranges
+        .iter()
+        .find(|range| range.start <= offset && offset <= range.end)
+        .or_else(|| ranges.first().filter(|range| offset < range.start))
+        .or_else(|| ranges.last().filter(|range| offset > range.end))
+        .ok_or_else(|| ui::t("Select one statement to run"))?;
+    text.get(range.clone())
+        .map(str::to_owned)
+        .ok_or_else(|| ui::t("Invalid SQL syntax"))
+}
+
+fn initial_text(engine: Engine, operation: &Operation) -> String {
+    match operation {
+        Operation::Query(text) => text.clone(),
+        Operation::Describe(object) | Operation::Browse { object, .. } => match engine {
+            Engine::Redis => serde_json::to_string(object)
+                .map(|key| format!("TYPE {key}"))
+                .unwrap_or_default(),
+            Engine::Elasticsearch => {
+                format!("POST /{object}/_search\n{{\"query\": {{\"match_all\": {{}}}}}}")
+            }
+            _ => {
+                let quote = if matches!(engine, Engine::Mysql | Engine::Mariadb) {
+                    '`'
+                } else {
+                    '"'
+                };
+                let quoted = object.replace(quote, &format!("{quote}{quote}"));
+                format!("SELECT * FROM {quote}{quoted}{quote} LIMIT {MAX_ROWS}")
+            }
+        },
+        _ => String::new(),
+    }
+}
+
+const COLUMNS_PER_VIEW: usize = 32;
+
+struct Console {
+    execution: execution::Execution,
+    navigation: navigation::Navigation,
+    field: Option<String>,
+    sql: Option<sql::SqlEditor>,
+    panel: Entity<DatabasePanel>,
+    source: Source,
+    editor: Entity<Editor>,
+    object: Option<String>,
+    operation: Operation,
+    page: Option<Arc<Page>>,
+    interaction: Entity<TableInteractionState>,
+    widths: Option<Entity<ResizableColumnsState>>,
+    previous: Vec<u64>,
+    column_start: usize,
+    selection: Option<Selection>,
+    detail: Option<Entity<Editor>>,
+    edit: Option<edit::Draft>,
+    running: Option<Task<()>>,
+    elapsed: Option<u128>,
+    error: Option<SharedString>,
+    exporting: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Selection {
+    Cell(usize, usize),
+    Row(usize),
+    Column(usize),
+}
+
+impl Selection {
+    fn project(self, page: &Page) -> Option<Page> {
+        let mut selected = Page {
+            truncated: page.truncated,
+            ..Page::default()
+        };
+        match self {
+            Self::Cell(row, column) => {
+                selected.columns.push(page.columns.get(column)?.clone());
+                selected
+                    .rows
+                    .push(vec![page.rows.get(row)?.get(column)?.clone()]);
+            }
+            Self::Row(row) => {
+                selected.columns = page.columns.clone();
+                selected.rows.push(page.rows.get(row)?.clone());
+            }
+            Self::Column(column) => {
+                selected.columns.push(page.columns.get(column)?.clone());
+                for row in &page.rows {
+                    selected.rows.push(vec![row.get(column)?.clone()]);
+                }
+            }
+        }
+        Some(selected)
+    }
+}
+
+impl Console {
+    fn is_definition(&self) -> bool {
+        matches!(self.operation, Operation::Routine(_))
+    }
+
+    fn input(&self, cx: &mut Context<Self>) -> Result<String, &'static str> {
+        self.editor.update(cx, |editor, cx| {
+            let selections = editor
+                .selections
+                .all::<MultiBufferOffset>(&editor.display_snapshot(cx));
+            let [selection] = selections.as_slice() else {
+                return Err(ui::t("Select one statement to run"));
+            };
+            let buffer = editor.buffer().read(cx).read(cx);
+            let range = if selection.is_empty() {
+                MultiBufferOffset(0)..buffer.len()
+            } else {
+                selection.range()
+            };
+            if range.end.0.saturating_sub(range.start.0) > MAX_CELL {
+                return Err(ui::t("Request exceeds the 16 KiB limit"));
+            }
+            let text: String = buffer.text_for_range(range).collect();
+            if text.trim().is_empty() {
+                return Err(ui::t("Enter a query"));
+            }
+            if self.source.engine.is_sql() && selection.is_empty() {
+                return current_statement(self.source.engine, &text, selection.head().0);
+            }
+            Ok(text)
+        })
+    }
+
+    fn run(&mut self, explain: bool, script: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.edit.is_some() || self.is_definition() {
+            return;
+        }
+        let input = if script {
+            if !self.source.engine.is_sql() {
+                return;
+            }
+            let editor = self.editor.read(cx);
+            if editor.buffer().read(cx).len(cx).0 > MAX_CELL {
+                Err(ui::t("Request exceeds the 16 KiB limit"))
+            } else {
+                Ok(editor.text(cx))
+            }
+        } else {
+            self.input(cx)
+        };
+        let mut text = match input {
+            Ok(text) => text,
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
+        if explain {
+            if !database_core::sql_statement_ranges(self.source.engine, &text)
+                .is_ok_and(|ranges| ranges.len() == 1)
+            {
+                self.error = Some(ui::t("Select one statement to explain").into());
+                cx.notify();
+                return;
+            }
+            let prefix = if self.source.engine == Engine::Sqlite {
+                "EXPLAIN QUERY PLAN "
+            } else {
+                "EXPLAIN "
+            };
+            text.insert_str(0, prefix);
+        }
+        self.previous.clear();
+        if self.source.engine.is_sql() {
+            self.run_script(text, window, cx);
+            return;
+        }
+        self.execute(Operation::Query(text), window, cx);
+    }
+
+    fn execute(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        if self.execution.manual() {
+            self.error = Some(ui::t("Finish the current transaction first").into());
+            cx.notify();
+            return;
+        }
+        self.execution.clear_results();
+        self.page = None;
+        self.selection = None;
+        self.detail = None;
+        self.operation = operation.clone();
+        self.error = None;
+        self.elapsed = None;
+        let started = Instant::now();
+        let task = DatabasePanel::run(
+            self.panel.clone(),
+            self.source.clone(),
+            operation,
+            window,
+            cx,
+        );
+        self.running = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| {
+                this.running = None;
+                let elapsed = started.elapsed().as_millis();
+                this.elapsed = Some(elapsed);
+                if matches!(this.operation, Operation::Query(_)) {
+                    this.record_history(&this.operation.clone(), result.is_ok(), elapsed, cx);
+                }
+                match result {
+                    Ok(page) => this.present(page, window, cx),
+                    Err(error) => this.error = Some(ui::t(&error.to_string()).to_owned().into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stop_sql(window, cx) {
+            return;
+        }
+        if self.running.take().is_some() {
+            self.error =
+                Some(ui::t("Stopped waiting. The server may still finish this operation.").into());
+            self.editor.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn present(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_definition() {
+            let definitions = page
+                .rows
+                .iter()
+                .filter_map(|row| row.get(2)?.as_deref())
+                .collect::<Vec<_>>();
+            if page.truncated || definitions.is_empty() || definitions.len() != page.rows.len() {
+                self.error = Some(ui::t("Routine definition is unavailable or incomplete").into());
+                return;
+            }
+            let text = definitions.join("\n\n");
+            self.editor
+                .update(cx, |editor, cx| editor.set_text(text, window, cx));
+            return;
+        }
+        self.load(page, cx);
+        if let Some(name) = self.field.take()
+            && let Some(page) = self.page.as_ref()
+            && let Some(row) = page.rows.iter().position(|row| {
+                row.first().and_then(Option::as_deref) == Some("column")
+                    && row.get(1).and_then(Option::as_deref) == Some(&name)
+            })
+        {
+            self.selection = Some(Selection::Cell(row, 1));
+            self.interaction
+                .read(cx)
+                .scroll_handle
+                .scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
+    fn load(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = Some(Arc::new(page));
+        self.column_start = 0;
+        self.prepare_columns(cx);
+    }
+
+    fn prepare_columns(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let count = page
+            .columns
+            .len()
+            .saturating_sub(self.column_start)
+            .min(COLUMNS_PER_VIEW);
+        self.interaction
+            .read(cx)
+            .set_scroll_offset(point(px(0.), px(0.)));
+        self.interaction
+            .read(cx)
+            .horizontal_scroll_handle
+            .set_offset(point(px(0.), px(0.)));
+        if self
+            .widths
+            .as_ref()
+            .is_some_and(|widths| widths.read(cx).cols() == count + 1)
+        {
+            return;
+        }
+        self.widths = Some(cx.new(|_| {
+            let mut widths = vec![rems(3.5)];
+            let mut behaviors = vec![TableResizeBehavior::None];
+            for column in self.column_start..self.column_start + count {
+                let longest = page
+                    .rows
+                    .iter()
+                    .take(20)
+                    .filter_map(|row| row.get(column)?.as_ref())
+                    .chain(page.columns.get(column))
+                    .map(|value| value.chars().take(64).count())
+                    .max()
+                    .unwrap_or_default();
+                widths.push(rems((longest as f32 * 0.55 + 2.5).clamp(8.0, 32.)));
+                behaviors.push(TableResizeBehavior::Resizable);
+            }
+            ResizableColumnsState::new(count + 1, widths, behaviors)
+        }));
+    }
+
+    fn turn_page(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Operation::Browse { object, offset } = &self.operation else {
+            return;
+        };
+        let cursor = if next {
+            let Some(cursor) = self.page.as_ref().and_then(|page| page.next) else {
+                return;
+            };
+            if self.previous.len() == 256 {
+                self.previous.remove(0);
+            }
+            self.previous.push(*offset);
+            cursor
+        } else {
+            let Some(cursor) = self.previous.pop() else {
+                return;
+            };
+            cursor
+        };
+        self.execute(
+            Operation::Browse {
+                object: object.clone(),
+                offset: cursor,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn switch_object(&mut self, describe: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(object) = self.object.clone() else {
+            return;
+        };
+        self.previous.clear();
+        self.execute(
+            if describe {
+                Operation::Describe(object)
+            } else {
+                Operation::Browse { object, offset: 0 }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn attach(&mut self, with_results: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if with_results {
+            let Some(page) = self.page.as_deref() else {
+                return;
+            };
+            let projected;
+            let context = if let Some(selection) = self.selection {
+                let Some(selection) = selection.project(page) else {
+                    return;
+                };
+                projected = selection;
+                &projected
+            } else {
+                page
+            };
+            DatabasePanel::attach(
+                self.panel.clone(),
+                &self.source,
+                &self.operation,
+                Some(context),
+                window,
+                cx,
+            );
+        } else {
+            match self.input(cx) {
+                Ok(text) => DatabasePanel::attach(
+                    self.panel.clone(),
+                    &self.source,
+                    &Operation::Query(text),
+                    None,
+                    window,
+                    cx,
+                ),
+                Err(error) => {
+                    self.error = Some(error.into());
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn export(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.page.clone() else {
+            return;
+        };
+        if self.exporting {
+            return;
+        }
+        self.exporting = true;
+        let path = cx.prompt_for_new_path(
+            &std::env::home_dir().unwrap_or_default(),
+            Some("results.json"),
+        );
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let Some(path) = path.await?? else {
+                    return anyhow::Ok(());
+                };
+                cx.background_spawn(async move {
+                    let data = serde_json::to_vec_pretty(&*page)?;
+                    std::fs::write(path, data)?;
+                    anyhow::Ok(())
+                })
+                .await
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.exporting = false;
+                if result.is_err() {
+                    this.error = Some(ui::t("Could not export query results").into());
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn select(
+        &mut self,
+        selected: Selection,
+        inspect: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection = Some(selected);
+        self.interaction
+            .read(cx)
+            .focus_handle
+            .clone()
+            .focus(window, cx);
+        if inspect {
+            self.inspect(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn inspect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(Selection::Cell(row, column)), Some(page)) = (self.selection, &self.page) else {
+            return;
+        };
+        let Some(cell) = page.rows.get(row).and_then(|row| row.get(column)) else {
+            return;
+        };
+        let text = cell.as_deref().unwrap_or("NULL");
+        let viewer = cx.new(|cx| {
+            let mut editor = Editor::multi_line(window, cx);
+            editor.set_show_edit_predictions(Some(false), window, cx);
+            editor.set_minimap_visibility(MinimapVisibility::Disabled, window, cx);
+            editor.set_show_gutter(false, cx);
+            editor.set_soft_wrap();
+            editor.set_text(text.to_owned(), window, cx);
+            editor.set_read_only(true);
+            editor
+        });
+        viewer.focus_handle(cx).focus(window, cx);
+        self.detail = Some(viewer);
+        cx.notify();
+    }
+
+    fn copy(&self, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else {
+            return;
+        };
+        let value = match self.selection {
+            Some(Selection::Cell(row, column)) => {
+                let Some(cell) = page.rows.get(row).and_then(|row| row.get(column)) else {
+                    return;
+                };
+                cell.as_deref().unwrap_or("NULL").to_owned()
+            }
+            Some(Selection::Row(row)) => {
+                let Some(cells) = page.rows.get(row) else {
+                    return;
+                };
+                cells
+                    .iter()
+                    .map(|cell| clipboard_field(cell.as_deref()))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            }
+            Some(Selection::Column(column)) => page
+                .rows
+                .iter()
+                .map(|row| clipboard_field(row.get(column).and_then(Option::as_deref)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => return,
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+    }
+
+    fn navigate(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if event.keystroke.key == "c"
+            && modifiers.number_of_modifiers() == 1
+            && modifiers.secondary(cx)
+        {
+            self.copy(cx);
+            cx.stop_propagation();
+            return;
+        }
+        let (Some(page), Some(widths)) = (&self.page, &self.widths) else {
+            return;
+        };
+        if page.rows.is_empty() || page.columns.is_empty() || event.keystroke.modifiers.modified() {
+            return;
+        }
+        let (row, column) = match self.selection {
+            Some(Selection::Cell(row, column)) => (row, column),
+            Some(Selection::Row(row)) => (row, self.column_start),
+            Some(Selection::Column(column)) => (0, column),
+            None => (0, self.column_start),
+        };
+        let (row, column) = match event.keystroke.key.as_str() {
+            "left" => (row, column.saturating_sub(1)),
+            "right" => (row, (column + 1).min(page.columns.len() - 1)),
+            "up" => (row.saturating_sub(1), column),
+            "down" => ((row + 1).min(page.rows.len() - 1), column),
+            "enter" => {
+                self.inspect(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        };
+        let index = column % COLUMNS_PER_VIEW;
+        if column - index != self.column_start {
+            self.column_start = column - index;
+            self.prepare_columns(cx);
+        } else {
+            let handle = &self.interaction.read(cx).horizontal_scroll_handle;
+            let widths = widths.read(cx);
+            let left = widths.pinned_width(index + 1, window.rem_size())
+                - widths.pinned_width(1, window.rem_size());
+            let right = widths.pinned_width(index + 2, window.rem_size())
+                - widths.pinned_width(1, window.rem_size());
+            let offset = -handle.offset().x;
+            let viewport = handle.bounds().size.width;
+            if left < offset {
+                handle.set_offset(point(-left, px(0.)));
+            } else if right > offset + viewport {
+                handle.set_offset(point(viewport - right, px(0.)));
+            }
+        }
+        self.interaction
+            .read(cx)
+            .scroll_handle
+            .scroll_to_item(row, ScrollStrategy::Nearest);
+        self.select(Selection::Cell(row, column), false, window, cx);
+        cx.stop_propagation();
+    }
+
+    fn grid(&self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
+        let Some(widths) = &self.widths else {
+            return div().into_any_element();
+        };
+        let range =
+            self.column_start..(self.column_start + COLUMNS_PER_VIEW).min(page.columns.len());
+        let mut headers = vec![Label::new("#").color(Color::Muted).into_any_element()];
+        for column in range.clone() {
+            let name = page.columns.get(column).cloned().unwrap_or_default();
+            headers.push(
+                div()
+                    .id(("column", column))
+                    .cursor_pointer()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        Label::new(name.clone())
+                            .truncate()
+                            .when(self.selection == Some(Selection::Column(column)), |label| {
+                                label.color(Color::Accent)
+                            }),
+                    )
+                    .tooltip(Tooltip::text(name))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select(Selection::Column(column), false, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .size_full()
+            .overflow_hidden()
+            .on_action(cx.listener(|this, _: &editor::actions::Copy, _, cx| this.copy(cx)))
+            .on_key_down(cx.listener(Self::navigate))
+            .child(
+                Table::new(headers.len())
+                    .interactable(&self.interaction)
+                    .width_config(ColumnWidthConfig::Resizable(widths.clone()))
+                    .header(headers)
+                    .disable_base_style()
+                    .pin_cols(1)
+                    .striped()
+                    .empty_table_callback(|_, _| {
+                        Label::new(ui::t("No rows"))
+                            .color(Color::Muted)
+                            .into_any_element()
+                    })
+                    .uniform_list(
+                        "database-results",
+                        page.rows.len(),
+                        cx.processor(move |this, rows: Range<usize>, _, cx| {
+                            rows.map(|row| this.cells(row, range.clone(), cx)).collect()
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn cells(&self, row: usize, columns: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let row_number = match &self.operation {
+            Operation::Browse { offset, .. } if self.source.engine != Engine::Redis => {
+                offset.saturating_add(row as u64 + 1)
+            }
+            _ => row as u64 + 1,
+        };
+        let mut cells = vec![
+            h_flex()
+                .id(("row", row))
+                .h(rems(1.75))
+                .w_full()
+                .justify_end()
+                .px_2()
+                .cursor_pointer()
+                .child(
+                    Label::new(row_number.to_string())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select(Selection::Row(row), false, window, cx);
+                }))
+                .into_any_element(),
+        ];
+        let values = self.page.as_ref().and_then(|page| page.rows.get(row));
+        for column in columns {
+            let value = values
+                .and_then(|row| row.get(column))
+                .and_then(Option::as_deref);
+            let label = match value {
+                None => Label::new("NULL").italic().color(Color::Muted),
+                Some("") => Label::new("\"\"").color(Color::Muted),
+                Some(value) => Label::new(value.chars().take(256).collect::<String>()),
+            };
+            let selected = [
+                Selection::Cell(row, column),
+                Selection::Row(row),
+                Selection::Column(column),
+            ]
+            .into_iter()
+            .any(|selection| self.selection == Some(selection));
+            let index = row * COLUMNS_PER_VIEW + column % COLUMNS_PER_VIEW;
+            cells.push(
+                h_flex()
+                    .id(("cell", index))
+                    .h(rems(1.75))
+                    .w_full()
+                    .px_2()
+                    .border_r_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .when(selected, |cell| {
+                        cell.bg(cx.theme().colors().element_selected)
+                    })
+                    .child(label.buffer_font(cx).single_line().truncate())
+                    .on_click(
+                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                            this.select(
+                                Selection::Cell(row, column),
+                                event.click_count() > 1,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        cells
+    }
+
+    fn target(&self) -> String {
+        let source = &self.source;
+        if source.engine == Engine::Sqlite {
+            format!("{} · {}", source.name, source.database)
+        } else {
+            crate::connection_target(source)
+        }
+    }
+
+    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.running.is_some();
+        let source = &self.source;
+        let definition = self.is_definition();
+        h_flex()
+            .w_full()
+            .flex_none()
+            .min_w_0()
+            .flex_wrap()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .overflow_hidden()
+            .bg(cx.theme().colors().panel_background)
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .when(!definition, |bar| {
+                bar.child(if busy {
+                    Button::new("stop-database-query", ui::t("Stop"))
+                        .disabled(self.execution.controlling())
+                        .style(ButtonStyle::Tinted(TintColor::Error))
+                        .start_icon(Icon::new(IconName::Stop).size(IconSize::Small))
+                        .tooltip(Tooltip::for_action_title(
+                            ui::t("Stop waiting for the server"),
+                            &StopQuery,
+                        ))
+                        .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
+                } else {
+                    Button::new("run-database-query", ui::t("Run"))
+                        .disabled(self.edit.is_some())
+                        .style(ButtonStyle::Tinted(TintColor::Success))
+                        .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::Small))
+                        .tooltip(Tooltip::for_action_title(
+                            ui::t("Run selection or current statement"),
+                            &RunQuery,
+                        ))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.run(false, false, window, cx)),
+                        )
+                })
+            })
+            .when(definition, |bar| {
+                bar.child(
+                    Label::new(ui::t("Read-only"))
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                )
+            })
+            .when(source.engine.is_sql() && !definition, |bar| {
+                bar.child(
+                    tool("run-script", IconName::FastForward, ui::t("Run script"))
+                        .disabled(busy || self.edit.is_some())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.run(false, true, window, cx)),
+                        ),
+                )
+                .child(
+                    tool("explain-query", IconName::ListTree, ui::t("Explain query"))
+                        .disabled(busy || self.edit.is_some())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.run(true, false, window, cx)),
+                        ),
+                )
+                .child(self.sql_tools(cx))
+                .child(self.transaction_tools(cx))
+                .child(ui::Divider::vertical())
+            })
+            .when(source.engine.is_sql(), |bar| {
+                bar.child(self.navigation_tools(cx))
+            })
+            .when(!definition, |bar| bar.child(self.history_button(cx)))
+            .when(
+                !definition && (source.production || source.read_only),
+                |bar| {
+                    bar.child(
+                        Label::new(if source.production {
+                            ui::t("Production")
+                        } else {
+                            ui::t("Read-only")
+                        })
+                        .size(LabelSize::Small)
+                        .color(if source.production {
+                            Color::Warning
+                        } else {
+                            Color::Muted
+                        })
+                        .flex_none(),
+                    )
+                },
+            )
+            .child(
+                h_flex()
+                    .id("database-target")
+                    .flex_1()
+                    .min_w(rems(11.))
+                    .mx_1()
+                    .gap_2()
+                    .overflow_hidden()
+                    .child(
+                        Label::new(source.engine.label())
+                            .single_line()
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(if source.engine == Engine::Sqlite {
+                        Label::new(sqlite_target(&source.name, &source.database))
+                            .single_line()
+                            .truncate_middle()
+                            .flex_1()
+                    } else {
+                        Label::new(self.target()).single_line().truncate().flex_1()
+                    })
+                    .tooltip(Tooltip::text(self.target())),
+            )
+            .when(!definition && !source.production, |bar| {
+                bar.child(
+                    tool(
+                        "attach-query",
+                        IconName::Sparkle,
+                        ui::t("Add query to Agent"),
+                    )
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.attach(false, window, cx))),
+                )
+            })
+    }
+
+    fn results_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.running.is_some();
+        let page = self.page.as_deref();
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .flex_none()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(cx.theme().colors().panel_background)
+            .border_y_1()
+            .border_color(cx.theme().colors().border)
+            .when_some(result_object(&self.operation), |bar, object| {
+                bar.child(
+                    tool("browse-object", IconName::Table, ui::t("Browse data"))
+                        .toggle_state(matches!(self.operation, Operation::Browse { .. }))
+                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.switch_object(false, window, cx)
+                            }),
+                        ),
+                )
+                .child(
+                    tool("describe-object", IconName::Info, ui::t("Describe object"))
+                        .toggle_state(matches!(self.operation, Operation::Describe(_)))
+                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                        .disabled(busy)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.switch_object(true, window, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("database-object")
+                        .max_w(rems(10.))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(
+                            Label::new(object.clone())
+                                .size(LabelSize::Small)
+                                .single_line()
+                                .truncate(),
+                        )
+                        .tooltip(Tooltip::text(object.clone())),
+                )
+            })
+            .when(result_object(&self.operation).is_none(), |bar| {
+                bar.child(Label::new(ui::t("Results")).size(LabelSize::Small))
+            })
+            .when(busy, |bar| bar.child(SpinnerLabel::new()))
+            .when_some(page, |bar, page| {
+                let count = row_count_label(page);
+                bar.child(
+                    Label::new(count)
+                        .single_line()
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                )
+                .when(page.truncated, |bar| {
+                    bar.child(
+                        Label::new(ui::t("Truncated"))
+                            .size(LabelSize::Small)
+                            .color(Color::Warning),
+                    )
+                })
+            })
+            .when_some(self.elapsed, |bar, elapsed| {
+                bar.child(
+                    Label::new(format!("· {elapsed} ms"))
+                        .single_line()
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                )
+            })
+            .child(div().flex_1())
+            .child(self.result_actions(cx))
+    }
+
+    fn result_actions(&self, cx: &Context<Self>) -> impl IntoElement {
+        let busy = self.running.is_some();
+        let page = self.page.as_deref();
+        h_flex()
+            .gap_0p5()
+            .flex_none()
+            .flex_wrap()
+            .when(self.detail.is_some(), |bar| {
+                bar.child(
+                    tool("close-value", IconName::Close, ui::t("Close value viewer")).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.detail = None;
+                            this.interaction
+                                .read(cx)
+                                .focus_handle
+                                .clone()
+                                .focus(window, cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+            .when(
+                self.detail.is_none() && matches!(self.operation, Operation::Browse { .. }),
+                |bar| {
+                    bar.child(
+                        tool(
+                            "previous-page",
+                            IconName::ChevronLeft,
+                            ui::t("Previous page"),
+                        )
+                        .disabled(busy || self.previous.is_empty())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.turn_page(false, window, cx)),
+                        ),
+                    )
+                    .child(
+                        tool("next-page", IconName::ChevronRight, ui::t("Next page"))
+                            .disabled(page.is_none_or(|page| page.next.is_none()))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.turn_page(true, window, cx)),
+                            ),
+                    )
+                },
+            )
+            .when(page.is_some_and(|page| !page.columns.is_empty()), |bar| {
+                bar.when(
+                    matches!(self.operation, Operation::Browse { .. }) || self.detail.is_some(),
+                    |bar| bar.child(ui::Divider::vertical()),
+                )
+                .when(self.detail.is_none(), |bar| {
+                    bar.child(
+                        tool("inspect-cell", IconName::Eye, ui::t("View cell value"))
+                            .disabled(!matches!(self.selection, Some(Selection::Cell(..))))
+                            .on_click(cx.listener(|this, _, window, cx| this.inspect(window, cx))),
+                    )
+                })
+                .when(self.can_edit(), |bar| {
+                    bar.child(
+                        tool("edit-cell", IconName::Pencil, ui::t("Edit cell"))
+                            .disabled(!matches!(self.selection, Some(Selection::Cell(..))))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.edit_cell(window, cx)),
+                            ),
+                    )
+                    .child(
+                        tool("delete-row", IconName::Trash, ui::t("Delete row…"))
+                            .hover_color(Color::Error)
+                            .disabled(!matches!(
+                                self.selection,
+                                Some(Selection::Cell(..) | Selection::Row(_))
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_edit(true, window, cx)
+                            })),
+                    )
+                })
+                .when_some(self.document_drafts(), |bar, (update, delete)| {
+                    bar.child(
+                        tool("edit-document", IconName::Pencil, ui::t("Edit document…")).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                open(
+                                    this.panel.clone(),
+                                    this.source.clone(),
+                                    Operation::Query(update.clone()),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ),
+                    )
+                    .child(
+                        tool(
+                            "delete-document",
+                            IconName::Trash,
+                            ui::t("Delete document…"),
+                        )
+                        .hover_color(Color::Error)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                open(
+                                    this.panel.clone(),
+                                    this.source.clone(),
+                                    Operation::Query(delete.clone()),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                })
+                .child(ui::Divider::vertical())
+                .child(
+                    tool("copy-selection", IconName::Copy, ui::t("Copy selection"))
+                        .disabled(self.selection.is_none())
+                        .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                )
+                .child(
+                    tool(
+                        "export-results",
+                        IconName::Download,
+                        ui::t("Export this page as JSON"),
+                    )
+                    .disabled(self.exporting)
+                    .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
+                )
+                .when(!self.source.production, |bar| {
+                    bar.child(
+                        tool(
+                            "attach-results",
+                            IconName::Sparkle,
+                            ui::t("Add results to Agent"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.attach(true, window, cx))),
+                    )
+                })
+            })
+    }
+
+    fn document_drafts(&self) -> Option<(String, String)> {
+        if self.source.engine != Engine::Elasticsearch
+            || self.source.read_only
+            || self.source.production
+        {
+            return None;
+        }
+        // Only browse results carry a known index and an unfiltered document.
+        let Operation::Browse { object, .. } = &self.operation else {
+            return None;
+        };
+        let (Selection::Cell(row, _) | Selection::Row(row)) = self.selection? else {
+            return None;
+        };
+        document_drafts(object, self.page.as_deref()?, row)
+    }
+
+    fn change_columns(&mut self, next: bool, cx: &mut Context<Self>) {
+        self.column_start = if next {
+            self.column_start + COLUMNS_PER_VIEW
+        } else {
+            self.column_start.saturating_sub(COLUMNS_PER_VIEW)
+        };
+        self.selection = None;
+        self.prepare_columns(cx);
+        cx.notify();
+    }
+}
+
+impl Focusable for Console {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
+impl EventEmitter<()> for Console {}
+
+impl Item for Console {
+    type Event = ();
+
+    fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+        if let Operation::Routine(name) = &self.operation {
+            return format!("{} · {name}", self.source.name).into();
+        }
+        let name = self
+            .object
+            .as_deref()
+            .unwrap_or_else(|| ui::t("Query Console"));
+        format!("{} · {name}", self.source.name).into()
+    }
+
+    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
+        Some(self.target().into())
+    }
+
+    fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
+        Some(Icon::new(if self.object.is_some() {
+            IconName::Table
+        } else {
+            IconName::Terminal
+        }))
+    }
+
+    fn show_toolbar(&self) -> bool {
+        false
+    }
+}
+
+impl Render for Console {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_results = self.page.is_some() || self.error.is_some() || self.running.is_some();
+        v_flex()
+            .size_full()
+            .overflow_hidden()
+            .key_context("DatabaseConsole")
+            .bg(cx.theme().colors().editor_background)
+            .on_action(cx.listener(|this, _: &RunQuery, window, cx| {
+                if this.editor.focus_handle(cx).contains_focused(window, cx) {
+                    this.run(false, false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &StopQuery, window, cx| this.stop(window, cx)))
+            .on_action(cx.listener(|this, _: &RunScript, window, cx| {
+                if this.editor.focus_handle(cx).contains_focused(window, cx) {
+                    this.run(false, true, window, cx)
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &GoToDefinition, window, cx| {
+                    this.go_to_definition(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &FindReferences, window, cx| {
+                    this.find_references(window, cx)
+                }),
+            )
+            .child(self.toolbar(cx))
+            .child(
+                div()
+                    .w_full()
+                    .when(show_results, |editor| editor.h(relative(0.33)))
+                    .when(!show_results, |editor| editor.flex_1())
+                    .min_h(rems(3.))
+                    .overflow_hidden()
+                    .child(self.editor.clone()),
+            )
+            .child(self.navigation_panel(cx))
+            .child(self.result_tabs(cx))
+            .when(show_results, |view| {
+                if let Some(edit) = &self.edit {
+                    view.child(self.edit_bar(edit, cx))
+                } else if self.running.is_some() && self.page.is_some() {
+                    view.child(h_flex().p_2().child(SpinnerLabel::new()))
+                } else {
+                    view.child(self.results_bar(cx))
+                }
+            })
+            .when_some(self.error.clone(), |view, error| {
+                view.child(
+                    h_flex()
+                        .p_2()
+                        .gap_2()
+                        .flex_none()
+                        .overflow_hidden()
+                        .child(
+                            Icon::new(IconName::CircleHelp)
+                                .size(IconSize::Small)
+                                .color(Color::Error),
+                        )
+                        .child(Label::new(error).color(Color::Error).line_clamp(3)),
+                )
+            })
+            .when_some(self.page.as_deref(), |view, page| {
+                if let Some(edit) = &self.edit {
+                    view.child(self.edit_body(edit))
+                } else if self.running.is_some() {
+                    view
+                } else if let Some(detail) = &self.detail {
+                    view.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(detail.clone()),
+                    )
+                } else if page.columns.is_empty() {
+                    view.child(
+                        h_flex()
+                            .flex_1()
+                            .justify_center()
+                            .gap_2()
+                            .child(Icon::new(IconName::Check).color(Color::Success))
+                            .child(Label::new(ui::t("Command completed"))),
+                    )
+                } else {
+                    let count = page.columns.len();
+                    view.child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(self.grid(page, cx)),
+                    )
+                    .when(count > COLUMNS_PER_VIEW, |view| {
+                        view.child(
+                            h_flex()
+                                .justify_end()
+                                .gap_1()
+                                .flex_none()
+                                .px_2()
+                                .child(
+                                    tool(
+                                        "previous-columns",
+                                        IconName::ChevronLeft,
+                                        ui::t("Previous columns"),
+                                    )
+                                    .disabled(self.column_start == 0)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.change_columns(false, cx)
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    Label::new(format!(
+                                        "{}–{} / {count}",
+                                        self.column_start + 1,
+                                        (self.column_start + COLUMNS_PER_VIEW).min(count)
+                                    ))
+                                    .size(LabelSize::Small),
+                                )
+                                .child(
+                                    tool(
+                                        "next-columns",
+                                        IconName::ChevronRight,
+                                        ui::t("Next columns"),
+                                    )
+                                    .disabled(self.column_start + COLUMNS_PER_VIEW >= count)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.change_columns(true, cx)),
+                                    ),
+                                ),
+                        )
+                    })
+                }
+            })
+    }
+}
+
+fn document_drafts(index: &str, page: &Page, row: usize) -> Option<(String, String)> {
+    if page.truncated {
+        return None;
+    }
+    let [Some(id), Some(sequence), Some(term), Some(document)] = page.rows.get(row)?.as_slice()
+    else {
+        return None;
+    };
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.len() > 512
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return None;
+    }
+    let sequence = sequence.parse::<u64>().ok()?;
+    let term = term.parse::<std::num::NonZeroU64>().ok()?;
+    let path = format!("/{index}/_doc/{id}?if_seq_no={sequence}&if_primary_term={term}");
+    let update = format!("PUT {path}\n{document}");
+    (update.len() <= MAX_CELL).then(|| (update, format!("DELETE {path}")))
+}
+
+fn clipboard_field(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return "NULL".into();
+    };
+    let mut value = value.replace(['\r', '\n', '\t'], " ");
+    if value.trim_start().starts_with(['=', '+', '-', '@']) && value.parse::<f64>().is_err() {
+        value.insert(0, '\'');
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_statement_does_not_execute_an_adjacent_mutation() {
+        let text = "SELECT 'a;b'; DELETE FROM books WHERE id = 1;";
+        assert_eq!(
+            current_statement(Engine::Sqlite, text, 4),
+            Ok("SELECT 'a;b'".into())
+        );
+        assert!(current_statement(Engine::Sqlite, text, 13).is_err());
+        assert_eq!(
+            current_statement(Engine::Sqlite, text, text.len()),
+            Ok("DELETE FROM books WHERE id = 1".into())
+        );
+    }
+
+    #[test]
+    fn identifies_an_ad_hoc_result_independently_of_the_original_object() {
+        let object = String::from("users");
+        let operation = Operation::Query("SELECT * FROM orders".into());
+        assert_eq!(result_object(&operation), None);
+        let browse = Operation::Browse {
+            object: object.clone(),
+            offset: 0,
+        };
+        assert_eq!(result_object(&browse), Some(&object));
+    }
+
+    #[test]
+    fn renders_singular_and_plural_row_counts() {
+        let mut page = Page::new(&["total"]);
+        page.push(vec![Some("4".into())]);
+        assert_eq!(row_count_label(&page), format!("1 {}", ui::t("row")));
+        page.push(vec![None]);
+        assert_eq!(row_count_label(&page), format!("2 {}", ui::t("rows")));
+        let page = Page {
+            affected: 1,
+            ..Page::default()
+        };
+        assert_eq!(
+            row_count_label(&page),
+            format!("1 {}", ui::t("row affected"))
+        );
+    }
+
+    #[test]
+    fn keeps_the_sqlite_file_name_visible() {
+        assert_eq!(
+            sqlite_target("Local", "/a/long/path/dev.sqlite"),
+            "Local · dev.sqlite"
+        );
+    }
+
+    #[test]
+    fn creates_a_quoted_read_template_without_altering_user_input() {
+        let request = Operation::Describe("t`\";test".to_owned());
+        assert_eq!(
+            initial_text(Engine::Mysql, &request),
+            "SELECT * FROM `t``\";test` LIMIT 200"
+        );
+        assert_eq!(
+            initial_text(Engine::Sqlite, &request),
+            "SELECT * FROM \"t`\"\";test\" LIMIT 200"
+        );
+        let text = "SELECT 'one;two'".to_string();
+        assert_eq!(
+            initial_text(Engine::Postgres, &Operation::Query(text.clone())),
+            text
+        );
+    }
+
+    #[test]
+    fn requires_a_version_and_preserves_raw_json_in_document_drafts() {
+        let amount = r#"{"price":123456789012345678.0987654321}"#;
+        let mut page = Page::new(&["_id", "_seq_no", "_primary_term", "_source"]);
+        page.push(vec![
+            Some("one".into()),
+            Some("2".into()),
+            Some("1".into()),
+            Some(amount.into()),
+        ]);
+        let target = "/books/_doc/one?if_seq_no=2&if_primary_term=1";
+        assert_eq!(
+            document_drafts("books", &page, 0),
+            Some((
+                format!("PUT {target}\n{amount}"),
+                format!("DELETE {target}")
+            ))
+        );
+        page.push(vec![
+            Some("two".into()),
+            None,
+            Some("1".into()),
+            Some(amount.into()),
+        ]);
+        assert!(document_drafts("books", &page, 1).is_none());
+        page.truncated = true;
+        assert!(document_drafts("books", &page, 0).is_none());
+    }
+
+    #[test]
+    fn sharing_keeps_only_the_selection_and_preserves_sensitive_column_labels() -> anyhow::Result<()>
+    {
+        let mut page = Page::new(&["id", "password"]);
+        page.push(vec![Some("1".into()), Some("example".into())]);
+        page.push(vec![Some("2".into()), None]);
+        let view = Selection::Cell(0, 1)
+            .project(&page)
+            .ok_or_else(|| anyhow::anyhow!("selected cell missing"))?;
+        assert_eq!(view.columns, ["password"]);
+        assert_eq!(view.rows.len(), 1);
+        assert!(!view.agent_summary(true).to_string().contains("example"));
+        assert_eq!(
+            Selection::Column(0)
+                .project(&page)
+                .ok_or_else(|| anyhow::anyhow!("selected column missing"))?
+                .rows,
+            vec![vec![Some(String::from("1"))], vec![Some(String::from("2"))]]
+        );
+        assert_eq!(
+            Selection::Row(1)
+                .project(&page)
+                .ok_or_else(|| anyhow::anyhow!("selected row missing"))?
+                .rows,
+            vec![vec![Some(String::from("2")), None]]
+        );
+        assert!(Selection::Cell(2, 0).project(&page).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn protects_tabular_clipboard_boundaries() {
+        assert_eq!(clipboard_field(None), "NULL");
+        assert_eq!(clipboard_field(Some("")), "");
+        assert_eq!(clipboard_field(Some("=SUM(1)\t\n")), "'=SUM(1)  ");
+        assert_eq!(clipboard_field(Some("-7.0100")), "-7.0100");
+    }
+}

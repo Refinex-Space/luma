@@ -85,7 +85,15 @@ impl MarkdownElement {
                     builder,
                     &source_range,
                     markdown_end,
-                    paragraph.text_align,
+                    paragraph.text_align.or_else(|| {
+                        (self.markdown.read(cx).options.document_extensions
+                            && !builder.table.in_cell
+                            && matches!(
+                                paragraph.contents.as_slice(),
+                                [HtmlParagraphChunk::Image(_)]
+                            ))
+                        .then_some(TextAlign::Center)
+                    }),
                 );
                 self.render_html_paragraph(
                     &paragraph.contents,
@@ -136,7 +144,18 @@ impl MarkdownElement {
                 self.render_html_table(table, source_allocator, builder, markdown_end, cx);
             }
             ParsedHtmlElement::Image(image) => {
-                self.render_html_image(image, builder, cx);
+                if self.markdown.read(cx).options.document_extensions && !builder.table.in_cell {
+                    self.push_markdown_paragraph(
+                        builder,
+                        &source_range,
+                        markdown_end,
+                        Some(TextAlign::Center),
+                    );
+                    self.render_html_image(image, builder, cx);
+                    self.pop_markdown_paragraph(builder);
+                } else {
+                    self.render_html_image(image, builder, cx);
+                }
             }
         }
     }
@@ -213,6 +232,7 @@ impl MarkdownElement {
         let colors = self.style.effective_theme(cx).colors();
         let border_color = colors.border;
         let header_background = colors.title_bar_background;
+        let striped = !self.markdown.read(cx).options.document_extensions;
         let alternating_row_background = colors.panel_background;
         let total_rows = table.header.len() + table.body.len();
         let mut grid_occupied = vec![vec![false; max_column_count]; total_rows];
@@ -278,7 +298,7 @@ impl MarkdownElement {
                     .py_1()
                     .h_full()
                     .when(cell.is_header, |this| this.bg(header_background))
-                    .when(!cell.is_header && row_index % 2 == 1, |this| {
+                    .when(striped && !cell.is_header && row_index % 2 == 1, |this| {
                         this.bg(alternating_row_background)
                     });
 
@@ -341,7 +361,7 @@ impl MarkdownElement {
                         .when(column_index > 0, |this| this.border_l_1())
                         .when(row_index > 0, |this| this.border_t_1())
                         .border_color(border_color)
-                        .when(row_index % 2 == 1, |this| {
+                        .when(striped && row_index % 2 == 1, |this| {
                             this.bg(alternating_row_background)
                         }),
                     &table.source_range,

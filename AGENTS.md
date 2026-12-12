@@ -134,6 +134,9 @@ Other entities can then register a callback to handle these events by doing `cx.
 
 ## Build guidelines
 
+- Build Luma with `cargo build --locked -p zed --bin zed`. The binary still uses the upstream name.
+- Cargo defaults to the desktop crate. Select the affected package explicitly, e.g. `cargo test --locked -p i18n --lib valid_catalog`.
+- For package linting use `./script/clippy -p i18n` or `.\script\clippy.ps1 -p i18n` in PowerShell. Omitting `-p` checks the whole workspace.
 - Use `./script/clippy` instead of `cargo clippy`
 
 # Pull request hygiene

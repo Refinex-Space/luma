@@ -39,6 +39,7 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::message_editor::QualityContext;
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
@@ -3856,7 +3857,11 @@ impl AgentPanel {
 
     fn copy_thread_to_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.active_native_agent_thread(cx) else {
-            Self::show_deferred_toast(&self.workspace, "No active native thread to copy", cx);
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("No active native thread to copy"),
+                cx,
+            );
             return;
         };
 
@@ -3877,7 +3882,7 @@ impl AgentPanel {
                         workspace.show_toast(
                             workspace::Toast::new(
                                 workspace::notifications::NotificationId::unique::<ThreadCopiedToast>(),
-                                "Thread copied to clipboard (base64 encoded)",
+                                ui::t("Thread copied to clipboard (base64 encoded)"),
                             )
                             .autohide(),
                             cx,
@@ -3891,19 +3896,19 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
-    fn show_deferred_toast(
+    pub(super) fn show_deferred_toast(
         workspace: &WeakEntity<workspace::Workspace>,
-        message: &'static str,
+        message: impl Into<std::borrow::Cow<'static, str>> + 'static,
         cx: &mut App,
     ) {
         let workspace = workspace.clone();
         cx.defer(move |cx| {
             if let Some(workspace) = workspace.upgrade() {
                 workspace.update(cx, |workspace, cx| {
-                    struct ClipboardToast;
+                    struct AgentPanelToast;
                     workspace.show_toast(
                         workspace::Toast::new(
-                            workspace::notifications::NotificationId::unique::<ClipboardToast>(),
+                            workspace::notifications::NotificationId::unique::<AgentPanelToast>(),
                             message,
                         )
                         .autohide(),
@@ -3916,17 +3921,25 @@ impl AgentPanel {
 
     fn load_thread_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_open_project(cx) {
-            Self::show_deferred_toast(&self.workspace, "Open a project to load a thread", cx);
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("Open a project to load a thread"),
+                cx,
+            );
             return;
         }
 
         let Some(clipboard) = cx.read_from_clipboard() else {
-            Self::show_deferred_toast(&self.workspace, "No clipboard content available", cx);
+            Self::show_deferred_toast(&self.workspace, ui::t("No clipboard content available"), cx);
             return;
         };
 
         let Some(encoded) = clipboard.text() else {
-            Self::show_deferred_toast(&self.workspace, "Clipboard does not contain text", cx);
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("Clipboard does not contain text"),
+                cx,
+            );
             return;
         };
 
@@ -3936,7 +3949,7 @@ impl AgentPanel {
             Err(_) => {
                 Self::show_deferred_toast(
                     &self.workspace,
-                    "Failed to decode clipboard content (expected base64)",
+                    ui::t("Failed to decode clipboard content (expected base64)"),
                     cx,
                 );
                 return;
@@ -3948,7 +3961,7 @@ impl AgentPanel {
             Err(_) => {
                 Self::show_deferred_toast(
                     &self.workspace,
-                    "Failed to parse thread data from clipboard",
+                    ui::t("Failed to parse thread data from clipboard"),
                     cx,
                 );
                 return;
@@ -3979,7 +3992,7 @@ impl AgentPanel {
                         workspace.show_toast(
                             workspace::Toast::new(
                                 workspace::notifications::NotificationId::unique::<ThreadLoadedToast>(),
-                                "Thread loaded from clipboard",
+                                ui::t("Thread loaded from clipboard"),
                             )
                             .autohide(),
                             cx,
@@ -4000,17 +4013,25 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let Some(thread_id) = self.active_thread_id(cx) else {
-            Self::show_deferred_toast(&self.workspace, "No active thread", cx);
+            Self::show_deferred_toast(&self.workspace, ui::t("No active thread"), cx);
             return;
         };
 
         let Some(store) = ThreadMetadataStore::try_global(cx) else {
-            Self::show_deferred_toast(&self.workspace, "Thread metadata store not available", cx);
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("Thread metadata store not available"),
+                cx,
+            );
             return;
         };
 
         let Some(metadata) = store.read(cx).entry(thread_id).cloned() else {
-            Self::show_deferred_toast(&self.workspace, "No metadata found for active thread", cx);
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("No metadata found for active thread"),
+                cx,
+            );
             return;
         };
 
@@ -4028,7 +4049,11 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let Some(store) = ThreadMetadataStore::try_global(cx) else {
-            Self::show_deferred_toast(&self.workspace, "Thread metadata store not available", cx);
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("Thread metadata store not available"),
+                cx,
+            );
             return;
         };
 
@@ -4108,6 +4133,78 @@ impl AgentPanel {
             BaseView::AgentThread { conversation_view } => Some(conversation_view),
             _ => None,
         }
+    }
+
+    pub fn add_quality_context(
+        workspace: Entity<Workspace>,
+        buffer: Entity<language::Buffer>,
+        range: std::ops::Range<text::Anchor>,
+        summary: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        let panel = workspace
+            .read(cx)
+            .panel::<Self>(cx)
+            .filter(|panel| panel.read(cx).enabled(cx))
+            .context("Enable the Agent panel to add this issue.")?;
+        // Focusing an uninitialized panel can spawn the user's default terminal.
+        let targets_terminal = match &panel.read(cx).base_view {
+            BaseView::Terminal { .. } => true,
+            BaseView::AgentThread { .. } => false,
+            BaseView::Uninitialized => panel.read(cx).should_create_terminal_for_new_entry(cx),
+        };
+        anyhow::ensure!(
+            !targets_terminal,
+            ui::t(
+                "Open an Agent thread to add this issue. Terminal sessions do not support drafts."
+            )
+        );
+        // Capture the issue before opening the panel. Session startup can outlive the source revision.
+        let snapshot = buffer.read(cx).snapshot();
+        anyhow::ensure!(
+            range.start.is_valid(&snapshot) && range.end.is_valid(&snapshot),
+            ui::t("This issue has changed. Run code analysis again.")
+        );
+        let points = range.to_point(&snapshot);
+        anyhow::ensure!(
+            points.start < points.end,
+            ui::t("This issue has no source selection.")
+        );
+        let abs_path = buffer
+            .read(cx)
+            .project_path(cx)
+            .and_then(|path| {
+                workspace
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .absolute_path(&path, cx)
+            })
+            .context("The issue file is no longer in this project.")?;
+        let context = QualityContext {
+            buffer,
+            uri: MentionUri::Selection {
+                abs_path: Some(abs_path),
+                line_range: points.start.row..=points.end.row,
+                column: None,
+            },
+            content: snapshot.text_for_range(range).collect(),
+            summary,
+        };
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.focus_panel::<Self>(window, cx)
+            })
+            .context("The Agent panel is unavailable.")?;
+        let conversation = panel
+            .read(cx)
+            .active_conversation_view()
+            .cloned()
+            .context("Open an Agent thread to add this issue.")?;
+        conversation.update(cx, |conversation, cx| {
+            conversation.insert_quality_context(context, window, cx)
+        })
     }
 
     pub(crate) fn visible_conversation_view(&self) -> Option<&Entity<ConversationView>> {
@@ -5192,7 +5289,7 @@ impl Panel for AgentPanel {
     }
 
     fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
-        Some("Agent Panel")
+        Some(ui::t("Agent Panel"))
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {
@@ -5548,7 +5645,7 @@ impl AgentPanel {
                                         .icon_size(IconSize::Small)
                                         .tooltip(move |_window, cx| {
                                             Tooltip::with_meta(
-                                                "Title generation failed. Click to retry.",
+                                                ui::t("Title generation failed. Click to retry."),
                                                 None,
                                                 title_generation_error.clone(),
                                                 cx,
@@ -5616,11 +5713,13 @@ impl AgentPanel {
                             .into_any_element()
                     }
                 } else {
-                    Label::new("Terminal").into_any_element()
+                    Label::new(ui::t("Terminal")).into_any_element()
                 }
             }
 
-            VisibleSurface::Uninitialized => Label::new("Agent").truncate().into_any_element(),
+            VisibleSurface::Uninitialized => {
+                Label::new(ui::t("Agent")).truncate().into_any_element()
+            }
         };
 
         let toolbar_bg = cx.theme().colors().tab_bar_background;
@@ -5654,7 +5753,7 @@ impl AgentPanel {
                             .child(
                                 IconButton::new("edit_tile", IconName::Pencil)
                                     .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text("Edit Thread Title")),
+                                    .tooltip(Tooltip::text(ui::t("Edit Thread Title"))),
                             ),
                     )
             })
@@ -5664,7 +5763,7 @@ impl AgentPanel {
     fn show_no_thread_summary_model_toast(workspace: Entity<Workspace>, cx: &mut App) {
         workspace.update(cx, |workspace, cx| {
             let toast = StatusToast::new(
-                "No model is configured for summarizing thread titles.",
+                ui::t("No model is configured for summarizing thread titles."),
                 cx,
                 |this, _cx| {
                     this.icon(
@@ -5809,7 +5908,7 @@ impl AgentPanel {
                     .icon_size(IconSize::Small),
                 move |_window, cx| {
                     Tooltip::for_action_in(
-                        "Toggle Agent Menu",
+                        ui::t("Toggle Agent Menu"),
                         &ToggleOptionsMenu,
                         &focus_handle,
                         cx,
@@ -5824,11 +5923,11 @@ impl AgentPanel {
                         menu = menu.context(menu_action_context.clone());
 
                         if has_thread_messages {
-                            menu = menu.header("Current Thread");
+                            menu = menu.header(ui::t("Current Thread"));
 
                             if let Some(conversation_view) = conversation_view.as_ref() {
                                 if can_regenerate_thread_title {
-                                    menu = menu.entry("Regenerate Thread Title", None, {
+                                    menu = menu.entry(ui::t("Regenerate Thread Title"), None, {
                                         let conversation_view = conversation_view.clone();
                                         let workspace = workspace.clone();
                                         move |_, cx| {
@@ -5845,7 +5944,7 @@ impl AgentPanel {
                                     conversation_view.read(cx).root_thread_view();
                                 if let Some(thread_view) = root_thread_view {
                                     let workspace = workspace.clone();
-                                    menu = menu.entry("Open Thread as Markdown", None, {
+                                    menu = menu.entry(ui::t("Open Thread as Markdown"), None, {
                                         move |window, cx| {
                                             if let Some(workspace) = workspace.upgrade() {
                                                 thread_view.update(cx, |thread_view, cx| {
@@ -5862,13 +5961,17 @@ impl AgentPanel {
 
                                 if can_fork_thread {
                                     let agent_panel = agent_panel.clone();
-                                    menu = menu.entry("Fork Thread", None, move |window, cx| {
-                                        agent_panel
-                                            .update(cx, |agent_panel, cx| {
-                                                agent_panel.fork_thread(window, cx)
-                                            })
-                                            .log_err();
-                                    });
+                                    menu = menu.entry(
+                                        ui::t("Fork Thread"),
+                                        None,
+                                        move |window, cx| {
+                                            agent_panel
+                                                .update(cx, |agent_panel, cx| {
+                                                    agent_panel.fork_thread(window, cx)
+                                                })
+                                                .log_err();
+                                        },
+                                    );
                                 }
 
                                 menu = menu.separator();
@@ -5877,16 +5980,16 @@ impl AgentPanel {
 
                         if !showing_terminal {
                             menu = menu
-                                .header("MCP Servers")
+                                .header(ui::t("MCP Servers"))
                                 .action(
-                                    "Add Server…",
+                                    ui::t("Add Server…"),
                                     Box::new(zed_actions::OpenSettingsAt {
                                         path: "context_servers".to_string(),
                                         target: None,
                                     }),
                                 )
                                 .action(
-                                    "Install New Servers…",
+                                    ui::t("Install New Servers…"),
                                     Box::new(zed_actions::Extensions {
                                         category_filter: Some(
                                             zed_actions::ExtensionCategoryFilter::ContextServers,
@@ -5895,8 +5998,8 @@ impl AgentPanel {
                                     }),
                                 )
                                 .separator()
-                                .header("Context")
-                                .action("Skills", Box::new(ManageSkills));
+                                .header(ui::t("Context"))
+                                .action(ui::t("Skills"), Box::new(ManageSkills));
 
                             if project_agents_md_path.is_some() || global_agents_md_loaded {
                                 if global_agents_md_loaded {
@@ -5907,7 +6010,7 @@ impl AgentPanel {
                                             h_flex()
                                                 .w_full()
                                                 .gap_1()
-                                                .child(Label::new("Open Global Rules"))
+                                                .child(Label::new(ui::t("Open Global Rules")))
                                                 .child(
                                                     Label::new("(AGENTS.md)")
                                                         .color(Color::Muted)
@@ -5932,7 +6035,7 @@ impl AgentPanel {
                                             h_flex()
                                                 .w_full()
                                                 .gap_1()
-                                                .child(Label::new("Open Project Rules"))
+                                                .child(Label::new(ui::t("Open Project Rules")))
                                                 .child(
                                                     Label::new("(AGENTS.md)")
                                                         .color(Color::Muted)
@@ -5953,13 +6056,16 @@ impl AgentPanel {
 
                             menu = menu
                                 .separator()
-                                .action("Profiles", Box::new(ManageProfiles::default()));
+                                .action(ui::t("Profiles"), Box::new(ManageProfiles::default()));
                         }
 
                         menu = menu
-                            .action("Settings", Box::new(OpenSettings))
+                            .action(ui::t("Settings"), Box::new(OpenSettings))
                             .separator()
-                            .action("Toggle Threads Sidebar", Box::new(ToggleWorkspaceSidebar));
+                            .action(
+                                ui::t("Toggle Threads Sidebar"),
+                                Box::new(ToggleWorkspaceSidebar),
+                            );
 
                         let auth_status = conversation_view
                             .as_ref()
@@ -5972,14 +6078,15 @@ impl AgentPanel {
                                 .embedded_view(cx.new(|cx| AgentAccountLabels::new(status, cx)));
                         }
                         if has_auth_methods {
-                            menu = menu.action("Reauthenticate", Box::new(ReauthenticateAgent))
+                            menu =
+                                menu.action(ui::t("Reauthenticate"), Box::new(ReauthenticateAgent))
                         }
                         if supports_logout {
-                            menu = menu.action("Log Out", Box::new(LogoutAgent))
+                            menu = menu.action(ui::t("Log Out"), Box::new(LogoutAgent))
                         }
 
                         if let Some(conversation_view) = conversation_view.as_ref() {
-                            menu = menu.entry("Reload Agent", None, {
+                            menu = menu.entry(ui::t("Reload Agent"), None, {
                                 let conversation_view = conversation_view.clone();
                                 move |window, cx| {
                                     conversation_view.update(cx, |conversation_view, cx| {
@@ -6023,7 +6130,7 @@ impl AgentPanel {
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
 
         let (selected_agent_custom_icon, selected_agent_label) = if showing_terminal {
-            (None, SharedString::from("Terminal"))
+            (None, SharedString::from(ui::t("Terminal")))
         } else if let Agent::Custom { id, .. } = &self.selected_agent {
             let store = agent_server_store.read(cx);
             let icon = store.agent_icon(&id);
@@ -6088,7 +6195,7 @@ impl AgentPanel {
                         )
                         .when(supports_terminal, |menu| {
                             menu.item(
-                                ContextMenuEntry::new("Terminal")
+                                ContextMenuEntry::new(ui::t("Terminal"))
                                     .when(showing_terminal, |this| this.action(Box::new(NewThread)))
                                     .when(!showing_terminal, |this| {
                                         this.action(Box::new(NewTerminalThread))
@@ -6149,7 +6256,7 @@ impl AgentPanel {
                                 .collect::<Vec<_>>();
 
                             if !agent_items.is_empty() {
-                                menu = menu.separator().header("External Agents");
+                                menu = menu.separator().header(ui::t("External Agents"));
                             }
                             for item in &agent_items {
                                 let mut entry = ContextMenuEntry::new(item.display_name.clone());
@@ -6209,7 +6316,7 @@ impl AgentPanel {
                         })
                         .separator()
                         .item(
-                            ContextMenuEntry::new("Add More Agents")
+                            ContextMenuEntry::new(ui::t("Add More Agents"))
                                 .icon(IconName::Plus)
                                 .icon_color(Color::Muted)
                                 .handler({
@@ -6230,15 +6337,17 @@ impl AgentPanel {
 
         let has_custom_icon = selected_agent_custom_icon.is_some();
         let selected_agent_builtin_icon = if showing_terminal {
-            Some(IconName::Terminal)
+            IconName::Terminal
         } else {
-            self.selected_agent.icon()
+            self.selected_agent.icon().unwrap_or(IconName::Sparkle)
         };
         let selected_agent_label_for_tooltip = selected_agent_label.clone();
 
-        let selected_agent = div()
+        let selected_agent = h_flex()
             .id("selected_agent_icon")
-            .px_0p5()
+            .flex_none()
+            .justify_center()
+            .size_5()
             .when_some(selected_agent_custom_icon, |this, icon_path| {
                 this.child(
                     Icon::from_external_svg(icon_path)
@@ -6247,15 +6356,13 @@ impl AgentPanel {
                 )
             })
             .when(!has_custom_icon, |this| {
-                this.when_some(selected_agent_builtin_icon, |this, icon| {
-                    this.child(Icon::new(icon).color(Color::Muted))
-                })
+                this.child(Icon::new(selected_agent_builtin_icon).color(Color::Accent))
             })
             .tooltip(move |_, cx| {
                 Tooltip::with_meta(
                     selected_agent_label_for_tooltip.clone(),
                     None,
-                    "Selected Agent",
+                    ui::t("Selected Agent"),
                     cx,
                 )
             });
@@ -6290,12 +6397,14 @@ impl AgentPanel {
 
         let is_full_screen = self.is_zoomed(window, cx);
         let (icon_name, tooltip_text) = if is_full_screen {
-            (IconName::Minimize, "Disable Full Screen")
+            (IconName::Minimize, ui::t("Disable Full Screen"))
         } else {
-            (IconName::Maximize, "Enable Full Screen")
+            (IconName::Maximize, ui::t("Enable Full Screen"))
         };
         let full_screen_button = IconButton::new("toggle-full-screen", icon_name)
             .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .aria_label(tooltip_text)
             .toggle_state(is_full_screen)
             .tooltip(move |_, cx| Tooltip::for_action(tooltip_text, &ToggleZoom, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -6314,21 +6423,25 @@ impl AgentPanel {
             .justify_between();
 
         let empty_thread_title = matches!(mode, ToolbarMode::EmptyThread).then(|| {
-            Label::new(format!("New {} Thread", selected_agent_label))
-                .color(Color::Muted)
-                .truncate()
-                .into_any_element()
+            Label::new(crate::draft_prompt_store::new_thread_label(
+                &selected_agent_label,
+            ))
+            .weight(gpui::FontWeight::MEDIUM)
+            .truncate()
+            .into_any_element()
         });
 
         let toolbar_content = {
             let new_thread_menu = PopoverMenu::new("new_thread_menu")
                 .trigger_with_tooltip(
                     IconButton::new("new_thread_menu_btn", IconName::Plus)
+                        .aria_label(ui::t("New Thread"))
+                        .icon_color(Color::Muted)
                         .icon_size(IconSize::Small),
                     {
                         move |_window, cx| {
                             Tooltip::for_action_in(
-                                "New Thread\u{2026}",
+                                format!("{}…", ui::t("New Thread")),
                                 &ToggleNewThreadMenu,
                                 &focus_handle,
                                 cx,
@@ -6355,8 +6468,8 @@ impl AgentPanel {
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .gap(DynamicSpacing::Base04.rems(cx))
-                        .pl(DynamicSpacing::Base04.rems(cx))
+                        .gap(DynamicSpacing::Base06.rems(cx))
+                        .pl(DynamicSpacing::Base08.rems(cx))
                         .child(selected_agent.into_any_element())
                         .child(match empty_thread_title {
                             Some(title) => title,
@@ -6382,9 +6495,9 @@ impl AgentPanel {
             .h(Tab::container_height(cx))
             .flex_shrink_0()
             .max_w_full()
-            .bg(cx.theme().colors().tab_bar_background)
+            .bg(cx.theme().colors().panel_background)
             .border_b_1()
-            .border_color(cx.theme().colors().border)
+            .border_color(cx.theme().colors().border_variant)
             .child(toolbar_content)
     }
 
@@ -6478,7 +6591,7 @@ impl AgentPanel {
 
         Some(
             div()
-                .bg(cx.theme().colors().editor_background)
+                .bg(cx.theme().colors().panel_background)
                 .child(self.new_user_onboarding.clone()),
         )
     }
@@ -9613,6 +9726,109 @@ mod tests {
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
         }
+    }
+
+    #[gpui::test]
+    async fn test_quality_context_appends_issue_snapshot_to_draft(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let (workspace, project) = panel.read_with(&cx, |panel, _| {
+            (
+                panel.workspace.upgrade().expect("workspace"),
+                panel.project.clone(),
+            )
+        });
+        let buffer = project
+            .update(&mut cx, |project, cx| {
+                let path = project
+                    .find_project_path("file.txt", cx)
+                    .expect("issue file");
+                project.open_buffer(path, cx)
+            })
+            .await
+            .expect("issue buffer");
+        let (release, ready) = async_channel::bounded(1);
+        let conversation = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_draft_with_server(
+                Rc::new(DelayedSelectionAgentServer { ready }),
+                window,
+                cx,
+            );
+            panel.active_conversation_view().cloned().expect("draft")
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let other = project.update(cx, |project, cx| {
+                project.create_local_buffer("unrelated editor", None, false, cx)
+            });
+            let editor = cx.new(|cx| Editor::for_buffer(other, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+        });
+        let add_issue = |summary: &str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let source = buffer.read(cx);
+                AgentPanel::add_quality_context(
+                    workspace.clone(),
+                    buffer.clone(),
+                    source.anchor_before(6)..source.anchor_after(11),
+                    summary.to_owned(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        buffer.update(&mut cx, |buffer, cx| {
+            buffer.set_text("first\nissue\n", cx);
+        });
+        add_issue("Explain rule S1", &mut cx).expect("queue issue");
+        assert!(conversation.read_with(&cx, |view, _| view.has_pending_selections()));
+        buffer.update(&mut cx, |buffer, cx| {
+            buffer.set_text("first\nother\n", cx);
+        });
+        release.try_send(()).expect("release agent startup");
+        cx.run_until_parked();
+        let thread = conversation.read_with(&cx, |view, _| {
+            view.active_thread().cloned().expect("thread")
+        });
+        let draft = thread.read_with(&cx, |thread, _| thread.message_editor.clone());
+        draft.update_in(&mut cx, |editor, window, cx| {
+            editor.set_cursor_offset(0, window, cx);
+        });
+        add_issue("Fix rule S2", &mut cx).expect("append issue");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(draft.focus_handle(cx).is_focused(window));
+            assert!(thread.read(cx).thread.read(cx).entries().is_empty());
+            assert!(!thread.read(cx).has_queued_messages());
+        });
+        let (blocks, _) = draft
+            .update(&mut cx, |editor, cx| editor.contents(true, cx))
+            .await
+            .expect("draft context");
+        let mut chunks = Vec::new();
+        for block in blocks {
+            match block {
+                acp_v2::ContentBlock::Resource(resource) => {
+                    if let acp_v2::EmbeddedResourceResource::TextResourceContents(content) =
+                        resource.resource
+                    {
+                        assert!(content.uri.ends_with("file.txt#L2:2"));
+                        chunks.push(content.text);
+                    }
+                }
+                acp_v2::ContentBlock::Text(text) => chunks.push(text.text.trim().to_owned()),
+                _ => {}
+            }
+        }
+        assert_eq!(chunks, ["issue", "Explain rule S1", "other", "Fix rule S2"]);
+
+        draft.update(&mut cx, |editor, cx| editor.set_read_only(true, cx));
+        assert!(add_issue("read-only", &mut cx).is_err());
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .insert_test_terminal("Terminal", true, window, cx)
+                .expect("display-only terminal");
+        });
+        let error = add_issue("terminal", &mut cx).expect_err("terminal must reject drafts");
+        assert!(error.to_string().contains("Terminal"));
     }
 
     #[gpui::test]

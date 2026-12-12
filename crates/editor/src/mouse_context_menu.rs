@@ -9,7 +9,7 @@ use crate::{
 use gpui::prelude::FluentBuilder;
 use gpui::{Context, DismissEvent, Entity, Focusable as _, Pixels, Point, Subscription, Window};
 use project::DisableAiSettings;
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 use text::PointUtf16;
 use workspace::OpenInTerminal;
 use zed_actions::agent::AddSelectionToThread;
@@ -175,6 +175,15 @@ pub fn deploy_context_menu(
             return;
         };
         menu
+    } else if (editor.markdown_writing_surface || editor.project.is_none())
+        && editor.can_use_markdown_tools(cx)
+    {
+        if !display_ranges(&display_map, &editor.selections).any(|range| range.contains(&point)) {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_anchor_ranges([source_anchor..source_anchor]);
+            });
+        }
+        editor.markdown_context_menu(window, cx)
     } else {
         // Don't show context menu for inline editors (only applies to default menu)
         if !editor.mode().is_full() {
@@ -182,9 +191,9 @@ pub fn deploy_context_menu(
         }
 
         // Don't show the context menu if there isn't a project associated with this editor
-        let Some(project) = editor.project.clone() else {
+        if editor.project.is_none() {
             return;
-        };
+        }
 
         let snapshot = editor.snapshot(window, cx);
         let display_map = editor.display_snapshot(cx);
@@ -198,139 +207,7 @@ pub fn deploy_context_menu(
             });
         }
 
-        let focus = window.focused(cx);
-        let has_reveal_target = editor.target_file(cx).is_some();
-        let has_selections = editor
-            .selections
-            .all::<PointUtf16>(&display_map)
-            .into_iter()
-            .any(|s| !s.is_empty());
-        let has_git_repo =
-            buffer
-                .anchor_to_buffer_anchor(anchor)
-                .is_some_and(|(buffer_anchor, _)| {
-                    project
-                        .read(cx)
-                        .git_store()
-                        .read(cx)
-                        .repository_and_path_for_buffer_id(buffer_anchor.buffer_id, cx)
-                        .is_some()
-                });
-
-        let evaluate_selection = window.is_action_available(&EvaluateSelectedText, cx);
-        let run_to_cursor = window.is_action_available(&RunToCursor, cx);
-        let format_selections = window.is_action_available(&FormatSelections, cx);
-        let disable_ai = DisableAiSettings::is_ai_disabled_for_buffer(
-            editor.buffer.read(cx).as_singleton().as_ref(),
-            cx,
-        );
-
-        let is_markdown = editor
-            .buffer()
-            .read(cx)
-            .as_singleton()
-            .and_then(|buffer| buffer.read(cx).language())
-            .is_some_and(|language| language.name().as_ref() == "Markdown");
-
-        let is_svg = editor
-            .buffer()
-            .read(cx)
-            .as_singleton()
-            .and_then(|buffer| buffer.read(cx).file())
-            .is_some_and(|file| {
-                std::path::Path::new(file.file_name(cx))
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
-            });
-
-        ui::ContextMenu::build(window, cx, |menu, _window, _cx| {
-            let builder = menu
-                .on_blur_subscription(Subscription::new(|| {}))
-                .when(run_to_cursor, |builder| {
-                    builder.action("Run to Cursor", Box::new(RunToCursor))
-                })
-                .when(evaluate_selection && has_selections, |builder| {
-                    builder.action("Evaluate Selection", Box::new(EvaluateSelectedText))
-                })
-                .when(
-                    run_to_cursor || (evaluate_selection && has_selections),
-                    |builder| builder.separator(),
-                )
-                .action("Go to Definition", Box::new(GoToDefinition::default()))
-                .action("Go to Declaration", Box::new(GoToDeclaration::default()))
-                .action(
-                    "Go to Type Definition",
-                    Box::new(GoToTypeDefinition::default()),
-                )
-                .action(
-                    "Go to Implementation",
-                    Box::new(GoToImplementation::default()),
-                )
-                .action(
-                    "Find All References",
-                    Box::new(FindAllReferences::default()),
-                )
-                .action(
-                    "Show Incoming Calls",
-                    Box::new(zed_actions::ShowIncomingCalls),
-                )
-                .action(
-                    "Show Outgoing Calls",
-                    Box::new(zed_actions::ShowOutgoingCalls),
-                )
-                .separator()
-                .action("Rename Symbol", Box::new(Rename))
-                .action("Format Buffer", Box::new(Format))
-                .when(format_selections, |cx| {
-                    cx.action("Format Selections", Box::new(FormatSelections))
-                })
-                .action(
-                    "Show Code Actions",
-                    Box::new(ToggleCodeActions {
-                        deployed_from: None,
-                        quick_launch: false,
-                    }),
-                )
-                .when(!disable_ai && has_selections, |this| {
-                    this.action("Add to Agent Thread", Box::new(AddSelectionToThread))
-                })
-                .separator()
-                .action("Cut", Box::new(Cut))
-                .action("Copy", Box::new(Copy))
-                .action("Copy and Trim", Box::new(CopyAndTrim))
-                .action("Paste", Box::new(Paste))
-                .separator()
-                .action_disabled_when(
-                    !has_reveal_target,
-                    ui::utils::reveal_in_file_manager_label(false),
-                    Box::new(RevealInFileManager),
-                )
-                .when(is_markdown, |builder| {
-                    builder.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
-                })
-                .when(is_svg, |builder| {
-                    builder.action("Open SVG Preview", Box::new(OpenSvgPreview))
-                })
-                .action_disabled_when(
-                    !has_reveal_target,
-                    "Open in Terminal",
-                    Box::new(OpenInTerminal),
-                )
-                .action_disabled_when(
-                    !has_git_repo,
-                    "Copy Permalink to Line",
-                    Box::new(CopyPermalinkToLine),
-                )
-                .action_disabled_when(
-                    !has_git_repo,
-                    "View File History",
-                    Box::new(git::FileHistory),
-                );
-            match focus {
-                Some(focus) => builder.context(focus),
-                None => builder,
-            }
-        })
+        editor.build_editor_menu(anchor, None, window, cx)
     };
 
     editor.mouse_context_menu = match position {
@@ -358,6 +235,335 @@ pub fn deploy_context_menu(
         }
     };
     cx.notify();
+}
+
+type DispatchFromSource = Rc<dyn Fn(Box<dyn gpui::Action>, &mut Window, &mut gpui::App)>;
+
+struct RenderedDocument {
+    target: markdown::MarkdownMenuTarget,
+    dispatch: DispatchFromSource,
+}
+
+impl Editor {
+    /// Translate a right click in a writing excerpt back into its document buffer.
+    pub fn markdown_context_range(
+        &self,
+        position: Point<Pixels>,
+        cx: &mut gpui::App,
+    ) -> Option<Range<usize>> {
+        if !self.last_bounds.as_ref()?.contains(&position) {
+            return None;
+        }
+        let point = self
+            .last_position_map
+            .as_ref()?
+            .point_for_position(position)
+            .nearest_valid;
+        let display = self.display_snapshot(cx);
+        let offset = point.to_offset(&display, text::Bias::Left);
+        let selection = self
+            .selections
+            .newest::<multi_buffer::MultiBufferOffset>(&display)
+            .range();
+        let range = if selection.contains(&offset) {
+            selection
+        } else {
+            offset..offset
+        };
+        let (_, range) = display.buffer_snapshot().range_to_buffer_range(range)?;
+        Some(range)
+    }
+
+    pub fn rendered_markdown_menu(
+        &mut self,
+        target: markdown::MarkdownMenuTarget,
+        dispatch: impl Fn(Box<dyn gpui::Action>, &mut Window, &mut gpui::App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ui::ContextMenu> {
+        let selection = multi_buffer::MultiBufferOffset(target.range.start)
+            ..multi_buffer::MultiBufferOffset(target.range.end);
+        self.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([selection])
+        });
+        let anchor = self.selections.newest_anchor().head();
+        self.build_editor_menu(
+            anchor,
+            Some(RenderedDocument {
+                target,
+                dispatch: Rc::new(dispatch),
+            }),
+            window,
+            cx,
+        )
+    }
+
+    fn build_editor_menu(
+        &self,
+        anchor: multi_buffer::Anchor,
+        rendered: Option<RenderedDocument>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ui::ContextMenu> {
+        let focus = window.focused(cx);
+        let has_reveal_target = self.target_file(cx).is_some();
+        let display = self.display_snapshot(cx);
+        let buffer = display.buffer_snapshot();
+        let has_selections = self
+            .selections
+            .all::<PointUtf16>(&display)
+            .into_iter()
+            .any(|s| !s.is_empty());
+        let has_git_repo = buffer
+            .anchor_to_buffer_anchor(anchor)
+            .is_some_and(|(anchor, _)| {
+                self.project.as_ref().is_some_and(|project| {
+                    project
+                        .read(cx)
+                        .git_store()
+                        .read(cx)
+                        .repository_and_path_for_buffer_id(anchor.buffer_id, cx)
+                        .is_some()
+                })
+            });
+        let evaluate_selection = window.is_action_available(&EvaluateSelectedText, cx);
+        let run_to_cursor = window.is_action_available(&RunToCursor, cx);
+        let format_selections = window.is_action_available(&FormatSelections, cx)
+            || (rendered.is_some() && has_selections);
+        let singleton = self.buffer.read(cx).as_singleton();
+        let disable_ai = DisableAiSettings::is_ai_disabled_for_buffer(singleton.as_ref(), cx);
+        let is_markdown = singleton
+            .as_ref()
+            .and_then(|buffer| buffer.read(cx).language())
+            .is_some_and(|language| language.name() == "Markdown");
+        let is_svg = singleton
+            .as_ref()
+            .and_then(|buffer| buffer.read(cx).file())
+            .is_some_and(|file| {
+                std::path::Path::new(file.file_name(cx))
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+            });
+        let editor = cx.weak_entity();
+        let read_only = self.read_only(cx);
+        ui::ContextMenu::build(window, cx, |mut menu, _, cx| {
+            if rendered.is_none() {
+                menu = menu.on_blur_subscription(Subscription::new(|| {}));
+            }
+            if self.can_use_markdown_tools(cx) {
+                menu = self.markdown_submenus(menu, editor.clone(), cx).separator();
+            }
+            let action = |menu: ui::ContextMenu,
+                          label: &'static str,
+                          action: Box<dyn gpui::Action>,
+                          disabled: bool| {
+                if let Some(document) = &rendered {
+                    let dispatch = document.dispatch.clone();
+                    menu.item(
+                        ui::ContextMenuEntry::new(label)
+                            .action(action.boxed_clone())
+                            .disabled(disabled)
+                            .handler(move |window, cx| dispatch(action.boxed_clone(), window, cx)),
+                    )
+                } else {
+                    menu.action_disabled_when(disabled, label, action)
+                }
+            };
+            if run_to_cursor {
+                menu = action(menu, ui::t("Run to Cursor"), Box::new(RunToCursor), false);
+            }
+            if evaluate_selection && has_selections {
+                menu = action(
+                    menu,
+                    ui::t("Evaluate Selection"),
+                    Box::new(EvaluateSelectedText),
+                    false,
+                );
+            }
+            if run_to_cursor || (evaluate_selection && has_selections) {
+                menu = menu.separator();
+            }
+            menu = action(
+                menu,
+                ui::t("Go to Definition"),
+                Box::new(GoToDefinition::default()),
+                false,
+            );
+            menu = action(
+                menu,
+                ui::t("Go to Declaration"),
+                Box::new(GoToDeclaration::default()),
+                false,
+            );
+            menu = action(
+                menu,
+                ui::t("Go to Type Definition"),
+                Box::new(GoToTypeDefinition::default()),
+                false,
+            );
+            menu = action(
+                menu,
+                ui::t("Go to Implementation"),
+                Box::new(GoToImplementation::default()),
+                false,
+            );
+            menu = action(
+                menu,
+                ui::t("Find All References"),
+                Box::new(FindAllReferences::default()),
+                false,
+            );
+            menu = action(
+                menu,
+                ui::t("Show Incoming Calls"),
+                Box::new(zed_actions::ShowIncomingCalls),
+                false,
+            );
+            menu = action(
+                menu,
+                ui::t("Show Outgoing Calls"),
+                Box::new(zed_actions::ShowOutgoingCalls),
+                false,
+            );
+            menu = action(
+                menu.separator(),
+                ui::t("Rename Symbol"),
+                Box::new(Rename),
+                read_only,
+            );
+            menu = action(menu, ui::t("Format Buffer"), Box::new(Format), read_only);
+            if format_selections {
+                menu = action(
+                    menu,
+                    ui::t("Format Selections"),
+                    Box::new(FormatSelections),
+                    read_only,
+                );
+            }
+            menu = action(
+                menu,
+                ui::t("Show Code Actions"),
+                Box::new(ToggleCodeActions {
+                    deployed_from: None,
+                    quick_launch: false,
+                }),
+                false,
+            );
+            if !disable_ai && has_selections {
+                menu = action(
+                    menu,
+                    ui::t("Add to Agent Thread"),
+                    Box::new(AddSelectionToThread),
+                    false,
+                );
+            }
+            menu = menu.separator();
+            if let Some(document) = &rendered {
+                let cut = editor.clone();
+                let copy = editor.clone();
+                let trim = editor.clone();
+                let plain = document.target.plain_text.clone();
+                menu = menu
+                    .item(
+                        ui::ContextMenuEntry::new(ui::t("Cut"))
+                            .disabled(read_only)
+                            .action(Box::new(Cut))
+                            .handler(move |window, cx| {
+                                if let Some(editor) = cut.upgrade() {
+                                    editor.update(cx, |editor, cx| editor.cut(&Cut, window, cx));
+                                }
+                            }),
+                    )
+                    .entry(ui::t("Copy"), Some(Box::new(Copy)), move |window, cx| {
+                        if let Some(text) = &plain {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                text.to_string(),
+                            ));
+                        } else if let Some(editor) = copy.upgrade() {
+                            editor.update(cx, |editor, cx| editor.copy(&Copy, window, cx));
+                        }
+                    })
+                    .entry(
+                        ui::t("Copy and Trim"),
+                        Some(Box::new(CopyAndTrim)),
+                        move |window, cx| {
+                            if let Some(editor) = trim.upgrade() {
+                                editor.update(cx, |editor, cx| {
+                                    editor.copy_and_trim(&CopyAndTrim, window, cx)
+                                });
+                            }
+                        },
+                    )
+                    .when_some(document.target.markdown.clone(), |menu, text| {
+                        menu.entry(
+                            ui::t("Copy as Markdown"),
+                            Some(Box::new(markdown::CopyAsMarkdown)),
+                            move |_, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    text.to_string(),
+                                ))
+                            },
+                        )
+                    })
+                    .when_some(document.target.link.clone(), |menu, url| {
+                        menu.entry(ui::t("Copy Link"), None, move |_, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.to_string()))
+                        })
+                    })
+                    .item(
+                        ui::ContextMenuEntry::new(ui::t("Paste"))
+                            .disabled(read_only)
+                            .action(Box::new(Paste))
+                            .handler(move |window, cx| {
+                                if let Some(editor) = editor.upgrade() {
+                                    editor
+                                        .update(cx, |editor, cx| editor.paste(&Paste, window, cx));
+                                }
+                            }),
+                    );
+            } else {
+                menu = menu
+                    .action(ui::t("Cut"), Box::new(Cut))
+                    .action(ui::t("Copy"), Box::new(Copy))
+                    .action(ui::t("Copy and Trim"), Box::new(CopyAndTrim))
+                    .action(ui::t("Paste"), Box::new(Paste));
+            }
+            menu = action(
+                menu.separator(),
+                ui::utils::reveal_in_file_manager_label(false),
+                Box::new(RevealInFileManager),
+                !has_reveal_target,
+            );
+            if is_markdown && rendered.is_none() {
+                menu = menu.action(
+                    ui::t("Open Markdown Preview"),
+                    Box::new(OpenMarkdownPreview),
+                );
+            }
+            if is_svg {
+                menu = menu.action(ui::t("Open SVG Preview"), Box::new(OpenSvgPreview));
+            }
+            menu = action(
+                menu,
+                ui::t("Open in Terminal"),
+                Box::new(OpenInTerminal),
+                !has_reveal_target,
+            );
+            menu = action(
+                menu,
+                ui::t("Copy Permalink to Line"),
+                Box::new(CopyPermalinkToLine),
+                !has_git_repo,
+            );
+            menu = action(
+                menu,
+                ui::t("View File History"),
+                Box::new(git::FileHistory),
+                !has_git_repo,
+            );
+            menu.when_some(focus, |menu, focus| menu.context(focus))
+        })
+    }
 }
 
 #[cfg(test)]

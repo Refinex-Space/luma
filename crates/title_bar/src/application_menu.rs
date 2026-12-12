@@ -196,8 +196,8 @@ impl ApplicationMenu {
                         .style(ButtonStyle::Subtle)
                         .icon_size(IconSize::Small)
                         .tab_index(0isize)
-                        .aria_label("Application menu"),
-                        Tooltip::text("Open Application Menu"),
+                        .aria_label(ui::t("Application menu")),
+                        Tooltip::text(ui::t("Open Application Menu")),
                     )
                     .with_handle(handle),
             )
@@ -226,7 +226,7 @@ impl ApplicationMenu {
                     .trigger(
                         Button::new(
                             SharedString::from(format!("{}-menu-trigger", menu_name)),
-                            menu_name,
+                            ui::t(&menu_name).to_owned(),
                         )
                         .style(ButtonStyle::Subtle)
                         .label_size(LabelSize::Small)

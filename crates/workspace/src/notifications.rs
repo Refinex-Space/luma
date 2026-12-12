@@ -355,7 +355,7 @@ impl Render for ResourceApprovalNotification {
                     |remember| {
                         Button::new(
                             (label, usize::from(remember)),
-                            if remember { "Always" } else { label },
+                            if remember { ui::t("Always") } else { ui::t(label) },
                         )
                         .label_size(LabelSize::Small)
                         .when(!remember, |button| {
@@ -376,19 +376,27 @@ impl Render for ResourceApprovalNotification {
                         })
                         .when(remember, |button| {
                             let tooltip = match request {
-                                managed_resources::ResourcePermissionRequest::Manage { .. } => format!(
-                                    "{label} this operation for this resource from any requester."
-                                ),
+                                managed_resources::ResourcePermissionRequest::Manage { .. } => {
+                                    if ui::is_chinese() {
+                                        format!("{}任何请求方对此资源执行此操作。", ui::t(label))
+                                    } else {
+                                        format!("{label} this operation for this resource from any requester.")
+                                    }
+                                }
                                 managed_resources::ResourcePermissionRequest::ExecuteCommand { command, .. } => {
                                     use managed_resources::NpmCommandKind;
                                     let operations = match command.kind() {
-                                        NpmCommandKind::Install => "npm installs",
-                                        NpmCommandKind::LatestVersion => "npm registry version lookups",
-                                        NpmCommandKind::BinaryPath => "Node.js executable path lookups",
-                                        NpmCommandKind::Version => "bundled npm version checks (npm --version)",
-                                        NpmCommandKind::Run => "other npm subcommands",
+                                        NpmCommandKind::Install => ui::t("npm installs"),
+                                        NpmCommandKind::LatestVersion => ui::t("npm registry version lookups"),
+                                        NpmCommandKind::BinaryPath => ui::t("Node.js executable path lookups"),
+                                        NpmCommandKind::Version => ui::t("bundled npm version checks (npm --version)"),
+                                        NpmCommandKind::Run => ui::t("other npm subcommands"),
                                     };
-                                    format!("{label} all {operations} through Zed, from any requester. Not limited to these packages or arguments, or to a specific Node/npm executable.")
+                                    if ui::is_chinese() {
+                                        format!("{}任何请求方通过 Luma {operations}，不受这些软件包、参数或具体 Node/npm 可执行文件的限制。", ui::t(label))
+                                    } else {
+                                        format!("{label} all {operations} through Zed, from any requester. Not limited to these packages or arguments, or to a specific Node/npm executable.")
+                                    }
                                 }
                             };
                             button.tooltip(Tooltip::text(tooltip))
@@ -428,7 +436,7 @@ impl Render for ResourceApprovalNotification {
                         h_flex()
                             .min_w_0()
                             .gap_1()
-                            .child(Label::new("Permission required").flex_shrink_0())
+                            .child(Label::new(ui::t("Permission required")).flex_shrink_0())
                             .when_some(entry.host.clone(), |this, host| {
                                 this.child(
                                     div()
@@ -458,7 +466,7 @@ impl Render for ResourceApprovalNotification {
                                     )
                                     .icon_size(IconSize::Small)
                                     .disabled(selected == 0)
-                                    .tooltip(Tooltip::text("Previous request"))
+                                    .tooltip(Tooltip::text(ui::t("Previous request")))
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
                                             this.select(this.selected.saturating_sub(1), cx)
@@ -468,13 +476,21 @@ impl Render for ResourceApprovalNotification {
                                 .child(
                                     div()
                                         .debug_selector(move || {
-                                            format!("Approval {} of {pending_count}", selected + 1)
+                                            if ui::is_chinese() {
+                                                format!("授权 {}/{pending_count}", selected + 1)
+                                            } else {
+                                                format!(
+                                                    "Approval {} of {pending_count}",
+                                                    selected + 1
+                                                )
+                                            }
                                         })
                                         .child(
-                                            Label::new(format!(
-                                                "{} of {pending_count}",
-                                                selected + 1
-                                            ))
+                                            Label::new(if ui::is_chinese() {
+                                                format!("{}/{pending_count}", selected + 1)
+                                            } else {
+                                                format!("{} of {pending_count}", selected + 1)
+                                            })
                                             .size(LabelSize::Small)
                                             .color(Color::Muted),
                                         ),
@@ -486,7 +502,7 @@ impl Render for ResourceApprovalNotification {
                                     )
                                     .icon_size(IconSize::Small)
                                     .disabled(selected + 1 == pending_count)
-                                    .tooltip(Tooltip::text("Next request"))
+                                    .tooltip(Tooltip::text(ui::t("Next request")))
                                     .on_click(cx.listener(
                                         |this, _, _, cx| this.select(this.selected + 1, cx),
                                     )),
@@ -495,7 +511,7 @@ impl Render for ResourceApprovalNotification {
                             .child(
                                 IconButton::new("dismiss-resource-approvals", IconName::Close)
                                     .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text("Deny all pending requests"))
+                                    .tooltip(Tooltip::text(ui::t("Deny all pending requests")))
                                     .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
                             ),
                     ),
@@ -508,9 +524,9 @@ impl Render for ResourceApprovalNotification {
                         Button::new(
                             "permission-details",
                             if show_details {
-                                "Hide details"
+                                ui::t("Hide details")
                             } else {
-                                "Details"
+                                ui::t("Details")
                             },
                         )
                         .label_size(LabelSize::Small)
@@ -842,23 +858,23 @@ impl Render for LanguageServerPrompt {
                                             "copy-description",
                                             request.message.clone(),
                                         )
-                                        .tooltip_label("Copy Description"),
+                                        .tooltip_label(ui::t("Copy Description")),
                                     )
                                     .child(
                                         IconButton::new(close_id, close_icon)
                                             .tooltip(move |_window, cx| {
                                                 if suppress {
                                                     Tooltip::with_meta(
-                                                        "Suppress",
+                                                        ui::t("Suppress"),
                                                         Some(&SuppressNotification),
-                                                        "Click to close",
+                                                        ui::t("Click to close"),
                                                         cx,
                                                     )
                                                 } else {
                                                     Tooltip::with_meta(
-                                                        "Close",
+                                                        ui::t("Close"),
                                                         Some(&menu::Cancel),
-                                                        "Suppress with shift-click",
+                                                        ui::t("Suppress with shift-click"),
                                                         cx,
                                                     )
                                                 }
@@ -1316,7 +1332,7 @@ pub mod simple_message_notification {
                     )
                     .icon_size(IconSize::XSmall)
                     .icon_color(Color::Muted),
-                    Tooltip::text("More Options"),
+                    Tooltip::text(ui::t("More Options")),
                 )
                 .menu(move |window, cx| {
                     let entries = entries.clone();
@@ -1527,7 +1543,7 @@ pub mod simple_message_notification {
                 .when_some(copy_text, |el, text| {
                     el.child(
                         CopyButton::new("copy-notification-message", text)
-                            .tooltip_label("Copy Message"),
+                            .tooltip_label(ui::t("Copy Message")),
                     )
                 })
                 .when(show_close_button, |el| {
@@ -1536,20 +1552,20 @@ pub mod simple_message_notification {
                             .tooltip(move |_window, cx| {
                                 if suppress {
                                     Tooltip::with_meta(
-                                        "Suppress",
+                                        ui::t("Suppress"),
                                         Some(&SuppressNotification),
-                                        "Click to Close",
+                                        ui::t("Click to Close"),
                                         cx,
                                     )
                                 } else if show_suppress_button {
                                     Tooltip::with_meta(
-                                        "Close",
+                                        ui::t("Close"),
                                         Some(&menu::Cancel),
-                                        "Shift-click to Suppress",
+                                        ui::t("Shift-click to Suppress"),
                                         cx,
                                     )
                                 } else {
-                                    Tooltip::for_action("Close", &menu::Cancel, cx)
+                                    Tooltip::for_action(ui::t("Close"), &menu::Cancel, cx)
                                 }
                             })
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1854,7 +1870,7 @@ pub mod simple_message_notification {
                 }
                 fn primary_action(&self) -> ErrorAction {
                     ErrorAction::link(
-                        "See Docs",
+                        ui::t("See Docs"),
                         "https://zed.dev/docs/linux#i-cant-open-any-files",
                     )
                 }
@@ -2218,7 +2234,13 @@ where
                         display.push('.');
                     }
                     let detail = f(err, window, cx).unwrap_or(display);
-                    window.prompt(PromptLevel::Critical, &msg, Some(&detail), &["OK"], cx)
+                    window.prompt(
+                        PromptLevel::Critical,
+                        &msg,
+                        Some(&detail),
+                        &[gpui::PromptButton::ok(ui::t("OK"))],
+                        cx,
+                    )
                 }) {
                     prompt.await.ok();
                 }

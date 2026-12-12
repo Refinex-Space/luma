@@ -58,8 +58,13 @@ fn new(cx: &App) -> Arc<dyn CredentialsProvider> {
     if use_development_provider {
         Arc::new(DevelopmentCredentialsProvider::new())
     } else {
-        Arc::new(KeychainCredentialsProvider)
+        system_keychain()
     }
+}
+
+/// Use the OS keychain even in development when a file-backed provider would expose secrets.
+pub fn system_keychain() -> Arc<dyn CredentialsProvider> {
+    Arc::new(KeychainCredentialsProvider)
 }
 
 /// A credentials provider that stores credentials in the system keychain.

@@ -1,0 +1,46 @@
+{
+  "name": "Luma",
+  "summary": "基于 Zed 和 GPUI 的桌面 IDE。Cargo 默认成员为 crates/zed，用户数据目录独立于 Zed。",
+  "protected": [
+    { "glob": "crates/json_schema_store/src/schemas/*.json", "reason": "SchemaStore 快照由 script/update-json-schemas 同步，package.json 也是 JSON Schema。" },
+    { "glob": "crates/docs_preprocessor/actions.json", "reason": "由 script/generate-action-metadata 根据编辑器注册的动作生成。" },
+    { "glob": ".github/workflows/after_release.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/autofix_pr.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/bump_patch_version.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/bump_zed_version.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/cherry_pick.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/compliance_check.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/danger.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/deploy_collab.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/deploy_docs.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/deploy_nightly_docs.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/extension_auto_bump.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/extension_bump.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/extension_tests.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/extension_workflow_rollout.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/nix_build.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/publish_extension_cli.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/publish_gpui.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/release.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/release_nightly.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/run_bundling.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": ".github/workflows/run_tests.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": "extensions/workflows/run_tests.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" },
+    { "glob": "extensions/workflows/shared/bump_version.yml", "reason": "由 tooling/xtask/src/tasks/workflows/ 生成。请修改对应 Rust 源文件。" }
+  ],
+  "migrations": {
+    "globs": [
+      "crates/collab/migrations/*.sql"
+    ],
+    "baseRef": "origin/develop"
+  },
+  "delivery": {
+    "commands": {
+      "build": "cargo build --locked -p zed --bin zed",
+      "test": "cargo nextest run --workspace --no-fail-fast --no-tests=warn",
+      "formatCheck": "cargo fmt --all -- --check",
+      "i18n": "node script/check-i18n.mjs",
+      "workflows": "cargo xtask check-workflows"
+    }
+  }
+}

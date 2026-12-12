@@ -693,9 +693,21 @@
     },
   },
   {
+    "context": "DatabaseConsole > Editor",
+    "bindings": {
+      "cmd-shift-enter": "database::RunScript",
+      "f12": "database::GoToDefinition",
+      "shift-f12": "database::FindReferences",
+      "ctrl-space": "editor::ShowCompletions",
+      "cmd-enter": "database::RunQuery",
+      "cmd-.": "database::StopQuery"
+    }
+  },
+  {
     "context": "Workspace",
     "use_key_equivalents": true,
     "bindings": {
+      "cmd-k d": "database::ToggleFocus",
       "cmd-o": "workspace::Open",
       "alt-/": "which_key::ShowPendingBindings",
       // Move focus between the major regions of the window (editor, open
@@ -1810,6 +1822,24 @@
       "cmd-shift-left": ["tabular_data::ExtendSelection", { "direction": "left", "unit": "edge" }],
       "cmd-shift-right": ["tabular_data::ExtendSelection", { "direction": "right", "unit": "edge" }],
       "escape": "tabular_data::ClearSelection",
+    },
+  },
+  {
+    "context": "Editor && markdown_writing",
+    "bindings": {
+      "cmd-b": ["markdown::ToggleFormat", "bold"],
+      "cmd-i": ["markdown::ToggleFormat", "italic"],
+      "cmd-u": ["markdown::ToggleFormat", "underline"],
+    },
+  },
+  {
+    "context": "Editor && markdown_slash_menu",
+    "bindings": {
+      "up": "editor::MoveUp",
+      "down": "editor::MoveDown",
+      "enter": "editor::Newline",
+      "tab": "editor::Tab",
+      "escape": "editor::Cancel",
     },
   },
 ]

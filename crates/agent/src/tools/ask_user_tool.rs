@@ -171,7 +171,7 @@ fn build_schema(options: &[String], allow_free_text: bool) -> acp_v2::Elicitatio
         schema = schema.property(
             CHOICE_FIELD,
             acp_v2::StringPropertySchema::new()
-                .title("Choose an option")
+                .title(ui::t("Choose an option"))
                 .one_of(enum_options),
             !allow_free_text,
         );

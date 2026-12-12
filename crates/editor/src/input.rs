@@ -2,6 +2,45 @@ use super::*;
 
 const ORDERED_LIST_MAX_MARKER_LEN: usize = 16;
 
+// IMEs describe the selection in the composing string. The cell excerpt stores
+// escaped pipes and HTML line breaks, whose UTF-16 lengths differ from that string.
+fn cell_preedit_offset(raw: &str, encoded: &str, wanted: usize) -> usize {
+    let mut remaining = encoded;
+    let mut raw_offset = 0;
+    let mut encoded_offset = 0;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if wanted <= raw_offset {
+            break;
+        }
+        let mut original = ch.len_utf16();
+        let part = match ch {
+            '|' if remaining.starts_with("\\|") => "\\|",
+            '\n' | '\r' if remaining.starts_with("<br>") => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                    original += 1;
+                }
+                "<br>"
+            }
+            _ => {
+                let Some(next) = remaining.chars().next() else {
+                    break;
+                };
+                &remaining[..next.len_utf8()]
+            }
+        };
+        encoded_offset += if wanted < raw_offset + original {
+            (wanted - raw_offset).min(part.encode_utf16().count())
+        } else {
+            part.encode_utf16().count()
+        };
+        remaining = &remaining[part.len()..];
+        raw_offset += original;
+    }
+    encoded_offset
+}
+
 impl Editor {
     pub fn set_input_enabled(&mut self, input_enabled: bool) {
         self.input_enabled = input_enabled;
@@ -407,8 +446,10 @@ impl Editor {
             return;
         }
 
+        let previous_edit_count = snapshot.edit_count();
         drop(regions);
         drop(snapshot);
+        self.prepare_markdown_slash_input(&text, cx);
 
         self.transact(window, cx, |this, window, cx| {
             if clear_linked_edit_ranges {
@@ -435,7 +476,7 @@ impl Editor {
             let new_anchor_selections = new_selections.iter().map(|e| &e.0);
             let new_selection_deltas = new_selections.iter().map(|e| e.1);
             let map = this.display_map.update(cx, |map, cx| map.snapshot(cx));
-            let new_selections = resolve_selections_wrapping_blocks::<MultiBufferOffset, _>(
+            let mut new_selections = resolve_selections_wrapping_blocks::<MultiBufferOffset, _>(
                 new_anchor_selections,
                 &map,
             )
@@ -448,6 +489,22 @@ impl Editor {
                 goal: SelectionGoal::None,
             })
             .collect::<Vec<_>>();
+
+            if this.markdown_table_source.is_some() && text.ends_with('\\') {
+                let snapshot = map.buffer_snapshot();
+                for selection in &mut new_selections {
+                    let end = selection.end;
+                    if selection.is_empty()
+                        && end == snapshot.len()
+                        && end.0 >= 2
+                        && snapshot.text_for_range(end - 2..end).collect::<String>() == "\\ "
+                    {
+                        // Keep the caret before padding added to protect an adjacent pipe.
+                        selection.start -= 1;
+                        selection.end -= 1;
+                    }
+                }
+            }
 
             let mut i = 0;
             for (position, delta, selection_id, pair) in new_autoclose_regions {
@@ -527,7 +584,11 @@ impl Editor {
                     )
                 }
             }
-            this.trigger_completion_on_input(&text, trigger_in_words, window, cx);
+            if this.update_markdown_slash_menu(&text, previous_edit_count, cx) {
+                this.hide_context_menu(window, cx);
+            } else {
+                this.trigger_completion_on_input(&text, trigger_in_words, window, cx);
+            }
             refresh_linked_ranges(this, window, cx);
             this.refresh_edit_prediction(
                 true,
@@ -541,6 +602,9 @@ impl Editor {
     }
 
     pub fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_slash_accept(window, cx) {
+            return;
+        }
         if self.read_only(cx) {
             return;
         }
@@ -2844,6 +2908,7 @@ impl EntityInputHandler for Editor {
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.clear_highlights(HighlightKey::InputComposition, cx);
         self.ime_transaction.take();
+        self.markdown_cell_preedit = None;
     }
 
     fn replace_text_in_range(
@@ -2858,6 +2923,8 @@ impl EntityInputHandler for Editor {
             return;
         }
 
+        // Native text input wraps handle_input in a transaction of its own.
+        self.prepare_markdown_slash_input(text, cx);
         self.transact(window, cx, |this, window, cx| {
             let new_selected_ranges = if let Some(range_utf16) = range_utf16 {
                 if let Some(marked_ranges) = this.marked_text_ranges(cx) {
@@ -2953,8 +3020,16 @@ impl EntityInputHandler for Editor {
                 let snapshot = this.buffer.read(cx).read(cx);
                 if let Some(relative_range_utf16) = range_utf16.as_ref() {
                     for marked_range in &mut marked_ranges {
-                        marked_range.end = marked_range.start + relative_range_utf16.end;
-                        marked_range.start += relative_range_utf16.start;
+                        let relative = if let Some(raw) = this.markdown_cell_preedit.as_ref() {
+                            let encoded: String =
+                                snapshot.text_for_range(marked_range.clone()).collect();
+                            cell_preedit_offset(raw, &encoded, relative_range_utf16.start)
+                                ..cell_preedit_offset(raw, &encoded, relative_range_utf16.end)
+                        } else {
+                            relative_range_utf16.clone()
+                        };
+                        marked_range.end = marked_range.start + relative.end;
+                        marked_range.start += relative.start;
                         marked_range.start =
                             snapshot.clip_offset_utf16(marked_range.start, Bias::Left);
                         marked_range.end =
@@ -3042,6 +3117,14 @@ impl EntityInputHandler for Editor {
                 let new_selected_ranges = marked_ranges
                     .into_iter()
                     .map(|marked_range| {
+                        let new_selected_range = if this.markdown_table_source.is_some() {
+                            let encoded: String =
+                                snapshot.text_for_range(marked_range.clone()).collect();
+                            cell_preedit_offset(text, &encoded, new_selected_range.start)
+                                ..cell_preedit_offset(text, &encoded, new_selected_range.end)
+                        } else {
+                            new_selected_range.clone()
+                        };
                         let insertion_start = marked_range.start.to_offset_utf16(&snapshot).0;
                         let new_start = MultiBufferOffsetUtf16(OffsetUtf16(
                             insertion_start.0 + new_selected_range.start,
@@ -3061,6 +3144,8 @@ impl EntityInputHandler for Editor {
             }
         });
 
+        self.markdown_cell_preedit =
+            (self.markdown_table_source.is_some() && !text.is_empty()).then(|| text.to_owned());
         self.ime_transaction = self.ime_transaction.or(transaction);
         if let Some(transaction) = self.ime_transaction {
             self.buffer.update(cx, |buffer, cx| {

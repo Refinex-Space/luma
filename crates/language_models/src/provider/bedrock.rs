@@ -832,7 +832,7 @@ impl State {
                 true,
             ))
         } else if self.uses_public_catalog() {
-            let reason = error.unwrap_or("A custom endpoint is configured.");
+            let reason = error.unwrap_or(ui::t("A custom endpoint is configured."));
             Some((
                 format!("Zed shows the models that models.dev lists for your Region. {reason}"),
                 error.is_some(),
@@ -1177,7 +1177,7 @@ impl LanguageModelProvider for BedrockLanguageModelProvider {
                     .into()
             })
             .description(InlineDescription::Text(
-                "Configure authentication in settings or enter static credentials. Zed lists inference profiles in your Region. If AWS listing is unavailable, Zed keeps earlier results or offers models from models.dev. A custom endpoint uses the models.dev list and your settings.".into(),
+                ui::t("Configure authentication in settings or enter static credentials. Zed lists inference profiles in your Region. If AWS listing is unavailable, Zed keeps earlier results or offers models from models.dev. A custom endpoint uses the models.dev list and your settings.").into(),
             )),
         ))
     }
@@ -3235,28 +3235,28 @@ impl ConfigurationView {
 
         let access_key_id_editor = cx.new(|cx| {
             InputField::new(window, cx, Self::PLACEHOLDER_ACCESS_KEY_ID_TEXT)
-                .label("Access Key ID")
+                .label(ui::t("Access Key ID"))
                 .tab_index(0)
                 .tab_stop(true)
         });
 
         let secret_access_key_editor = cx.new(|cx| {
             InputField::new(window, cx, Self::PLACEHOLDER_SECRET_ACCESS_KEY_TEXT)
-                .label("Secret Access Key")
+                .label(ui::t("Secret Access Key"))
                 .tab_index(1)
                 .tab_stop(true)
         });
 
         let session_token_editor = cx.new(|cx| {
             InputField::new(window, cx, Self::PLACEHOLDER_SESSION_TOKEN_TEXT)
-                .label("Session Token (Optional)")
+                .label(ui::t("Session Token (Optional)"))
                 .tab_index(2)
                 .tab_stop(true)
         });
 
         let bearer_token_editor = cx.new(|cx| {
             InputField::new(window, cx, Self::PLACEHOLDER_BEARER_TOKEN_TEXT)
-                .label("Bedrock API Key")
+                .label(ui::t("Bedrock API Key"))
                 .tab_index(3)
                 .tab_stop(true)
         });
@@ -3381,12 +3381,14 @@ impl Render for ConfigurationView {
         let settings_auth_method = state.settings.authentication_method.clone();
 
         if self.load_credentials_task.is_some() {
-            return div().child(Label::new("Loading credentials...")).into_any();
+            return div()
+                .child(Label::new(ui::t("Loading credentials...")))
+                .into_any();
         }
 
         let configured_label = match &auth {
             Some(BedrockAuth::Automatic) => {
-                "Using automatic credentials (AWS default chain)".into()
+                ui::t("Using automatic credentials (AWS default chain)").into()
             }
             Some(BedrockAuth::NamedProfile { profile_name }) => {
                 format!("Using AWS profile: {profile_name}")
@@ -3400,15 +3402,15 @@ impl Render for ConfigurationView {
                     ZED_BEDROCK_ACCESS_KEY_ID_VAR.name, ZED_BEDROCK_SECRET_ACCESS_KEY_VAR.name
                 )
             }
-            Some(BedrockAuth::IamCredentials { .. }) => "Using IAM credentials".into(),
+            Some(BedrockAuth::IamCredentials { .. }) => ui::t("Using IAM credentials").into(),
             Some(BedrockAuth::ApiKey { .. }) if env_var_set => {
                 format!(
                     "Using Bedrock API Key from {} environment variable",
                     ZED_BEDROCK_BEARER_TOKEN_VAR.name
                 )
             }
-            Some(BedrockAuth::ApiKey { .. }) => "Using Bedrock API Key".into(),
-            None => "Not authenticated".into(),
+            Some(BedrockAuth::ApiKey { .. }) => ui::t("Using Bedrock API Key").into(),
+            None => ui::t("Not authenticated").into(),
         };
 
         // Determine if credentials can be reset
@@ -3430,7 +3432,7 @@ impl Render for ConfigurationView {
             ))
         } else if is_settings_derived {
             Some(
-                "Authentication method is configured in settings. Edit settings.json to change."
+                ui::t("Authentication method is configured in settings. Edit settings.json to change.")
                     .to_string(),
             )
         } else {
@@ -3458,12 +3460,12 @@ impl Render for ConfigurationView {
             .child(Headline::new("Amazon Bedrock").size(HeadlineSize::Small))
             .child(
                 Label::new(
-                    "To use Zed's agent with Bedrock, you can set a custom authentication strategy through your settings file or use static credentials.",
+                    ui::t("To use Zed's agent with Bedrock, you can set a custom authentication strategy through your settings file or use static credentials."),
                 )
                 .color(Color::Muted),
             )
             .child(
-                Label::new("But first, to access models on AWS, you need to:")
+                Label::new(ui::t("But first, to access models on AWS, you need to:"))
                     .mt_1()
                     .color(Color::Muted),
             )
@@ -3473,23 +3475,23 @@ impl Render for ConfigurationView {
                         ListBulletItem::new("")
                             .child(
                                 Label::new(
-                                    "Grant permissions to the strategy you'll use according to the:",
+                                    ui::t("Grant permissions to the strategy you'll use according to the:"),
                                 )
                                 .color(Color::Muted),
                             )
                             .child(ButtonLink::new(
-                                "Prerequisites",
+                                ui::t("Prerequisites"),
                                 "https://docs.aws.amazon.com/bedrock/latest/userguide/inference-prereq.html",
                             )),
                     )
                     .child(
                         ListBulletItem::new("")
                             .child(
-                                Label::new("Select the models you would like access to:")
+                                Label::new(ui::t("Select the models you would like access to:"))
                                     .color(Color::Muted),
                             )
                             .child(ButtonLink::new(
-                                "Bedrock Model Catalog",
+                                ui::t("Bedrock Model Catalog"),
                                 "https://us-east-1.console.aws.amazon.com/bedrock/home?region=us-east-1#/model-catalog",
                             )),
                     ),
@@ -3525,40 +3527,40 @@ impl ConfigurationView {
                 ListBulletItem::new("")
                     .child(
                         Label::new(
-                            "For access keys: Create an IAM user in the AWS console with programmatic access",
+                            ui::t("For access keys: Create an IAM user in the AWS console with programmatic access"),
                         )
                         .color(Color::Muted),
                     )
                     .child(ButtonLink::new(
-                        "IAM Console",
+                        ui::t("IAM Console"),
                         "https://us-east-1.console.aws.amazon.com/iam/home?region=us-east-1#/users",
                     )),
             )
             .child(
                 ListBulletItem::new("")
                     .child(
-                        Label::new("For Bedrock API Keys: Generate an API key from the")
+                        Label::new(ui::t("For Bedrock API Keys: Generate an API key from the"))
                             .color(Color::Muted),
                     )
                     .child(ButtonLink::new(
-                        "Bedrock Console",
+                        ui::t("Bedrock Console"),
                         "https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-use.html",
                     )),
             )
             .child(
                 ListBulletItem::new("")
                     .child(
-                        Label::new("Attach the necessary Bedrock permissions to")
+                        Label::new(ui::t("Attach the necessary Bedrock permissions to"))
                             .color(Color::Muted),
                     )
                     .child(ButtonLink::new(
-                        "this user",
+                        ui::t("this user"),
                         "https://docs.aws.amazon.com/bedrock/latest/userguide/inference-prereq.html",
                     )),
             )
             .child(
                 ListBulletItem::new(
-                    "Enter either access keys OR a Bedrock API Key below (not both)",
+                    ui::t("Enter either access keys OR a Bedrock API Key below (not both)"),
                 )
                 .label_color(Color::Muted),
             );
@@ -3568,10 +3570,10 @@ impl ConfigurationView {
             .tab_group()
             .gap_1p5()
             .child(Divider::horizontal())
-            .child(Label::new("Static Credentials").mt_2())
+            .child(Label::new(ui::t("Static Credentials")).mt_2())
             .child(
                 Label::new(
-                    "This method uses your AWS access key ID and secret access key, or a Bedrock API Key.",
+                    ui::t("This method uses your AWS access key ID and secret access key, or a Bedrock API Key."),
                 )
                 .color(Color::Muted),
             )
@@ -3605,7 +3607,7 @@ impl ConfigurationView {
                 .mb_2p5(),
             )
             .child(Divider::horizontal())
-            .child(Label::new("Using the API key").mt_2().mb_1())
+            .child(Label::new(ui::t("Using the API key")).mt_2().mb_1())
             .child(self.bearer_token_editor.clone())
             .child(
                 Label::new(format!(

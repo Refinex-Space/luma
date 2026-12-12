@@ -265,6 +265,13 @@ impl Editor {
             return;
         }
 
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(paths) = entry
+                && self.paste_markdown_image_paths(paths.paths(), window, cx)
+            {
+                return;
+            }
+        }
         let clipboard_image = item.entries().iter().find_map(|entry| match entry {
             ClipboardEntry::Image(image) if !image.bytes.is_empty() => Some(image),
             _ => None,
@@ -282,8 +289,11 @@ impl Editor {
             };
 
             if is_markdown {
+                if self.paste_markdown_image_asset(image, window, cx) {
+                    return;
+                }
                 let handled = maybe!({
-                    let buffer = self.buffer().read(cx).as_singleton()?;
+                    let buffer = self.active_buffer(cx)?;
                     let file = buffer.read(cx).file()?;
                     let worktree_id = file.worktree_id(cx);
                     let dir_rel_path = file.path().parent()?.into_arc();

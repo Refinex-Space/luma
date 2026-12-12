@@ -57,36 +57,40 @@ impl DebuggerPaneItem {
 
     pub(crate) fn to_shared_string(self) -> SharedString {
         match self {
-            DebuggerPaneItem::Console => SharedString::new_static("Console"),
-            DebuggerPaneItem::Variables => SharedString::new_static("Variables"),
-            DebuggerPaneItem::BreakpointList => SharedString::new_static("Breakpoints"),
-            DebuggerPaneItem::Frames => SharedString::new_static("Frames"),
-            DebuggerPaneItem::Modules => SharedString::new_static("Modules"),
-            DebuggerPaneItem::LoadedSources => SharedString::new_static("Sources"),
-            DebuggerPaneItem::Terminal => SharedString::new_static("Terminal"),
-            DebuggerPaneItem::MemoryView => SharedString::new_static("Memory View"),
+            DebuggerPaneItem::Console => SharedString::new_static(ui::t("Console")),
+            DebuggerPaneItem::Variables => SharedString::new_static(ui::t("Variables")),
+            DebuggerPaneItem::BreakpointList => SharedString::new_static(ui::t("Breakpoints")),
+            DebuggerPaneItem::Frames => SharedString::new_static(ui::t("Frames")),
+            DebuggerPaneItem::Modules => SharedString::new_static(ui::t("Modules")),
+            DebuggerPaneItem::LoadedSources => SharedString::new_static(ui::t("Sources")),
+            DebuggerPaneItem::Terminal => SharedString::new_static(ui::t("Terminal")),
+            DebuggerPaneItem::MemoryView => SharedString::new_static(ui::t("Memory View")),
         }
     }
     pub(crate) fn tab_tooltip(self) -> SharedString {
         let tooltip = match self {
             DebuggerPaneItem::Console => {
-                "Displays program output and allows manual input of debugger commands"
+                ui::t("Displays program output and allows manual input of debugger commands")
             }
-            DebuggerPaneItem::Variables => {
-                "Shows current values of local and global variables in the current stack frame"
+            DebuggerPaneItem::Variables => ui::t(
+                "Shows current values of local and global variables in the current stack frame",
+            ),
+            DebuggerPaneItem::BreakpointList => {
+                ui::t("Lists all active breakpoints set in the code")
             }
-            DebuggerPaneItem::BreakpointList => "Lists all active breakpoints set in the code",
             DebuggerPaneItem::Frames => {
-                "Displays the call stack, letting you navigate between function calls"
+                ui::t("Displays the call stack, letting you navigate between function calls")
             }
-            DebuggerPaneItem::Modules => "Shows all modules or libraries loaded by the program",
+            DebuggerPaneItem::Modules => {
+                ui::t("Shows all modules or libraries loaded by the program")
+            }
             DebuggerPaneItem::LoadedSources => {
-                "Lists all source files currently loaded and used by the debugger"
+                ui::t("Lists all source files currently loaded and used by the debugger")
             }
             DebuggerPaneItem::Terminal => {
-                "Provides an interactive terminal session within the debugging environment"
+                ui::t("Provides an interactive terminal session within the debugging environment")
             }
-            DebuggerPaneItem::MemoryView => "Allows inspection of memory contents",
+            DebuggerPaneItem::MemoryView => ui::t("Allows inspection of memory contents"),
         };
         SharedString::new_static(tooltip)
     }

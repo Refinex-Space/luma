@@ -60,6 +60,9 @@ if [[ -n $apt ]]; then
     pipewire
     xdg-desktop-portal
   )
+  if [[ "${GITHUB_ACTIONS:-}" == "true" && "${GITHUB_JOB:-}" == bundle_linux_* ]]; then
+    deps+=( python3 openjdk-17-jdk-headless )
+  fi
   if (grep -qP 'PRETTY_NAME="(Debian|Raspbian).+13' /etc/os-release); then
       # libstdc++-14-dev is in build-essential
       true

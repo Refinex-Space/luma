@@ -42,6 +42,9 @@ impl Editor {
     }
 
     pub fn move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_slash_previous(window, cx) {
+            return;
+        }
         if self.take_rename(true, window, cx).is_some() {
             return;
         }
@@ -262,6 +265,9 @@ impl Editor {
     }
 
     pub fn move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.markdown_slash_next(window, cx) {
+            return;
+        }
         if self.take_rename(true, window, cx).is_some() {
             return;
         }
@@ -1513,9 +1519,13 @@ impl Editor {
                     .take(3)
                     .join(", ");
                 let title = if target.is_empty() {
-                    "References".to_owned()
+                    ui::t("References").to_owned()
                 } else {
-                    format!("References to {target}")
+                    if ui::is_chinese() {
+                        format!("对 {target} 的引用")
+                    } else {
+                        format!("References to {target}")
+                    }
                 };
                 let allow_preview = PreviewTabsSettings::get_global(cx)
                     .enable_preview_multibuffer_from_code_navigation;
@@ -1777,10 +1787,10 @@ impl Editor {
 
             if num_locations > 1 {
                 let tab_kind = match kind {
-                    Some(GotoDefinitionKind::Implementation) => "Implementations",
-                    Some(GotoDefinitionKind::Symbol) | None => "Definitions",
-                    Some(GotoDefinitionKind::Declaration) => "Declarations",
-                    Some(GotoDefinitionKind::Type) => "Types",
+                    Some(GotoDefinitionKind::Implementation) => ui::t("Implementations"),
+                    Some(GotoDefinitionKind::Symbol) | None => ui::t("Definitions"),
+                    Some(GotoDefinitionKind::Declaration) => ui::t("Declarations"),
+                    Some(GotoDefinitionKind::Type) => ui::t("Types"),
                 };
                 let title = editor
                     .update_in(cx, |_, _, cx| {

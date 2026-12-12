@@ -1,4 +1,3 @@
-use anyhow::anyhow;
 use commit_modal::CommitModal;
 use editor::{Editor, actions::DiffClipboardWithSelectionData};
 
@@ -38,6 +37,7 @@ use crate::{
     text_diff_view::TextDiffView,
 };
 
+mod branch_actions;
 pub mod branch_diff;
 pub mod branch_picker;
 mod commit_context_menu;
@@ -47,6 +47,7 @@ pub mod commit_view;
 mod conflict_view;
 mod diff_multibuffer;
 pub mod git_graph;
+mod git_log_panel;
 pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
@@ -65,6 +66,7 @@ pub mod unstaged_diff;
 
 pub use blame_ui::GitBlameStatus;
 pub use conflict_view::MergeConflictIndicator;
+pub use git_log_panel::add_to_workspace as add_git_log_panel;
 
 pub fn init(cx: &mut App) {
     editor::set_blame_renderer(blame_ui::GitBlameRenderer, cx);
@@ -117,6 +119,7 @@ pub fn init(cx: &mut App) {
         branch_diff::BranchDiff::register(workspace, cx);
         CommitModal::register(workspace);
         git_panel::register(workspace);
+        git_log_panel::register(workspace);
         repository_selector::register(workspace);
         git_picker::register(workspace);
 
@@ -451,23 +454,35 @@ pub fn git_status_icon(status: FileStatus) -> impl IntoElement {
     GitStatusIcon::new(status)
 }
 
-struct RenameBranchModal {
+#[derive(Clone)]
+enum BranchNameAction {
+    RenameCurrent(Entity<Repository>),
+    RenameSelected(branch_actions::OperationTarget),
+    CreateFrom(branch_actions::OperationTarget),
+}
+
+struct BranchNameModal {
     current_branch: SharedString,
     editor: Entity<Editor>,
-    repo: Entity<Repository>,
+    action: BranchNameAction,
     _editor_subscription: Subscription,
 }
 
-impl RenameBranchModal {
+impl BranchNameModal {
     fn new(
         current_branch: String,
-        repo: Entity<Repository>,
+        action: BranchNameAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_text(current_branch.clone(), window, cx);
+            if matches!(action, BranchNameAction::CreateFrom(_)) {
+                editor.set_placeholder_text(ui::t("New branch name"), window, cx);
+            } else {
+                editor.set_text(current_branch.clone(), window, cx);
+                editor.select_all(&Default::default(), window, cx);
+            }
             editor
         });
         let editor_subscription = cx.subscribe(&editor, |_, _, event, cx| {
@@ -478,7 +493,7 @@ impl RenameBranchModal {
         Self {
             current_branch: current_branch.into(),
             editor,
-            repo,
+            action,
             _editor_subscription: editor_subscription,
         }
     }
@@ -489,41 +504,75 @@ impl RenameBranchModal {
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
         let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
-        if new_name.is_empty() || new_name == self.current_branch.as_ref() {
-            cx.emit(DismissEvent);
+        if new_name.is_empty() || new_name.starts_with('-') {
             return;
         }
 
-        let repo = self.repo.clone();
-        let current_branch = self.current_branch.to_string();
-        cx.spawn(async move |_, cx| {
-            match repo
-                .update(cx, |repo, _| {
-                    repo.rename_branch(current_branch, new_name.clone())
-                })
-                .await
-            {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(error)) => Err(error),
-                Err(_) => Err(anyhow!("Operation was canceled")),
+        match &self.action {
+            BranchNameAction::RenameCurrent(repo) => {
+                if new_name != self.current_branch.as_ref() {
+                    let current_branch = self.current_branch.to_string();
+                    let repo = repo.clone();
+                    cx.spawn(async move |_, cx| {
+                        repo.update(cx, |repo, _| repo.rename_branch(current_branch, new_name))
+                            .await??;
+                        Ok(())
+                    })
+                    .detach_and_prompt_err(
+                        ui::t("Failed to rename branch"),
+                        window,
+                        cx,
+                        |_, _, _| None,
+                    );
+                }
             }
-        })
-        .detach_and_prompt_err("Failed to rename branch", window, cx, |_, _, _| None);
+            BranchNameAction::CreateFrom(target) => target.execute(
+                git::repository::BranchOperation::Create { name: new_name },
+                window,
+                cx,
+            ),
+            BranchNameAction::RenameSelected(target) => {
+                if new_name != self.current_branch.as_ref() {
+                    target.execute(
+                        git::repository::BranchOperation::Rename { name: new_name },
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
         cx.emit(DismissEvent);
     }
 }
 
-impl EventEmitter<DismissEvent> for RenameBranchModal {}
-impl ModalView for RenameBranchModal {}
-impl Focusable for RenameBranchModal {
+impl EventEmitter<DismissEvent> for BranchNameModal {}
+impl ModalView for BranchNameModal {}
+impl Focusable for BranchNameModal {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.editor.focus_handle(cx)
     }
 }
 
-impl Render for RenameBranchModal {
+impl Render for BranchNameModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
+        let create = matches!(self.action, BranchNameAction::CreateFrom(_));
+        let title = if create {
+            if ui::is_chinese() {
+                format!("基于 {} 新建分支", self.current_branch)
+            } else {
+                format!("New Branch from {}", self.current_branch)
+            }
+        } else {
+            if ui::is_chinese() {
+                format!("重命名分支（{}）", self.current_branch)
+            } else {
+                format!("Rename Branch ({})", self.current_branch)
+            }
+        };
+        let invalid = new_name.is_empty()
+            || new_name.starts_with('-')
+            || (!create && new_name == self.current_branch.as_ref());
         v_flex()
             .key_context("RenameBranchModal")
             .on_action(cx.listener(Self::cancel))
@@ -538,10 +587,7 @@ impl Render for RenameBranchModal {
                     .w_full()
                     .gap_1p5()
                     .child(Icon::new(IconName::GitBranch).size(IconSize::XSmall))
-                    .child(
-                        Headline::new(format!("Rename Branch ({})", self.current_branch))
-                            .size(HeadlineSize::XSmall),
-                    ),
+                    .child(Headline::new(title).size(HeadlineSize::XSmall)),
             )
             .child(
                 v_flex()
@@ -551,11 +597,35 @@ impl Render for RenameBranchModal {
                     .gap_2()
                     .child(self.editor.clone())
                     .child(
-                        Label::new(new_name)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .single_line()
-                            .truncate(),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().child(
+                                    Label::new(new_name)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .single_line()
+                                        .truncate(),
+                                ),
+                            )
+                            .child(Button::new("cancel", ui::t("Cancel")).on_click(
+                                cx.listener(|this, _, window, cx| this.cancel(&Cancel, window, cx)),
+                            ))
+                            .child(
+                                Button::new(
+                                    "confirm",
+                                    if create {
+                                        ui::t("Create and Switch")
+                                    } else {
+                                        ui::t("Rename")
+                                    },
+                                )
+                                .style(ButtonStyle::Filled)
+                                .disabled(invalid)
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| this.confirm(&Confirm, window, cx),
+                                )),
+                            ),
                     ),
             )
     }
@@ -580,7 +650,7 @@ impl CreateTagModal {
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Tag name", window, cx);
+            editor.set_placeholder_text(ui::t("Tag name"), window, cx);
             editor
         });
         Self {
@@ -615,10 +685,17 @@ impl CreateTagModal {
         let repo = self.repo.clone();
         let commit = self.commit.to_string();
         let workspace = self.workspace.clone();
-        let success_message = format!(
-            "Created tag \"{tag_name}\" at {}",
-            self.tag_target_commit_label()
-        );
+        let success_message = if ui::is_chinese() {
+            format!(
+                "已在 {} 创建标签“{tag_name}”",
+                self.tag_target_commit_label()
+            )
+        } else {
+            format!(
+                "Created tag \"{tag_name}\" at {}",
+                self.tag_target_commit_label()
+            )
+        };
         cx.spawn(async move |_, cx| {
             repo.update(cx, |repo, _| repo.create_tag(tag_name, commit))
                 .await??;
@@ -631,9 +708,12 @@ impl CreateTagModal {
                 .log_err();
             Ok(())
         })
-        .detach_and_prompt_err("Failed to create tag", window, cx, |error, _, _| {
-            Some(error.to_string())
-        });
+        .detach_and_prompt_err(
+            ui::t("Failed to create tag"),
+            window,
+            cx,
+            |error, _, _| Some(error.to_string()),
+        );
         cx.emit(DismissEvent);
     }
 }
@@ -648,7 +728,11 @@ impl Focusable for CreateTagModal {
 
 impl Render for CreateTagModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = format!("Create Tag at {}", self.tag_target_commit_label());
+        let title = if ui::is_chinese() {
+            format!("在 {} 创建标签", self.tag_target_commit_label())
+        } else {
+            format!("Create Tag at {}", self.tag_target_commit_label())
+        };
         v_flex()
             .key_context("CreateTagModal")
             .on_action(cx.listener(Self::cancel))
@@ -693,7 +777,12 @@ fn rename_current_branch(
     };
 
     workspace.toggle_modal(window, cx, |window, cx| {
-        RenameBranchModal::new(current_branch_name, repo, window, cx)
+        BranchNameModal::new(
+            current_branch_name,
+            BranchNameAction::RenameCurrent(repo),
+            window,
+            cx,
+        )
     });
 }
 
@@ -758,7 +847,7 @@ impl RefPickerModal {
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Enter git ref...", window, cx);
+            editor.set_placeholder_text(ui::t("Enter git ref..."), window, cx);
             editor
         });
 
@@ -859,7 +948,7 @@ impl RefPickerModal {
                     }
                     Ok(Err(_)) | Err(_) => {
                         workspace.update(cx, |workspace, cx| {
-                            let error = anyhow::anyhow!("View commit failed");
+                            let error = anyhow::anyhow!(ui::t("View commit failed"));
                             Self::show_git_error_toast(&git_ref_string, error, workspace, cx);
                         })?;
                     }
@@ -942,7 +1031,7 @@ impl Render for RefPickerModal {
                     .w_full()
                     .gap_1p5()
                     .child(Icon::new(IconName::Hash).size(IconSize::XSmall))
-                    .child(Headline::new("View Commit").size(HeadlineSize::XSmall)),
+                    .child(Headline::new(ui::t("View Commit")).size(HeadlineSize::XSmall)),
             )
             .child(div().px_3().w_full().child(self.editor.clone()))
             .when_some(commit_preview, |el, preview| {
@@ -1047,7 +1136,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Fetch",
+            ui::t("Fetch"),
             0,
             0,
             Some(IconName::ArrowCircle),
@@ -1058,7 +1147,7 @@ mod remote_button {
             },
             move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Fetch updates from remote",
+                    ui::t("Fetch updates from remote"),
                     Some(&git::Fetch),
                     "git fetch",
                     &keybinding_target,
@@ -1077,7 +1166,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Push",
+            ui::t("Push"),
             ahead as usize,
             0,
             None,
@@ -1088,7 +1177,7 @@ mod remote_button {
             },
             move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Push committed changes to remote",
+                    ui::t("Push committed changes to remote"),
                     Some(&git::Push),
                     "git push",
                     &keybinding_target,
@@ -1108,7 +1197,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Pull",
+            ui::t("Pull"),
             ahead as usize,
             behind as usize,
             None,
@@ -1118,7 +1207,13 @@ mod remote_button {
                 window.dispatch_action(Box::new(git::Pull), cx);
             },
             move |_window, cx| {
-                Tooltip::with_meta_in("Pull", Some(&git::Pull), "git pull", &keybinding_target, cx)
+                Tooltip::with_meta_in(
+                    ui::t("Pull"),
+                    Some(&git::Pull),
+                    "git pull",
+                    &keybinding_target,
+                    cx,
+                )
             },
         )
     }
@@ -1131,7 +1226,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Publish",
+            ui::t("Publish"),
             0,
             0,
             Some(IconName::ExpandUp),
@@ -1142,7 +1237,7 @@ mod remote_button {
             },
             move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Publish branch to remote",
+                    ui::t("Publish branch to remote"),
                     Some(&git::Push),
                     "git push --set-upstream",
                     &keybinding_target,
@@ -1160,7 +1255,7 @@ mod remote_button {
     ) -> SplitButton {
         split_button(
             id,
-            "Republish",
+            ui::t("Republish"),
             0,
             0,
             Some(IconName::ExpandUp),
@@ -1171,7 +1266,7 @@ mod remote_button {
             },
             move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Re-publish branch to remote",
+                    ui::t("Re-publish branch to remote"),
                     Some(&git::Push),
                     "git push --set-upstream",
                     &keybinding_target,
@@ -1183,9 +1278,9 @@ mod remote_button {
 
     fn in_progress_tooltip(operation: RemoteOperationKind) -> &'static str {
         match operation {
-            RemoteOperationKind::Fetch => "Fetch in Progress…",
-            RemoteOperationKind::Pull => "Pull in Progress…",
-            RemoteOperationKind::Push => "Push in Progress…",
+            RemoteOperationKind::Fetch => ui::t("Fetch in Progress…"),
+            RemoteOperationKind::Pull => ui::t("Pull in Progress…"),
+            RemoteOperationKind::Push => ui::t("Push in Progress…"),
         }
     }
 
@@ -1210,14 +1305,14 @@ mod remote_button {
                             menu.parent_key_context(menu_key_context)
                         })
                         .context(keybinding_target.clone())
-                        .action("Fetch", git::Fetch.boxed_clone())
-                        .action("Fetch From", git::FetchFrom.boxed_clone())
-                        .action("Pull", git::Pull.boxed_clone())
-                        .action("Pull (Rebase)", git::PullRebase.boxed_clone())
+                        .action(ui::t("Fetch"), git::Fetch.boxed_clone())
+                        .action(ui::t("Fetch From"), git::FetchFrom.boxed_clone())
+                        .action(ui::t("Pull"), git::Pull.boxed_clone())
+                        .action(ui::t("Pull (Rebase)"), git::PullRebase.boxed_clone())
                         .separator()
-                        .action("Push", git::Push.boxed_clone())
-                        .action("Push To", git::PushTo.boxed_clone())
-                        .action("Force Push", git::ForcePush.boxed_clone())
+                        .action(ui::t("Push"), git::Push.boxed_clone())
+                        .action(ui::t("Push To"), git::PushTo.boxed_clone())
+                        .action(ui::t("Force Push"), git::ForcePush.boxed_clone())
                 }))
             })
             .anchor(Anchor::TopRight)
@@ -1419,7 +1514,7 @@ impl GitCloneModal {
     pub fn show(panel: Entity<GitPanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let repo_input = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Enter repository URL…", window, cx);
+            editor.set_placeholder_text(ui::t("Enter repository URL…"), window, cx);
             editor
         });
         let focus_handle = repo_input.focus_handle(cx);
@@ -1463,12 +1558,12 @@ impl Render for GitCloneModal {
                     .rounded_b_sm()
                     .bg(cx.theme().colors().editor_background)
                     .child(
-                        Label::new("Clone a repository from GitHub or other sources.")
+                        Label::new(ui::t("Clone a repository from GitHub or other sources."))
                             .color(Color::Muted)
                             .size(LabelSize::Small),
                     )
                     .child(
-                        Button::new("learn-more", "Learn More")
+                        Button::new("learn-more", ui::t("Learn More"))
                             .label_size(LabelSize::Small)
                             .end_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::XSmall))
                             .on_click(|_, _, cx| {

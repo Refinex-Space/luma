@@ -382,6 +382,10 @@ SignZedAndItsFriends
 ZipZedAndItsFriendsDebug
 DownloadConpty
 CollectFiles
+python "$PSScriptRoot\prepare-code-quality" --target $target --output "$innoDir\code-quality"
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to prepare the code quality bundle"
+}
 BuildInstaller
 
 if($env:CI) {

@@ -73,14 +73,14 @@ impl MoveToApplicationsRequest {
         let response = cx
             .prompt(
                 PromptLevel::Info,
-                "Move Zed to Applications?",
+                ui::t("Move Zed to Applications?"),
                 Some(
                     "Zed is running from a temporary location. Move it to Applications to finish installing it.",
                 ),
                 &[
-                    PromptButton::ok("Yes"),
-                    PromptButton::cancel("No"),
-                    PromptButton::new("Don't ask me again"),
+                    PromptButton::ok(ui::t("Yes")),
+                    PromptButton::cancel(ui::t("No")),
+                    PromptButton::new(ui::t("Don't ask me again")),
                 ],
             )
             .await?;
@@ -103,7 +103,7 @@ impl MoveToApplicationsRequest {
                         .ok();
                     cx.prompt(
                         PromptLevel::Critical,
-                        "Failed to move Zed to Applications",
+                        ui::t("Failed to move Zed to Applications"),
                         Some(&error.to_string()),
                         &["OK"],
                     )
@@ -178,7 +178,7 @@ impl Render for InstallingZedModal {
                     .py_3()
                     .border_b_1()
                     .border_color(theme.colors().border_variant)
-                    .child(Label::new("Installing Zed…")),
+                    .child(Label::new(ui::t("Installing Zed…"))),
             )
             .child(
                 h_flex()
@@ -196,9 +196,9 @@ impl Render for InstallingZedModal {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(Label::new("Moving Zed to Applications"))
+                            .child(Label::new(ui::t("Moving Zed to Applications")))
                             .child(
-                                Label::new("Zed will reopen when installation is complete.")
+                                Label::new(ui::t("Zed will reopen when installation is complete."))
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             ),

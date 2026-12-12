@@ -48,6 +48,8 @@ members = [
     "crates/credentials_provider",
     "crates/dap",
     "crates/dap_adapters",
+    "crates/database_core",
+    "crates/database_ui",
     "crates/db",
     "crates/debug_adapter_extension",
     "crates/debugger_tools",
@@ -99,6 +101,7 @@ members = [
     "crates/html_to_markdown",
     "crates/http_client_tls",
     "crates/http_proxy",
+    "crates/i18n",
     "crates/icons",
     "crates/image_viewer",
     "crates/input_latency_ui",
@@ -317,6 +320,8 @@ crates_io_client = { path = "tooling/crates_io_client" }
 credentials_provider = { path = "crates/credentials_provider" }
 dap = { path = "crates/dap" }
 dap_adapters = { path = "crates/dap_adapters" }
+database_core = { path = "crates/database_core" }
+database_ui = { path = "crates/database_ui" }
 db = { path = "crates/db" }
 debug_adapter_extension = { path = "crates/debug_adapter_extension" }
 debugger_tools = { path = "crates/debugger_tools" }
@@ -366,6 +371,7 @@ html_to_markdown = { path = "crates/html_to_markdown" }
 http_client = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa" }
 http_client_tls = { path = "crates/http_client_tls" }
 http_proxy = { path = "crates/http_proxy" }
+i18n = { path = "crates/i18n" }
 icons = { path = "crates/icons" }
 image_viewer = { path = "crates/image_viewer" }
 input_latency_ui = { path = "crates/input_latency_ui" }
@@ -562,6 +568,8 @@ aws-smithy-runtime-api = { version = "1.22.0", features = ["http-1x", "client"] 
 aws-smithy-types = { version = "1.9.4", features = ["http-body-1-x"] }
 backtrace = "0.3"
 base64 = "0.22"
+crc = "3.3"
+csv = "1.4"
 betlang = "0.1.1"
 bitflags = "2.6.0"
 brush-parser = "0.3"
@@ -659,6 +667,7 @@ lru = "0.16"
 lsp-types = { git = "https://github.com/zed-industries/lsp-types", rev = "82d7fc66ebdfabcfeb26ba16bbed9f3d26211fc3" }
 mach2 = "0.6"
 markup5ever_rcdom = "0.39"
+mathra = { version = "1.12.0", default-features = false }
 mdbook = { version = "=0.4.40", default-features = false, features = ["search"] }
 merman = { version = "=0.12.2", default-features = false }
 mime = "0.3.17"
@@ -729,6 +738,8 @@ quick-xml = "0.41"
 quote = "1.0.9"
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
 rayon = "1.8"
+ring = "0.17.14"
+redis = { version = "1.8", default-features = false, features = ["tokio-rustls-comp"] }
 regex = { version = "1.5", default-features = false, features = ["std", "perf"] }
 # WARNING: If you change this, you must also publish a new version of zed-reqwest to crates.io
 reqwest = { git = "https://github.com/zed-industries/reqwest.git", rev = "33bc764aa15ff7b200bf7c93bd96e24878d53e14", default-features = false, features = [
@@ -772,6 +783,7 @@ slotmap = "1.0.6"
 smallvec = { version = "1.6", features = ["union", "const_new"] }
 smol = "2.0"
 sqlformat = "0.2"
+sqlparser = { version = "0.64", default-features = false, features = ["std", "visitor"] }
 sqlx = { version = "0.8", default-features = false }
 stacksafe = "1.0"
 streaming-iterator = "0.1"

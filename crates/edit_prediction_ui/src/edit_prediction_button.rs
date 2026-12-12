@@ -124,7 +124,7 @@ impl Render for EditPredictionButton {
                                                 ),
                                             )
                                             .on_click(
-                                                "Reinstall Copilot Edit Predictions",
+                                                ui::t("Reinstall Copilot Edit Predictions"),
                                                 move |window, cx| {
                                                     copilot_ui::reinstall_and_sign_in(
                                                         copilot.clone(),
@@ -140,7 +140,7 @@ impl Render for EditPredictionButton {
                             }))
                             .tooltip(|_window, cx| {
                                 Tooltip::for_action(
-                                    "GitHub Copilot Edit Predictions",
+                                    ui::t("GitHub Copilot Edit Predictions"),
                                     &ToggleMenu,
                                     cx,
                                 )
@@ -187,7 +187,7 @@ impl Render for EditPredictionButton {
                                 .aria_label("GitHub Copilot"),
                             |_window, cx| {
                                 Tooltip::for_action(
-                                    "GitHub Copilot Edit Predictions",
+                                    ui::t("GitHub Copilot Edit Predictions"),
                                     &ToggleMenu,
                                     cx,
                                 )
@@ -205,9 +205,9 @@ impl Render for EditPredictionButton {
                 let project = self.project.clone();
 
                 let tooltip_meta = if has_api_key {
-                    "Powered by Codestral"
+                    ui::t("Powered by Codestral")
                 } else {
-                    "Missing API key for Codestral"
+                    ui::t("Missing API key for Codestral")
                 };
 
                 div().child(
@@ -237,7 +237,7 @@ impl Render for EditPredictionButton {
                             IconButton::new("codestral-icon", IconName::AiMistral)
                                 .shape(IconButtonShape::Square)
                                 .tab_index(0isize)
-                                .aria_label("Edit Prediction")
+                                .aria_label(ui::t("Edit Prediction"))
                                 .when(!has_api_key, |this| {
                                     this.indicator(Indicator::dot().color(Color::Error))
                                         .indicator_border_color(Some(
@@ -252,7 +252,7 @@ impl Render for EditPredictionButton {
                                 }),
                             move |_window, cx| {
                                 Tooltip::with_meta(
-                                    "Edit Prediction",
+                                    ui::t("Edit Prediction"),
                                     Some(&ToggleMenu),
                                     tooltip_meta,
                                     cx,
@@ -283,7 +283,7 @@ impl Render for EditPredictionButton {
                             IconButton::new("openai-compatible-api-icon", IconName::AiOpenAiCompat)
                                 .shape(IconButtonShape::Square)
                                 .tab_index(0isize)
-                                .aria_label("Edit Prediction")
+                                .aria_label(ui::t("Edit Prediction"))
                                 .when(!enabled, |this| {
                                     this.indicator(Indicator::dot().color(Color::Ignored))
                                         .indicator_border_color(Some(
@@ -315,7 +315,7 @@ impl Render for EditPredictionButton {
                             IconButton::new("ollama-icon", IconName::AiOllama)
                                 .shape(IconButtonShape::Square)
                                 .tab_index(0isize)
-                                .aria_label("Edit Prediction")
+                                .aria_label(ui::t("Edit Prediction"))
                                 .when(!enabled, |this| {
                                     this.indicator(Indicator::dot().color(Color::Ignored))
                                         .indicator_border_color(Some(
@@ -329,13 +329,13 @@ impl Render for EditPredictionButton {
                                         format!("Powered by Ollama ({})", settings.model)
                                     }
                                     _ => {
-                                        "Ollama model not configured — configure a model before use"
+                                        ui::t("Ollama model not configured — configure a model before use")
                                             .to_string()
                                     }
                                 };
 
                                 Tooltip::with_meta(
-                                    "Edit Prediction",
+                                    ui::t("Edit Prediction"),
                                     Some(&ToggleMenu),
                                     tooltip_meta,
                                     cx,
@@ -381,35 +381,40 @@ impl Render for EditPredictionButton {
                         missing_token = edit_prediction::EditPredictionStore::try_global(cx)
                             .is_some_and(|ep_store| !ep_store.read(cx).has_mercury_api_token(cx));
                         tooltip_meta = if missing_token {
-                            "Missing API key for Mercury"
+                            ui::t("Missing API key for Mercury")
                         } else if mercury_has_error {
-                            "Mercury free tier limit reached"
+                            ui::t("Mercury free tier limit reached")
                         } else {
-                            "Powered by Mercury"
+                            ui::t("Powered by Mercury")
                         };
                     }
                     _ => {
                         ep_icon = if enabled { icons.base } else { icons.disabled };
-                        tooltip_meta = "Powered by Zeta"
+                        tooltip_meta = ui::t("Powered by Zeta")
                     }
                 };
 
                 if edit_prediction::should_show_upsell_modal(cx) {
                     let tooltip_meta = if self.user_store.read(cx).current_user().is_some() {
-                        "Choose a Plan"
+                        ui::t("Choose a Plan")
                     } else {
-                        "Configure a Provider"
+                        ui::t("Configure a Provider")
                     };
 
                     return div().child(
                         IconButton::new("zed-predict-pending-button", ep_icon)
                             .shape(IconButtonShape::Square)
                             .tab_index(0isize)
-                            .aria_label("Edit Predictions")
+                            .aria_label(ui::t("Edit Predictions"))
                             .indicator(Indicator::dot().color(Color::Muted))
                             .indicator_border_color(Some(cx.theme().colors().status_bar_background))
                             .tooltip(move |_window, cx| {
-                                Tooltip::with_meta("Edit Predictions", None, tooltip_meta, cx)
+                                Tooltip::with_meta(
+                                    ui::t("Edit Predictions"),
+                                    None,
+                                    tooltip_meta,
+                                    cx,
+                                )
                             })
                             .on_click(cx.listener(move |_, _, window, cx| {
                                 telemetry::event!(
@@ -477,7 +482,7 @@ impl Render for EditPredictionButton {
                 let icon_button = IconButton::new("zed-predict-pending-button", ep_icon)
                     .shape(IconButtonShape::Square)
                     .tab_index(0isize)
-                    .aria_label("Edit Prediction")
+                    .aria_label(ui::t("Edit Prediction"))
                     .when_some(indicator_color, |this, color| {
                         this.indicator(Indicator::dot().color(color))
                             .indicator_border_color(Some(cx.theme().colors().status_bar_background))
@@ -485,21 +490,21 @@ impl Render for EditPredictionButton {
                     .when(!self.popover_menu_handle.is_deployed(), |element| {
                         element.tooltip(move |_window, cx| {
                             let description = if !enabled {
-                                "Disabled For This File"
+                                ui::t("Disabled For This File")
                             } else if zed_cloud_needs_sign_in {
-                                "Sign In Or Configure a Provider"
+                                ui::t("Sign In Or Configure a Provider")
                             } else if zed_cloud_has_no_active_subscription {
-                                "This organization has no active subscription"
+                                ui::t("This organization has no active subscription")
                             } else if excluded_from_plan {
-                                "Configure a Provider"
+                                ui::t("Configure a Provider")
                             } else if provider_unavailable || show_editor_predictions {
                                 tooltip_meta
                             } else {
-                                "Enable to Use"
+                                ui::t("Enable to Use")
                             };
 
                             Tooltip::with_meta(
-                                "Edit Prediction",
+                                ui::t("Edit Prediction"),
                                 Some(&ToggleMenu),
                                 description,
                                 cx,
@@ -638,7 +643,7 @@ impl EditPredictionButton {
             .collect();
 
         if !providers.is_empty() {
-            menu = menu.separator().header("Providers");
+            menu = menu.separator().header(ui::t("Providers"));
 
             for provider in providers {
                 let Some(name) = provider.display_name() else {
@@ -662,8 +667,10 @@ impl EditPredictionButton {
                         .disabled(is_disabled_zed_provider)
                         .when(is_disabled_zed_provider, |item| {
                             item.documentation_aside(DocumentationSide::Left, move |_cx| {
-                                Label::new("Edit predictions are disabled for this organization.")
-                                    .into_any_element()
+                                Label::new(ui::t(
+                                    "Edit predictions are disabled for this organization.",
+                                ))
+                                .into_any_element()
                             })
                         })
                         .handler(move |_, cx| {
@@ -678,7 +685,7 @@ impl EditPredictionButton {
 
     fn add_configure_providers_item(&self, menu: ContextMenu) -> ContextMenu {
         menu.separator().item(
-            ContextMenuEntry::new("Configure Providers")
+            ContextMenuEntry::new(ui::t("Configure Providers"))
                 .icon(IconName::Settings)
                 .icon_position(IconPosition::Start)
                 .icon_color(Color::Muted)
@@ -709,7 +716,7 @@ impl EditPredictionButton {
         ContextMenu::build(window, cx, |menu, _, cx| {
             let menu = menu
                 .entry(
-                    "Sign In to Copilot Edit Predictions",
+                    ui::t("Sign In to Copilot Edit Predictions"),
                     None,
                     move |window, cx| {
                         telemetry::event!(
@@ -728,7 +735,7 @@ impl EditPredictionButton {
                         }
                     },
                 )
-                .entry("Disable Copilot Edit Predictions", None, {
+                .entry(ui::t("Disable Copilot Edit Predictions"), None, {
                     let fs = fs.clone();
                     move |_window, cx| {
                         telemetry::event!(
@@ -756,7 +763,7 @@ impl EditPredictionButton {
         let fs = self.fs.clone();
         let line_height = window.line_height();
 
-        menu = menu.header("Show Edit Predictions For");
+        menu = menu.header(ui::t("Show Edit Predictions For"));
 
         let language_state = self.language.as_ref().map(|language| {
             (
@@ -766,7 +773,7 @@ impl EditPredictionButton {
         });
 
         if let Some(editor_focus_handle) = self.editor_focus_handle.clone() {
-            let entry = ContextMenuEntry::new("This Buffer")
+            let entry = ContextMenuEntry::new(ui::t("This Buffer"))
                 .toggleable(IconPosition::Start, self.editor_show_predictions)
                 .action(Box::new(editor::actions::ToggleEditPrediction))
                 .handler(move |window, cx| {
@@ -818,7 +825,7 @@ impl EditPredictionButton {
         let settings = AllLanguageSettings::get_global(cx);
 
         let globally_enabled = settings.show_edit_predictions(None, cx);
-        let entry = ContextMenuEntry::new("All Files")
+        let entry = ContextMenuEntry::new(ui::t("All Files"))
             .toggleable(IconPosition::Start, globally_enabled)
             .action(workspace::ToggleEditPrediction.boxed_clone())
             .handler(|window, cx| {
@@ -833,12 +840,12 @@ impl EditPredictionButton {
 
         menu = menu
                 .separator()
-                .header("Display Modes")
+                .header(ui::t("Display Modes"))
                 .item(
-                    ContextMenuEntry::new("Eager")
+                    ContextMenuEntry::new(ui::t("Eager"))
                         .toggleable(IconPosition::Start, eager_mode)
                         .documentation_aside(DocumentationSide::Left, move |_| {
-                            Label::new("Display predictions inline when there are no language server completions available.").into_any_element()
+                            Label::new(ui::t("Display predictions inline when there are no language server completions available.")).into_any_element()
                         })
                         .handler({
                             let fs = fs.clone();
@@ -853,14 +860,14 @@ impl EditPredictionButton {
                         }),
                 )
                 .item(
-                    ContextMenuEntry::new("Subtle")
+                    ContextMenuEntry::new(ui::t("Subtle"))
                         .toggleable(IconPosition::Start, subtle_mode)
                         .documentation_aside(DocumentationSide::Left, move |_| {
-                            Label::new(concat!(
+                            Label::new(if ui::is_chinese() { concat!("仅在按住修饰键（默认为 ",ui::alt_key_name!(),"）时行内显示预测。") } else { concat!(
                                 "Display predictions inline only when holding a modifier key (",
                                 ui::alt_key_name!(),
                                 " by default)."
-                            ))
+                            ) })
                             .into_any_element()
                         })
                         .handler({
@@ -876,7 +883,7 @@ impl EditPredictionButton {
                         }),
                 );
 
-        menu = menu.separator().header("Privacy");
+        menu = menu.separator().header(ui::t("Privacy"));
 
         if matches!(provider, EditPredictionProvider::Zed) {
             if let Some(provider) = &self.edit_prediction_provider {
@@ -894,7 +901,7 @@ impl EditPredictionButton {
                     };
 
                     menu = menu.item(
-                        ContextMenuEntry::new("Training Data Collection")
+                        ContextMenuEntry::new(ui::t("Training Data Collection"))
                             .toggleable(IconPosition::Start, data_collection.is_enabled())
                             .icon(icon_name)
                             .icon_color(icon_color)
@@ -902,25 +909,25 @@ impl EditPredictionButton {
                             .documentation_aside(DocumentationSide::Left, move |cx| {
                                 let (msg, label_color, icon_name, icon_color) = match (is_open_source, is_collecting) {
                                     (true, true) => (
-                                        "Project identified as open source, and you're sharing data.",
+                                        ui::t("Project identified as open source, and you're sharing data."),
                                         Color::Default,
                                         IconName::Check,
                                         Color::Success,
                                     ),
                                     (true, false) => (
-                                        "Project identified as open source, but you're not sharing data.",
+                                        ui::t("Project identified as open source, but you're not sharing data."),
                                         Color::Muted,
                                         IconName::Close,
                                         Color::Muted,
                                     ),
                                     (false, true) => (
-                                        "Project not identified as open source. No data captured.",
+                                        ui::t("Project not identified as open source. No data captured."),
                                         Color::Muted,
                                         IconName::Close,
                                         Color::Muted,
                                     ),
                                     (false, false) => (
-                                        "Project not identified as open source, and setting turned off.",
+                                        ui::t("Project not identified as open source, and setting turned off."),
                                         Color::Muted,
                                         IconName::Close,
                                         Color::Muted,
@@ -968,7 +975,7 @@ impl EditPredictionButton {
 
                     if is_collecting && !is_open_source {
                         menu = menu.item(
-                            ContextMenuEntry::new("No data captured.")
+                            ContextMenuEntry::new(ui::t("No data captured."))
                                 .disabled(true)
                                 .icon(IconName::Close)
                                 .icon_color(Color::Error)
@@ -980,7 +987,7 @@ impl EditPredictionButton {
         }
 
         menu = menu.item(
-            ContextMenuEntry::new("Configure Excluded Files")
+            ContextMenuEntry::new(ui::t("Configure Excluded Files"))
                 .icon(IconName::Lock)
                 .icon_color(Color::Muted)
                 .documentation_aside(DocumentationSide::Left, |_| {
@@ -1005,7 +1012,7 @@ impl EditPredictionButton {
                     }
                 }),
         ).item(
-            ContextMenuEntry::new("View Docs")
+            ContextMenuEntry::new(ui::t("View Docs"))
                 .icon(IconName::FileGeneric)
                 .icon_color(Color::Muted)
                 .handler(move |_, cx| {
@@ -1026,7 +1033,7 @@ impl EditPredictionButton {
                     edit_prediction_types::EditPredictionIconSet::new(IconName::ZedPredict)
                 });
             menu = menu.item(
-                ContextMenuEntry::new("This file is excluded.")
+                ContextMenuEntry::new(ui::t("This file is excluded."))
                     .disabled(true)
                     .icon(icons.disabled)
                     .icon_size(IconSize::Small),
@@ -1043,9 +1050,9 @@ impl EditPredictionButton {
                         .current_organization_has_no_active_subscription();
             menu = menu
                 .separator()
-                .header("Actions")
+                .header(ui::t("Actions"))
                 .item(
-                    ContextMenuEntry::new("Predict Edit at Cursor")
+                    ContextMenuEntry::new(ui::t("Predict Edit at Cursor"))
                         .action(Box::new(ShowEditPrediction))
                         .disabled(zed_cloud_has_no_active_subscription)
                         .handler({
@@ -1066,7 +1073,7 @@ impl EditPredictionButton {
                 .context(editor_focus_handle)
                 .when(
                     cx.has_flag::<PredictEditsRatePredictionsFeatureFlag>(),
-                    |this| this.action("Rate Predictions", RatePredictions.boxed_clone()),
+                    |this| this.action(ui::t("Rate Predictions"), RatePredictions.boxed_clone()),
                 );
         }
 
@@ -1099,7 +1106,7 @@ impl EditPredictionButton {
             let menu = menu
                 .separator()
                 .item(
-                    ContextMenuEntry::new("Copilot: Next Edit Suggestions")
+                    ContextMenuEntry::new(ui::t("Copilot: Next Edit Suggestions"))
                         .toggleable(IconPosition::Start, next_edit_suggestions)
                         .handler({
                             let fs = self.fs.clone();
@@ -1120,10 +1127,10 @@ impl EditPredictionButton {
                 )
                 .separator()
                 .link(
-                    "Go to Copilot Settings",
+                    ui::t("Go to Copilot Settings"),
                     OpenBrowser { url: settings_url }.boxed_clone(),
                 )
-                .entry("Sign Out", None, |window, cx| {
+                .entry(ui::t("Sign Out"), None, |window, cx| {
                     if let Some(auth) = copilot::GlobalCopilotAuth::try_global(cx) {
                         copilot_ui::initiate_sign_out(auth.0.clone(), window, cx);
                     }
@@ -1174,7 +1181,7 @@ impl EditPredictionButton {
                             .max_w_64()
                             .h(rems_from_px(148_f32))
                             .child(render_zeta_tab_animation(cx))
-                            .child(Label::new("Edit Prediction"))
+                            .child(Label::new(ui::t("Edit Prediction")))
                             .child(
                                 Label::new(description)
                                     .color(Color::Muted)
@@ -1183,7 +1190,7 @@ impl EditPredictionButton {
                             .into_any_element()
                     })
                     .separator()
-                    .entry("Sign In", None, |window, cx| {
+                    .entry(ui::t("Sign In"), None, |window, cx| {
                         telemetry::event!(
                             "Edit Prediction Menu Action",
                             action = "sign_in",
@@ -1200,7 +1207,7 @@ impl EditPredictionButton {
                             .detach();
                     })
                     .link_with_handler(
-                        "Learn More",
+                        ui::t("Learn More"),
                         OpenBrowser {
                             url: zed_urls::edit_prediction_docs(cx).into(),
                         }
@@ -1223,11 +1230,13 @@ impl EditPredictionButton {
                 if mercury_payment_required {
                     menu = menu
                         .header("Mercury")
-                        .item(ContextMenuEntry::new("Free tier limit reached").disabled(true))
                         .item(
-                            ContextMenuEntry::new(
+                            ContextMenuEntry::new(ui::t("Free tier limit reached")).disabled(true),
+                        )
+                        .item(
+                            ContextMenuEntry::new(ui::t(
                                 "Upgrade to a paid plan to continue using the service",
-                            )
+                            ))
                             .disabled(true),
                         )
                         .separator();
@@ -1245,13 +1254,13 @@ impl EditPredictionButton {
                         .header("Zed AI")
                         .item(
                             ContextMenuEntry::new(
-                                "This organization has no active subscription",
+                                ui::t("This organization has no active subscription"),
                             )
                             .disabled(true),
                         )
                         .item(
                             ContextMenuEntry::new(
-                                "Switch organizations or configure another provider to use edit predictions",
+                                ui::t("Switch organizations or configure another provider to use edit predictions"),
                             )
                             .disabled(true),
                         )
@@ -1263,14 +1272,16 @@ impl EditPredictionButton {
                     menu = menu
                         .custom_entry(
                             |_window, _cx| {
-                                Label::new("Zed's edit predictions not included in the Free plan.")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .into_any_element()
+                                Label::new(ui::t(
+                                    "Zed's edit predictions not included in the Free plan.",
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .into_any_element()
                             },
                             |_window, cx| cx.open_url(&zed_urls::upgrade_to_zed_pro_url(cx)),
                         )
-                        .entry("Upgrade to Pro", None, |_window, cx| {
+                        .entry(ui::t("Upgrade to Pro"), None, |_window, cx| {
                             telemetry::event!(
                                 "Edit Prediction Menu Action",
                                 action = "upsell_clicked",
@@ -1284,7 +1295,7 @@ impl EditPredictionButton {
                     .as_ref()
                     .and_then(|provider| provider.usage(cx))
                 {
-                    menu = menu.header("Usage");
+                    menu = menu.header(ui::t("Usage"));
                     menu = menu
                         .custom_entry(
                             move |_window, cx| {
@@ -1318,41 +1329,49 @@ impl EditPredictionButton {
                             move |_, cx| cx.open_url(&zed_urls::account_url(cx)),
                         )
                         .when(usage.over_limit(), |menu| -> ContextMenu {
-                            menu.entry("Subscribe to increase your limit", None, |_window, cx| {
-                                telemetry::event!(
-                                    "Edit Prediction Menu Action",
-                                    action = "upsell_clicked",
-                                    reason = "usage_limit",
-                                );
-                                cx.open_url(&zed_urls::account_url(cx))
-                            })
+                            menu.entry(
+                                ui::t("Subscribe to increase your limit"),
+                                None,
+                                |_window, cx| {
+                                    telemetry::event!(
+                                        "Edit Prediction Menu Action",
+                                        action = "upsell_clicked",
+                                        reason = "usage_limit",
+                                    );
+                                    cx.open_url(&zed_urls::account_url(cx))
+                                },
+                            )
                         })
                         .separator();
                 } else if self.user_store.read(cx).account_too_young() {
                     menu = menu
                         .custom_entry(
                             |_window, _cx| {
-                                Label::new("Your GitHub account is less than 30 days old.")
+                                Label::new(ui::t("Your GitHub account is less than 30 days old."))
                                     .size(LabelSize::Small)
                                     .color(Color::Warning)
                                     .into_any_element()
                             },
                             |_window, cx| cx.open_url(&zed_urls::account_url(cx)),
                         )
-                        .entry("Upgrade to Zed Pro or contact us.", None, |_window, cx| {
-                            telemetry::event!(
-                                "Edit Prediction Menu Action",
-                                action = "upsell_clicked",
-                                reason = "account_age",
-                            );
-                            cx.open_url(&zed_urls::account_url(cx))
-                        })
+                        .entry(
+                            ui::t("Upgrade to Zed Pro or contact us."),
+                            None,
+                            |_window, cx| {
+                                telemetry::event!(
+                                    "Edit Prediction Menu Action",
+                                    action = "upsell_clicked",
+                                    reason = "account_age",
+                                );
+                                cx.open_url(&zed_urls::account_url(cx))
+                            },
+                        )
                         .separator();
                 } else if self.user_store.read(cx).has_overdue_invoices() {
                     menu = menu
                         .custom_entry(
                             |_window, _cx| {
-                                Label::new("You have an outstanding invoice")
+                                Label::new(ui::t("You have an outstanding invoice"))
                                     .size(LabelSize::Small)
                                     .color(Color::Warning)
                                     .into_any_element()
@@ -1362,7 +1381,7 @@ impl EditPredictionButton {
                             },
                         )
                         .entry(
-                            "Check your payment status or contact us at billing-support@zed.dev to continue using this feature.",
+                            ui::t("Check your payment status or contact us at billing-support@zed.dev to continue using this feature."),
                             None,
                             |_window, cx| {
                                 cx.open_url(&zed_urls::account_url(cx))
@@ -1388,46 +1407,49 @@ impl EditPredictionButton {
                     let active = store.active_experiment().map(|s| s.to_owned());
 
                     let preferred_for_submenu = preferred.clone();
-                    menu = menu
-                        .separator()
-                        .submenu("Experiment", move |menu, _window, _cx| {
-                            let mut menu = menu.toggleable_entry(
-                                "Default",
-                                preferred_for_submenu.is_none(),
-                                IconPosition::Start,
-                                None,
-                                {
-                                    move |_window, cx| {
-                                        if let Some(store) = EditPredictionStore::try_global(cx) {
-                                            store.update(cx, |store, _cx| {
-                                                store.set_preferred_experiment(None);
-                                            });
-                                        }
-                                    }
-                                },
-                            );
-                            for experiment in &experiments {
-                                let is_selected = active.as_deref() == Some(experiment.as_str())
-                                    || preferred.as_deref() == Some(experiment.as_str());
-                                let experiment_name = experiment.clone();
-                                menu = menu.toggleable_entry(
-                                    experiment.clone(),
-                                    is_selected,
+                    menu =
+                        menu.separator()
+                            .submenu(ui::t("Experiment"), move |menu, _window, _cx| {
+                                let mut menu = menu.toggleable_entry(
+                                    ui::t("Default"),
+                                    preferred_for_submenu.is_none(),
                                     IconPosition::Start,
                                     None,
-                                    move |_window, cx| {
-                                        if let Some(store) = EditPredictionStore::try_global(cx) {
-                                            store.update(cx, |store, _cx| {
-                                                store.set_preferred_experiment(Some(
-                                                    experiment_name.clone(),
-                                                ));
-                                            });
+                                    {
+                                        move |_window, cx| {
+                                            if let Some(store) = EditPredictionStore::try_global(cx)
+                                            {
+                                                store.update(cx, |store, _cx| {
+                                                    store.set_preferred_experiment(None);
+                                                });
+                                            }
                                         }
                                     },
                                 );
-                            }
-                            menu
-                        });
+                                for experiment in &experiments {
+                                    let is_selected = active.as_deref()
+                                        == Some(experiment.as_str())
+                                        || preferred.as_deref() == Some(experiment.as_str());
+                                    let experiment_name = experiment.clone();
+                                    menu = menu.toggleable_entry(
+                                        experiment.clone(),
+                                        is_selected,
+                                        IconPosition::Start,
+                                        None,
+                                        move |_window, cx| {
+                                            if let Some(store) = EditPredictionStore::try_global(cx)
+                                            {
+                                                store.update(cx, |store, _cx| {
+                                                    store.set_preferred_experiment(Some(
+                                                        experiment_name.clone(),
+                                                    ));
+                                                });
+                                            }
+                                        },
+                                    );
+                                }
+                                menu
+                            });
                 }
             }
 

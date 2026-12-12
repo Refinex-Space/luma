@@ -38,12 +38,20 @@ pub(crate) struct ParsedMarkdownData {
     pub root_block_starts: Vec<usize>,
     pub html_blocks: BTreeMap<usize, html::html_parser::ParsedHtmlBlock>,
     pub metadata_blocks: BTreeMap<usize, ParsedMetadataBlock>,
+    pub headings: Vec<DocumentHeading>,
     pub heading_slugs: HashMap<SharedString, usize>,
     pub footnote_definitions: HashMap<SharedString, usize>,
     /// Source spans of link reference definitions (`[id]: https://example.com`), which are
     /// consumed by the parser and never appear in any event range.
     pub link_definition_spans: Vec<Range<usize>>,
     pub has_untagged_code_block: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentHeading {
+    pub level: u8,
+    pub title: SharedString,
+    pub source_offset: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -101,10 +109,11 @@ impl ParseState {
 
 const MAX_DUPLICATE_HEADING_SLUGS: usize = 128;
 
-fn build_heading_slugs(
+fn build_heading_index(
     source: &str,
     events: &[(Range<usize>, MarkdownEvent)],
-) -> HashMap<SharedString, usize> {
+) -> (Vec<DocumentHeading>, HashMap<SharedString, usize>) {
+    let mut headings = Vec::new();
     let mut slugs = HashMap::default();
     let mut slug_counts: HashMap<String, usize> = HashMap::default();
     let mut inside_heading = false;
@@ -118,10 +127,17 @@ fn build_heading_slugs(
                 heading_text.clear();
                 heading_source_start = None;
             }
-            MarkdownEvent::End(MarkdownTagEnd::Heading(_)) => {
+            MarkdownEvent::End(MarkdownTagEnd::Heading(level)) => {
                 if inside_heading {
                     let source_offset = heading_source_start.unwrap_or(range.start);
                     let base_slug = generate_heading_slug(&heading_text);
+                    if !heading_text.trim().is_empty() {
+                        headings.push(DocumentHeading {
+                            level: *level as u8,
+                            title: SharedString::from(heading_text.trim().to_owned()),
+                            source_offset,
+                        });
+                    }
                     let count = slug_counts.entry(base_slug.clone()).or_insert(0);
                     let mut slug = if *count == 0 {
                         base_slug.clone()
@@ -147,7 +163,9 @@ fn build_heading_slugs(
                     inside_heading = false;
                 }
             }
-            MarkdownEvent::Text | MarkdownEvent::Code if inside_heading => {
+            MarkdownEvent::Text | MarkdownEvent::Code | MarkdownEvent::Math { .. }
+                if inside_heading =>
+            {
                 if heading_source_start.is_none() {
                     heading_source_start = Some(range.start);
                 }
@@ -165,11 +183,14 @@ fn build_heading_slugs(
                 }
                 heading_text.push_str(substituted);
             }
+            MarkdownEvent::SoftBreak | MarkdownEvent::HardBreak if inside_heading => {
+                heading_text.push(' ');
+            }
             _ => {}
         }
     }
 
-    slugs
+    (headings, slugs)
 }
 
 fn parse_metadata_table_rows(source: &str, source_range: Range<usize>) -> Option<Vec<MetadataRow>> {
@@ -273,11 +294,34 @@ fn yaml_frontmatter_candidate(text: &str) -> Option<&str> {
     None
 }
 
+#[cfg(test)]
 pub(crate) fn parse_markdown_with_options(
     text: &str,
     parse_html: bool,
     parse_heading_slugs: bool,
     parse_metadata_blocks: bool,
+) -> ParsedMarkdownData {
+    parse_document(
+        text,
+        parse_html,
+        parse_heading_slugs,
+        parse_metadata_blocks,
+        false,
+    )
+}
+
+pub fn document_headings(source: &str) -> Arc<[DocumentHeading]> {
+    parse_document(source, false, true, true, true)
+        .headings
+        .into()
+}
+
+pub(crate) fn parse_document(
+    text: &str,
+    parse_html: bool,
+    parse_heading_slugs: bool,
+    parse_metadata_blocks: bool,
+    document_extensions: bool,
 ) -> ParsedMarkdownData {
     let mut state = ParseState::default();
     let mut language_names = HashSet::default();
@@ -311,7 +355,9 @@ pub(crate) fn parse_markdown_with_options(
         }
     }
     let body_start = frontmatter.last().map_or(0, |(_, range)| range.end);
-    let parser = Parser::new_ext(&text[body_start..], PARSE_OPTIONS);
+    let mut options = PARSE_OPTIONS;
+    options.set(Options::ENABLE_MATH, document_extensions);
+    let parser = Parser::new_ext(&text[body_start..], options);
     let mut link_definition_spans = parser
         .reference_definitions()
         .iter()
@@ -409,6 +455,36 @@ pub(crate) fn parse_markdown_with_options(
                         let is_fenced_closed = content_range.end < code_block_source.len();
                         let content_range =
                             content_range.start + range.start..content_range.end + range.start;
+
+                        if document_extensions
+                            && is_fenced_closed
+                            && state.depth == 0
+                            && matches!(
+                                info.trim().to_ascii_lowercase().as_str(),
+                                "math" | "latex" | "tex" | "katex"
+                            )
+                        {
+                            for (event, _) in parser.by_ref() {
+                                if matches!(
+                                    event,
+                                    pulldown_cmark::Event::End(MarkdownTagEnd::CodeBlock)
+                                ) {
+                                    break;
+                                }
+                            }
+                            within_code_block = false;
+                            let tex = text[content_range].trim_end_matches('\n').to_owned().into();
+                            state.push_event(
+                                range.clone(),
+                                MarkdownEvent::Start(MarkdownTag::Paragraph),
+                            );
+                            state.push_event(
+                                range.clone(),
+                                MarkdownEvent::Math { tex, display: true },
+                            );
+                            state.push_event(range, MarkdownEvent::End(MarkdownTagEnd::Paragraph));
+                            continue;
+                        }
 
                         // Valid to use bytes since multi-byte UTF-8 doesn't use ASCII chars.
                         let line_count = text[content_range.clone()]
@@ -583,7 +659,9 @@ pub(crate) fn parse_markdown_with_options(
                 while match parser.peek() {
                     Some((pulldown_cmark::Event::Text(_), _)) => true,
                     Some((pulldown_cmark::Event::InlineHtml(html), _)) => {
-                        parse_html && !is_br_tag(html)
+                        parse_html
+                            && !is_br_tag(html)
+                            && !(document_extensions && matches!(html.as_ref(), "<u>" | "</u>"))
                     }
                     _ => false,
                 } {
@@ -728,14 +806,30 @@ pub(crate) fn parse_markdown_with_options(
             pulldown_cmark::Event::TaskListMarker(checked) => {
                 state.push_event(range, MarkdownEvent::TaskListMarker(checked))
             }
-            pulldown_cmark::Event::InlineMath(_) | pulldown_cmark::Event::DisplayMath(_) => {}
+            pulldown_cmark::Event::InlineMath(tex) => state.push_event(
+                range,
+                MarkdownEvent::Math {
+                    tex: tex.to_string().into(),
+                    display: false,
+                },
+            ),
+            pulldown_cmark::Event::DisplayMath(tex) => state.push_event(
+                range,
+                MarkdownEvent::Math {
+                    tex: tex.to_string().into(),
+                    display: true,
+                },
+            ),
         }
     }
 
-    let heading_slugs = if parse_heading_slugs {
-        build_heading_slugs(text, &state.events)
+    if document_extensions && (text.contains("==") || text.contains("<u>")) {
+        crate::inline_styles::resolve(&mut state.events, text);
+    }
+    let (headings, heading_slugs) = if parse_heading_slugs {
+        build_heading_index(text, &state.events)
     } else {
-        HashMap::default()
+        Default::default()
     };
     let footnote_definitions = build_footnote_definitions(&state.events);
 
@@ -746,6 +840,7 @@ pub(crate) fn parse_markdown_with_options(
         root_block_starts: state.root_block_starts,
         html_blocks,
         metadata_blocks,
+        headings,
         heading_slugs,
         footnote_definitions,
         link_definition_spans,
@@ -835,6 +930,13 @@ pub enum MarkdownEvent {
     Code,
     /// An inline code node that differs from the markdown source due to escape decoding.
     SubstitutedCode(String),
+    Math {
+        tex: SharedString,
+        display: bool,
+    },
+    StartUnderline,
+    StartHighlight,
+    EndDecoration,
     /// An HTML node.
     Html,
     /// An inline HTML node.
@@ -1041,10 +1143,10 @@ mod tests {
     use super::MarkdownTag::*;
     use super::*;
 
-    const CONDITIONAL_OPTIONS: Options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    const UNWANTED_OPTIONS: Options = Options::ENABLE_MATH
-        .union(Options::ENABLE_DEFINITION_LIST)
-        .union(Options::ENABLE_WIKILINKS);
+    const CONDITIONAL_OPTIONS: Options =
+        Options::ENABLE_YAML_STYLE_METADATA_BLOCKS.union(Options::ENABLE_MATH);
+    const UNWANTED_OPTIONS: Options =
+        Options::ENABLE_DEFINITION_LIST.union(Options::ENABLE_WIKILINKS);
 
     #[test]
     fn all_options_considered() {
@@ -1939,6 +2041,33 @@ mod tests {
         assert!(parsed.heading_slugs.contains_key("third-level"));
         assert!(parsed.heading_slugs.contains_key("fourth-level"));
         assert!(parsed.heading_slugs.contains_key("hello-world-1"));
+    }
+
+    #[test]
+    fn outline_titles_follow_parsed_source_and_preserve_duplicate_targets() {
+        let source = "# *目录* &amp; `代码`\r\n\r\n~~~md\r\n# 示例\r\n~~~\r\n\r\n第二节\r\n------\r\n\r\n## 第二节\r\n";
+        let parsed = parse_markdown_with_options(source, true, true, true);
+        let headings = parsed
+            .headings
+            .iter()
+            .map(|heading| (heading.level, heading.title.as_ref(), heading.source_offset))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            headings,
+            vec![
+                (
+                    1,
+                    "目录 & 代码",
+                    source.find("目录").expect("first heading")
+                ),
+                (2, "第二节", source.find("第二节").expect("setext heading")),
+                (
+                    2,
+                    "第二节",
+                    source.rfind("第二节").expect("duplicate heading")
+                ),
+            ]
+        );
     }
 
     #[test]

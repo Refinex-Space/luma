@@ -531,19 +531,21 @@ impl Render for SyntaxTreeView {
                         .max_w_3_5()
                         .map(|this| {
                             if editor_state.is_some_and(|state| !state.has_language()) {
-                                this.child(Label::new("Current editor has no associated language"))
+                                this.child(Label::new(ui::t(
+                                    "Current editor has no associated language",
+                                )))
+                                .child(
+                                    Label::new(ui::t("Try assigning a language or switching to a different buffer"))
+                                    .size(LabelSize::Small),
+                                )
+                            } else {
+                                this.child(Label::new(ui::t("Not attached to an editor")))
                                     .child(
-                                        Label::new(concat!(
-                                            "Try assigning a language or",
-                                            "switching to a different buffer"
+                                        Label::new(ui::t(
+                                            "Focus an editor to show a new tree view",
                                         ))
                                         .size(LabelSize::Small),
                                     )
-                            } else {
-                                this.child(Label::new("Not attached to an editor")).child(
-                                    Label::new("Focus an editor to show a new tree view")
-                                        .size(LabelSize::Small),
-                                )
                             }
                         });
 
@@ -571,7 +573,7 @@ impl Item for SyntaxTreeView {
     fn to_item_events(_: &Self::Event, _: &mut dyn FnMut(workspace::item::ItemEvent)) {}
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        "Syntax Tree".into()
+        ui::t("Syntax Tree").into()
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
@@ -632,7 +634,7 @@ impl SyntaxTreeToolbarItemView {
 
         let view = cx.weak_entity();
         Some(
-            PopoverMenu::new("Syntax Tree")
+            PopoverMenu::new(ui::t("Syntax Tree"))
                 .trigger(Self::render_header(&active_layer))
                 .menu(move |window, cx| {
                     ContextMenu::build(window, cx, |mut menu, _, _| {

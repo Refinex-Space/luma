@@ -26,8 +26,10 @@ mod theme_preview;
 mod toast_layer;
 mod toolbar;
 pub mod welcome;
+mod workbench;
 pub mod workspace_error;
 mod workspace_settings;
+pub use workbench::WorkbenchLayout;
 
 pub use dock::Panel;
 pub use multi_workspace::{
@@ -1706,6 +1708,7 @@ pub struct Workspace {
     maximized_pane: Option<WeakEntity<Pane>>,
     center: PaneGroup,
     left_dock: Entity<Dock>,
+    left_dock_buttons: Entity<PanelButtons>,
     bottom_dock: Entity<Dock>,
     right_dock: Entity<Dock>,
     panes: Vec<Entity<Pane>>,
@@ -2116,9 +2119,8 @@ impl Workspace {
             .map(|mw| mw.downgrade());
         let status_bar = cx.new(|cx| {
             let mut status_bar = StatusBar::new(&center_pane, multi_workspace.clone(), window, cx);
-            status_bar.add_left_item(left_dock_buttons, window, cx);
+            status_bar.add_left_item(bottom_dock_buttons, window, cx);
             status_bar.add_right_item(right_dock_buttons, window, cx);
-            status_bar.add_right_item(bottom_dock_buttons, window, cx);
             status_bar
         });
 
@@ -2241,6 +2243,7 @@ impl Workspace {
             notifications: Notifications::default(),
             suppressed_notifications: HashSet::default(),
             left_dock,
+            left_dock_buttons,
             bottom_dock,
             right_dock,
             _panels_task: None,
@@ -2852,7 +2855,9 @@ impl Workspace {
 
         if position.axis() == Axis::Horizontal
             && use_flex
-            && let Some(flex) = size_state.flex.or_else(|| self.default_dock_flex(position))
+            && let Some(flex) = size_state
+                .flex
+                .or_else(|| self.default_panel_flex(position, panel.as_ref()))
         {
             let workspace_width = self.bounds.size.width;
             if workspace_width <= Pixels::ZERO {
@@ -2931,13 +2936,22 @@ impl Workspace {
             .stored_panel_size_state(panel.as_ref())
             .unwrap_or_default();
         if size_state.flex.is_none() && panel.has_flexible_size(window, cx) {
-            size_state.flex = self.default_dock_flex(opposite_position);
+            size_state.flex = self.default_panel_flex(opposite_position, panel.as_ref());
         }
         Some((panel.clone(), size_state))
     }
 
     fn center_full_height_column_count(&self) -> f32 {
         self.center.full_height_column_count().max(1) as f32
+    }
+
+    fn default_panel_flex(&self, position: DockPosition, panel: &dyn PanelHandle) -> Option<f32> {
+        // Keep two shares for the editor when opening an unsized agent for the first time.
+        if panel.panel_key() == "agent_panel" && position.axis() == Axis::Horizontal {
+            Some(0.5)
+        } else {
+            self.default_dock_flex(position)
+        }
     }
 
     pub fn default_dock_flex(&self, position: DockPosition) -> Option<f32> {
@@ -3621,8 +3635,8 @@ impl Workspace {
             if path_prompt_options.prompt.is_none() {
                 path_prompt_options.prompt = match mode {
                     OpenPathPromptMode::SelectPath => None,
-                    OpenPathPromptMode::CurrentWindow => Some("Open in This Window"),
-                    OpenPathPromptMode::NewWindow => Some("Open in New Window"),
+                    OpenPathPromptMode::CurrentWindow => Some(ui::t("Open in This Window")),
+                    OpenPathPromptMode::NewWindow => Some(ui::t("Open in New Window")),
                 }
                 .map(SharedString::from);
             }
@@ -3930,9 +3944,12 @@ impl Workspace {
                     let answer = cx.update(|window, cx| {
                         window.prompt(
                             PromptLevel::Warning,
-                            "Do you want to leave the current call?",
+                            ui::t("Do you want to leave the current call?"),
                             None,
-                            &["Close window and hang up", "Cancel"],
+                            &[
+                                gpui::PromptButton::new(ui::t("Close window and hang up")),
+                                gpui::PromptButton::cancel(ui::t("Cancel")),
+                            ],
                             cx,
                         )
                     })?;
@@ -4166,9 +4183,13 @@ impl Workspace {
                         );
                         window.prompt(
                             PromptLevel::Warning,
-                            "Do you want to save all changes in the following files?",
+                            ui::t("Do you want to save all changes in the following files?"),
                             Some(&detail),
-                            &["Save all", "Discard all", "Cancel"],
+                            &[
+                                gpui::PromptButton::new(ui::t("Save all")),
+                                gpui::PromptButton::new(ui::t("Discard all")),
+                                gpui::PromptButton::cancel(ui::t("Cancel")),
+                            ],
                             cx,
                         )
                     })?;
@@ -4488,7 +4509,10 @@ impl Workspace {
     ) {
         let project = self.project.read(cx);
         if project.is_via_collab() {
-            self.show_error("You cannot add folders to someone else's project", cx);
+            self.show_error(
+                ui::t("You cannot add folders to someone else's project"),
+                cx,
+            );
             return;
         }
         let paths = self.prompt_for_open_path(
@@ -4797,7 +4821,8 @@ impl Workspace {
         let mut reveal_dock = false;
 
         let other_is_zoomed = self.zoomed.is_some() && self.zoomed_position != Some(dock_side);
-        let was_visible = self.is_dock_at_position_open(dock_side, cx) && !other_is_zoomed;
+        let was_visible =
+            self.dock_at_position(dock_side).read(cx).is_visible() && !other_is_zoomed;
 
         if let Some(panel) = self.dock_at_position(dock_side).read(cx).active_panel() {
             telemetry::event!(
@@ -6909,7 +6934,7 @@ impl Workspace {
                     cx,
                 )
                 .detach_and_prompt_err(
-                    "Failed to join project",
+                    ui::t("Failed to join project"),
                     window,
                     cx,
                     |error, _, _| Some(format!("{error:#}")),
@@ -7975,10 +8000,10 @@ impl Workspace {
         let util::paths::WslPath { distro, path } = wsl_path;
         self.show_notification(NotificationId::unique::<OpenInWsl>(), cx, move |cx| {
             let display_path = util::markdown::MarkdownInlineCode(&path.to_string_lossy());
-            let msg = format!("{display_path} is inside a WSL filesystem, some features may not work unless you open it with WSL remote");
+            let msg = if ui::is_chinese() { format!("{display_path} 位于 WSL 文件系统中。使用 WSL 远程连接打开才能正常使用部分功能。") } else { format!("{display_path} is inside a WSL filesystem, some features may not work unless you open it with WSL remote") };
             cx.new(move |cx| {
                 MessageNotification::new(msg, cx)
-                    .primary_message("Open in WSL")
+                    .primary_message(ui::t("Open in WSL"))
                     .primary_icon(IconName::FolderOpen)
                     .primary_on_click(move |window, cx| {
                         window.dispatch_action(Box::new(remote::OpenWslPath {
@@ -8558,25 +8583,30 @@ impl Workspace {
                             window,
                             cx,
                         )
-                        .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
+                        .detach_and_prompt_err(ui::t("Failed to save"), window, cx, |_, _, _| None);
                 }))
                 .on_action(cx.listener(|workspace, _: &FormatAndSave, window, cx| {
                     workspace
                         .save_active_item(SaveIntent::FormatAndSave, window, cx)
-                        .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
+                        .detach_and_prompt_err(ui::t("Failed to save"), window, cx, |_, _, _| None);
                 }))
                 .on_action(cx.listener(
                     |workspace, _: &SaveWithoutFormat, window, cx| {
                         workspace
                             .save_active_item(SaveIntent::SaveWithoutFormat, window, cx)
-                            .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
+                            .detach_and_prompt_err(
+                                ui::t("Failed to save"),
+                                window,
+                                cx,
+                                |_, _, _| None,
+                            );
                     },
                 ))
             })
             .on_action(cx.listener(|workspace, _: &SaveAs, window, cx| {
                 workspace
                     .save_active_item(SaveIntent::SaveAs, window, cx)
-                    .detach_and_prompt_err("Failed to save", window, cx, |_, _, _| None);
+                    .detach_and_prompt_err(ui::t("Failed to save"), window, cx, |_, _, _| None);
             }))
             .on_action(
                 cx.listener(|workspace, _: &ActivatePreviousPane, window, cx| {
@@ -9129,11 +9159,11 @@ impl Workspace {
         // window. We only make it focusable in that case so it never adds a
         // hitbox or intercepts mouse focus for other users.
         let (dock_element_id, dock_label) = match position {
-            DockPosition::Left => ("left-dock", "Left dock"),
-            DockPosition::Right => ("right-dock", "Right dock"),
-            DockPosition::Bottom => ("bottom-dock", "Bottom dock"),
+            DockPosition::Left => ("left-dock", ui::t("Left dock")),
+            DockPosition::Right => ("right-dock", ui::t("Right dock")),
+            DockPosition::Bottom => ("bottom-dock", ui::t("Bottom dock")),
         };
-        let dock_is_open = dock.read(cx).is_open();
+        let dock_is_open = dock.read(cx).is_visible();
         let a11y_active = window.is_a11y_active();
 
         let mut container = div()
@@ -9149,6 +9179,15 @@ impl Workspace {
             .overflow_hidden()
             .flex_none()
             .child(dock.clone())
+            .when(dock_is_open, |this| {
+                let gap = dock::DOCK_GAP;
+                match position {
+                    DockPosition::Left => this.mr(gap),
+                    DockPosition::Right => this.ml(gap),
+                    DockPosition::Bottom => this.mt(gap),
+                }
+                .child(workbench::frame(cx))
+            })
             .children(leader_border);
 
         // Apply sizing only when the dock is open. When closed the dock is still
@@ -9163,7 +9202,7 @@ impl Workspace {
                 let flex_grow = if use_flexible {
                     size_state
                         .and_then(|state| state.flex)
-                        .or_else(|| self.default_dock_flex(position))
+                        .or_else(|| self.default_panel_flex(position, panel.as_ref()))
                 } else {
                     None
                 };
@@ -9217,7 +9256,7 @@ impl Workspace {
 
         let dock_part = |dock: &Entity<Dock>, wrapper: &FocusHandle| {
             dock.read(cx)
-                .is_open()
+                .is_visible()
                 .then(|| FocusablePart::landmark(wrapper.clone(), dock_content_handle(dock, cx)))
         };
 
@@ -9350,11 +9389,13 @@ impl Workspace {
         div()
             .id("editor-region")
             .role(gpui::Role::Main)
-            .aria_label("Editor")
+            .aria_label(ui::t("Editor"))
             .when(window.is_a11y_active(), |this| {
                 this.track_focus(&self.region_focus_handles.editor)
             })
             .size_full()
+            .relative()
+            .overflow_hidden()
             .child(self.center.render(
                 self.zoomed.as_ref(),
                 self.maximized_pane.as_ref(),
@@ -9362,6 +9403,7 @@ impl Workspace {
                 window,
                 cx,
             ))
+            .child(workbench::frame(cx))
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
@@ -10149,26 +10191,26 @@ fn notify_if_database_failed(window: WindowHandle<MultiWorkspace>, cx: &mut Asyn
 impl WorkspaceError for db::FileDbFailure {
     fn primary_message(&self) -> SharedString {
         match self {
-            Self::NewerVersion => "A newer version of Zed changed the database.",
-            Self::Other => "Failed to load the database file.",
+            Self::NewerVersion => ui::t("A newer version of Zed changed the database."),
+            Self::Other => ui::t("Failed to load the database file."),
         }
         .into()
     }
 
     fn secondary_message(&self) -> Option<SharedString> {
         match self {
-            Self::NewerVersion => {
-                Some("Update Zed to restore your workspace; until then, nothing is saved.".into())
-            }
+            Self::NewerVersion => Some(
+                ui::t("Update Zed to restore your workspace; until then, nothing is saved.").into(),
+            ),
             Self::Other => None,
         }
     }
 
     fn primary_action(&self) -> ErrorAction {
         match self {
-            Self::NewerVersion => ErrorAction::new("Check for Updates", Check),
+            Self::NewerVersion => ErrorAction::new(ui::t("Check for Updates"), Check),
             Self::Other => {
-                ErrorAction::new("File an Issue", FileBugReport).with_icon(IconName::Plus)
+                ErrorAction::new(ui::t("File an Issue"), FileBugReport).with_icon(IconName::Plus)
             }
         }
     }
@@ -10329,7 +10371,7 @@ impl Render for Workspace {
                         .track_focus(&self.titlebar_focus_handle)
                         .tab_group()
                         .role(gpui::Role::Toolbar)
-                        .aria_label("Title bar")
+                        .aria_label(ui::t("Title bar"))
                         .on_key_down(cx.listener(
                             |workspace, event: &gpui::KeyDownEvent, window, cx| {
                                 if event.keystroke.modifiers.modified() {
@@ -10371,13 +10413,11 @@ impl Render for Workspace {
                             .bg(colors.background)
                             .relative()
                             .flex_1()
-                            .w_full()
+                            .h_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .border_t_1()
-                            .border_b_1()
-                            .border_color(colors.border)
                             .child({
                                 let this = cx.entity();
                                 canvas(
@@ -10387,6 +10427,7 @@ impl Render for Workspace {
                                             this.bounds = bounds;
 
                                             if bounds_changed {
+                                                this.fit_side_docks(None, window, cx);
                                                 this.left_dock.update(cx, |dock, cx| {
                                                     dock.clamp_panel_size(
                                                         bounds.size.width,
@@ -10749,7 +10790,29 @@ impl Render for Workspace {
                                     }
                                 })
                             }))
-                            .children(self.render_notifications(window, cx)),
+                            .children(self.render_notifications(window, cx))
+                            .map(|content| {
+                                h_flex()
+                                    .w_full()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .bg(colors.background)
+                                    .when(self.status_bar_visible(cx), |this| {
+                                        let navigation =
+                                            self.status_bar.read(cx).navigation_items(cx);
+                                        if navigation.len() == 0 {
+                                            return this.child(self.left_dock_buttons.clone());
+                                        }
+                                        this.px(px(3.)).pt(dock::DOCK_GAP).child(
+                                            workbench::tool_bar(
+                                                self.left_dock_buttons.clone(),
+                                                navigation.collect(),
+                                                cx,
+                                            ),
+                                        )
+                                    })
+                                    .child(content)
+                            }),
                     )
                     .when(self.status_bar_visible(cx), |parent| {
                         parent.child(self.status_bar.clone())
@@ -11235,9 +11298,14 @@ async fn join_channel_internal(
                 .update(cx, |_, window, cx| {
                     window.prompt(
                         PromptLevel::Warning,
-                        "Do you want to switch channels?",
-                        Some("Leaving this call will unshare your current project."),
-                        &["Yes, Join Channel", "Cancel"],
+                        ui::t("Do you want to switch channels?"),
+                        Some(ui::t(
+                            "Leaving this call will unshare your current project.",
+                        )),
+                        &[
+                            gpui::PromptButton::new(ui::t("Yes, Join Channel")),
+                            gpui::PromptButton::cancel(ui::t("Cancel")),
+                        ],
                         cx,
                     )
                 })?
@@ -11442,7 +11510,7 @@ pub fn join_channel(
                 active_window
                     .update(cx, |_, window, cx| {
                         let detail: SharedString = match err.error_code() {
-                            ErrorCode::SignedOut => "Please sign in to continue.".into(),
+                            ErrorCode::SignedOut => ui::t("Please sign in to continue.").into(),
                             ErrorCode::UpgradeRequired => concat!(
                                 "Your are running an unsupported version of Zed. ",
                                 "Please update to continue."
@@ -11465,9 +11533,9 @@ pub fn join_channel(
                         };
                         window.prompt(
                             PromptLevel::Critical,
-                            "Failed to join channel",
+                            ui::t("Failed to join channel"),
                             Some(&detail),
-                            &["OK"],
+                            &[gpui::PromptButton::ok(ui::t("OK"))],
                             cx,
                         )
                     })?
@@ -12553,9 +12621,12 @@ pub fn reload(cx: &mut App) {
             .update(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Info,
-                    "Are you sure you want to restart?",
+                    ui::t("Are you sure you want to restart?"),
                     None,
-                    &["Restart", "Cancel"],
+                    &[
+                        gpui::PromptButton::new(ui::t("Restart")),
+                        gpui::PromptButton::cancel(ui::t("Cancel")),
+                    ],
                     cx,
                 )
             })
@@ -16576,6 +16647,90 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.remove_pane(pane_b.clone(), None, window, cx);
             assert!(!workspace.is_pane_maximized());
+        });
+    }
+
+    #[gpui::test]
+    async fn workbench_narrow_window_retains_dock_intent(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            for position in [DockPosition::Left, DockPosition::Right] {
+                let panel = cx.new(|cx| TestPanel::new(position, 100, cx));
+                workspace.add_panel(panel, window, cx);
+                workspace.toggle_dock(position, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(size(px(860.), px(720.)));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.left_dock().read(cx).visible_panel().is_none());
+            assert!(workspace.right_dock().read(cx).visible_panel().is_some());
+            let state = workspace.capture_dock_state(window, cx);
+            assert!(state.left.visible && state.right.visible);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.left_dock().read(cx).visible_panel().is_some());
+            assert!(workspace.right_dock().read(cx).visible_panel().is_none());
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.left_dock().read(cx).visible_panel().is_some());
+            assert!(workspace.right_dock().read(cx).visible_panel().is_some());
+        });
+    }
+
+    #[gpui::test]
+    async fn switching_targets_does_not_reactivate_a_hidden_panel(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let original = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            let replacement = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(original.clone(), window, cx);
+            workspace.add_panel(replacement.clone(), window, cx);
+            workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            workspace.close_all_docks(window, cx);
+            original.update(cx, |panel, _| panel.activation_history.clear());
+
+            let dock = workspace.bottom_dock();
+            let target = dock
+                .read(cx)
+                .enabled_panel_index(SecondTestPanel::persistent_name(), cx)
+                .expect("replacement should be registered");
+            dock.update(cx, |dock, cx| {
+                dock.apply_layout_target(Some(target), window, cx)
+            });
+            assert!(original.read(cx).activation_history.is_empty());
+            assert_eq!(
+                dock.read(cx).visible_panel().map(|panel| panel.panel_id()),
+                Some(replacement.entity_id())
+            );
+
+            assert!(!workspace.can_apply_layout(WorkbenchLayout::Inspect, cx));
+            workspace.apply_layout(WorkbenchLayout::Inspect, window, cx);
+            assert!(workspace.bottom_dock().read(cx).is_open());
+            workspace.toggle_all_docks(&ToggleAllDocks, window, cx);
+            assert!(workspace.can_restore_docks());
+            workspace.toggle_all_docks(&ToggleAllDocks, window, cx);
+            assert_eq!(
+                workspace.bottom_dock().read(cx).active_panel_index(),
+                Some(target)
+            );
+            assert!(original.read(cx).activation_history.is_empty());
         });
     }
 

@@ -1,8 +1,15 @@
+#[cfg(test)]
+use parser::parse_markdown_with_options;
+mod document_layout;
+mod formulas;
 pub mod html;
+mod inline_styles;
 mod mermaid;
 pub mod parser;
 mod path_range;
 mod selection;
+mod table_controls;
+pub use table_controls::TableAxis;
 
 use base64::Engine as _;
 use gpui::EdgesRefinement;
@@ -45,8 +52,8 @@ use language::{
 };
 use parser::CodeBlockMetadata;
 use parser::{
-    MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMetadataBlock, parse_links_only,
-    parse_markdown_with_options,
+    MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMetadataBlock, parse_document,
+    parse_links_only,
 };
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 use sum_tree::TreeMap;
@@ -67,6 +74,24 @@ const MERMAID_ZOOM_DEBOUNCE: Duration = Duration::from_millis(300);
 type LinkStyleCallback = Rc<dyn Fn(&str, &App) -> Option<TextStyleRefinement>>;
 pub type CodeSpanLinkCallback = Arc<dyn Fn(&str, &App) -> Option<SharedString> + 'static>;
 type UrlHoverCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
+type EditLanguageCallback = Rc<dyn Fn(Range<usize>, &mut Window, &mut App)>;
+type FormulaEditCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
+type ImageClickCallback = Rc<dyn Fn(ImageSource, SharedString, &mut Window, &mut App)>;
+type SelectionCallback = Box<dyn Fn(Option<MarkdownSelection>, &mut App)>;
+
+pub struct MarkdownSelection {
+    pub text: String,
+    pub markdown: String,
+}
+
+#[derive(Default)]
+pub struct MarkdownMenuTarget {
+    pub range: Range<usize>,
+    pub plain_text: Option<SharedString>,
+    pub markdown: Option<SharedString>,
+    pub link: Option<SharedString>,
+}
+
 type SourceClickCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App) -> bool>;
 type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
 /// Invoked when a mermaid diagram's zoom level changes (via scroll gesture or
@@ -368,7 +393,7 @@ impl MarkdownStyle {
         self.paragraph_spacing = px(16.);
         self.paragraph_line_height = relative(1.5);
         self.list_spacing = px(12.);
-        self.table_cell_padding = point(px(10.), px(4.));
+        self.table_cell_padding = point(px(12.), px(7.));
 
         self.inline_code.color = Some(colors.text);
         self.inline_code.font_size = Some(rems(0.875).into());
@@ -503,6 +528,8 @@ pub struct Markdown {
     selection: Selection,
     pressed_link: Option<RenderedLink>,
     pressed_footnote_ref: Option<RenderedFootnoteRef>,
+    table_controls: table_controls::TableControls,
+    outline_scroll_target: Option<usize>,
     autoscroll_request: Option<usize>,
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
@@ -526,6 +553,7 @@ pub struct Markdown {
     copied_code_blocks: HashSet<ElementId>,
     wrapped_code_blocks: HashSet<usize>,
     code_block_scroll_handles: BTreeMap<usize, ScrollHandle>,
+    context_menu_range: Range<usize>,
     context_menu_link: Option<SharedString>,
     context_menu_selected_text: Option<SharedString>,
     context_menu_selected_markdown: Option<SharedString>,
@@ -537,6 +565,7 @@ pub struct Markdown {
 pub struct MarkdownOptions {
     pub parse_links_only: bool,
     pub parse_html: bool,
+    pub document_extensions: bool,
     pub render_mermaid_diagrams: bool,
     pub parse_heading_slugs: bool,
     pub render_metadata_blocks: bool,
@@ -724,6 +753,8 @@ impl Markdown {
             selection: Selection::default(),
             pressed_link: None,
             pressed_footnote_ref: None,
+            table_controls: Default::default(),
+            outline_scroll_target: None,
             autoscroll_request: None,
             pending_heading_scroll: None,
             pending_autoscroll: None,
@@ -742,6 +773,7 @@ impl Markdown {
             copied_code_blocks: HashSet::default(),
             wrapped_code_blocks: HashSet::default(),
             code_block_scroll_handles: BTreeMap::default(),
+            context_menu_range: 0..0,
             context_menu_link: None,
             context_menu_selected_text: None,
             context_menu_selected_markdown: None,
@@ -767,6 +799,11 @@ impl Markdown {
 
     fn is_code_block_wrapped(&self, id: usize) -> bool {
         self.wrapped_code_blocks.contains(&id)
+    }
+
+    pub fn code_body_visible(&self, offset: usize) -> bool {
+        !self.parsed_markdown.mermaid_diagrams.contains_key(&offset)
+            || self.is_mermaid_showing_code(offset)
     }
 
     fn toggle_code_block_wrap(&mut self, id: usize) {
@@ -1043,6 +1080,11 @@ impl Markdown {
         self.parse(cx);
     }
 
+    pub fn align_heading_to_viewport(&mut self, source_offset: usize, cx: &mut Context<Self>) {
+        self.outline_scroll_target = Some(source_offset);
+        cx.notify();
+    }
+
     pub fn request_autoscroll_to_source_index(
         &mut self,
         source_index: usize,
@@ -1225,6 +1267,23 @@ impl Markdown {
         self.context_menu_link = link;
     }
 
+    pub fn context_menu_target(&self) -> MarkdownMenuTarget {
+        let range = self.context_menu_range.clone();
+        let selected = !range.is_empty();
+        MarkdownMenuTarget {
+            range,
+            plain_text: self
+                .context_menu_selected_text()
+                .filter(|_| selected)
+                .cloned(),
+            markdown: self
+                .context_menu_selected_markdown()
+                .filter(|_| selected)
+                .cloned(),
+            link: self.context_menu_link().cloned(),
+        }
+    }
+
     /// Returns the URL of the link that was most recently right-clicked, if any.
     /// This is set during a right-click mouse-down event and can be read by parent
     /// views to include a "Copy Link" item in their context menus.
@@ -1293,6 +1352,8 @@ impl Markdown {
         let source = self.source.clone();
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_html = self.options.parse_html;
+        let document_extensions = self.options.document_extensions;
+        let previous_formulas = self.parsed_markdown.formulas.clone();
         let should_render_mermaid_diagrams = self.options.render_mermaid_diagrams;
         let should_parse_heading_slugs = self.options.parse_heading_slugs;
         let should_parse_metadata_blocks = self.options.render_metadata_blocks;
@@ -1311,6 +1372,9 @@ impl Markdown {
                         html_blocks: BTreeMap::default(),
                         metadata_blocks: BTreeMap::default(),
                         mermaid_diagrams: BTreeMap::default(),
+                        table_columns: BTreeMap::default(),
+                        formulas: Default::default(),
+                        headings: Arc::default(),
                         heading_slugs: HashMap::default(),
                         footnote_definitions: HashMap::default(),
                         link_definition_spans: Arc::default(),
@@ -1321,13 +1385,20 @@ impl Markdown {
                 );
             }
 
-            let parsed = parse_markdown_with_options(
+            let parsed = parse_document(
                 &source,
                 should_parse_html,
                 should_parse_heading_slugs,
                 should_parse_metadata_blocks,
+                document_extensions,
             );
             let events = parsed.events;
+            let table_columns = if document_extensions {
+                document_layout::column_spans(&source, &events)
+            } else {
+                BTreeMap::default()
+            };
+            let formulas = formulas::render_formulas(&events, &previous_formulas);
             let language_names = parsed.language_names;
             let paths = parsed.language_paths;
             let root_block_starts = parsed.root_block_starts;
@@ -1408,6 +1479,9 @@ impl Markdown {
                 html_blocks,
                 metadata_blocks,
                 mermaid_diagrams,
+                table_columns,
+                formulas,
+                headings: parsed.headings.into(),
                 heading_slugs,
                 footnote_definitions,
                 link_definition_spans: Arc::from(link_definition_spans),
@@ -1564,7 +1638,10 @@ pub struct ParsedMarkdown {
     pub root_block_starts: Arc<[usize]>,
     pub(crate) html_blocks: BTreeMap<usize, html::html_parser::ParsedHtmlBlock>,
     pub(crate) metadata_blocks: BTreeMap<usize, ParsedMetadataBlock>,
+    table_columns: BTreeMap<usize, Vec<u16>>,
+    formulas: formulas::FormulaCache,
     pub(crate) mermaid_diagrams: BTreeMap<usize, ParsedMarkdownMermaidDiagram>,
+    pub headings: Arc<[parser::DocumentHeading]>,
     pub heading_slugs: HashMap<SharedString, usize>,
     pub footnote_definitions: HashMap<SharedString, usize>,
     pub(crate) link_definition_spans: Arc<[Range<usize>]>,
@@ -1684,6 +1761,85 @@ impl ParsedMarkdown {
         ranges
     }
 
+    pub fn equation_preview(&self, body: &Range<usize>, color: Hsla) -> Option<AnyElement> {
+        self.events.iter().find_map(|(span, event)| {
+            let MarkdownEvent::Math { tex, display: true } = event else {
+                return None;
+            };
+            if span.start > body.start || span.end < body.end {
+                return None;
+            }
+            let formula = self.formulas.get(&(tex.clone(), true))?.as_ref()?;
+            Some(formula.element(color).into_any_element())
+        })
+    }
+
+    /// Limits an embedded editor to the first run of inline content, leaving the
+    /// marker, child lists and any subsequent block elements in the document.
+    pub fn task_body_for_source_index(&self, offset: usize) -> Option<Range<usize>> {
+        let (index, (item, _)) =
+            self.events
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, (range, event))| {
+                    matches!(event, MarkdownEvent::Start(MarkdownTag::Item))
+                        && range.start <= offset
+                        && (offset < range.end
+                            || offset == range.end && offset == self.source.len())
+                })?;
+        let (marker, _) = task_list_marker_for_item(&self.events, index)?;
+        let limit = self
+            .events
+            .iter()
+            .skip(index + 1)
+            .find(|(_, event)| is_task_boundary(event))
+            .map_or(item.end, |(span, _)| {
+                if span.start >= marker.end {
+                    span.start
+                } else {
+                    span.end
+                }
+            });
+        let raw = self.source.get(marker.end..limit)?;
+        let start = marker.end + raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let end = start.max(marker.end + raw.trim_end_matches([' ', '\t', '\n', '\r']).len());
+        if offset > end && self.source.get(end..offset)?.contains('\n') {
+            return None;
+        }
+        Some(start..end)
+    }
+
+    pub fn table_cell_style(&self, offset: usize) -> Option<TextStyleRefinement> {
+        let mut table = TableState::default();
+        for (span, event) in self
+            .events
+            .iter()
+            .take_while(|(span, _)| span.start <= offset)
+        {
+            match event {
+                MarkdownEvent::Start(MarkdownTag::Table(alignments)) if span.contains(&offset) => {
+                    table.start(alignments.clone());
+                }
+                MarkdownEvent::Start(MarkdownTag::TableHead) => table.start_head(),
+                MarkdownEvent::End(MarkdownTagEnd::TableHead) => table.end_head(),
+                MarkdownEvent::Start(MarkdownTag::TableRow) => table.start_row(),
+                MarkdownEvent::End(MarkdownTagEnd::TableCell) => table.end_cell(),
+                MarkdownEvent::Start(MarkdownTag::TableCell) if offset <= span.end => {
+                    return Some(TextStyleRefinement {
+                        text_align: table
+                            .current_cell_alignment()
+                            .and_then(alignment_to_text_align),
+                        font_weight: table.in_head.then_some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub fn root_block_for_source_index(&self, source_index: usize) -> Option<usize> {
         if self.root_block_starts.is_empty() {
             return None;
@@ -1735,11 +1891,12 @@ pub fn parse_non_rendered_source_ranges(
             ..Default::default()
         }
     } else {
-        let parsed = parse_markdown_with_options(
+        let parsed = parse_document(
             source,
             options.parse_html,
             options.parse_heading_slugs,
             options.render_metadata_blocks,
+            options.document_extensions,
         );
         ParsedMarkdown {
             events: Arc::from(parsed.events),
@@ -1908,13 +2065,30 @@ pub struct MarkdownElement {
     code_block_renderer: CodeBlockRenderer,
     input_focus_handle: Option<FocusHandle>,
     on_url_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
+    move_table_axis: Option<table_controls::MoveTableAxis>,
+    table_menu: Option<table_controls::TableMenuBuilder>,
+    on_viewport_anchor: Option<Box<dyn Fn(usize, &mut Window, &mut App)>>,
     on_url_hover: Option<UrlHoverCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
     on_source_click: Option<SourceClickCallback>,
+    on_formula_edit: Option<FormulaEditCallback>,
+    on_image_click: Option<ImageClickCallback>,
+    edit_code_language: Option<EditLanguageCallback>,
+    document_code_cards: bool,
+    on_selection_finished: Option<SelectionCallback>,
+    selection_toolbar: Option<AnyElement>,
+    selection_toolbar_bounds: Option<Bounds<Pixels>>,
     on_checkbox_toggle: Option<CheckboxToggleCallback>,
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     show_root_block_markers: bool,
+    editing_block: Option<(Range<usize>, AnyElement)>,
+    editing_paragraph: Option<(Range<usize>, AnyElement)>,
+    editing_task: Option<(Range<usize>, AnyElement)>,
+    editing_code_body: Option<(Range<usize>, AnyElement)>,
+    editing_language: Option<(Range<usize>, AnyElement)>,
+    editing_cell: Option<(Range<usize>, AnyElement)>,
+    edit_empty_cell: Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
     autoscroll: AutoscrollBehavior,
     /// Test-only hook to observe the laid-out text when this element is
     /// rendered beneath a view, where the layout state isn't otherwise
@@ -1935,13 +2109,30 @@ impl MarkdownElement {
             },
             input_focus_handle: None,
             on_url_click: None,
+            move_table_axis: None,
+            table_menu: None,
+            on_viewport_anchor: None,
             on_url_hover: None,
             code_span_link: None,
             on_source_click: None,
+            on_formula_edit: None,
+            on_image_click: None,
+            edit_code_language: None,
+            document_code_cards: false,
+            on_selection_finished: None,
+            selection_toolbar: None,
+            selection_toolbar_bounds: None,
             on_checkbox_toggle: None,
             on_mermaid_zoom: None,
             image_resolver: None,
             show_root_block_markers: false,
+            editing_block: None,
+            editing_paragraph: None,
+            editing_task: None,
+            editing_code_body: None,
+            editing_language: None,
+            editing_cell: None,
+            edit_empty_cell: None,
             autoscroll: AutoscrollBehavior::Propagate,
             #[cfg(test)]
             on_render: None,
@@ -2011,6 +2202,48 @@ impl MarkdownElement {
         self
     }
 
+    pub fn with_document_code_cards(mut self) -> Self {
+        self.document_code_cards = true;
+        self
+    }
+
+    pub fn on_edit_code_language(
+        mut self,
+        callback: impl Fn(Range<usize>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.edit_code_language = Some(Rc::new(callback));
+        self
+    }
+
+    pub fn on_formula_edit(
+        mut self,
+        handler: impl Fn(Range<usize>, bool, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_formula_edit = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_image_click(
+        mut self,
+        handler: impl Fn(ImageSource, SharedString, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_image_click = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn selection_toolbar(mut self, toolbar: AnyElement) -> Self {
+        self.selection_toolbar = Some(toolbar);
+        self
+    }
+
+    pub fn on_selection_finished(
+        mut self,
+        handler: impl Fn(Option<MarkdownSelection>, &mut App) + 'static,
+    ) -> Self {
+        self.on_selection_finished = Some(Box::new(handler));
+        self
+    }
+
     pub fn on_source_click(
         mut self,
         handler: impl Fn(usize, usize, &mut Window, &mut App) -> bool + 'static,
@@ -2043,8 +2276,53 @@ impl MarkdownElement {
         self
     }
 
+    /// Replaces the rendered blocks intersecting a source excerpt with its native editor.
+    pub fn editing_block(mut self, range: Range<usize>, editor: impl IntoElement) -> Self {
+        self.editing_block = Some((range, editor.into_any_element()));
+        self
+    }
+    pub fn on_edit_empty_cell(
+        mut self,
+        edit: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.edit_empty_cell = Some(Rc::new(edit));
+        self
+    }
+
+    pub fn editing_paragraph(mut self, range: Range<usize>, editor: impl IntoElement) -> Self {
+        self.editing_paragraph = Some((range, editor.into_any_element()));
+        self
+    }
+
+    pub fn editing_task(mut self, range: Range<usize>, editor: impl IntoElement) -> Self {
+        self.editing_task = Some((range, editor.into_any_element()));
+        self
+    }
+
+    pub fn editing_code_body(mut self, range: Range<usize>, editor: impl IntoElement) -> Self {
+        self.editing_code_body = Some((range, editor.into_any_element()));
+        self
+    }
+    pub fn editing_language(mut self, range: Range<usize>, editor: impl IntoElement) -> Self {
+        self.editing_language = Some((range, editor.into_any_element()));
+        self
+    }
+
+    pub fn editing_table_cell(mut self, range: Range<usize>, editor: impl IntoElement) -> Self {
+        self.editing_cell = Some((range, editor.into_any_element()));
+        self
+    }
+
     pub fn show_root_block_markers(mut self) -> Self {
         self.show_root_block_markers = true;
+        self
+    }
+
+    pub fn on_viewport_anchor(
+        mut self,
+        callback: impl Fn(usize, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_viewport_anchor = Some(Box::new(callback));
         self
     }
 
@@ -2113,6 +2391,42 @@ impl MarkdownElement {
             .map(|link| link.destination_url.clone());
         let fallback_opens_image_url = enclosing_link_url.is_none();
 
+        let expand = self
+            .on_image_click
+            .clone()
+            .filter(|_| !self.style.prevent_mouse_interaction)
+            .map(|open| {
+                let source = source.clone();
+                let title = alt_text
+                    .clone()
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| ui::t("Image").into());
+                div()
+                    .debug_selector(|| "expand-document-image".into())
+                    .absolute()
+                    .top(px(10.))
+                    .right(px(10.))
+                    .rounded_md()
+                    .invisible()
+                    .group_hover("markdown-image-thumbnail", |this| this.visible())
+                    .bg(self
+                        .style
+                        .base_text_style
+                        .background_color
+                        .unwrap_or_else(|| self.style.rule_color))
+                    .child(
+                        ui::IconButton::new(
+                            ("expand-markdown-image", range.start),
+                            IconName::Maximize,
+                        )
+                        .aria_label(ui::t("Expand image"))
+                        .tooltip(ui::Tooltip::text(ui::t("Expand image")))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            open(source.clone(), title.clone(), window, cx);
+                        }),
+                    )
+            });
         let image_element = {
             let image_start = range.start;
             let wrapper = div()
@@ -2154,27 +2468,46 @@ impl MarkdownElement {
                             });
                         }
                     })
+            } else if !self.style.prevent_mouse_interaction
+                && let Some(open) = self.on_image_click.clone()
+            {
+                let source = source.clone();
+                let title = alt_text
+                    .clone()
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| ui::t("Image").into());
+                wrapper
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        open(source.clone(), title.clone(), window, cx);
+                    })
             } else {
                 wrapper
             };
-            wrapper.child(
-                img(source)
-                    .id(("markdown-image", range.start))
-                    .min_w_0()
-                    .max_w_full()
-                    .when(self.style.rounded_images, |this| this.rounded_md())
-                    .mr_1()
-                    .mb_1()
-                    .when_some(height, |this, height| this.h(height))
-                    .when_some(width, |this, width| this.w(width))
-                    .with_fallback(move || {
-                        image_fallback_element(
-                            dest_url.clone(),
-                            alt_text.clone(),
-                            fallback_opens_image_url,
-                        )
-                    }),
-            )
+            wrapper
+                .relative()
+                .group("markdown-image-thumbnail")
+                .child(
+                    img(source)
+                        .id(("markdown-image", range.start))
+                        .min_w_0()
+                        .max_w_full()
+                        .when(self.style.rounded_images, |this| this.rounded_md())
+                        .when(self.on_image_click.is_none(), |img| img.mr_1())
+                        .mb_1()
+                        .when_some(height, |this, height| this.h(height))
+                        .when_some(width, |this, width| this.w(width))
+                        .with_fallback(move || {
+                            image_fallback_element(
+                                dest_url.clone(),
+                                alt_text.clone(),
+                                fallback_opens_image_url,
+                            )
+                        }),
+                )
+                .children(expand)
         };
 
         builder.push_image_child(image_element);
@@ -2270,11 +2603,11 @@ impl MarkdownElement {
 
         let header = kind.map(|kind| {
             let (icon_name, label) = match kind {
-                BlockQuoteKind::Note => (IconName::Info, "Note"),
-                BlockQuoteKind::Tip => (IconName::Sparkle, "Tip"),
-                BlockQuoteKind::Important => (IconName::Chat, "Important"),
-                BlockQuoteKind::Warning => (IconName::Warning, "Warning"),
-                BlockQuoteKind::Caution => (IconName::Stop, "Caution"),
+                BlockQuoteKind::Note => (IconName::Info, ui::t("Note")),
+                BlockQuoteKind::Tip => (IconName::Sparkle, ui::t("Tip")),
+                BlockQuoteKind::Important => (IconName::Chat, ui::t("Important")),
+                BlockQuoteKind::Warning => (IconName::Warning, ui::t("Warning")),
+                BlockQuoteKind::Caution => (IconName::Stop, ui::t("Caution")),
             };
             h_flex()
                 .gap_1()
@@ -2294,6 +2627,7 @@ impl MarkdownElement {
         });
 
         let block_div = div()
+            .debug_selector(|| "markdown-block-quote".into())
             .pl_4()
             .mb(self.style.paragraph_spacing)
             .border_l_4()
@@ -2490,6 +2824,8 @@ impl MarkdownElement {
         let on_open_url = self.on_url_click.take();
         let on_url_hover = self.on_url_hover.take();
         let on_source_click = self.on_source_click.take();
+        let on_selection_finished = self.on_selection_finished.take();
+        let selection_toolbar_bounds = self.selection_toolbar_bounds;
 
         self.on_mouse_event(window, cx, {
             let hitbox = hitbox.clone();
@@ -2499,11 +2835,19 @@ impl MarkdownElement {
                     && event.button == MouseButton::Right
                     && hitbox.is_hovered(window)
                 {
-                    let link = rendered_text
-                        .source_index_for_position(event.position)
+                    let hit = rendered_text.source_index_for_position(event.position);
+                    let link = hit
+                        .as_ref()
                         .ok()
-                        .and_then(|ix| rendered_text.link_for_source_index(ix))
+                        .and_then(|ix| rendered_text.link_for_source_index(*ix))
                         .map(|link| link.destination_url.clone());
+                    let offset = hit.unwrap_or_else(|offset| offset);
+                    let range = markdown.selection.start..markdown.selection.end;
+                    markdown.context_menu_range = if range.contains(&offset) {
+                        range
+                    } else {
+                        offset..offset
+                    };
                     markdown.capture_for_context_menu(link, Some(&rendered_text));
                 }
             }
@@ -2513,6 +2857,11 @@ impl MarkdownElement {
             let rendered_text = rendered_text.clone();
             let hitbox = hitbox.clone();
             move |markdown, event: &MouseDownEvent, phase, window, cx| {
+                // The deferred toolbar occludes the document. Keep its selection alive
+                // between mouse-down and mouse-up so the button click can complete.
+                if selection_toolbar_bounds.is_some_and(|bounds| bounds.contains(&event.position)) {
+                    return;
+                }
                 if hitbox.is_hovered(window) {
                     if phase.bubble() && event.button != MouseButton::Right {
                         let position_result =
@@ -2675,6 +3024,18 @@ impl MarkdownElement {
                     }
                 } else if markdown.selection.pending {
                     markdown.selection.pending = false;
+                    if let Some(callback) = &on_selection_finished {
+                        let range = markdown.selection.start..markdown.selection.end;
+                        callback(
+                            (!range.is_empty()).then(|| MarkdownSelection {
+                                text: rendered_text.text_for_range(range.clone()),
+                                markdown: markdown
+                                    .parsed_markdown
+                                    .rebalanced_markdown_for_selection(range),
+                            }),
+                            cx,
+                        );
+                    }
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     {
                         let text = rendered_text
@@ -2827,15 +3188,65 @@ impl Element for MarkdownElement {
         } else {
             0
         };
+        let document_layout = self.markdown.read(cx).options.document_extensions;
         let mut code_block_ids = HashSet::default();
         let mut current_code_block_text = None;
+        let mut editing_code_body = false;
 
+        let mut table_start = 0;
         let mut current_img_block_range: Option<Range<usize>> = None;
         let mut link_destination = None;
         let mut handled_html_block = false;
         let mut rendered_mermaid_block = false;
         let mut rendered_metadata_block = false;
+        let mut editing_block = self
+            .editing_block
+            .take()
+            .map(|(range, editor)| (range, Some(editor)));
+        let mut skip_paragraph = false;
+        let mut skip_cell_content = false;
+        let mut skip_task_body = false;
+        let mut skip_edited_block = false;
         for (index, (range, event)) in parsed_markdown.events.iter().enumerate() {
+            if let Some((edited, editor)) = &mut editing_block {
+                if matches!(event, MarkdownEvent::RootStart) {
+                    // An edit can split one paragraph into several parsed blocks. The excerpt
+                    // still owns all of them until the writer moves to a different block.
+                    skip_edited_block = range.start < edited.end && edited.start < range.end;
+                    if editor.is_some() && (skip_edited_block || range.start >= edited.start) {
+                        if let Some(editor) = editor.take() {
+                            builder.push_sourced_element(edited.clone(), editor);
+                        }
+                    }
+                }
+                if skip_edited_block {
+                    if matches!(event, MarkdownEvent::RootEnd(_)) {
+                        skip_edited_block = false;
+                    }
+                    continue;
+                }
+            }
+            if skip_task_body {
+                if is_task_boundary(event) {
+                    skip_task_body = false;
+                } else {
+                    continue;
+                }
+            }
+            if skip_paragraph {
+                if matches!(event, MarkdownEvent::End(MarkdownTagEnd::Paragraph)) {
+                    skip_paragraph = false;
+                } else {
+                    continue;
+                }
+            }
+            if skip_cell_content {
+                if matches!(event, MarkdownEvent::End(MarkdownTagEnd::TableCell)) {
+                    skip_cell_content = false;
+                } else {
+                    continue;
+                }
+            }
             let event_index = MarkdownEventIndex(index);
             // Skip alt text for images that rendered
             if let Some(current_img_block_range) = &current_img_block_range
@@ -2874,11 +3285,24 @@ impl Element for MarkdownElement {
                 }
                 MarkdownEvent::RootEnd(root_block_index) => {
                     if self.show_root_block_markers {
-                        builder.pop_root_block(
-                            active_root_block == Some(*root_block_index),
-                            colors.border,
-                            colors.border_variant,
-                        );
+                        // The row controls occupy the same gutter as the active block stripe.
+                        if self.table_menu.is_some()
+                            && matches!(
+                                index
+                                    .checked_sub(1)
+                                    .and_then(|previous| parsed_markdown.events.get(previous)),
+                                Some((_, MarkdownEvent::End(MarkdownTagEnd::Table)))
+                            )
+                        {
+                            builder.pop_div();
+                            builder.pop_div();
+                        } else {
+                            builder.pop_root_block(
+                                active_root_block == Some(*root_block_index),
+                                colors.border,
+                                colors.border_variant,
+                            );
+                        }
                     }
                 }
                 MarkdownEvent::Start(tag) => {
@@ -2921,13 +3345,36 @@ impl Element for MarkdownElement {
                             let text_align_override = builder
                                 .table
                                 .current_cell_alignment()
-                                .and_then(alignment_to_text_align);
+                                .and_then(alignment_to_text_align)
+                                .or_else(|| {
+                                    (document_layout
+                                        && !builder.table.in_cell
+                                        && document_layout::is_image_paragraph(
+                                            &parsed_markdown.source,
+                                            range,
+                                            &parsed_markdown.events[index + 1..],
+                                        ))
+                                    .then_some(TextAlign::Center)
+                                });
                             self.push_markdown_paragraph(
                                 &mut builder,
                                 range,
                                 markdown_end,
                                 text_align_override,
                             );
+                            if self.editing_paragraph.as_ref().is_some_and(|(edited, _)| {
+                                range.start <= edited.start && edited.end <= range.end
+                            }) && let Some((edited, editor)) = self.editing_paragraph.take()
+                            {
+                                builder.push_sourced_element(
+                                    edited,
+                                    div()
+                                        .debug_selector(|| "writing-quote-paragraph".into())
+                                        .child(editor)
+                                        .into_any_element(),
+                                );
+                                skip_paragraph = true;
+                            }
                         }
                         MarkdownTag::Heading { level, .. } => {
                             let text_align_override = builder
@@ -2951,6 +3398,9 @@ impl Element for MarkdownElement {
                             );
                         }
                         MarkdownTag::CodeBlock { kind, .. } => {
+                            let mut body_editor = self.editing_code_body.take_if(|(body, _)| {
+                                range.start <= body.start && body.end <= range.end
+                            });
                             if render_mermaid_diagrams
                                 && let Some(mermaid_diagram) =
                                     parsed_markdown.mermaid_diagrams.get(&range.start)
@@ -2981,9 +3431,17 @@ impl Element for MarkdownElement {
                                     showing_code,
                                     zoom,
                                     copy_button_visibility,
+                                    self.on_image_click
+                                        .clone()
+                                        .filter(|_| !self.style.prevent_mouse_interaction),
                                     self.on_mermaid_zoom.clone(),
                                     &mut || {
                                         code_view_rendered = true;
+                                        if showing_code
+                                            && let Some((_, editor)) = body_editor.take()
+                                        {
+                                            return editor;
+                                        }
                                         builder.render_detached_text(
                                             code,
                                             code_start..code_start + code.len(),
@@ -3021,7 +3479,9 @@ impl Element for MarkdownElement {
                             let language = parsed_markdown.code_block_language(kind);
 
                             let is_indented = matches!(kind, CodeBlockKind::Indented);
-                            let scroll_handle = if self.style.code_block_overflow_x_scroll {
+                            let scroll_handle = if self.style.code_block_overflow_x_scroll
+                                && body_editor.is_none()
+                            {
                                 self.markdown.update(cx, |markdown, _| {
                                     markdown.code_block_scroll_handle(range.start)
                                 })
@@ -3083,6 +3543,35 @@ impl Element for MarkdownElement {
                                     };
 
                                     builder.push_div(parent_container, range, markdown_end);
+                                    if self.document_code_cards
+                                        && !self.style.prevent_mouse_interaction
+                                    {
+                                        let language_range = fence_language_range(
+                                            &parsed_markdown.source,
+                                            range.clone(),
+                                        );
+                                        let language_name: SharedString = language_range
+                                            .as_ref()
+                                            .and_then(|span| {
+                                                parsed_markdown.source.get(span.clone())
+                                            })
+                                            .filter(|name| !name.is_empty())
+                                            .map(SharedString::new)
+                                            .unwrap_or_else(|| ui::t("Plain text").into());
+                                        let header = render_code_card_header(
+                                            range.start,
+                                            language_name,
+                                            language_range,
+                                            self.edit_code_language.clone(),
+                                            self.editing_language
+                                                .take_if(|(slot, _)| {
+                                                    range.start <= slot.start
+                                                        && slot.end <= range.end
+                                                })
+                                                .map(|(_, editor)| editor),
+                                        );
+                                        builder.append_child(header.into_any_element());
+                                    }
 
                                     let code_block = div()
                                         .id(("code-block", range.start))
@@ -3102,6 +3591,17 @@ impl Element for MarkdownElement {
                                     builder.push_text_style(self.style.code_block.text.to_owned());
                                     builder.push_code_block(language);
                                     builder.push_div(code_block, range, markdown_end);
+                                    if let Some((span, editor)) = body_editor {
+                                        builder.push_sourced_element(
+                                            span,
+                                            div()
+                                                .debug_selector(|| "writing-code-body".into())
+                                                .w_full()
+                                                .child(editor)
+                                                .into_any_element(),
+                                        );
+                                        editing_code_body = true;
+                                    }
                                 }
                                 (CodeBlockRenderer::Custom { .. }, _) => {}
                             }
@@ -3128,9 +3628,9 @@ impl Element for MarkdownElement {
                             let bullet = if let Some((task_range, checked)) =
                                 task_list_marker_for_item(&parsed_markdown.events, index)
                             {
-                                let source = &parsed_markdown.source()[range.clone()];
+                                let marker_start = task_range.start;
                                 let checkbox = Checkbox::new(
-                                    ElementId::Name(source.to_string().into()),
+                                    ("markdown-task", marker_start),
                                     ToggleState::from(checked),
                                 )
                                 .fill();
@@ -3153,6 +3653,12 @@ impl Element for MarkdownElement {
                                 // Centering it in a slot one line tall aligns it with the
                                 // first line, even when the item wraps.
                                 div()
+                                    .debug_selector(move || {
+                                        format!("markdown-task-checkbox-{marker_start}")
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
                                     .h(line_height)
                                     .flex()
                                     .items_center()
@@ -3173,6 +3679,20 @@ impl Element for MarkdownElement {
                             font_weight: Some(FontWeight::BOLD),
                             ..Default::default()
                         }),
+                        MarkdownTag::Superscript | MarkdownTag::Subscript => {
+                            let tag = if matches!(tag, MarkdownTag::Superscript) {
+                                "sups"
+                            } else {
+                                "subs"
+                            };
+                            builder.push_text_style(TextStyleRefinement {
+                                font_features: Some(gpui::FontFeatures(Arc::new(vec![(
+                                    tag.into(),
+                                    1,
+                                )]))),
+                                ..Default::default()
+                            });
+                        }
                         MarkdownTag::Strikethrough => {
                             builder.push_text_style(TextStyleRefinement {
                                 strikethrough: Some(StrikethroughStyle {
@@ -3254,34 +3774,51 @@ impl Element for MarkdownElement {
                             }
                         }
                         MarkdownTag::Table(alignments) => {
+                            table_start = range.start;
                             builder.table.start(alignments.clone());
 
                             let column_count = alignments.len();
-                            builder.push_div(div().flex(), range, markdown_end);
+                            let spans = parsed_markdown.table_columns.get(&range.start);
+                            let grid_columns = spans.map(|columns| columns.iter().sum::<u16>());
+                            builder.push_div(
+                                div()
+                                    .flex()
+                                    .when(document_layout, |el| el.w_full().min_w_0())
+                                    .when(self.table_menu.is_some(), |wrapper| {
+                                        self.with_table_rails(wrapper, range.start)
+                                    }),
+                                range,
+                                markdown_end,
+                            );
                             builder.push_div(
                                 div()
                                     .id(("table", range.start))
                                     .debug_selector(|| "markdown_table".into())
                                     .min_w_0()
                                     .grid()
-                                    .when(self.style.table_columns_min_size, |this| {
-                                        this.w_full().grid_cols_min_content(column_count as u16)
-                                    })
-                                    .when(!self.style.table_columns_min_size, |this| {
-                                        this.grid_cols_max_content(column_count as u16)
+                                    .map(|grid| match grid_columns {
+                                        Some(count) => grid.w_full().grid_cols(count),
+                                        None if self.style.table_columns_min_size => {
+                                            grid.w_full().grid_cols_min_content(column_count as u16)
+                                        }
+                                        None => grid.grid_cols_max_content(column_count as u16),
                                     })
                                     .mb_2()
-                                    .border(px(1.5))
+                                    .border_1()
                                     .border_color(colors.border)
-                                    .rounded_sm()
-                                    .restrict_scroll_to_axis()
-                                    .custom_scrollbars(
-                                        Scrollbars::new(ScrollAxes::Horizontal)
-                                            .id(("markdown-table-scrollbar", range.start))
-                                            .theme(theme.clone())
-                                            .notify_content(),
-                                        window,
-                                        cx,
+                                    .rounded_md()
+                                    .when(
+                                        self.table_menu.is_none() || grid_columns.is_none(),
+                                        |grid| {
+                                            grid.restrict_scroll_to_axis().custom_scrollbars(
+                                                Scrollbars::new(ScrollAxes::Horizontal)
+                                                    .id(("markdown-table-scrollbar", range.start))
+                                                    .theme(theme.clone())
+                                                    .notify_content(),
+                                                window,
+                                                cx,
+                                            )
+                                        },
                                     ),
                                 range,
                                 markdown_end,
@@ -3315,18 +3852,32 @@ impl Element for MarkdownElement {
                                         format!("markdown_table_cell_{row_index}_{col_index}")
                                     }
                                 })
+                                .when_some(
+                                    parsed_markdown
+                                        .table_columns
+                                        .get(&table_start)
+                                        .and_then(|widths| widths.get(col_index)),
+                                    |cell, span| cell.col_span(*span).min_w_0(),
+                                )
                                 .flex()
                                 .flex_col()
                                 .h_full()
                                 .when(col_index > 0, |this| this.border_l_1())
-                                .when(row_index > 0, |this| this.border_t_1())
-                                .border_color(colors.border)
+                                .when(row_index > 0 || (document_layout && !is_header), |this| {
+                                    this.border_t_1()
+                                })
+                                .border_color(if document_layout {
+                                    colors.border_variant
+                                } else {
+                                    colors.border
+                                })
                                 .px(self.style.table_cell_padding.x)
                                 .py(self.style.table_cell_padding.y)
                                 .when(is_header, |this| this.bg(colors.title_bar_background))
-                                .when(!is_header && row_index % 2 == 1, |this| {
-                                    this.bg(colors.panel_background)
-                                });
+                                .when(
+                                    !document_layout && !is_header && row_index % 2 == 1,
+                                    |this| this.bg(colors.panel_background),
+                                );
 
                             cell_div = match alignment {
                                 Some(Alignment::Center) => cell_div.items_center(),
@@ -3338,6 +3889,35 @@ impl Element for MarkdownElement {
                                 text_align: Some(text_align),
                                 ..Default::default()
                             });
+                            if parsed_markdown.source[range.clone()].trim().is_empty()
+                                && (!range.is_empty()
+                                    || (parsed_markdown.source.as_bytes().get(range.start)
+                                        == Some(&b'|')
+                                        && range
+                                            .start
+                                            .checked_sub(1)
+                                            .and_then(|offset| {
+                                                parsed_markdown.source.as_bytes().get(offset)
+                                            })
+                                            .is_some_and(|ch| *ch != b'\n')))
+                                && let Some(edit) = self.edit_empty_cell.clone()
+                            {
+                                let offset = range.start;
+                                cell_div = cell_div.on_mouse_down(
+                                    MouseButton::Left,
+                                    move |_, window, cx| {
+                                        edit(offset, window, cx);
+                                        cx.stop_propagation();
+                                    },
+                                );
+                            }
+                            let cell = table_controls::Cell {
+                                table: table_start,
+                                row: if is_header { 0 } else { row_index + 1 },
+                                column: col_index,
+                            };
+                            let cell_div =
+                                self.decorate_table_cell(cell_div, cell, range.start, cx);
                             builder.push_div(cell_div, range, markdown_end);
                             builder.push_div(
                                 div()
@@ -3345,48 +3925,60 @@ impl Element for MarkdownElement {
                                     .flex_col()
                                     .flex_1()
                                     .w_full()
+                                    .when(document_layout, |content| {
+                                        content.min_w_0().overflow_hidden()
+                                    })
                                     .justify_center()
                                     .text_align(text_align),
                                 range,
                                 markdown_end,
                             );
+                            if self.editing_cell.as_ref().is_some_and(|(edited, _)| {
+                                range.start <= edited.start && edited.end <= range.end
+                            }) && let Some((edited, editor)) = self.editing_cell.take()
+                            {
+                                builder.push_sourced_element(edited, editor);
+                                skip_cell_content = true;
+                            }
                         }
                         _ => log::debug!("unsupported markdown tag {:?}", tag),
                     }
                 }
-                MarkdownEvent::End(tag) => match tag {
-                    MarkdownTagEnd::Image => {
-                        current_img_block_range.take();
-                    }
-                    MarkdownTagEnd::Paragraph => {
-                        self.pop_markdown_paragraph(&mut builder);
-                    }
-                    MarkdownTagEnd::Heading(_) => {
-                        self.pop_markdown_heading(&mut builder);
-                    }
-                    MarkdownTagEnd::BlockQuote(_kind) => {
-                        self.pop_markdown_block_quote(&mut builder);
-                    }
-                    MarkdownTagEnd::CodeBlock => {
-                        builder.trim_trailing_newline();
+                MarkdownEvent::End(tag) => {
+                    match tag {
+                        MarkdownTagEnd::Image => {
+                            current_img_block_range.take();
+                        }
+                        MarkdownTagEnd::Paragraph => {
+                            self.pop_markdown_paragraph(&mut builder);
+                        }
+                        MarkdownTagEnd::Heading(_) => {
+                            self.pop_markdown_heading(&mut builder);
+                        }
+                        MarkdownTagEnd::BlockQuote(_kind) => {
+                            self.pop_markdown_block_quote(&mut builder);
+                        }
+                        MarkdownTagEnd::CodeBlock => {
+                            editing_code_body = false;
+                            builder.trim_trailing_newline();
 
-                        builder.pop_div();
-                        builder.pop_code_block();
-                        builder.pop_text_style();
+                            builder.pop_div();
+                            builder.pop_code_block();
+                            builder.pop_text_style();
 
-                        let code = current_code_block_text.take().unwrap_or_default();
+                            let code = current_code_block_text.take().unwrap_or_default();
 
-                        if let CodeBlockRenderer::Default {
-                            copy_button_visibility,
-                            wrap_button_visibility,
-                            ..
-                        } = &self.code_block_renderer
-                            && (*copy_button_visibility != CopyButtonVisibility::Hidden
-                                || *wrap_button_visibility != WrapButtonVisibility::Hidden)
-                        {
-                            let copy_button_visibility = *copy_button_visibility;
-                            let wrap_button_visibility = *wrap_button_visibility;
-                            builder.modify_current_div(|el| {
+                            if let CodeBlockRenderer::Default {
+                                copy_button_visibility,
+                                wrap_button_visibility,
+                                ..
+                            } = &self.code_block_renderer
+                                && (*copy_button_visibility != CopyButtonVisibility::Hidden
+                                    || *wrap_button_visibility != WrapButtonVisibility::Hidden)
+                            {
+                                let copy_button_visibility = *copy_button_visibility;
+                                let wrap_button_visibility = *wrap_button_visibility;
+                                builder.modify_current_div(|el| {
                                 let any_hover = copy_button_visibility
                                     == CopyButtonVisibility::VisibleOnHover
                                     || wrap_button_visibility
@@ -3398,9 +3990,12 @@ impl Element for MarkdownElement {
                                 let use_hover = any_hover && !any_always;
 
                                 let button_row = h_flex()
-                                    .debug_selector(|| {
-                                        format!("markdown_code_block_buttons_{}", range.end)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
                                     })
+                                    .when(!self.document_code_cards, |row| row.debug_selector(|| {
+                                        format!("markdown_code_block_buttons_{}", range.end)
+                                    }))
                                     .gap_0p5()
                                     .absolute()
                                     .bg(colors.editor_background)
@@ -3429,77 +4024,86 @@ impl Element for MarkdownElement {
                                     .when(
                                         copy_button_visibility != CopyButtonVisibility::Hidden,
                                         |this| {
-                                            this.child(render_copy_code_block_button(
-                                                range.end,
-                                                code,
-                                                self.markdown.clone(),
-                                                theme.clone(),
-                                            ))
+                                            let copy = render_copy_code_block_button(range.end, code, self.markdown.clone(), theme.clone());
+                                            if self.document_code_cards {
+                                                this.child(div()
+                                                    .debug_selector(|| format!("markdown_code_block_buttons_{}", range.end))
+                                                    .bg(colors.editor_background)
+                                                    .child(copy))
+                                            } else {
+                                                this.child(copy)
+                                            }
                                         },
                                     );
 
                                 el.child(button_row)
                             });
-                        }
+                            }
 
-                        // Pop the parent container.
-                        builder.pop_div();
-                    }
-                    MarkdownTagEnd::HtmlBlock => builder.pop_div(),
-                    MarkdownTagEnd::List(_) => {
-                        builder.pop_list();
-                        builder.pop_div();
-                    }
-                    MarkdownTagEnd::Item => {
-                        self.pop_markdown_list_item(&mut builder);
-                    }
-                    MarkdownTagEnd::Emphasis => builder.pop_text_style(),
-                    MarkdownTagEnd::Strong => builder.pop_text_style(),
-                    MarkdownTagEnd::Strikethrough => builder.pop_text_style(),
-                    MarkdownTagEnd::Link if self.style.links_as_text => {
-                        if let Some(url) = link_destination.take() {
-                            builder.push_text(
-                                &format!(" ({url})"),
-                                builder.current_source_index..range.end,
-                            );
+                            // Pop the parent container.
+                            builder.pop_div();
                         }
-                    }
-                    MarkdownTagEnd::Link => {
-                        if builder.code_block_stack.is_empty() {
-                            builder.link_depth = builder.link_depth.saturating_sub(1);
-                            builder.pop_text_style()
+                        MarkdownTagEnd::HtmlBlock => builder.pop_div(),
+                        MarkdownTagEnd::List(_) => {
+                            builder.pop_list();
+                            builder.pop_div();
                         }
+                        MarkdownTagEnd::Item => {
+                            self.pop_markdown_list_item(&mut builder);
+                        }
+                        MarkdownTagEnd::Emphasis => builder.pop_text_style(),
+                        MarkdownTagEnd::Strong => builder.pop_text_style(),
+                        MarkdownTagEnd::Strikethrough
+                        | MarkdownTagEnd::Superscript
+                        | MarkdownTagEnd::Subscript => builder.pop_text_style(),
+                        MarkdownTagEnd::Link if self.style.links_as_text => {
+                            if let Some(url) = link_destination.take() {
+                                builder.push_text(
+                                    &format!(" ({url})"),
+                                    builder.current_source_index..range.end,
+                                );
+                            }
+                        }
+                        MarkdownTagEnd::Link => {
+                            if builder.code_block_stack.is_empty() {
+                                builder.link_depth = builder.link_depth.saturating_sub(1);
+                                builder.pop_text_style()
+                            }
+                        }
+                        MarkdownTagEnd::Table => {
+                            builder.pop_div();
+                            builder.pop_div();
+                            builder.table.end();
+                        }
+                        MarkdownTagEnd::TableHead => {
+                            builder.pop_text_style();
+                            builder.table.end_head();
+                        }
+                        MarkdownTagEnd::TableRow => {
+                            builder.table.end_row();
+                        }
+                        MarkdownTagEnd::TableCell => {
+                            builder.replace_pending_checkbox(self.on_checkbox_toggle.clone());
+                            builder.pop_div();
+                            builder.pop_div();
+                            builder.pop_text_style();
+                            builder.table.end_cell();
+                        }
+                        MarkdownTagEnd::FootnoteDefinition => {
+                            builder.pop_div();
+                            builder.pop_div();
+                        }
+                        MarkdownTagEnd::MetadataBlock(_) => {}
+                        _ => log::debug!("unsupported markdown tag end: {:?}", tag),
                     }
-                    MarkdownTagEnd::Table => {
-                        builder.pop_div();
-                        builder.pop_div();
-                        builder.table.end();
-                    }
-                    MarkdownTagEnd::TableHead => {
-                        builder.pop_text_style();
-                        builder.table.end_head();
-                    }
-                    MarkdownTagEnd::TableRow => {
-                        builder.table.end_row();
-                    }
-                    MarkdownTagEnd::TableCell => {
-                        builder.replace_pending_checkbox(self.on_checkbox_toggle.clone());
-                        builder.pop_div();
-                        builder.pop_div();
-                        builder.pop_text_style();
-                        builder.table.end_cell();
-                    }
-                    MarkdownTagEnd::FootnoteDefinition => {
-                        builder.pop_div();
-                        builder.pop_div();
-                    }
-                    MarkdownTagEnd::MetadataBlock(_) => {}
-                    _ => log::debug!("unsupported markdown tag end: {:?}", tag),
-                },
+                }
                 MarkdownEvent::Text => {
                     let text = &parsed_markdown.source[range.clone()];
                     if let Some(current_code_block_text) = &mut current_code_block_text {
                         current_code_block_text.push_str(text);
+                    }
+                    if editing_code_body {
+                        continue;
                     }
                     builder.push_highlighted_text(
                         text,
@@ -3510,6 +4114,9 @@ impl Element for MarkdownElement {
                 MarkdownEvent::SubstitutedText(text) => {
                     if let Some(current_code_block_text) = &mut current_code_block_text {
                         current_code_block_text.push_str(text);
+                    }
+                    if editing_code_body {
+                        continue;
                     }
                     builder.push_highlighted_text(
                         text,
@@ -3524,6 +4131,62 @@ impl Element for MarkdownElement {
                         range.clone(),
                         cx,
                     );
+                }
+                MarkdownEvent::StartUnderline => builder.push_text_style(TextStyleRefinement {
+                    underline: Some(gpui::UnderlineStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                MarkdownEvent::StartHighlight => builder.push_text_style(TextStyleRefinement {
+                    background_color: Some(theme.colors().search_match_background),
+                    ..Default::default()
+                }),
+                MarkdownEvent::EndDecoration => builder.pop_text_style(),
+                MarkdownEvent::Math { tex, display } => {
+                    let formula = parsed_markdown
+                        .formulas
+                        .get(&(tex.clone(), *display))
+                        .and_then(Option::as_ref);
+                    if formula.is_none() && self.on_formula_edit.is_none() {
+                        builder.push_text(&parsed_markdown.source[range.clone()], range.clone());
+                        continue;
+                    }
+                    let anchor = builder.render_source_anchor(range.clone());
+                    let display = *display;
+                    let range = range.clone();
+                    let wrapper = div()
+                        .id(("formula", range.start))
+                        .relative()
+                        .child(anchor)
+                        .debug_selector(|| "markdown-equation".into())
+                        .when(display, |element| {
+                            element.w_full().py_2().flex().justify_center()
+                        })
+                        .when(!display, |element| element.mx_0p5())
+                        .map(|element| match formula {
+                            Some(formula) => {
+                                element.child(formula.element(self.style.base_text_style.color))
+                            }
+                            None => element.child(tex.clone()),
+                        })
+                        .when_some(self.on_formula_edit.clone(), |element, edit| {
+                            element
+                                .cursor(gpui::CursorStyle::IBeam)
+                                .aria_label(ui::t("Edit formula"))
+                                .when(display, |element| {
+                                    element
+                                        .rounded_md()
+                                        .hover(|style| style.bg(colors.element_hover.opacity(0.5)))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    edit(range.clone(), display, window, cx)
+                                })
+                        });
+                    builder.push_image_child(wrapper);
                 }
                 MarkdownEvent::SubstitutedCode(text) => {
                     self.push_markdown_code_span(&mut builder, text, range.clone(), cx);
@@ -3585,7 +4248,15 @@ impl Element for MarkdownElement {
                     builder.push_line_break(range.clone());
                 }
                 MarkdownEvent::TaskListMarker(_) => {
-                    // handled inside the `MarkdownTag::Item` case
+                    if let Some((body, editor)) = self.editing_task.take_if(|(body, _)| {
+                        parsed_markdown
+                            .source
+                            .get(range.end..body.start)
+                            .is_some_and(|gap| gap.bytes().all(|byte| matches!(byte, b' ' | b'\t')))
+                    }) {
+                        builder.push_sourced_element(body, editor);
+                        skip_task_body = true;
+                    }
                 }
                 MarkdownEvent::FootnoteReference(label) => {
                     builder.push_footnote_ref(label.clone(), range.clone());
@@ -3594,6 +4265,9 @@ impl Element for MarkdownElement {
                     builder.pop_text_style();
                 }
             }
+        }
+        if let Some((edited, Some(editor))) = editing_block {
+            builder.push_sourced_element(edited, editor);
         }
         if self.style.code_block_overflow_x_scroll {
             let code_block_ids = code_block_ids;
@@ -3630,6 +4304,55 @@ impl Element for MarkdownElement {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         rendered_markdown.element.prepaint(window, cx);
         self.autoscroll(&rendered_markdown.text, window, cx);
+        if let AutoscrollBehavior::Controlled(scroll) = &self.autoscroll {
+            if let Some(toolbar) = self.selection_toolbar.take() {
+                let selection = &self.markdown.read(cx).selection;
+                if !selection.pending && selection.start < selection.end {
+                    self.selection_toolbar_bounds = place_selection_toolbar(
+                        toolbar,
+                        rendered_markdown
+                            .text
+                            .bounds_for_source_range(selection.start..selection.end),
+                        scroll.bounds(),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            let target = self
+                .markdown
+                .update(cx, |markdown, _| markdown.outline_scroll_target.take());
+            if let Some(target) = target
+                && let Some((position, _)) =
+                    rendered_markdown.text.position_for_source_index(target)
+            {
+                let offset = scroll.offset();
+                let top = scroll.bounds().top() + px(12.);
+                scroll.set_offset(point(
+                    offset.x,
+                    (offset.y + top - position.y).clamp(-scroll.max_offset().y, Pixels::ZERO),
+                ));
+                window.request_animation_frame();
+            } else if let Some(callback) = &self.on_viewport_anchor {
+                let probe = scroll.bounds().top() + px(16.);
+                let at_bottom =
+                    scroll.max_offset().y > px(0.) && scroll.offset().y <= -scroll.max_offset().y;
+                let source = if at_bottom {
+                    Some(self.markdown.read(cx).parsed_markdown.source.len())
+                } else {
+                    rendered_markdown
+                        .text
+                        .lines
+                        .iter()
+                        .find(|line| line.layout.bounds().bottom() > probe)
+                        .and_then(|line| line.source_mappings.first())
+                        .map(|mapping| mapping.source_index)
+                };
+                if let Some(source) = source {
+                    callback(source, window, cx);
+                }
+            }
+        }
         hitbox
     }
 
@@ -3715,15 +4438,19 @@ fn image_fallback_element(
         .filter(|alt| !alt.is_empty())
         .unwrap_or_else(|| dest_url.clone());
 
-    let label = format!("Failed to Load: {link_label}");
+    let label = if ui::is_chinese() {
+        format!("加载失败：{link_label}")
+    } else {
+        format!("Failed to Load: {link_label}")
+    };
 
     div()
         .id("image-fallback")
         .min_w_0()
         .child(Label::new(label).color(Color::Warning).underline())
-        .tooltip(Tooltip::text(
+        .tooltip(Tooltip::text(ui::t(
             "Image failed to load. Open `zed: log` for more details.",
-        ))
+        )))
         .when(open_image_url_on_click, |this| {
             this.cursor_pointer()
                 .on_click(move |_, _, cx| cx.open_url(&dest_url))
@@ -3785,15 +4512,64 @@ fn heading_level_style(
     }
 }
 
+fn fence_language_range(source: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let opener = source.get(range.clone())?.lines().next()?;
+    let marker = *opener.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let fence_len = opener.bytes().take_while(|byte| *byte == marker).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = opener.get(fence_len..)?;
+    let name = info.trim_start();
+    let start = range.start + opener.len() - name.len();
+    let length = name.find(char::is_whitespace).unwrap_or(name.len());
+    Some(start..start + length)
+}
+
+fn render_code_card_header(
+    id: usize,
+    language: SharedString,
+    language_range: Option<Range<usize>>,
+    edit_language: Option<EditLanguageCallback>,
+    language_editor: Option<AnyElement>,
+) -> impl IntoElement {
+    h_flex()
+        .debug_selector(move || format!("markdown-code-language-{id}"))
+        .mb_1()
+        .min_w_0()
+        .h(rems(1.35))
+        .pr(px(50.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(if let Some(editor) = language_editor {
+            editor
+        } else if let Some((range, edit)) = language_range.zip(edit_language) {
+            Button::new(("edit-code-language", id), language)
+                .size(ui::ButtonSize::Compact)
+                .label_size(LabelSize::Small)
+                .tooltip(Tooltip::text(ui::t("Change code language")))
+                .on_click(move |_, window, cx| edit(range.clone(), window, cx))
+                .into_any_element()
+        } else {
+            Label::new(language)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .truncate()
+                .into_any_element()
+        })
+}
+
 fn render_wrap_code_block_button(
     id: usize,
     is_wrapped: bool,
     markdown: Entity<Markdown>,
 ) -> impl IntoElement {
     let (icon, tooltip) = if is_wrapped {
-        (IconName::TextUnwrap, "Unwrap Content")
+        (IconName::TextUnwrap, ui::t("Unwrap Content"))
     } else {
-        (IconName::TextWrap, "Wrap Content")
+        (IconName::TextWrap, ui::t("Wrap Content"))
     };
     let button_id = ElementId::NamedChild(
         Arc::new(ElementId::from(("wrap-code-block", markdown.entity_id()))),
@@ -3967,6 +4743,22 @@ fn alignment_to_text_align(alignment: Alignment) -> Option<TextAlign> {
         Alignment::Right => Some(TextAlign::Right),
         Alignment::None => None,
     }
+}
+
+fn is_task_boundary(event: &MarkdownEvent) -> bool {
+    matches!(
+        event,
+        MarkdownEvent::End(MarkdownTagEnd::Item | MarkdownTagEnd::Paragraph)
+            | MarkdownEvent::Start(
+                MarkdownTag::List(_)
+                    | MarkdownTag::BlockQuote(_)
+                    | MarkdownTag::CodeBlock { .. }
+                    | MarkdownTag::Heading { .. }
+                    | MarkdownTag::HtmlBlock
+                    | MarkdownTag::Table(_)
+            )
+            | MarkdownEvent::Rule
+    )
 }
 
 // The contents of loose list items are wrapped in a paragraph, so their task
@@ -5120,6 +5912,40 @@ struct RenderedImageLink {
 struct RenderedFootnoteRef {
     source_range: Range<usize>,
     label: SharedString,
+}
+
+pub fn place_selection_toolbar(
+    mut toolbar: AnyElement,
+    rows: impl IntoIterator<Item = Bounds<Pixels>>,
+    viewport: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Bounds<Pixels>> {
+    // Compute after text layout so scrolling or rewrapping never invalidates the anchor.
+    let selection = rows
+        .into_iter()
+        .filter(|row| row.intersects(&viewport))
+        .map(|row| row.intersect(&viewport))
+        .reduce(|a, b| a.union(&b))?;
+    let size = toolbar.layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
+    let gap = px(6.);
+    if size.width > viewport.size.width {
+        return None;
+    }
+    let above = selection.top() - size.height - gap;
+    let below = selection.bottom() + gap;
+    let top = if above >= viewport.top() {
+        above
+    } else if below + size.height <= viewport.bottom() {
+        below
+    } else {
+        return None;
+    };
+    let left = (selection.center().x - size.width / 2.)
+        .clamp(viewport.left(), viewport.right() - size.width);
+    let origin = point(left, top);
+    window.defer_draw(toolbar, origin, 1, None);
+    Some(Bounds::new(origin, size))
 }
 
 impl RenderedText {
@@ -6944,6 +7770,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn table_grips_follow_hover_and_open_the_column_menu(cx: &mut TestAppContext) {
+        struct Grid(
+            Entity<Markdown>,
+            Rc<Cell<Option<TableAxis>>>,
+            Rc<Cell<Option<(usize, usize, TableAxis)>>>,
+        );
+        impl Render for Grid {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let invoked = self.1.clone();
+                let moved = self.2.clone();
+                div().size_full().p(px(40.)).child(
+                    MarkdownElement::new(self.0.clone(), MarkdownStyle::default())
+                        .show_root_block_markers()
+                        .table_menu(move |_, axis, window, cx| {
+                            invoked.set(Some(axis));
+                            Some(ui::ContextMenu::build(window, cx, |menu, _, _| {
+                                menu.label("Align column")
+                            }))
+                        })
+                        .on_move_table_axis(move |start, end, axis, _, _| {
+                            moved.set(Some((start, end, axis)))
+                        }),
+                )
+            }
+        }
+        ensure_theme_initialized(cx);
+        let invoked = Rc::new(Cell::new(None));
+        let moved = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let invoked = invoked.clone();
+            let moved = moved.clone();
+            move |_, cx| {
+                Grid(
+                    cx.new(|cx| {
+                        Markdown::new_with_options(
+                            "| First | Second |\n| --- | --- |\n| apple | pear |".into(),
+                            None,
+                            None,
+                            MarkdownOptions {
+                                document_extensions: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        )
+                    }),
+                    invoked,
+                    moved,
+                )
+            }
+        });
+        cx.run_until_parked();
+        let cell = cx
+            .debug_bounds("markdown_table_cell_0_1")
+            .expect("body cell")
+            .center();
+        cx.simulate_mouse_move(cell, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        let table = cx.debug_bounds("markdown_table").expect("table");
+        let row = cx.debug_bounds("markdown-row-grip").expect("row grip");
+        let row_rail = cx
+            .debug_bounds("markdown-row-grip-rail")
+            .expect("row hit area");
+        assert_eq!(row_rail.size.width, px(24.));
+        assert_eq!(row_rail.right(), table.left());
+        assert_eq!(row.size.width, px(16.));
+        assert_eq!(row.right() + px(4.), table.left());
+        assert_eq!(row.top(), row_rail.top() + px(2.));
+        assert_eq!(row.bottom() + px(2.), row_rail.bottom());
+        assert!((row.center().y - cell.y).abs() <= px(1.));
+        let header = cx
+            .debug_bounds("markdown_table_header_cell_1")
+            .expect("header");
+        let grip = cx
+            .debug_bounds("markdown-column-grip")
+            .expect("column grip");
+        let column_rail = cx
+            .debug_bounds("markdown-column-grip-rail")
+            .expect("column hit area");
+        assert_eq!(column_rail.size.height, px(24.));
+        assert_eq!(column_rail.bottom(), table.top());
+        assert_eq!(grip.size.height, px(16.));
+        assert_eq!(grip.bottom() + px(4.), table.top());
+        assert_eq!(grip.left(), column_rail.left() + px(2.));
+        assert_eq!(grip.right() + px(2.), column_rail.right());
+        assert!((grip.center().x - header.center().x).abs() <= px(1.));
+        for position in [
+            point(table.left() + px(1.), cell.y),
+            point(table.left() - px(1.), cell.y),
+            point(table.left() - px(3.), cell.y),
+            row.center(),
+        ] {
+            cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("markdown-row-grip"), Some(row));
+            assert_eq!(cx.debug_bounds("markdown_table"), Some(table));
+        }
+        for position in [
+            header.center(),
+            point(header.center().x, table.top() - px(1.)),
+            point(header.center().x, table.top() - px(3.)),
+            grip.center(),
+        ] {
+            cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("markdown-column-grip"), Some(grip));
+        }
+        let column = cx
+            .debug_bounds("markdown-column-grip")
+            .expect("column grip")
+            .center();
+        let first = cx
+            .debug_bounds("markdown_table_header_cell_0")
+            .expect("first header")
+            .center();
+        cx.simulate_mouse_down(column, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_move(
+            column + point(px(12.), px(0.)),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(first, MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(first, MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+        let (start, end, axis) = moved.get().expect("column dragged to first header");
+        assert_eq!(axis, TableAxis::Column);
+        assert!(start > end);
+        assert!(invoked.get().is_none());
+        cx.simulate_mouse_move(header.center(), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(column, None, gpui::Modifiers::default());
+        cx.simulate_click(column, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(invoked.get(), Some(TableAxis::Column));
     }
 
     #[gpui::test]

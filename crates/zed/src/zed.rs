@@ -629,7 +629,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let merge_conflict_indicator =
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
-            status_bar.add_left_item(search_button, window, cx);
+            status_bar.add_navigation_item(search_button, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
             status_bar.add_left_item(diagnostic_summary, window, cx);
             status_bar.add_left_item(active_file_name, window, cx);
@@ -673,9 +673,9 @@ fn initialize_file_watcher(fs: &dyn Fs, window: &mut Window, cx: &mut Context<Wo
         );
         let prompt = window.prompt(
             PromptLevel::Critical,
-            "Could not start inotify",
+            ui::t("Could not start inotify"),
             Some(&message),
-            &["Troubleshoot and Quit"],
+            &[ui::t("Troubleshoot and Quit")],
             cx,
         );
         cx.spawn(async move |_, cx| {
@@ -704,9 +704,9 @@ fn initialize_file_watcher(fs: &dyn Fs, window: &mut Window, cx: &mut Context<Wo
         );
         let prompt = window.prompt(
             PromptLevel::Critical,
-            "Could not start ReadDirectoryChangesW",
+            ui::t("Could not start ReadDirectoryChangesW"),
             Some(&message),
-            &["Troubleshoot and Quit"],
+            &[ui::t("Troubleshoot and Quit")],
             cx,
         );
         cx.spawn(async move |_, cx| {
@@ -754,9 +754,9 @@ fn show_software_emulation_warning_if_needed(
         );
         let prompt = window.prompt(
             PromptLevel::Critical,
-            "Unsupported GPU",
+            ui::t("Unsupported GPU"),
             Some(&message),
-            &["Skip", "Troubleshoot and Quit"],
+            &[ui::t("Skip"), ui::t("Troubleshoot and Quit")],
             cx,
         );
         cx.spawn(async move |_, cx| {
@@ -773,6 +773,8 @@ fn show_software_emulation_warning_if_needed(
 
 fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<anyhow::Result<()>> {
     cx.spawn_in(window, async move |workspace_handle, cx| {
+        workspace_handle.update_in(cx, git_ui::add_git_log_panel)?;
+        workspace_handle.update_in(cx, database_ui::add_to_workspace)?;
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
@@ -1638,14 +1640,14 @@ fn open_about_window(cx: &mut App) {
                             .child(Headline::new(self.message.clone()))
                             .when_some(self.commit.clone(), |this, commit| {
                                 this.child(
-                                    Label::new("Commit")
+                                    Label::new(ui::t("Commit"))
                                         .color(Color::Muted)
                                         .size(LabelSize::XSmall),
                                 )
                                 .child(Label::new(commit).size(LabelSize::Small))
                             })
                             .child(
-                                Label::new("Version")
+                                Label::new(ui::t("Version"))
                                     .color(Color::Muted)
                                     .size(LabelSize::XSmall),
                             )
@@ -1663,7 +1665,7 @@ fn open_about_window(cx: &mut App) {
                                         window.remove_window();
                                     }))
                                     .child(
-                                        Button::new("ok", "OK")
+                                        Button::new("ok", ui::t("OK"))
                                             .full_width()
                                             .style(ButtonStyle::OutlinedGhost)
                                             .toggle_state(ok_is_focused)
@@ -1683,7 +1685,7 @@ fn open_about_window(cx: &mut App) {
                                         },
                                     ))
                                     .child(
-                                        Button::new("copy", "Copy")
+                                        Button::new("copy", ui::t("Copy"))
                                             .full_width()
                                             .style(ButtonStyle::Tinted(TintColor::Accent))
                                             .toggle_state(copy_is_focused)
@@ -1801,9 +1803,12 @@ fn quit(_: &Quit, cx: &mut App) {
                 .update(cx, |_, window, cx| {
                     window.prompt(
                         PromptLevel::Info,
-                        "Are you sure you want to quit?",
+                        ui::t("Are you sure you want to quit?"),
                         None,
-                        &["Quit", "Cancel"],
+                        &[
+                            gpui::PromptButton::new(ui::t("Quit")),
+                            gpui::PromptButton::cancel(ui::t("Cancel")),
+                        ],
                         cx,
                     )
                 })
@@ -2036,7 +2041,7 @@ fn init_global_config_error_notifications(cx: &mut App) {
                     show_app_notification(id, cx, move |cx| {
                         cx.new(|cx| {
                             MessageNotification::new(message.clone(), cx)
-                                .primary_message("Open File")
+                                .primary_message(ui::t("Open File"))
                                 .primary_icon(IconName::Settings)
                                 .primary_on_click(move |window, cx| {
                                     on_click(window, cx);
@@ -2363,7 +2368,7 @@ fn reload_keymaps(cx: &mut App, mut user_key_bindings: Vec<KeyBinding>) {
     // On Windows, this is set in the `update_jump_list` method of the `HistoryManager`.
     #[cfg(not(target_os = "windows"))]
     cx.set_dock_menu(vec![gpui::MenuItem::action(
-        "New Window",
+        ui::t("New Window"),
         workspace::NewWindow,
     )]);
     // todo: nicer api here?
@@ -6808,6 +6813,21 @@ mod tests {
             new_content_str.contains("UNIQUEVALUE"),
             "BUG FOUND: Project settings were overwritten when opening via command - original custom content was lost"
         );
+    }
+
+    #[gpui::test]
+    async fn test_database_panel_coexists_with_outline(cx: &mut gpui::TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(init);
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |multi, cx| {
+            let workspace = multi.workspace().read(cx);
+            assert!(workspace.panel::<database_ui::DatabasePanel>(cx).is_some());
+            assert!(workspace.panel::<OutlinePanel>(cx).is_some());
+        });
     }
 
     #[gpui::test]

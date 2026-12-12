@@ -558,29 +558,32 @@ impl TerminalView {
         let context_menu = ContextMenu::build(window, cx, |menu, _, cx| {
             menu.context(self.focus_handle.clone())
                 .when(self.shows_workspace_actions(), |menu| {
-                    menu.action("New Terminal", Box::new(NewTerminal::default()))
+                    menu.action(ui::t("New Terminal"), Box::new(NewTerminal::default()))
                         .action(
-                            "New Center Terminal",
+                            ui::t("New Center Terminal"),
                             Box::new(NewCenterTerminal::default()),
                         )
                         .separator()
                 })
-                .action("Copy", Box::new(Copy))
+                .action(ui::t("Copy"), Box::new(Copy))
                 .when(
                     !self.read_only && !matches!(self.mode, TerminalMode::Embedded { .. }),
                     |menu| {
-                        menu.action("Paste", Box::new(Paste))
-                            .action("Paste Text", Box::new(PasteText))
+                        menu.action(ui::t("Paste"), Box::new(Paste))
+                            .action(ui::t("Paste Text"), Box::new(PasteText))
                     },
                 )
-                .action("Select All", Box::new(SelectAll))
-                .action("Open Output in Editor", Box::new(OpenOutputInEditor))
+                .action(ui::t("Select All"), Box::new(SelectAll))
+                .action(ui::t("Open Output in Editor"), Box::new(OpenOutputInEditor))
                 .when(has_selection, |menu| {
-                    menu.action("Open Selection in Editor", Box::new(OpenSelectionInEditor))
+                    menu.action(
+                        ui::t("Open Selection in Editor"),
+                        Box::new(OpenSelectionInEditor),
+                    )
                 })
                 .when(
                     !self.read_only && !matches!(self.mode, TerminalMode::Embedded { .. }),
-                    |menu| menu.action("Clear", Box::new(Clear)),
+                    |menu| menu.action(ui::t("Clear"), Box::new(Clear)),
                 )
                 .when(
                     has_selection
@@ -589,12 +592,12 @@ impl TerminalView {
                         && AgentSettings::try_get(cx).is_some_and(|settings| settings.enabled(cx)),
                     |menu| {
                         menu.separator()
-                            .action("Add to Agent Thread", Box::new(AddSelectionToThread))
+                            .action(ui::t("Add to Agent Thread"), Box::new(AddSelectionToThread))
                     },
                 )
                 .when(self.shows_workspace_actions(), |menu| {
                     menu.separator().action(
-                        "Close Terminal Tab",
+                        ui::t("Close Terminal Tab"),
                         Box::new(CloseActiveItem {
                             save_intent: None,
                             close_pinned: true,
@@ -1117,7 +1120,9 @@ impl TerminalView {
                 .size(ButtonSize::Compact)
                 .icon_color(Color::Default)
                 .shape(ui::IconButtonShape::Square)
-                .tooltip(move |_window, cx| Tooltip::for_action("Rerun task", &RerunTask, cx))
+                .tooltip(move |_window, cx| {
+                    Tooltip::for_action(ui::t("Rerun task"), &RerunTask, cx)
+                })
                 .on_click(move |_, window, cx| {
                     window.dispatch_action(Box::new(terminal_rerun_override(&task_id)), cx);
                 }),
@@ -1799,7 +1804,7 @@ impl Item for TerminalView {
     ) -> Vec<(SharedString, Box<dyn gpui::Action>)> {
         let terminal = self.terminal.read(cx);
         if terminal.task().is_none() {
-            vec![("Rename".into(), Box::new(RenameTerminal))]
+            vec![(ui::t("Rename").into(), Box::new(RenameTerminal))]
         } else {
             Vec::new()
         }

@@ -61,9 +61,9 @@ pub(crate) fn render_sandbox_settings_page(
         .child(
             SwitchField::new(
                 "sandbox-enabled",
-                Some("Enable Sandbox"),
+                Some(ui::t("Enable Sandbox")),
                 Some(
-                    "Wrap agent-run terminal commands in an OS-level sandbox. When off, commands run with Zed's own permissions."
+                    ui::t("Wrap agent-run terminal commands in an OS-level sandbox. When off, commands run with Zed's own permissions.")
                         .into(),
                 ),
                 sandbox_enabled,
@@ -76,11 +76,11 @@ pub(crate) fn render_sandbox_settings_page(
         .child({
             let docs_url =
                 client::zed_urls::sandboxing_docs(Some("persistent-sandbox-permissions"), cx);
-            let tooltip = format!("Opens {docs_url}");
+            let tooltip = if ui::is_chinese() { format!("打开 {docs_url}") } else { format!("Opens {docs_url}") };
             // Wrap in a row so the button shrinks to its content width instead
             // of stretching across the settings page.
             h_flex().child(
-                Button::new("sandbox-docs-link", "Learn more about sandboxing")
+                Button::new("sandbox-docs-link", ui::t("Learn more about sandboxing"))
                     .label_size(LabelSize::Small)
                     .color(Color::Muted)
                     .end_icon(
@@ -99,7 +99,7 @@ pub(crate) fn render_sandbox_settings_page(
                     .severity(Severity::Warning)
                     .child(Label::new(error).size(LabelSize::Small))
                     .action_slot(
-                        Button::new("dismiss-sandbox-host-error", "Dismiss")
+                        Button::new("dismiss-sandbox-host-error", ui::t("Dismiss"))
                             .style(ButtonStyle::Tinted(ui::TintColor::Warning))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sandbox_host_validation_error = None;
@@ -111,13 +111,13 @@ pub(crate) fn render_sandbox_settings_page(
         .child(
             v_flex()
                 .gap_4()
-                .child(SettingsSectionHeader::new("Network").no_padding(true))
+                .child(SettingsSectionHeader::new(ui::t("Network")).no_padding(true))
                 .child(
                     SwitchField::new(
                         "sandbox-allow-all-hosts",
-                        Some("Allow All Domains"),
+                        Some(ui::t("Allow All Domains")),
                         Some(
-                            "Let sandboxed commands reach any domain over the network without prompting."
+                            ui::t("Let sandboxed commands reach any domain over the network without prompting.")
                                 .into(),
                         ),
                         permissions.allow_all_hosts,
@@ -128,8 +128,8 @@ pub(crate) fn render_sandbox_settings_page(
                     .tab_index(0),
                 )
                 .child(render_list_section(
-                    "Allowed Domains",
-                    DOMAINS_DESCRIPTION,
+                    ui::t("Allowed Domains"),
+                    ui::t(DOMAINS_DESCRIPTION),
                     host_rows,
                     add_host_input,
                     empty_border,
@@ -140,13 +140,13 @@ pub(crate) fn render_sandbox_settings_page(
         .child(
             v_flex()
                 .gap_4()
-                .child(SettingsSectionHeader::new("File System").no_padding(true))
+                .child(SettingsSectionHeader::new(ui::t("File System")).no_padding(true))
                 .child(
                     SwitchField::new(
                         "sandbox-allow-fs-write-all",
-                        Some("Allow All File System Writes"),
+                        Some(ui::t("Allow All File System Writes")),
                         Some(
-                            "Let sandboxed commands write anywhere except protected Git metadata without prompting."
+                            ui::t("Let sandboxed commands write anywhere except protected Git metadata without prompting.")
                                 .into(),
                         ),
                         permissions.allow_fs_write_all,
@@ -157,8 +157,8 @@ pub(crate) fn render_sandbox_settings_page(
                     .tab_index(0),
                 )
                 .child(render_list_section(
-                    "Writable Paths",
-                    WRITE_PATHS_DESCRIPTION,
+                    ui::t("Writable Paths"),
+                    ui::t(WRITE_PATHS_DESCRIPTION),
                     path_rows,
                     add_path_input,
                     empty_border,
@@ -168,13 +168,13 @@ pub(crate) fn render_sandbox_settings_page(
         .child(
             v_flex()
                 .gap_4()
-                .child(SettingsSectionHeader::new("Escalation Prompts").no_padding(true))
+                .child(SettingsSectionHeader::new(ui::t("Escalation Prompts")).no_padding(true))
                 .child(
                     SwitchField::new(
                         "sandbox-warn-confusable-unicode",
-                        Some("Warn About Confusable Unicode"),
+                        Some(ui::t("Warn About Confusable Unicode")),
                         Some(
-                            "Warn when an approval prompt requests a domain or write path that contains potentially confusable Unicode characters, such as homoglyphs (i.e. two symbols that look similar, such as a Cyrillic `а`)"
+                            ui::t("Warn when an approval prompt requests a domain or write path that contains potentially confusable Unicode characters, such as homoglyphs (i.e. two symbols that look similar, such as a Cyrillic `а`)")
                                 .into(),
                         ),
                         permissions.warn_confusable_unicode,
@@ -229,7 +229,7 @@ fn render_empty_state(border_color: gpui::Hsla) -> AnyElement {
         .border_dashed()
         .border_color(border_color)
         .child(
-            Label::new("Nothing configured")
+            Label::new(ui::t("Nothing configured"))
                 .size(LabelSize::Small)
                 .color(Color::Disabled),
         )
@@ -250,7 +250,7 @@ fn render_host_row(index: usize, host: String, cx: &mut Context<SettingsWindow>)
             IconButton::new(format!("sandbox-host-delete-{}", index), IconName::Trash)
                 .icon_size(IconSize::Small)
                 .icon_color(Color::Muted)
-                .tooltip(Tooltip::text("Remove Domain"))
+                .tooltip(Tooltip::text(ui::t("Remove Domain")))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     remove_network_host(host_for_delete.clone(), cx);
                 })),
@@ -286,7 +286,7 @@ fn render_add_host_input(cx: &mut Context<SettingsWindow>) -> AnyElement {
     let settings_window = cx.entity().downgrade();
 
     SettingsInputField::new("sandbox-host-new")
-        .with_placeholder("Add domain (e.g. github.com or *.npmjs.org)…")
+        .with_placeholder(ui::t("Add domain (e.g. github.com or *.npmjs.org)…"))
         .tab_index(0)
         .with_buffer_font()
         .display_clear_button()
@@ -333,7 +333,7 @@ fn render_path_row(index: usize, path: PathBuf, cx: &mut Context<SettingsWindow>
             IconButton::new(format!("sandbox-path-delete-{}", index), IconName::Trash)
                 .icon_size(IconSize::Small)
                 .icon_color(Color::Muted)
-                .tooltip(Tooltip::text("Remove Path"))
+                .tooltip(Tooltip::text(ui::t("Remove Path")))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     remove_write_path(path_for_delete.clone(), cx);
                 })),
@@ -360,7 +360,7 @@ fn render_add_path_input(cx: &mut Context<SettingsWindow>) -> AnyElement {
     let settings_window = cx.entity().downgrade();
 
     SettingsInputField::new("sandbox-path-new")
-        .with_placeholder("Add an absolute path (e.g. /path/to/directory)…")
+        .with_placeholder(ui::t("Add an absolute path (e.g. /path/to/directory)…"))
         .tab_index(0)
         .with_buffer_font()
         .display_clear_button()
@@ -418,16 +418,18 @@ fn canonicalize_host(host: &str) -> Result<String, String> {
     HostPattern::parse(host)
         .map(|pattern| pattern.to_string())
         .map_err(|error| match error {
-            HostPatternError::Empty => "Domain cannot be empty.".to_string(),
-            HostPatternError::IpLiteral(_) => {
-                "IP addresses and local domains aren't allowed; enter a domain like github.com."
+            HostPatternError::Empty => ui::t("Domain cannot be empty.").to_string(),
+            HostPatternError::IpLiteral(_) => ui::t(
+                "IP addresses and local domains aren't allowed; enter a domain like github.com.",
+            )
+            .to_string(),
+            HostPatternError::InvalidWildcard(_) => {
+                ui::t("Wildcards are only allowed as a leading label, e.g. *.github.com.")
                     .to_string()
             }
-            HostPatternError::InvalidWildcard(_) => {
-                "Wildcards are only allowed as a leading label, e.g. *.github.com.".to_string()
-            }
             HostPatternError::Invalid { .. } => {
-                "Not a valid domain. Use a domain like github.com or *.npmjs.org.".to_string()
+                ui::t("Not a valid domain. Use a domain like github.com or *.npmjs.org.")
+                    .to_string()
             }
         })
 }

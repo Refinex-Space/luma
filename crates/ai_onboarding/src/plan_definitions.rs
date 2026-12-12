@@ -7,55 +7,57 @@ pub struct PlanDefinitions;
 impl PlanDefinitions {
     pub fn free_plan(&self) -> impl IntoElement {
         List::new()
-            .child(ListBulletItem::new(
+            .child(ListBulletItem::new(ui::t(
                 "Unlimited prompts with your AI API keys",
-            ))
-            .child(ListBulletItem::new("Unlimited use of external agents"))
+            )))
+            .child(ListBulletItem::new(ui::t(
+                "Unlimited use of external agents",
+            )))
     }
 
     pub fn sign_in_upsell(&self) -> impl IntoElement {
         List::new()
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("$5 of GPT Luna"))
-            .child(ListBulletItem::new("No credit card required"))
+            .child(ListBulletItem::new(ui::t("Unlimited edit predictions")))
+            .child(ListBulletItem::new(ui::t("$5 of GPT Luna")))
+            .child(ListBulletItem::new(ui::t("No credit card required")))
     }
 
     pub fn pro_trial(&self, period: bool) -> impl IntoElement {
         List::new()
-            .child(ListBulletItem::new("$5 of GPT Luna"))
-            .child(ListBulletItem::new("Unlimited edit predictions"))
+            .child(ListBulletItem::new(ui::t("$5 of GPT Luna")))
+            .child(ListBulletItem::new(ui::t("Unlimited edit predictions")))
             .when(period, |this| {
-                this.child(ListBulletItem::new(
+                this.child(ListBulletItem::new(ui::t(
                     "14 days from trial start, no credit card required",
-                ))
+                )))
             })
     }
 
     pub fn pro_plan(&self) -> impl IntoElement {
         List::new()
-            .child(ListBulletItem::new("$5 of tokens in Zed agent"))
-            .child(ListBulletItem::new("Usage-based billing beyond $5"))
-            .child(ListBulletItem::new("Unlimited edit predictions"))
+            .child(ListBulletItem::new(ui::t("$5 of tokens in Zed agent")))
+            .child(ListBulletItem::new(ui::t("Usage-based billing beyond $5")))
+            .child(ListBulletItem::new(ui::t("Unlimited edit predictions")))
     }
 
     pub fn business_plan(&self) -> impl IntoElement {
         List::new()
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("Usage-based billing"))
+            .child(ListBulletItem::new(ui::t("Unlimited edit predictions")))
+            .child(ListBulletItem::new(ui::t("Usage-based billing")))
     }
 
     pub fn vip_plan(&self) -> impl IntoElement {
         List::new()
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("Tokens in the Zed agent"))
+            .child(ListBulletItem::new(ui::t("Unlimited edit predictions")))
+            .child(ListBulletItem::new(ui::t("Tokens in the Zed agent")))
     }
 
     pub fn student_plan(&self) -> impl IntoElement {
         List::new()
-            .child(ListBulletItem::new("Unlimited edit predictions"))
-            .child(ListBulletItem::new("$10/month in GPT Luna credits"))
-            .child(ListBulletItem::new(
+            .child(ListBulletItem::new(ui::t("Unlimited edit predictions")))
+            .child(ListBulletItem::new(ui::t("$10/month in GPT Luna credits")))
+            .child(ListBulletItem::new(ui::t(
                 "Optional credit packs for additional usage",
-            ))
+            )))
     }
 }

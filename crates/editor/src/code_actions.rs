@@ -1,6 +1,16 @@
 use super::*;
 
 impl Editor {
+    pub fn register_code_action_provider(&mut self, provider: Rc<dyn CodeActionProvider>) {
+        if !self
+            .code_action_providers
+            .iter()
+            .any(|existing| existing.id() == provider.id())
+        {
+            self.code_action_providers.push(provider);
+        }
+    }
+
     /// Toggles an action selection menu for the latest selection.
     /// May show LSP code actions, code lens' command, runnables and potentially more entities applicable as actions.
     /// Previous menu toggled with this method will be closed.
@@ -11,6 +21,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let quick_launch = action.quick_launch;
+        // Diagnostic providers may have finished since the last selection change.
+        if self.code_action_providers.len() > 1 {
+            self.refresh_code_actions_for_selection(window, cx);
+        }
         let mut context_menu = self.context_menu.borrow_mut();
         if let Some(CodeContextMenu::CodeActions(code_actions)) = context_menu.as_ref() {
             if code_actions.deployed_from == action.deployed_from {
@@ -349,7 +363,7 @@ impl Editor {
                     let focus_handle = self.focus_handle.clone();
                     move |_window, cx| {
                         Tooltip::for_action_in(
-                            "Toggle Code Actions",
+                            ui::t("Toggle Code Actions"),
                             &ToggleCodeActions {
                                 deployed_from: None,
                                 quick_launch: false,

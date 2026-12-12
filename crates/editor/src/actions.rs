@@ -413,6 +413,23 @@ actions!(
     ]
 );
 
+/// Toggles inline formatting in the active Markdown document.
+#[derive(PartialEq, Clone, Copy, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = markdown)]
+#[serde(rename_all = "snake_case")]
+pub enum ToggleFormat {
+    #[default]
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    InlineCode,
+    InlineMath,
+    Highlight,
+    Superscript,
+    Subscript,
+}
+
 actions!(
     markdown,
     [

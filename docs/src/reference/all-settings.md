@@ -149,7 +149,7 @@ See [Agent Panel visual customization](../visual-customization.md#agent-panel) f
 
 - Description: Which side of the window displays the [Threads Sidebar](../ai/parallel-agents.md#threads-sidebar).
 - Setting: `agent.threads_sidebar.position`
-- Default: `"left"`
+- Default: `"right"`
 
 **Options**
 
@@ -1757,11 +1757,11 @@ Diagnostic indicators appear as colored marks showing errors, warnings, and othe
 ```json [settings]
 {
   "minimap": {
-    "show": "never",
+    "show": "always",
     "display_in": "active_editor",
     "max_width_columns": 80,
     "thumb": "always",
-    "thumb_border": "left_open",
+    "thumb_border": "none",
     "current_line_highlight": null
   }
 }
@@ -1771,7 +1771,7 @@ Diagnostic indicators appear as colored marks showing errors, warnings, and othe
 
 - Description: When to show the minimap in the editor.
 - Setting: `show`
-- Default: `never`
+- Default: `always`
 
 **Options**
 
@@ -1857,7 +1857,7 @@ Positive `integer` values
 
 - Description: How the minimap thumb border should look.
 - Setting: `thumb_border`
-- Default: `left_open`
+- Default: `none`
 
 **Options**
 
@@ -6647,7 +6647,7 @@ See [Changing Vim Mode Settings](../vim.md#changing-vim-mode-settings) for a mor
   "project_panel": {
     "button": true,
     "default_width": 240,
-    "dock": "right",
+    "dock": "left",
     "entry_spacing": "comfortable",
     "file_icons": true,
     "folder_indicator": "icon",
@@ -6699,11 +6699,11 @@ These settings belong inside the `project_panel` object.
 
 - Description: Control the position of the dock
 - Setting: `dock`
-- Default: `right`
+- Default: `left`
 
 **Options**
 
-1. Default dock position to left
+1. Dock on the left
 
 ```json [settings]
 {
@@ -6713,7 +6713,7 @@ These settings belong inside the `project_panel` object.
 }
 ```
 
-2. Default dock position to right
+2. Dock on the right
 
 ```json [settings]
 {
@@ -7199,7 +7199,7 @@ Both types also accept:
 {
   "collaboration_panel": {
     "button": true,
-    "dock": "right",
+    "dock": "left",
     "default_width": 240
   }
 }
@@ -7280,10 +7280,10 @@ See the [debugger page](../debugger.md) for more information about debugging sup
 {
   "git_panel": {
     "button": true,
-    "dock": "right",
+    "dock": "left",
     "default_width": 360,
-    "status_style": "icon",
-    "file_icons": false,
+    "status_style": "label_color",
+    "file_icons": true,
     "folder_indicator": "icon",
     "fallback_branch_name": "main",
     "sort_by": "path",
@@ -7389,7 +7389,7 @@ You can define these in user or project settings; project settings are merged on
   "outline_panel": {
     "button": true,
     "default_width": 300,
-    "dock": "right",
+    "dock": "left",
     "file_icons": true,
     "folder_indicator": "icon",
     "git_status": true,

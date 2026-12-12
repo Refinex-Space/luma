@@ -1201,6 +1201,59 @@ fn test_toggle_breadcrumb_does_not_change_settings(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_minimap_defaults_to_workspace_editors(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let editor = window
+        .update(cx, |multi_workspace, window, cx| {
+            let buffer = cx.new(|cx| language::Buffer::local("one\ntwo\nthree", cx));
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, None, window, cx));
+            assert!(editor.read(cx).minimap().is_none());
+
+            multi_workspace.workspace().update(cx, |workspace, cx| {
+                workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            });
+            editor
+        })
+        .expect("test window should remain open");
+    cx.run_until_parked();
+    window
+        .update(cx, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                assert!(editor.workspace().is_some());
+                assert!(editor.minimap().is_some());
+                editor.toggle_minimap(&actions::ToggleMinimap, window, cx);
+                assert!(editor.minimap().is_none());
+                editor.toggle_minimap(&actions::ToggleMinimap, window, cx);
+                assert!(editor.minimap().is_some());
+            });
+        })
+        .expect("test window should remain open");
+
+    update_test_editor_settings(cx, &|settings| {
+        settings.minimap.get_or_insert_default().show = Some(settings::ShowMinimap::Never);
+    });
+    cx.run_until_parked();
+    assert!(editor.read_with(cx, |editor, _| editor.minimap().is_none()));
+}
+
+#[gpui::test]
+fn test_minimap_explicit_all_editors(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    update_test_editor_settings(cx, &|settings| {
+        settings.minimap.get_or_insert_default().display_in = Some(settings::DisplayIn::AllEditors);
+    });
+    let editor = cx.add_window(|window, cx| {
+        let buffer = cx.new(|cx| language::Buffer::local("one\ntwo", cx));
+        Editor::for_buffer(buffer, None, window, cx)
+    });
+    editor
+        .read_with(cx, |editor, _| assert!(editor.minimap().is_some()))
+        .expect("test window should remain open");
+}
+
+#[gpui::test]
 async fn test_navigation_history(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -45756,9 +45809,23 @@ async fn test_paste_url_from_other_app_creates_markdown_link_selectively_in_mult
     ));
 }
 
+pub(crate) fn use_original_markdown_image_paths(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .markdown_preview
+                    .get_or_insert_default()
+                    .image_asset_directory = Some(String::new());
+            });
+        });
+    });
+}
+
 #[gpui::test]
 async fn test_paste_image_in_markdown_saves_file_and_inserts_markdown(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
+    use_original_markdown_image_paths(cx);
 
     let markdown_language = Arc::new(Language::new(
         LanguageConfig {
@@ -45827,6 +45894,7 @@ async fn test_paste_image_in_markdown_saves_file_and_inserts_markdown(cx: &mut T
 #[gpui::test]
 async fn test_paste_multiple_images_in_markdown_increments_filename(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
+    use_original_markdown_image_paths(cx);
 
     let markdown_language = Arc::new(Language::new(
         LanguageConfig {
@@ -45972,6 +46040,7 @@ async fn test_paste_image_in_markdown_without_open_file_falls_through(cx: &mut T
 #[gpui::test]
 async fn test_paste_image_in_markdown_single_file_worktree_falls_through(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
+    use_original_markdown_image_paths(cx);
 
     let markdown_language = Arc::new(Language::new(
         LanguageConfig {

@@ -334,9 +334,39 @@ pub enum ReduceMotionMode {
     Off,
 }
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+)]
+pub enum UiLanguage {
+    #[default]
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "zh-CN")]
+    SimplifiedChinese,
+}
+
+impl strum::VariantNames for UiLanguage {
+    const VARIANTS: &'static [&'static str] = &["English", "简体中文"];
+}
+
 #[with_fallible_options]
 #[derive(Debug, PartialEq, Default, Clone, Serialize, JsonSchema, MergeFrom)]
 pub struct SettingsContent {
+    /// Display language for the application. Changes take effect after restart.
+    ///
+    /// Default: "en"
+    pub ui_language: Option<UiLanguage>,
+
     #[serde(flatten)]
     pub project: ProjectSettingsContent,
 
@@ -363,6 +393,7 @@ pub struct SettingsContent {
 
     pub call_hierarchy: Option<CallHierarchySettingsContent>,
 
+    pub database_panel: Option<PanelSettingsContent>,
     pub git_panel: Option<GitPanelSettingsContent>,
     pub git_graph: Option<GitGraphSettingsContent>,
 
@@ -574,7 +605,7 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
+        ui_language, call_hierarchy, command_palette, file_finder, database_panel, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
@@ -919,7 +950,7 @@ pub struct GitPanelSettingsContent {
     pub button: Option<bool>,
     /// Where to dock the panel.
     ///
-    /// Default: right (Agentic layout), left (Classic layout)
+    /// Default: left (Classic layout), right (Agentic layout)
     pub dock: Option<DockPosition>,
     /// Default width of the panel in pixels.
     ///
@@ -927,12 +958,12 @@ pub struct GitPanelSettingsContent {
     pub default_width: Option<PixelSetting>,
     /// How entry statuses are displayed.
     ///
-    /// Default: icon
+    /// Default: label_color
     pub status_style: Option<StatusStyle>,
 
     /// Whether to show file icons in the git panel.
     ///
-    /// Default: false
+    /// Default: true
     pub file_icons: Option<bool>,
 
     /// What to show for directories in the git panel.
@@ -1141,7 +1172,7 @@ pub struct PanelSettingsContent {
     pub button: Option<bool>,
     /// Where to dock the panel.
     ///
-    /// Default: right (Agentic layout), left (Classic layout)
+    /// Default: left (Classic layout), right (Agentic layout)
     pub dock: Option<DockPosition>,
     /// Default width of the panel in pixels.
     ///
@@ -1409,7 +1440,7 @@ pub struct OutlinePanelSettingsContent {
     pub default_width: Option<PixelSetting>,
     /// The position of outline panel
     ///
-    /// Default: right (Agentic layout), left (Classic layout)
+    /// Default: left (Classic layout), right (Agentic layout)
     pub dock: Option<DockSide>,
     /// Whether to show file icons in the outline panel.
     ///
@@ -1517,6 +1548,17 @@ pub enum LineIndicatorFormat {
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
 pub struct MarkdownPreviewSettingsContent {
+    /// Folder, relative to the document, for locally inserted images. An empty
+    /// value references selected files in place. Use `{stem}` for the document name.
+    pub image_asset_directory: Option<String>,
+    /// Show the heading navigator along the right edge of a Markdown document.
+    pub show_table_of_contents: Option<bool>,
+    /// Open the Markdown preview in writing mode so you can edit blocks in place.
+    pub start_in_writing_mode: Option<bool>,
+    /// Show Markdown block commands when typing a slash at the start of a paragraph.
+    pub enable_slash_menu: Option<bool>,
+    /// Show formatting actions beside selected Markdown text.
+    pub show_selection_toolbar: Option<bool>,
     /// The name of a font to use for rendering in the markdown preview.
     /// Falls back to the UI font if unset.
     pub font_family: Option<FontFamilyName>,

@@ -98,6 +98,7 @@ impl SidebarStatus {
 
 pub struct StatusBar {
     left_items: Vec<Box<dyn StatusItemViewHandle>>,
+    navigation_items: Vec<Box<dyn StatusItemViewHandle>>,
     right_items: Vec<Box<dyn StatusItemViewHandle>>,
     active_pane: Entity<Pane>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
@@ -126,7 +127,7 @@ impl Render for StatusBar {
             // steps through them, and arrow keys move between them once focus is
             // inside.
             .role(Role::Toolbar)
-            .aria_label("Status bar")
+            .aria_label(ui::t("Status bar"))
             .tab_group()
             .on_key_down(
                 cx.listener(|status_bar, event: &gpui::KeyDownEvent, window, cx| {
@@ -259,13 +260,13 @@ impl StatusBar {
                 )
                 .icon_size(IconSize::Small)
                 .tab_index(0isize)
-                .aria_label("Open threads sidebar")
+                .aria_label(ui::t("Open threads sidebar"))
                 .when(has_notifications, |this| {
                     this.indicator(Indicator::dot().color(Color::Accent))
                         .indicator_border_color(Some(indicator_border))
                 })
                 .tooltip(move |_, cx| {
-                    Tooltip::for_action("Open Threads Sidebar", &ToggleWorkspaceSidebar, cx)
+                    Tooltip::for_action(ui::t("Open Threads Sidebar"), &ToggleWorkspaceSidebar, cx)
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
@@ -314,7 +315,7 @@ fn render_hideable_item(
 /// Appends a "Hide Button" entry aligned with surrounding toggleable entries.
 pub fn add_hide_button_entry(menu: ContextMenu, hide: HideStatusItem) -> ContextMenu {
     menu.toggleable_entry(
-        "Hide Button",
+        ui::t("Hide Button"),
         false,
         IconPosition::Start,
         None,
@@ -331,6 +332,7 @@ impl StatusBar {
     ) -> Self {
         let mut this = Self {
             left_items: Default::default(),
+            navigation_items: Default::default(),
             right_items: Default::default(),
             active_pane: active_pane.clone(),
             multi_workspace,
@@ -363,10 +365,35 @@ impl StatusBar {
         cx.notify();
     }
 
+    pub fn add_navigation_item<T: StatusItemView + 'static>(
+        &mut self,
+        item: Entity<T>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_item = self.active_pane.read(cx).active_item();
+        item.set_active_pane_item(active_item.as_deref(), window, cx);
+        self.navigation_items.push(Box::new(item));
+        cx.notify();
+    }
+
+    pub(super) fn navigation_items<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl ExactSizeIterator<Item = AnyElement> + 'a {
+        self.navigation_items
+            .iter()
+            .enumerate()
+            .map(move |(index, item)| {
+                render_hideable_item("navigation", index, item.as_ref(), cx).into_any_element()
+            })
+    }
+
     pub fn item_of_type<T: StatusItemView>(&self) -> Option<Entity<T>> {
         self.left_items
             .iter()
             .chain(self.right_items.iter())
+            .chain(self.navigation_items.iter())
             .find_map(|item| item.to_any().downcast().ok())
     }
 
@@ -400,7 +427,12 @@ impl StatusBar {
 
     fn update_active_pane_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active_pane_item = self.active_pane.read(cx).active_item();
-        for item in self.left_items.iter().chain(&self.right_items) {
+        for item in self
+            .left_items
+            .iter()
+            .chain(&self.right_items)
+            .chain(&self.navigation_items)
+        {
             item.set_active_pane_item(active_pane_item.as_deref(), window, cx);
         }
     }

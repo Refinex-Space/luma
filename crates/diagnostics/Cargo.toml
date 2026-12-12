@@ -14,10 +14,12 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
+clock.workspace = true
 collections.workspace = true
 ctor.workspace = true
 editor.workspace = true
 futures-lite.workspace = true
+globset.workspace = true
 gpui.workspace = true
 indoc.workspace = true
 itertools.workspace = true
@@ -25,9 +27,14 @@ language.workspace = true
 log.workspace = true
 lsp.workspace = true
 markdown.workspace = true
+paths.workspace = true
 project.workspace = true
 rand.workspace = true
+ring.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+smol.workspace = true
+tempfile.workspace = true
 settings.workspace = true
 text.workspace = true
 theme.workspace = true

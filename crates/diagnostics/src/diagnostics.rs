@@ -2,6 +2,8 @@ pub mod items;
 mod toolbar_controls;
 
 mod buffer_diagnostics;
+mod code_quality;
+pub use code_quality::set_quality_agent;
 mod diagnostic_renderer;
 
 #[cfg(test)]
@@ -67,6 +69,7 @@ pub(crate) struct IncludeWarnings(bool);
 impl Global for IncludeWarnings {}
 
 pub fn init(cx: &mut App) {
+    code_quality::init(cx);
     editor::set_diagnostic_renderer(diagnostic_renderer::DiagnosticRenderer {}, cx);
     cx.observe_new(ProjectDiagnosticsEditor::register).detach();
     cx.observe_new(BufferDiagnosticsEditor::register).detach();
@@ -104,9 +107,9 @@ impl Render for ProjectDiagnosticsEditor {
         let child =
             if warning_count + self.summary.error_count == 0 && self.editor.read(cx).is_empty(cx) {
                 let label = if self.summary.warning_count == 0 {
-                    SharedString::new_static("No problems in workspace")
+                    SharedString::new_static(ui::t("No problems in workspace"))
                 } else {
-                    SharedString::new_static("No errors in workspace")
+                    SharedString::new_static(ui::t("No errors in workspace"))
                 };
                 v_flex()
                     .key_context("EmptyPane")
@@ -123,10 +126,14 @@ impl Render for ProjectDiagnosticsEditor {
                         } else {
                             ""
                         };
-                        let label = format!(
-                            "Show {} warning{}",
-                            self.summary.warning_count, plural_suffix
-                        );
+                        let label = if ui::is_chinese() {
+                            format!("显示 {} 条警告", self.summary.warning_count)
+                        } else {
+                            format!(
+                                "Show {} warning{}",
+                                self.summary.warning_count, plural_suffix
+                            )
+                        };
                         this.child(
                             Button::new("diagnostics-show-warning-label", label).on_click(
                                 cx.listener(|this, _, window, cx| {
@@ -752,11 +759,11 @@ impl Item for ProjectDiagnosticsEditor {
     }
 
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
-        Some("Project Diagnostics".into())
+        Some(ui::t("Project Diagnostics").into())
     }
 
     fn tab_content_text(&self, _detail: usize, _: &App) -> SharedString {
-        "Diagnostics".into()
+        ui::t("Diagnostics").into()
     }
 
     fn tab_content(&self, params: TabContentParams, _window: &Window, _: &App) -> AnyElement {
@@ -769,7 +776,7 @@ impl Item for ProjectDiagnosticsEditor {
                         h_flex()
                             .gap_1()
                             .child(Icon::new(IconName::Check).color(Color::Success))
-                            .child(Label::new("No problems").color(params.text_color())),
+                            .child(Label::new(ui::t("No problems")).color(params.text_color())),
                     )
                 },
             )

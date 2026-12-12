@@ -1,0 +1,1305 @@
+pub mod completion;
+pub(crate) mod console;
+mod edit;
+pub(crate) mod import;
+pub mod language;
+mod policy;
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, bail, ensure};
+use futures::{TryStreamExt, stream::BoxStream};
+use sqlx::{
+    Column, ConnectOptions, Executor, Row, Statement, TypeInfo, ValueRef,
+    mysql::{MySqlConnectOptions, MySqlRow, MySqlSslMode},
+    postgres::{PgConnectOptions, PgRow, PgSslMode},
+    sqlite::{SqliteConnectOptions, SqliteRow},
+};
+
+use crate::{Engine, MAX_BYTES, MAX_CELL, MAX_ROWS, Operation, Page, Risk, Source};
+
+pub(super) fn classify(source: &Source, operation: &Operation) -> Result<Risk> {
+    match operation {
+        Operation::Test
+        | Operation::Catalog { .. }
+        | Operation::Routines
+        | Operation::Routine(_)
+        | Operation::RoutineUses(_) => Ok(Risk::Metadata),
+        Operation::Describe(name) | Operation::Browse { object: name, .. } => {
+            validate_identifier(name)?;
+            Ok(if matches!(operation, Operation::Describe(_)) {
+                Risk::Metadata
+            } else {
+                Risk::Read
+            })
+        }
+        Operation::Query(sql) => policy::classify(source.engine, sql),
+        Operation::Edit { .. } => {
+            edit::validate(operation)?;
+            Ok(Risk::Write)
+        }
+    }
+}
+
+fn validate_identifier(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control),
+        "Invalid database object name"
+    );
+    Ok(())
+}
+
+fn quote(engine: Engine, name: &str) -> Result<String> {
+    validate_identifier(name)?;
+    let delimiter = if matches!(engine, Engine::Mysql | Engine::Mariadb) {
+        '`'
+    } else {
+        '"'
+    };
+    Ok(format!(
+        "{delimiter}{}{delimiter}",
+        name.replace(delimiter, &format!("{delimiter}{delimiter}"))
+    ))
+}
+
+const SQLITE_CATALOG: &str = "SELECT name, type FROM main.sqlite_schema
+    WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*'
+    AND instr(lower(name), lower(?1)) > 0 ORDER BY name";
+const POSTGRES_CATALOG: &str = "SELECT table_name::text AS name, table_type::text AS type
+    FROM information_schema.tables WHERE table_schema = current_schema()
+    AND strpos(lower(table_name), lower($1)) > 0 ORDER BY table_name";
+const MYSQL_CATALOG: &str = "SELECT TABLE_NAME AS name, TABLE_TYPE AS type
+    FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+    AND LOCATE(LOWER(?), LOWER(TABLE_NAME)) > 0 ORDER BY TABLE_NAME";
+
+const SQLITE_COLUMNS: &str = "SELECT 'column' AS kind, name, type ||
+    CASE WHEN [notnull] THEN ' NOT NULL' ELSE '' END ||
+    CASE WHEN pk > 0 THEN ' PRIMARY KEY' ELSE '' END AS definition
+    FROM pragma_table_xinfo(?1)
+    UNION ALL SELECT 'index', name, coalesce(sql, 'UNIQUE') FROM main.sqlite_schema
+      WHERE type='index' AND tbl_name=?1
+    UNION ALL SELECT 'foreign key', [from], [table] || '.' || [to] FROM pragma_foreign_key_list(?1)
+    UNION ALL SELECT type, name, sql FROM main.sqlite_schema
+      WHERE type IN ('table', 'view', 'trigger') AND tbl_name=?1
+    UNION ALL SELECT 'schema version', 'main', CAST(schema_version AS TEXT)
+      FROM pragma_schema_version
+      WHERE EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)";
+const POSTGRES_COLUMNS: &str = "SELECT 'column' AS kind, a.attname::text AS name,
+    pg_catalog.format_type(a.atttypid, a.atttypmod) ||
+    CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END AS definition
+    FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class t ON a.attrelid=t.oid
+    JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+    WHERE t.relname=$1 AND n.nspname=current_schema() AND a.attnum>0 AND NOT a.attisdropped
+    UNION ALL SELECT 'index', indexname::text, indexdef FROM pg_catalog.pg_indexes
+      WHERE schemaname=current_schema() AND tablename=$1
+    UNION ALL SELECT 'constraint', c.conname::text, pg_catalog.pg_get_constraintdef(c.oid)
+      FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid=c.conrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      WHERE t.relname=$1 AND n.nspname=current_schema()
+    UNION ALL SELECT 'foreign key', local_column.attname::text, target.relname || '.' || remote_column.attname
+      FROM pg_catalog.pg_constraint c
+      JOIN pg_catalog.pg_class src ON src.oid=c.conrelid
+      JOIN pg_catalog.pg_namespace ns ON ns.oid=src.relnamespace
+      JOIN pg_catalog.pg_class target ON target.oid=c.confrelid AND target.relnamespace=src.relnamespace
+      CROSS JOIN LATERAL unnest(c.conkey,c.confkey) AS keys(local_number,remote_number)
+      JOIN pg_catalog.pg_attribute local_column ON local_column.attrelid=src.oid AND local_column.attnum=keys.local_number
+      JOIN pg_catalog.pg_attribute remote_column ON remote_column.attrelid=target.oid AND remote_column.attnum=keys.remote_number
+      WHERE c.contype='f' AND ns.nspname=current_schema() AND src.relname=$1
+        AND target.relname NOT LIKE '%.%' AND remote_column.attname NOT LIKE '%.%'
+    UNION ALL SELECT 'view', table_name::text, view_definition::text FROM information_schema.views
+      WHERE table_schema=current_schema() AND table_name=$1
+    UNION ALL SELECT 'trigger', tr.tgname::text, pg_catalog.pg_get_triggerdef(tr.oid)
+      FROM pg_catalog.pg_trigger tr JOIN pg_catalog.pg_class t ON t.oid=tr.tgrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      WHERE NOT tr.tgisinternal AND t.relname=$1 AND n.nspname=current_schema()
+    UNION ALL SELECT 'relation', t.relkind::text, t.oid::text || ':' ||
+      pg_catalog.md5(coalesce((SELECT pg_catalog.string_agg(d.adbin::text, ',' ORDER BY d.adnum)
+          FROM pg_catalog.pg_attrdef d WHERE d.adrelid=t.oid), ''))
+      FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      WHERE t.relname=$1 AND n.nspname=current_schema()";
+const MYSQL_COLUMNS: &str = "SELECT 'column' AS kind, COLUMN_NAME AS name,
+    CONCAT(COLUMN_TYPE, IF(IS_NULLABLE = 'NO', ' NOT NULL', ''), IF(COLUMN_KEY='PRI', ' PRIMARY KEY', '')) AS definition
+    FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+    UNION ALL SELECT 'index', INDEX_NAME, CONCAT(SEQ_IN_INDEX, ': ', COLUMN_NAME)
+      FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+    UNION ALL SELECT 'foreign key', COLUMN_NAME, CONCAT(REFERENCED_TABLE_NAME, '.', REFERENCED_COLUMN_NAME)
+      FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+      AND REFERENCED_TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_NAME NOT LIKE '%.%'
+      AND REFERENCED_COLUMN_NAME NOT LIKE '%.%'
+    UNION ALL SELECT 'engine', CONCAT('engine ', COALESCE(CAST(CREATE_TIME AS CHAR), '')), ENGINE
+      FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'
+    UNION ALL SELECT 'trigger', TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS
+      WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE=?";
+
+const SQLITE_KEYS: &str = "SELECT name FROM pragma_table_info(?1) WHERE pk>0 ORDER BY pk LIMIT 64";
+const POSTGRES_KEYS: &str = "SELECT k.column_name::text FROM information_schema.key_column_usage k
+    JOIN information_schema.table_constraints c USING (constraint_catalog,constraint_schema,constraint_name,table_schema,table_name)
+    WHERE c.constraint_type='PRIMARY KEY' AND k.table_schema=current_schema() AND k.table_name=$1
+    ORDER BY k.ordinal_position LIMIT 64";
+const MYSQL_KEYS: &str = "SELECT CAST(COLUMN_NAME AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci FROM information_schema.STATISTICS
+    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_INDEX LIMIT 64";
+
+fn browse(engine: Engine, object: &str, keys: Vec<String>, offset: u64) -> Result<String> {
+    let order = keys
+        .iter()
+        .map(|key| quote(engine, key))
+        .collect::<Result<Vec<_>>>()?;
+    let order = if order.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", order.join(", "))
+    };
+    Ok(format!(
+        "SELECT * FROM {}{order} LIMIT {} OFFSET {offset}",
+        quote(engine, object)?,
+        MAX_ROWS + 1
+    ))
+}
+
+fn catalog(sql: &str, cursor: u64) -> String {
+    format!("{sql} LIMIT {} OFFSET {cursor}", MAX_ROWS + 1)
+}
+
+fn display_bytes(value: &[u8], binary: bool) -> String {
+    if !binary && let Ok(text) = std::str::from_utf8(value) {
+        return text
+            .get(..text.ceil_char_boundary(MAX_CELL + 1))
+            .unwrap_or(text)
+            .to_owned();
+    }
+    use std::fmt::Write;
+    let mut result = format!("BLOB ({} bytes) 0x", value.len());
+    for byte in value.iter().take(64) {
+        if write!(result, "{byte:02x}").is_err() {
+            break;
+        }
+    }
+    if value.len() > 64 {
+        result.push('…');
+    }
+    result
+}
+
+fn sqlite_cell(row: &SqliteRow, index: usize) -> Result<String> {
+    let raw = row.try_get_raw(index)?;
+    Ok(match raw.type_info().name() {
+        "INTEGER" => row.try_get::<i64, _>(index)?.to_string(),
+        "REAL" => row.try_get::<f64, _>(index)?.to_string(),
+        kind => display_bytes(row.try_get_unchecked::<&[u8], _>(index)?, kind == "BLOB"),
+    })
+}
+
+// MySQL 8 uses binary collations for some information_schema names. SQLx reports
+// VARBINARY for those columns even though our catalog queries select only text.
+fn mysql_metadata_cell(row: &MySqlRow, index: usize) -> Result<String> {
+    Ok(display_bytes(
+        row.try_get_unchecked::<&[u8], _>(index)?,
+        false,
+    ))
+}
+
+fn mysql_cell(row: &MySqlRow, index: usize) -> Result<String> {
+    let raw = row.try_get_raw(index)?;
+    let kind = raw.type_info();
+    let binary = kind.name().ends_with("BLOB")
+        || matches!(kind.name(), "BINARY" | "VARBINARY" | "BIT" | "GEOMETRY");
+    Ok(display_bytes(
+        row.try_get_unchecked::<&[u8], _>(index)?,
+        binary,
+    ))
+}
+
+fn postgres_cell(row: &PgRow, index: usize) -> Result<String> {
+    Ok(display_bytes(
+        row.try_get_raw(index)?
+            .as_bytes()
+            .map_err(sqlx::Error::Decode)?,
+        false,
+    ))
+}
+
+fn headers<C: Column>(columns: &[C]) -> Result<Vec<String>> {
+    ensure!(
+        columns.len() <= 512
+            && columns
+                .iter()
+                .map(|column| column.name().len())
+                .sum::<usize>()
+                <= MAX_CELL,
+        "Result columns exceed limit"
+    );
+    Ok(columns
+        .iter()
+        .map(|column| column.name().to_string())
+        .collect())
+}
+
+async fn collect<R: Row>(
+    mut stream: BoxStream<'_, sqlx::Result<R>>,
+    operation: &Operation,
+    columns: Vec<String>,
+    cell: fn(&R, usize) -> Result<String>,
+) -> Result<Page>
+where
+    usize: sqlx::ColumnIndex<R>,
+{
+    let mut page = Page {
+        columns,
+        ..Page::default()
+    };
+    while let Some(row) = stream.try_next().await? {
+        if page.rows.is_empty() {
+            page.columns = headers(row.columns())?;
+        }
+        ensure!(row.len() == page.columns.len(), "Column count changed");
+        let mut values = Vec::with_capacity(row.len());
+        let mut bytes = 0usize;
+        for index in 0..row.len() {
+            let value = if row.try_get_raw(index)?.is_null() {
+                None
+            } else {
+                Some(cell(&row, index)?)
+            };
+            bytes += value.as_ref().map_or(0, String::len);
+            ensure!(bytes <= MAX_BYTES, "Row exceeds result limit");
+            values.push(value);
+        }
+        let clipped = page.truncated;
+        if !page.push(values) {
+            let offset = match operation {
+                Operation::Browse { offset, .. } => Some(*offset),
+                Operation::Catalog { cursor, .. } => Some(*cursor),
+                _ => None,
+            };
+            if !page.rows.is_empty() {
+                page.next = offset.and_then(|cursor| cursor.checked_add(page.rows.len() as u64));
+                // A subsequent page preserves all rows. Only clipped values in this page
+                // prevent a lossless compare-and-set.
+                if page.next.is_some() {
+                    page.truncated = clipped;
+                }
+            }
+            break;
+        }
+    }
+    if matches!(operation, Operation::RoutineUses(_)) {
+        let total = page.rows.len();
+        page.rows
+            .retain(|row| row.get(2).is_some_and(Option::is_some));
+        page.truncated |= total != page.rows.len();
+    }
+    if matches!(operation, Operation::Describe(_)) {
+        ensure!(!page.rows.is_empty(), "Object does not exist");
+    }
+    Ok(page)
+}
+
+async fn sqlite_description(
+    connection: &mut sqlx::SqliteConnection,
+    operation: &Operation,
+    name: &str,
+) -> Result<Page> {
+    let rows = sqlx::query(SQLITE_COLUMNS).bind(name).fetch(connection);
+    collect(rows, operation, Vec::new(), sqlite_cell).await
+}
+
+async fn postgres_description(
+    connection: &mut sqlx::PgConnection,
+    operation: &Operation,
+    name: &str,
+) -> Result<Page> {
+    let rows = sqlx::query(POSTGRES_COLUMNS).bind(name).fetch(connection);
+    collect(rows, operation, Vec::new(), postgres_cell).await
+}
+
+// Without TRIGGER privileges, information_schema.TRIGGERS silently hides rows.
+async fn mysql_can_inspect_triggers(
+    connection: &mut sqlx::MySqlConnection,
+    object: &str,
+) -> Result<bool> {
+    Ok(sqlx::query("SELECT 1 FROM (
+                      SELECT GRANTEE FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER'
+                      UNION ALL SELECT GRANTEE FROM information_schema.SCHEMA_PRIVILEGES
+                        WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=DATABASE()
+                      UNION ALL SELECT GRANTEE FROM information_schema.TABLE_PRIVILEGES
+                        WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+                    ) trigger_grants
+                    WHERE GRANTEE=CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1)))
+                    LIMIT 1")
+                    .bind(object).fetch_optional(connection).await?.is_some())
+}
+
+async fn mysql_description(
+    connection: &mut sqlx::MySqlConnection,
+    operation: &Operation,
+    name: &str,
+) -> Result<Page> {
+    let rows = sqlx::query(MYSQL_COLUMNS)
+        .bind(name)
+        .bind(name)
+        .bind(name)
+        .bind(name)
+        .bind(name)
+        .fetch(&mut *connection);
+    let mut page = collect(rows, operation, Vec::new(), mysql_metadata_cell).await?;
+    let show = format!("SHOW CREATE TABLE {}", quote(Engine::Mysql, name)?);
+    let definition = match connection.fetch_one(show.as_str()).await {
+        Ok(row) => mysql_metadata_cell(&row, 1)?,
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42000") => {
+            // SELECT on a view does not imply SHOW VIEW permission.
+            return Ok(page);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    page.push(vec![
+        Some("ddl".into()),
+        Some(name.into()),
+        Some(definition),
+    ]);
+    Ok(page)
+}
+
+// SQLx uses a different arguments type for each driver. Only metadata and editor operations bind values.
+// Prepare reads first to verify a single statement and get empty-result headers. Fetch in text
+// format to preserve exact DECIMAL, date/time, JSON and database-specific representations.
+macro_rules! run_sql {
+    ($connection:ident, $source:ident, $operation:ident, $risk:ident, $cell:ident, $metadata:ident,
+      $test:literal, $catalog:ident, $description:ident, $keys:ident, $schema:ident, $edit:ident) => {{
+        let sql = match $operation {
+            Operation::Test => $test.to_string(),
+            Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_) => {
+                bail!("Unsupported routine operation")
+            }
+            Operation::Catalog { filter, cursor } => {
+                let sql = catalog($catalog, *cursor);
+                let rows = sqlx::query(&sql).bind(filter).fetch(&mut $connection);
+                return collect(
+                    rows,
+                    $operation,
+                    vec!["name".into(), "type".into()],
+                    $metadata,
+                )
+                .await;
+            }
+            Operation::Describe(object) => {
+                return $description(&mut $connection, $operation, object).await;
+            }
+            Operation::Browse { object, offset } => {
+                let keys = sqlx::query_scalar($keys)
+                    .bind(object)
+                    .fetch_all(&mut $connection)
+                    .await?;
+                browse($source.engine, object, keys, *offset)?
+            }
+            Operation::Edit { object, .. } => {
+                edit::$edit(&mut $connection, object, $operation).await?;
+                return Ok(Page {
+                    affected: 1,
+                    ..Page::default()
+                });
+            }
+            Operation::Query(sql) if $risk.changes() => {
+                let result = sqlx::query(sql).execute(&mut $connection).await?;
+                return Ok(Page {
+                    affected: result.rows_affected(),
+                    ..Page::default()
+                });
+            }
+            Operation::Query(sql) => sql.clone(),
+        };
+        let columns = headers($connection.prepare(&sql).await?.columns())?;
+        let rows = $connection.fetch(sql.as_str());
+        let mut page = collect(rows, $operation, columns, $cell).await?;
+        if !$source.read_only
+            && !$source.production
+            && !page.truncated
+            && let Operation::Browse { object, .. } = $operation
+            && let Some(schema) = edit::$schema(&mut $connection, object).await?
+        {
+            page.editable = schema.editable(&page);
+        }
+        Ok(page)
+    }};
+}
+
+async fn open_sqlite(source: &Source, write: bool) -> Result<sqlx::SqliteConnection> {
+    ensure!(
+        tokio::fs::metadata(&source.database).await?.is_file(),
+        "Expected a database file"
+    );
+    Ok(SqliteConnectOptions::new()
+        .filename(&source.database)
+        .create_if_missing(false)
+        .read_only(!write)
+        .pragma("trusted_schema", "OFF")
+        .pragma("query_only", if write { "OFF" } else { "ON" })
+        .busy_timeout(Duration::from_secs(3))
+        .row_buffer_size(1)
+        .disable_statement_logging()
+        .connect()
+        .await?)
+}
+
+async fn open_postgres(
+    endpoint: &crate::transport::Endpoint,
+    secret: &str,
+    application: &str,
+) -> Result<sqlx::PgConnection> {
+    // SQLx reads these independently of .pgpass, even for programmatic connections.
+    ensure!(
+        ["PGOPTIONS", "PGSSLCERT", "PGSSLKEY", "PGSSLROOTCERT"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none()),
+        "Postgres environment overrides are unsupported"
+    );
+    let source = &endpoint.source;
+    let mut options = PgConnectOptions::new_without_pgpass()
+        .host(&source.host)
+        .port(source.port)
+        .username(&source.user)
+        .password(secret)
+        .database(&source.database)
+        .ssl_mode(if source.tls {
+            PgSslMode::VerifyFull
+        } else {
+            PgSslMode::Disable
+        })
+        .application_name(application)
+        .options([
+            ("statement_timeout", "14000"),
+            ("lock_timeout", "3000"),
+            ("TimeZone", "UTC"),
+            ("client_min_messages", "error"),
+        ])
+        .disable_statement_logging();
+    if let Some(socket) = endpoint.socket() {
+        let directory = socket
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid PostgreSQL socket"))?;
+        options = options.socket(directory);
+    }
+    Ok(options.connect().await?)
+}
+
+async fn open_mysql(
+    endpoint: &crate::transport::Endpoint,
+    secret: &str,
+) -> Result<sqlx::MySqlConnection> {
+    let source = &endpoint.source;
+    let mut options = MySqlConnectOptions::new()
+        .host(&source.host)
+        .port(source.port)
+        .username(&source.user)
+        .password(secret)
+        .database(&source.database)
+        .pipes_as_concat(false)
+        .ssl_mode(if source.tls {
+            MySqlSslMode::VerifyIdentity
+        } else {
+            MySqlSslMode::Disabled
+        })
+        .disable_statement_logging();
+    if let Some(socket) = endpoint.socket() {
+        options = options.socket(socket);
+    }
+    let mut connection = options.connect().await?;
+    connection
+        .execute("SET SESSION innodb_lock_wait_timeout = 3, lock_wait_timeout = 3, autocommit = 1")
+        .await?;
+    Ok(connection)
+}
+
+async fn postgres_routines(connection: &mut sqlx::PgConnection, op: &Operation) -> Result<Page> {
+    let query = if let Operation::Routine(name) = op {
+        sqlx::query("SELECT r.routine_name::text AS name, r.routine_type::text AS kind,
+            CASE WHEN r.routine_definition IS NOT NULL THEN pg_catalog.pg_get_functiondef(p.oid) END AS definition
+            FROM information_schema.routines r JOIN pg_catalog.pg_proc p
+              ON r.specific_name=p.proname || '_' || p.oid
+            JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace AND n.nspname=r.routine_schema
+            WHERE r.routine_schema=current_schema() AND r.routine_name=$1 AND p.prokind IN ('f','p')
+            ORDER BY r.specific_name LIMIT 201").bind(name)
+    } else if let Operation::RoutineUses(name) = op {
+        sqlx::query("SELECT r.routine_name::text AS name, r.routine_type::text AS kind,
+            CASE WHEN r.routine_definition IS NOT NULL THEN pg_catalog.pg_get_functiondef(p.oid) END AS definition
+            FROM information_schema.routines r JOIN pg_catalog.pg_proc p
+              ON r.specific_name=p.proname || '_' || p.oid
+            JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace AND n.nspname=r.routine_schema
+            WHERE r.routine_schema=current_schema() AND p.prokind IN ('f','p')
+            AND (r.routine_definition IS NULL OR strpos(lower(r.routine_definition),lower($1))>0)
+            ORDER BY r.specific_name LIMIT 201").bind(name)
+    } else {
+        sqlx::query("SELECT DISTINCT routine_name::text AS name, routine_type::text AS kind
+            FROM information_schema.routines WHERE routine_schema=current_schema() ORDER BY 1,2 LIMIT 201")
+    };
+    collect(query.fetch(connection), op, vec![], postgres_cell).await
+}
+
+async fn mysql_routines(connection: &mut sqlx::MySqlConnection, op: &Operation) -> Result<Page> {
+    let query = if let Operation::Routine(name) = op {
+        sqlx::query(
+            "SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS kind, ROUTINE_DEFINITION AS definition
+            FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() AND ROUTINE_NAME=?
+            ORDER BY ROUTINE_TYPE LIMIT 201",
+        )
+        .bind(name)
+    } else if let Operation::RoutineUses(name) = op {
+        sqlx::query(
+            "SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS kind, ROUTINE_DEFINITION AS definition
+            FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()
+            AND (ROUTINE_DEFINITION IS NULL OR LOCATE(LOWER(?),LOWER(ROUTINE_DEFINITION))>0)
+            ORDER BY ROUTINE_NAME, ROUTINE_TYPE LIMIT 201",
+        )
+        .bind(name)
+    } else {
+        sqlx::query("SELECT ROUTINE_NAME AS name, ROUTINE_TYPE AS kind
+            FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() ORDER BY 1,2 LIMIT 201")
+    };
+    collect(query.fetch(connection), op, vec![], mysql_metadata_cell).await
+}
+
+pub(super) async fn execute(
+    source: &Source,
+    secret: &str,
+    operation: &Operation,
+    risk: Risk,
+) -> Result<Page> {
+    ensure!(
+        source.risk(operation)? == risk,
+        "Operation authorization changed"
+    );
+    let endpoint = crate::transport::open(source).await?;
+    let source = &endpoint.source;
+    match source.engine {
+        Engine::Sqlite => {
+            let mut connection = open_sqlite(source, risk.changes()).await?;
+            // The worker can outlive the waiting future. Dropping the owner interrupts SQLite.
+            let owner = Arc::new(());
+            let running = Arc::downgrade(&owner);
+            let start = Instant::now();
+            connection
+                .lock_handle()
+                .await?
+                .set_progress_handler(1000, move || {
+                    running.strong_count() != 0 && start.elapsed() < Duration::from_secs(14)
+                });
+            run_sql!(
+                connection,
+                source,
+                operation,
+                risk,
+                sqlite_cell,
+                sqlite_cell,
+                "SELECT sqlite_version() AS version, count(*) AS objects FROM main.sqlite_schema",
+                SQLITE_CATALOG,
+                sqlite_description,
+                SQLITE_KEYS,
+                sqlite,
+                apply_sqlite
+            )
+        }
+        Engine::Postgres => {
+            let mut connection = open_postgres(&endpoint, secret, "Luma Database").await?;
+            if !risk.changes() {
+                connection.execute("BEGIN READ ONLY").await?;
+            }
+            if matches!(
+                operation,
+                Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_)
+            ) {
+                return postgres_routines(&mut connection, operation).await;
+            }
+            run_sql!(
+                connection,
+                source,
+                operation,
+                risk,
+                postgres_cell,
+                postgres_cell,
+                "SELECT version() AS version, current_schema() AS schema",
+                POSTGRES_CATALOG,
+                postgres_description,
+                POSTGRES_KEYS,
+                postgres,
+                apply_postgres
+            )
+        }
+        Engine::Mysql | Engine::Mariadb => {
+            let mut connection = open_mysql(&endpoint, secret).await?;
+            if !risk.changes() {
+                connection
+                    .execute(if source.engine == Engine::Mariadb {
+                        "SET SESSION max_statement_time = 14"
+                    } else {
+                        "SET SESSION max_execution_time = 14000"
+                    })
+                    .await?;
+                connection.execute("START TRANSACTION READ ONLY").await?;
+            }
+            if matches!(
+                operation,
+                Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_)
+            ) {
+                return mysql_routines(&mut connection, operation).await;
+            }
+            run_sql!(
+                connection,
+                source,
+                operation,
+                risk,
+                mysql_cell,
+                mysql_metadata_cell,
+                "SELECT VERSION() AS version, DATABASE() AS current_database",
+                MYSQL_CATALOG,
+                mysql_description,
+                MYSQL_KEYS,
+                mysql,
+                apply_mysql
+            )
+        }
+        _ => bail!("Not a SQL data source"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn local_source(file: &tempfile::NamedTempFile) -> Source {
+        Source {
+            id: Uuid::new_v4(),
+            name: "SQLite test".into(),
+            route: Default::default(),
+            engine: Engine::Sqlite,
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            database: file.path().to_string_lossy().into_owned(),
+            tls: false,
+            read_only: false,
+            production: false,
+        }
+    }
+
+    async fn query(source: &Source, sql: &str) -> Result<Page> {
+        let op = Operation::Query(sql.to_string());
+        execute(source, "", &op, source.risk(&op)?).await
+    }
+
+    #[test]
+    fn marks_truncation_even_when_utf8_crosses_the_cell_limit() {
+        let mut page = Page::new(&["title"]);
+        let text = "图".repeat(MAX_CELL / 3 + 1);
+        assert!(page.push(vec![Some(display_bytes(text.as_bytes(), false))]));
+        assert!(page.truncated);
+        assert!(
+            page.rows
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|cell| cell.ends_with('…'))
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_transactions_and_cancel() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        console::tests::exercise(&local_source(&file), "").await
+    }
+
+    #[tokio::test]
+    async fn sqlite_real_file_browse_describe_and_query() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let mut source = local_source(&file);
+        let initial = execute(&source, "", &Operation::Test, Risk::Metadata).await?;
+        assert_eq!(initial.rows.len(), 1);
+        query(
+            &source,
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, value BLOB)",
+        )
+        .await?;
+        query(&source, "CREATE INDEX title_index ON books(title)").await?;
+        let inserted = query(
+            &source,
+            "INSERT INTO books VALUES (9223372036854775807, '', X'00FF'), (2, NULL, NULL)",
+        )
+        .await?;
+        assert_eq!(inserted.affected, 2);
+        let catalog = execute(
+            &source,
+            "",
+            &Operation::Catalog {
+                filter: "OOK".into(),
+                cursor: 0,
+            },
+            Risk::Metadata,
+        )
+        .await?;
+        assert_eq!(
+            catalog.rows,
+            vec![vec![Some("books".into()), Some("table".into())]]
+        );
+        let object = "books".to_string();
+        let detail = execute(
+            &source,
+            "",
+            &Operation::Describe(object.clone()),
+            Risk::Metadata,
+        )
+        .await?;
+        assert!(
+            detail
+                .rows
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|value| value == "title_index")
+        );
+        assert!(
+            detail
+                .rows
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|value| value.contains("CREATE TABLE"))
+        );
+        let data = execute(
+            &source,
+            "",
+            &Operation::Browse {
+                object: object.clone(),
+                offset: 0,
+            },
+            Risk::Read,
+        )
+        .await?;
+        assert_eq!(
+            data.rows,
+            vec![
+                vec![Some("2".into()), None, None],
+                vec![
+                    Some(i64::MAX.to_string()),
+                    Some(String::new()),
+                    Some("BLOB (2 bytes) 0x00ff".into())
+                ]
+            ]
+        );
+        let empty = query(&source, "SELECT id, title FROM books WHERE id = 0").await?;
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.columns, ["id", "title"]);
+        let plan = query(
+            &source,
+            "EXPLAIN QUERY PLAN SELECT * FROM books WHERE id = 2",
+        )
+        .await?;
+        assert!(!plan.rows.is_empty());
+        assert_eq!(
+            query(&source, "UPDATE books SET title = 'new' WHERE id = 2")
+                .await?
+                .affected,
+            1
+        );
+        assert_eq!(
+            query(&source, "DELETE FROM books WHERE id = 2")
+                .await?
+                .affected,
+            1
+        );
+        source.read_only = true;
+        assert!(query(&source, "DROP TABLE books").await.is_err());
+        assert!(
+            execute(
+                &source,
+                "",
+                &Operation::Query("DROP TABLE books".into()),
+                Risk::Read
+            )
+            .await
+            .is_err()
+        );
+        let attack = Operation::Browse {
+            object: "books\"; DROP TABLE books; --".into(),
+            offset: 0,
+        };
+        assert!(execute(&source, "", &attack, Risk::Read).await.is_err());
+        assert_eq!(
+            query(&source, "SELECT count(*) FROM books").await?.rows,
+            vec![vec![Some("1".into())]]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_caps_large_queries_and_paginates_by_primary_key() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let source = local_source(&file);
+        let mut seed = SqliteConnectOptions::new()
+            .filename(file.path())
+            .connect()
+            .await?;
+        seed.execute("CREATE TABLE events (value TEXT, id INTEGER PRIMARY KEY)")
+            .await?;
+        seed.execute(
+            "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<201)
+            INSERT INTO events SELECT 'item', n FROM series",
+        )
+        .await?;
+        let page = execute(
+            &source,
+            "",
+            &Operation::Browse {
+                object: "events".into(),
+                offset: 0,
+            },
+            Risk::Read,
+        )
+        .await?;
+        assert_eq!(page.rows.len(), MAX_ROWS);
+        assert_eq!(page.next, Some(200));
+        assert!(page.editable);
+        let last = execute(
+            &source,
+            "",
+            &Operation::Browse {
+                object: "events".into(),
+                offset: 200,
+            },
+            Risk::Read,
+        )
+        .await?;
+        assert_eq!(
+            last.rows,
+            vec![vec![Some("item".into()), Some("201".into())]]
+        );
+        assert_eq!(last.next, None);
+        let all = query(&source, "SELECT * FROM events").await?;
+        assert_eq!(all.rows.len(), MAX_ROWS);
+        assert_eq!(all.next, None);
+        assert!(all.truncated);
+        Ok(())
+    }
+    async fn network_query(source: &Source, secret: &str, statement: &str) -> Result<Page> {
+        let operation = Operation::Query(statement.to_owned());
+        execute(source, secret, &operation, source.risk(&operation)?).await
+    }
+
+    async fn lock_timeout(source: &Source, secret: &str, update: &str) -> Result<()> {
+        let start = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            network_query(source, secret, update),
+        )
+        .await?;
+        let error = result.expect_err("The other transaction owns this row");
+        let Some(sqlx::Error::Database(reason)) = error.downcast_ref::<sqlx::Error>() else {
+            bail!("Expected a database lock timeout")
+        };
+        let expected_code = if source.engine == Engine::Postgres {
+            "55P03"
+        } else {
+            "HY000"
+        };
+        assert_eq!(reason.code().as_deref(), Some(expected_code));
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        Ok(())
+    }
+
+    async fn verify_edits(source: &Source, secret: &str) -> Result<()> {
+        let table = format!("changes_{}", source.id.simple());
+        let create =
+            format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, title TEXT, notes TEXT)");
+        network_query(source, secret, &create).await?;
+        network_query(
+            source,
+            secret,
+            &format!("INSERT INTO {table} VALUES (9007199254740993, 'Original', NULL)"),
+        )
+        .await?;
+        let browse = Operation::Browse {
+            object: table.clone(),
+            offset: 0,
+        };
+        let page = execute(source, secret, &browse, Risk::Read).await?;
+        assert!(page.editable, "{:?}", source.engine);
+        let edit = |page: &Page, column: Option<&str>, value: Option<&str>| -> Result<Operation> {
+            let row = page
+                .rows
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("Missing fixture"))?;
+            Ok(Operation::Edit {
+                object: table.clone(),
+                original: page
+                    .columns
+                    .iter()
+                    .cloned()
+                    .zip(row.iter().cloned())
+                    .collect(),
+                column: column.map(String::from),
+                value: value.map(String::from),
+            })
+        };
+        let payload = "x'; DELETE FROM other; -- 🚀";
+        let update = edit(&page, Some("notes"), Some(payload))?;
+        let delete = edit(&page, None, None)?;
+        network_query(
+            source,
+            secret,
+            &format!("UPDATE {table} SET title='original' WHERE id=9007199254740993"),
+        )
+        .await?;
+        assert!(execute(source, secret, &update, Risk::Write).await.is_err());
+        assert!(execute(source, secret, &delete, Risk::Write).await.is_err());
+        let latest = execute(source, secret, &browse, Risk::Read).await?;
+        let update = edit(&latest, Some("notes"), Some(payload))?;
+        assert_eq!(
+            execute(source, secret, &update, Risk::Write)
+                .await?
+                .affected,
+            1
+        );
+        assert!(execute(source, secret, &update, Risk::Write).await.is_err());
+        let changed = execute(source, secret, &browse, Risk::Read).await?;
+        assert_eq!(
+            changed
+                .rows
+                .first()
+                .and_then(|row| row.last())
+                .and_then(Option::as_deref),
+            Some(payload)
+        );
+        let null = edit(&changed, Some("notes"), None)?;
+        assert_eq!(
+            execute(source, secret, &null, Risk::Write).await?.affected,
+            1
+        );
+        let after = execute(source, secret, &browse, Risk::Read).await?;
+        assert_eq!(after.rows, latest.rows);
+        let delete = edit(&after, None, None)?;
+        assert_eq!(
+            execute(source, secret, &delete, Risk::Write)
+                .await?
+                .affected,
+            1
+        );
+        assert!(execute(source, secret, &delete, Risk::Write).await.is_err());
+        assert!(
+            execute(source, secret, &browse, Risk::Read)
+                .await?
+                .rows
+                .is_empty()
+        );
+        network_query(source, secret, &format!("DROP TABLE {table}")).await?;
+        if matches!(source.engine, Engine::Mysql | Engine::Mariadb) {
+            let endpoint = crate::transport::open(source).await?;
+            let mut connection = open_mysql(&endpoint, secret).await?;
+            connection.execute(format!(
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, title TEXT, notes TEXT) CHARACTER SET latin1"
+            ).as_str()).await?;
+            network_query(
+                source,
+                secret,
+                &format!("INSERT INTO {table} VALUES (1, 'café', NULL)"),
+            )
+            .await?;
+            let page = execute(source, secret, &browse, Risk::Read).await?;
+            let invalid = edit(&page, Some("notes"), Some("🚀"))?;
+            assert!(
+                execute(source, secret, &invalid, Risk::Write)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                execute(source, secret, &browse, Risk::Read).await?.rows,
+                page.rows
+            );
+            let valid = edit(&page, Some("notes"), Some("résumé"))?;
+            assert_eq!(
+                execute(source, secret, &valid, Risk::Write).await?.affected,
+                1
+            );
+            assert_eq!(
+                execute(source, secret, &browse, Risk::Read).await?.rows,
+                vec![vec![
+                    Some("1".into()),
+                    Some("café".into()),
+                    Some("résumé".into())
+                ]]
+            );
+            network_query(source, secret, &format!("DROP TABLE {table}")).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_edit_never_replaces_another_row_on_unique_conflict() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let source = local_source(&file);
+        let mut seed = SqliteConnectOptions::new()
+            .filename(file.path())
+            .connect()
+            .await?;
+        seed.execute(
+            "CREATE TABLE codes(id INTEGER PRIMARY KEY, code TEXT UNIQUE ON CONFLICT REPLACE);
+            INSERT INTO codes VALUES (1, 'first'), (2, 'second')",
+        )
+        .await?;
+        let before = query(&source, "SELECT * FROM codes ORDER BY id").await?;
+        let edit = Operation::Edit {
+            object: "codes".into(),
+            original: vec![
+                ("id".into(), Some("1".into())),
+                ("code".into(), Some("first".into())),
+            ],
+            column: Some("code".into()),
+            value: Some("second".into()),
+        };
+        assert!(execute(&source, "", &edit, Risk::Write).await.is_err());
+        assert_eq!(
+            query(&source, "SELECT * FROM codes ORDER BY id")
+                .await?
+                .rows,
+            before.rows
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_edit_requires_unambiguous_values_and_live_identity() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let source = local_source(&file);
+        verify_edits(&source, "").await?;
+        let mut seed = SqliteConnectOptions::new()
+            .filename(file.path())
+            .connect()
+            .await?;
+        seed.execute("CREATE TABLE missing (name TEXT); INSERT INTO missing VALUES ('sample');
+          CREATE VIEW overview AS SELECT * FROM missing;
+          CREATE TABLE nullable(id TEXT PRIMARY KEY); INSERT INTO nullable VALUES (NULL);
+          CREATE TABLE blobs(id INTEGER PRIMARY KEY, content BLOB); INSERT INTO blobs VALUES (1,X'CAFE');
+          CREATE TABLE clipped(id INTEGER PRIMARY KEY, notes TEXT); INSERT INTO clipped VALUES (1,printf('%020000d',1));
+          CREATE TABLE parent(id INTEGER PRIMARY KEY, notes TEXT); INSERT INTO parent VALUES (1, 'note');
+          CREATE TABLE child(parent INTEGER REFERENCES parent(id) ON DELETE CASCADE); INSERT INTO child VALUES (1);").await?;
+        for object in ["missing", "overview", "nullable", "blobs", "clipped"] {
+            let page = execute(
+                &source,
+                "",
+                &Operation::Browse {
+                    object: object.into(),
+                    offset: 0,
+                },
+                Risk::Read,
+            )
+            .await?;
+            assert!(!page.editable, "{object}");
+        }
+        let original = vec![
+            ("id".into(), Some("1".into())),
+            ("notes".into(), Some("note".into())),
+        ];
+        let edit = Operation::Edit {
+            object: "parent".into(),
+            original,
+            column: None,
+            value: None,
+        };
+        assert!(execute(&source, "", &edit, Risk::Write).await.is_err());
+        assert_eq!(query(&source, "SELECT * FROM child").await?.rows.len(), 1);
+        assert_eq!(query(&source, "SELECT * FROM parent").await?.rows.len(), 1);
+        seed.execute("ALTER TABLE parent ADD COLUMN changed TEXT")
+            .await?;
+        assert!(execute(&source, "", &edit, Risk::Write).await.is_err());
+        Ok(())
+    }
+
+    async fn verify_network_driver(engine: Engine, port_variable: &str) -> Result<()> {
+        use sqlx::Connection;
+        let secret = zeroize::Zeroizing::new(std::env::var("LUMA_DATABASE_TEST_PASSWORD")?);
+        let source = Source {
+            id: Uuid::new_v4(),
+            name: engine.label().into(),
+            route: Default::default(),
+            engine,
+            host: "127.0.0.1".into(),
+            port: std::env::var(port_variable)?.parse()?,
+            user: "luma".into(),
+            database: "luma".into(),
+            tls: false,
+            read_only: false,
+            production: false,
+        };
+        console::tests::exercise(&source, &secret).await?;
+        console::tests::routines(&source, &secret).await?;
+        verify_edits(&source, &secret).await?;
+        let table = format!("driver_{}", source.id.simple());
+        let version = execute(&source, &secret, &Operation::Test, Risk::Metadata).await?;
+        assert_eq!(version.rows.len(), 1);
+        assert!(
+            execute(
+                &source,
+                "deliberately-invalid",
+                &Operation::Test,
+                Risk::Metadata
+            )
+            .await
+            .is_err()
+        );
+        let create = format!(
+            "CREATE TABLE {table} (id BIGINT PRIMARY KEY, label VARCHAR(128), amount DECIMAL(32,8), marker DATE)"
+        );
+        network_query(&source, &secret, &create).await?;
+        let insert = format!(
+            "INSERT INTO {table} (id, label, amount, marker) VALUES (9223372036854775807, '原生 🚀', 123456789012345678901234.56780000, '2026-09-15')"
+        );
+        assert_eq!(network_query(&source, &secret, &insert).await?.affected, 1);
+        let catalog = execute(
+            &source,
+            &secret,
+            &Operation::Catalog {
+                filter: table.clone(),
+                cursor: 0,
+            },
+            Risk::Metadata,
+        )
+        .await?;
+        assert_eq!(
+            catalog
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|value| value.as_ref()),
+            Some(&table)
+        );
+        let details = execute(
+            &source,
+            &secret,
+            &Operation::Describe(table.clone()),
+            Risk::Metadata,
+        )
+        .await?;
+        assert!(
+            details
+                .rows
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|cell| cell == "index")
+        );
+        assert!(
+            details
+                .rows
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|cell| cell == "amount")
+        );
+        if engine != Engine::Postgres {
+            assert!(
+                details
+                    .rows
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .any(|value| value.contains("CREATE TABLE"))
+            );
+        }
+        let read = format!("SELECT id, label, amount, marker FROM {table}");
+        let page = network_query(&source, &secret, &read).await?;
+        assert_eq!(
+            page.rows,
+            vec![vec![
+                Some(i64::MAX.to_string()),
+                Some("原生 🚀".into()),
+                Some("123456789012345678901234.56780000".into()),
+                Some("2026-09-15".into())
+            ]]
+        );
+        let browse = Operation::Browse {
+            object: table.clone(),
+            offset: 0,
+        };
+        assert_eq!(
+            execute(&source, &secret, &browse, Risk::Read).await?.rows,
+            page.rows
+        );
+        let explain = format!("EXPLAIN {read}");
+        assert!(
+            !network_query(&source, &secret, &explain)
+                .await?
+                .rows
+                .is_empty()
+        );
+
+        let update = format!("UPDATE {table} SET label='changed' WHERE id=9223372036854775807");
+        let mut read_only = source.clone();
+        read_only.read_only = true;
+        assert!(network_query(&read_only, &secret, &update).await.is_err());
+        if engine == Engine::Postgres {
+            let mut connection = PgConnectOptions::new_without_pgpass()
+                .host(&source.host)
+                .port(source.port)
+                .username(&source.user)
+                .password(&secret)
+                .database(&source.database)
+                .ssl_mode(PgSslMode::Disable)
+                .disable_statement_logging()
+                .connect()
+                .await?;
+            let mut transaction = connection.begin().await?;
+            transaction.execute(update.as_str()).await?;
+            lock_timeout(&source, &secret, &update).await?;
+            transaction.rollback().await?;
+        } else {
+            let mut connection = MySqlConnectOptions::new()
+                .host(&source.host)
+                .port(source.port)
+                .username(&source.user)
+                .password(&secret)
+                .database(&source.database)
+                .ssl_mode(MySqlSslMode::Disabled)
+                .disable_statement_logging()
+                .connect()
+                .await?;
+            let mut transaction = connection.begin().await?;
+            transaction.execute(update.as_str()).await?;
+            lock_timeout(&source, &secret, &update).await?;
+            transaction.rollback().await?;
+        }
+        assert_eq!(
+            network_query(&source, &secret, &read).await?.rows,
+            page.rows
+        );
+        assert_eq!(network_query(&source, &secret, &update).await?.affected, 1);
+        let delete = format!("DELETE FROM {table} WHERE id=9223372036854775807");
+        assert_eq!(network_query(&source, &secret, &delete).await?.affected, 1);
+        assert!(
+            network_query(&source, &secret, &read)
+                .await?
+                .rows
+                .is_empty()
+        );
+        network_query(&source, &secret, &format!("DROP TABLE {table}")).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires the isolated Luma Database PostgreSQL fixture"]
+    async fn postgres_types_and_lock_timeout() -> Result<()> {
+        verify_network_driver(Engine::Postgres, "LUMA_DATABASE_TEST_POSTGRES_PORT").await
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires the isolated Luma Database MySQL fixture"]
+    async fn mysql_types_and_lock_timeout() -> Result<()> {
+        verify_network_driver(Engine::Mysql, "LUMA_DATABASE_TEST_MYSQL_PORT").await
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires the isolated Luma Database MariaDB fixture"]
+    async fn mariadb_types_and_lock_timeout() -> Result<()> {
+        verify_network_driver(Engine::Mariadb, "LUMA_DATABASE_TEST_MARIADB_PORT").await
+    }
+}

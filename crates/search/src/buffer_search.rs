@@ -119,9 +119,9 @@ impl Render for BufferSearchBar {
                 .map(|editor: Entity<Editor>| editor.read(cx).has_any_buffer_folded(cx))
                 .unwrap_or_default();
             let (icon, tooltip_label) = if is_collapsed {
-                (IconName::ChevronUpDown, "Expand All Files")
+                (IconName::ChevronUpDown, ui::t("Expand All Files"))
             } else {
-                (IconName::ChevronDownUp, "Collapse All Files")
+                (IconName::ChevronDownUp, ui::t("Collapse All Files"))
             };
 
             let collapse_expand_icon_button = |id| {
@@ -260,7 +260,7 @@ impl Render for BufferSearchBar {
                     "buffer-search-bar-toggle",
                     IconName::Replace,
                     self.replace_enabled.then_some(ActionButtonState::Toggled),
-                    "Toggle Replace",
+                    ui::t("Toggle Replace"),
                     &ToggleReplace,
                     focus_handle.clone(),
                     cx,
@@ -286,7 +286,7 @@ impl Render for BufferSearchBar {
                         let focus_handle = focus_handle.clone();
                         move |_window, cx| {
                             Tooltip::for_action_in(
-                                "Toggle Search Selection",
+                                ui::t("Toggle Search Selection"),
                                 &ToggleSelection,
                                 &focus_handle,
                                 cx,
@@ -308,7 +308,7 @@ impl Render for BufferSearchBar {
                         self.active_match_index
                             .is_none()
                             .then_some(ActionButtonState::Disabled),
-                        "Select Previous Match",
+                        ui::t("Select Previous Match"),
                         &SelectPreviousMatch,
                         query_focus.clone(),
                         cx,
@@ -320,7 +320,7 @@ impl Render for BufferSearchBar {
                         self.active_match_index
                             .is_none()
                             .then_some(ActionButtonState::Disabled),
-                        "Select Next Match",
+                        ui::t("Select Next Match"),
                         &SelectNextMatch,
                         query_focus.clone(),
                         cx,
@@ -343,7 +343,7 @@ impl Render for BufferSearchBar {
                         "buffer-search-nav-button",
                         IconName::SelectAll,
                         Default::default(),
-                        "Select All Matches",
+                        ui::t("Select All Matches"),
                         &SelectAllMatches,
                         query_focus.clone(),
                         cx,
@@ -357,7 +357,7 @@ impl Render for BufferSearchBar {
                     "buffer-search",
                     IconName::Close,
                     Default::default(),
-                    "Close Search Bar",
+                    ui::t("Close Search Bar"),
                     &Dismiss,
                     focus_handle.clone(),
                     cx,
@@ -393,7 +393,7 @@ impl Render for BufferSearchBar {
                     "buffer-search-replace-button",
                     IconName::ReplaceNext,
                     Default::default(),
-                    "Replace Next Match",
+                    ui::t("Replace Next Match"),
                     &ReplaceNext,
                     focus_handle.clone(),
                     cx,
@@ -403,7 +403,7 @@ impl Render for BufferSearchBar {
                     "buffer-search-replace-button",
                     IconName::ReplaceAll,
                     Default::default(),
-                    "Replace All Matches",
+                    ui::t("Replace All Matches"),
                     &ReplaceAll,
                     focus_handle,
                     cx,
@@ -450,7 +450,7 @@ impl Render for BufferSearchBar {
                                 "buffer-search",
                                 IconName::Close,
                                 Default::default(),
-                                "Close Search Bar",
+                                ui::t("Close Search Bar"),
                                 &Dismiss,
                                 focus_handle.clone(),
                                 cx,
@@ -782,7 +782,7 @@ impl BufferSearchBar {
             editor.set_offset_content(false, cx);
             editor.set_use_autoclose(false);
             editor.set_use_selection_highlight(false);
-            editor.set_placeholder_text("Search…", window, cx);
+            editor.set_placeholder_text(ui::t("Search…"), window, cx);
             editor
         });
         cx.subscribe_in(&query_editor, window, Self::on_query_editor_event)
@@ -790,7 +790,7 @@ impl BufferSearchBar {
         let replacement_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
             editor.set_offset_content(false, cx);
-            editor.set_placeholder_text("Replace with…", window, cx);
+            editor.set_placeholder_text(ui::t("Replace with…"), window, cx);
             editor
         });
         cx.subscribe(&replacement_editor, Self::on_replacement_editor_event)

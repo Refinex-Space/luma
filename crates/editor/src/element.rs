@@ -774,6 +774,9 @@ impl EditorElement {
             register_action(editor, window, Editor::toggle_comments);
             register_action(editor, window, Editor::toggle_block_comments);
             register_action(editor, window, Editor::toggle_markdown_block_quote);
+            if editor.read(cx).can_use_markdown_tools(cx) {
+                register_action(editor, window, Editor::toggle_markdown_format);
+            }
             register_action(editor, window, Editor::unwrap_syntax_node);
             register_action(editor, window, Editor::accept_next_word_edit_prediction);
             register_action(editor, window, Editor::accept_next_line_edit_prediction);
@@ -1637,19 +1640,6 @@ impl EditorElement {
 
         let minimap_settings = EditorSettings::get_global(cx).minimap;
 
-        if minimap_settings.on_active_editor() {
-            let active_editor = self.editor.read(cx).workspace().and_then(|ws| {
-                ws.read(cx)
-                    .active_pane()
-                    .read(cx)
-                    .active_item()
-                    .and_then(|i| i.act_as::<Editor>(cx))
-            });
-            if active_editor.is_some_and(|e| e != self.editor) {
-                return None;
-            }
-        }
-
         if !snapshot.mode.is_full()
             || minimap_width.is_zero()
             || matches!(
@@ -1734,23 +1724,17 @@ impl EditorElement {
             editor.set_scroll_position(point(0., minimap_scroll_top), window, cx)
         });
 
-        // Required for the drop shadow to be visible
-        const PADDING_OFFSET: Pixels = px(4.);
-
         let mut minimap = div()
             .size_full()
-            .shadow_xs()
-            .px(PADDING_OFFSET)
+            .border_l_1()
+            .border_color(cx.theme().colors().border_variant.opacity(0.65))
+            .pl(px(3.))
+            .bg(cx.theme().colors().editor_background)
             .child(minimap_editor)
             .into_any_element();
 
-        let extended_bounds = minimap_bounds.extend(Edges {
-            right: PADDING_OFFSET,
-            left: PADDING_OFFSET,
-            ..Default::default()
-        });
-        minimap.layout_as_root(extended_bounds.size.into(), window, cx);
-        window.with_absolute_element_offset(extended_bounds.origin, |window| {
+        minimap.layout_as_root(minimap_bounds.size.into(), window, cx);
+        window.with_absolute_element_offset(minimap_bounds.origin, |window| {
             minimap.prepaint(window, cx)
         });
 
@@ -1791,24 +1775,35 @@ impl EditorElement {
             return None;
         }
 
-        let minimap_font_size = self.editor.read_with(cx, |editor, cx| {
-            editor.minimap().map(|minimap_editor| {
-                minimap_editor
-                    .read(cx)
-                    .text_style_refinement
-                    .as_ref()
-                    .and_then(|refinement| refinement.font_size)
-                    .unwrap_or(MINIMAP_FONT_SIZE)
-            })
-        })?;
+        let editor = self.editor.read(cx);
+        let minimap = editor.minimap()?;
+        if minimap_settings.on_active_editor()
+            && let Some(workspace) = editor.workspace()
+        {
+            let active_editor = workspace
+                .read(cx)
+                .active_pane()
+                .read(cx)
+                .active_item()
+                .and_then(|item| item.act_as::<Editor>(cx));
+            if active_editor.as_ref() != Some(&self.editor) {
+                return None;
+            }
+        }
 
+        let minimap_font_size = minimap
+            .read(cx)
+            .text_style_refinement
+            .as_ref()
+            .and_then(|refinement| refinement.font_size)
+            .unwrap_or(MINIMAP_FONT_SIZE);
         let minimap_em_width = em_width * (minimap_font_size.to_pixels(rem_size) / font_size);
-
-        let minimap_width = (text_width * MinimapLayout::MINIMAP_WIDTH_PCT)
-            .min(minimap_em_width * minimap_settings.max_width_columns.get() as f32);
-
-        (minimap_width >= minimap_em_width * MinimapLayout::MINIMAP_MIN_WIDTH_COLUMNS)
-            .then_some(minimap_width)
+        MinimapLayout::width(
+            text_width,
+            em_width,
+            minimap_em_width,
+            minimap_settings.max_width_columns.get(),
+        )
     }
 
     fn prepaint_crease_toggles(
@@ -2881,7 +2876,7 @@ impl EditorElement {
                         });
                     })
                     .tooltip(Tooltip::for_action_title(
-                        "Expand Excerpt",
+                        ui::t("Expand Excerpt"),
                         &crate::actions::ExpandExcerpts::default(),
                     ))
                     .into_any_element();
@@ -3962,6 +3957,8 @@ impl EditorElement {
         start_row: DisplayRow,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
         line_layouts: &[LineWithInvisibles],
+        selections: &[(PlayerColor, Vec<SelectionLayout>)],
+        parent_bounds: Bounds<Pixels>,
         cursor: DisplayPoint,
         cursor_point: Point,
         style: &EditorStyle,
@@ -3995,7 +3992,10 @@ impl EditorElement {
         }
 
         let visible = edit_prediction_popover_visible || context_menu_visible;
-        if !visible {
+        let markdown_popover = self
+            .editor
+            .update(cx, |editor, cx| editor.render_markdown_tools(window, cx));
+        if !visible && markdown_popover.is_none() {
             return None;
         }
 
@@ -4025,6 +4025,70 @@ impl EditorElement {
                 ..Default::default()
             });
 
+        if let Some((mut element, is_selection_toolbar)) = markdown_popover {
+            if is_selection_toolbar {
+                let range = &selections
+                    .iter()
+                    .flat_map(|(_, selections)| selections)
+                    .find(|selection| selection.is_local && selection.is_newest)?
+                    .range;
+                let rows = line_layouts.iter().enumerate().filter_map(|(index, line)| {
+                    let row = start_row + index as u32;
+                    if row < range.start.row() || row > range.end.row() {
+                        return None;
+                    }
+                    let left = if row == range.start.row() {
+                        line.x_for_index(range.start.column() as usize)
+                    } else {
+                        Pixels::ZERO
+                    };
+                    let right = if row == range.end.row() {
+                        line.x_for_index(range.end.column() as usize)
+                    } else {
+                        line.width
+                    };
+                    if right <= left {
+                        return None;
+                    }
+                    let x = content_origin.x
+                        + line.alignment_offset(style.text.text_align, text_hitbox.size.width)
+                        + Pixels::from(ScrollPixelOffset::from(left) - scroll_pixel_position.x);
+                    let y = content_origin.y
+                        + Pixels::from(
+                            row.as_f64() * ScrollPixelOffset::from(line_height)
+                                - scroll_pixel_position.y,
+                        );
+                    Some(Bounds::new(point(x, y), size(right - left, line_height)))
+                });
+                // A writing excerpt can be a single line tall. Its toolbar belongs to the surrounding document.
+                let viewport = if self.editor.read(cx).markdown_writing_surface {
+                    parent_bounds
+                } else {
+                    window.content_mask().bounds
+                };
+                markdown::place_selection_toolbar(element, rows, viewport, window, cx);
+                return None;
+            }
+            let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
+            let top = target_position.y - line_height - size.height - MENU_GAP;
+            let below = target_position.y + MENU_GAP;
+            let place_above = below + size.height > viewport_bounds.bottom() && top >= Pixels::ZERO;
+            let origin = point(
+                target_position
+                    .x
+                    .min(viewport_bounds.right() - size.width)
+                    .max(Pixels::ZERO),
+                if place_above {
+                    top
+                } else {
+                    below
+                        .min(viewport_bounds.bottom() - size.height)
+                        .max(Pixels::ZERO)
+                },
+            );
+            window.defer_draw(element, origin, 2, None);
+            return None;
+        }
         let min_height = height_above_menu + min_menu_height;
         let max_height = height_above_menu + max_menu_height;
         let (laid_out_popovers, y_flipped) = self.layout_popovers_above_or_below_line(
@@ -5944,9 +6008,15 @@ impl EditorElement {
     }
 
     fn paint_text(&mut self, layout: &mut EditorLayout, window: &mut Window, cx: &mut App) {
+        let mut text_bounds = layout.position_map.text_hitbox.bounds;
+        if let Some(minimap) = &layout.minimap {
+            // Long lines must not reappear in the transparent scrollbar beyond the minimap.
+            text_bounds.size.width =
+                (minimap.thumb_layout.hitbox.left() - text_bounds.left()).max(Pixels::ZERO);
+        }
         window.with_content_mask(
             Some(ContentMask {
-                bounds: layout.position_map.text_hitbox.bounds,
+                bounds: text_bounds,
             }),
             |window| {
                 let editor = self.editor.read(cx);
@@ -6261,14 +6331,11 @@ impl EditorElement {
                                 cx.theme().colors().scrollbar_thumb_background
                             }
                         };
-                        window.paint_quad(quad(
-                            thumb_bounds,
-                            Corners::default(),
-                            scrollbar_thumb_color,
-                            scrollbar_edges,
-                            cx.theme().colors().scrollbar_thumb_border,
-                            BorderStyle::Solid,
-                        ));
+                        window.paint_quad(
+                            ui::scrollbar_thumb_quad(thumb_bounds, axis, scrollbar_thumb_color)
+                                .border_widths(scrollbar_edges)
+                                .border_color(cx.theme().colors().scrollbar_thumb_border),
+                        );
 
                         if any_scrollbar_dragged {
                             window.set_window_cursor_style(CursorStyle::Arrow);
@@ -6787,7 +6854,7 @@ impl EditorElement {
 
                     window.paint_quad(quad(
                         thumb_bounds,
-                        Corners::default(),
+                        Corners::all(px(4.)).clamp_radii_for_quad_size(thumb_bounds.size),
                         minimap_thumb_color,
                         minimap_thumb_border,
                         cx.theme().colors().minimap_thumb_border,
@@ -6797,7 +6864,14 @@ impl EditorElement {
             });
 
             if dragging_minimap {
-                window.set_window_cursor_style(CursorStyle::Arrow);
+                window.set_window_cursor_style(CursorStyle::ClosedHand);
+            } else if let Some(thumb) = layout.thumb_layout.thumb_bounds {
+                let cursor = if thumb.contains(&window.mouse_position()) {
+                    CursorStyle::OpenHand
+                } else {
+                    CursorStyle::PointingHand
+                };
+                window.set_cursor_style(cursor, &minimap_hitbox);
             } else {
                 window.set_cursor_style(CursorStyle::Arrow, &minimap_hitbox);
             }
@@ -6891,6 +6965,10 @@ impl EditorElement {
 
                     move |event: &MouseDownEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture || !minimap_hitbox.is_hovered(window) {
+                            return;
+                        }
+                        if event.button != MouseButton::Left {
+                            cx.stop_propagation();
                             return;
                         }
 
@@ -7163,6 +7241,14 @@ impl Gutter<'_> {
     }
 }
 
+fn breadcrumb_path_components<'a>(path: &'a str, separator: &str) -> Vec<&'a str> {
+    let components = path.split(separator).collect::<Vec<_>>();
+    match components.as_slice() {
+        [first, _, _, .., parent, file] => vec![first, "…", parent, file],
+        _ => components,
+    }
+}
+
 pub fn render_breadcrumb_text(
     mut segments: Vec<HighlightedText>,
     breadcrumb_font: Option<Font>,
@@ -7175,6 +7261,26 @@ pub fn render_breadcrumb_text(
     const MAX_SEGMENTS: usize = 12;
 
     let element = h_flex().flex_grow_1().text_ui(cx);
+    let editor = active_item.downcast::<Editor>();
+    let has_project_path = active_item.project_path(cx).is_some();
+    let path_separator = editor.as_ref().and_then(|editor| {
+        if multibuffer_header || !has_project_path {
+            return None;
+        }
+        let editor = editor.read(cx);
+        if editor.breadcrumb_header.is_some() {
+            return None;
+        }
+        Some(
+            editor
+                .project()?
+                .read(cx)
+                .path_style(cx)
+                .primary_separator(),
+        )
+    });
+    let full_path =
+        path_separator.and_then(|_| segments.first().map(|segment| segment.text.clone()));
 
     let prefix_end_ix = cmp::min(segments.len(), MAX_SEGMENTS / 2);
     let suffix_start_ix = cmp::max(
@@ -7192,7 +7298,44 @@ pub fn render_breadcrumb_text(
         );
     }
 
+    let separator = || {
+        Icon::new(IconName::ChevronRight)
+            .size(IconSize::XSmall)
+            .color(Color::Placeholder)
+            .into_any_element()
+    };
     let highlighted_segments = segments.into_iter().enumerate().map(|(index, segment)| {
+        if index == 0
+            && let Some(path_separator) = path_separator
+            && segment.highlights.is_empty()
+        {
+            let path = segment.text.replace('\n', " ");
+            let components = breadcrumb_path_components(&path, path_separator);
+            let count = components.len();
+            let dirty = !workspace::TabBarSettings::get_global(cx).show && active_item.is_dirty(cx);
+            let labels = components
+                .into_iter()
+                .enumerate()
+                .map(|(index, component)| {
+                    let filename = index + 1 == count;
+                    Label::new(component.to_owned())
+                        .size(LabelSize::Small)
+                        .single_line()
+                        .color(if filename {
+                            Color::Default
+                        } else {
+                            Color::Muted
+                        })
+                        .when(filename && dirty, |label| label.weight(FontWeight::BOLD))
+                        .into_any_element()
+                });
+
+            return h_flex()
+                .gap_0p5()
+                .children(Itertools::intersperse_with(labels, separator))
+                .into_any_element();
+        }
+
         let mut text_style = window.text_style();
         if let Some(font) = &breadcrumb_font {
             text_style.font_family = font.family.clone();
@@ -7215,12 +7358,11 @@ pub fn render_breadcrumb_text(
             .into_any()
     });
 
-    let breadcrumbs = Itertools::intersperse_with(highlighted_segments, || {
-        Label::new("›").color(Color::Placeholder).into_any_element()
-    });
+    let breadcrumbs = Itertools::intersperse_with(highlighted_segments, separator);
 
     let breadcrumbs_stack = h_flex()
-        .gap_1()
+        .gap_0p5()
+        .when(!multibuffer_header, |this| this.text_ui_sm(cx))
         .when(multibuffer_header, |this| {
             this.pl_2()
                 .border_l_1()
@@ -7234,12 +7376,6 @@ pub fn render_breadcrumb_text(
         breadcrumbs_stack
     };
 
-    let editor = active_item
-        .downcast::<Editor>()
-        .map(|editor| editor.downgrade());
-
-    let has_project_path = active_item.project_path(cx).is_some();
-
     match editor {
         Some(editor) => element
             .id("breadcrumb_container")
@@ -7251,16 +7387,25 @@ pub fn render_breadcrumb_text(
                         this.style(ButtonStyle::Transparent)
                     })
                     .when(!multibuffer_header, |this| {
-                        let focus_handle = editor.upgrade().unwrap().focus_handle(&cx);
+                        let focus_handle = editor.focus_handle(cx);
+                        let editor = editor.downgrade();
 
                         this.tooltip(Tooltip::element(move |_window, cx| {
                             v_flex()
+                                .max_w(rems(35.))
                                 .gap_1()
+                                .when_some(full_path.as_ref(), |this, path| {
+                                    this.child(
+                                        Label::new(path.clone())
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .gap_1()
                                         .justify_between()
-                                        .child(Label::new("Show Symbol Outline"))
+                                        .child(Label::new(ui::t("Show Symbol Outline")))
                                         .child(ui::KeyBinding::for_action_in(
                                             &zed_actions::outline::ToggleOutline,
                                             &focus_handle,
@@ -7275,7 +7420,7 @@ pub fn render_breadcrumb_text(
                                             .pt_1()
                                             .border_t_1()
                                             .border_color(cx.theme().colors().border_variant)
-                                            .child(Label::new("Right-Click to Copy Path")),
+                                            .child(Label::new(ui::t("Right-Click to Copy Path"))),
                                     )
                                 })
                                 .into_any_element()
@@ -8723,6 +8868,7 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let parent_bounds = window.content_mask().bounds;
         let _prepaint_depth_guard = request_layout.increment_prepaint_depth();
         let text_style = TextStyleRefinement {
             font_size: Some(self.style.text.font_size),
@@ -8776,7 +8922,7 @@ impl Element for EditorElement {
                         .get_minimap_width(
                             &settings.minimap,
                             scrollbars_shown,
-                            text_width,
+                            text_width - vertical_scrollbar_width,
                             em_width,
                             font_size,
                             rem_size,
@@ -9850,6 +9996,8 @@ impl Element for EditorElement {
                                     start_row,
                                     scroll_pixel_position,
                                     &line_layouts,
+                                    &selections,
+                                    parent_bounds,
                                     newest_selection_head,
                                     newest_selection_point,
                                     style,
@@ -10869,10 +11017,19 @@ struct MinimapLayout {
 }
 
 impl MinimapLayout {
-    /// The minimum width of the minimap in columns. If the minimap is smaller than this, it will be hidden.
-    const MINIMAP_MIN_WIDTH_COLUMNS: f32 = 20.;
-    /// The minimap width as a percentage of the editor width.
-    const MINIMAP_WIDTH_PCT: f32 = 0.15;
+    fn width(
+        available_width: Pixels,
+        em_width: Pixels,
+        minimap_em_width: Pixels,
+        max_columns: u32,
+    ) -> Option<Pixels> {
+        // Keep enough code visible when a pane is split or a dock is expanded.
+        let width = (available_width * 0.12)
+            .min(available_width - em_width * 44.)
+            .min(minimap_em_width * max_columns as f32);
+        (width >= minimap_em_width * 20.).then_some(width)
+    }
+
     /// Calculates the scroll top offset the minimap editor has to have based on the
     /// current scroll progress.
     fn calculate_minimap_top_offset(
@@ -11809,6 +11966,19 @@ mod tests {
             assert!(!has_highlight_underline(editor, &minimap_style, cx));
         })
         .expect("checked full editor and minimap");
+    }
+
+    #[test]
+    fn test_minimap_width_preserves_code_in_narrow_panes() {
+        let width = |available| MinimapLayout::width(px(available), px(10.), px(1.), 80);
+        assert_eq!(width(1000.), Some(px(80.)));
+        assert_eq!(width(500.), Some(px(60.)));
+        assert_eq!(width(470.), Some(px(30.)));
+        assert_eq!(width(459.), None);
+        assert_eq!(
+            MinimapLayout::width(px(1000.), px(10.), px(1.), 40),
+            Some(px(40.))
+        );
     }
 
     struct MinimapGeometry {
@@ -14104,6 +14274,26 @@ mod tests {
             .flat_map(|line_with_invisibles| &line_with_invisibles.invisibles)
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn breadcrumbs_keep_the_module_parent_and_filename() {
+        assert_eq!(
+            breadcrumb_path_components("module/src/main/java/redis/消息.java", "/"),
+            ["module", "…", "redis", "消息.java"]
+        );
+        assert_eq!(
+            breadcrumb_path_components(r"module\src\main\redis\Cache.java", r"\"),
+            ["module", "…", "redis", "Cache.java"]
+        );
+        assert_eq!(
+            breadcrumb_path_components("src/main/redis/Cache.java", "/"),
+            ["src", "main", "redis", "Cache.java"]
+        );
+        assert_eq!(
+            breadcrumb_path_components(r"data\backup.txt", "/"),
+            [r"data\backup.txt"]
+        );
     }
 
     #[gpui::test]

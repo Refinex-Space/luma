@@ -43,7 +43,9 @@ fn is_non_fast_forward_error(error_message: &str) -> bool {
 
 fn git_error_toast_title(action: &str, message: &str) -> String {
     if action == "push" && is_non_fast_forward_error(message) {
-        "Push rejected: fetch and integrate remote changes before pushing again".to_string()
+        ui::t("Push rejected: fetch and integrate remote changes before pushing again").to_string()
+    } else if ui::is_chinese() {
+        format!("git {action} 失败")
     } else {
         format!("git {action} failed")
     }
@@ -73,7 +75,7 @@ pub fn show_error_toast(
                             .size(IconSize::Small)
                             .color(Color::Error),
                     )
-                    .action("View Log", move |window, cx| {
+                    .action(ui::t("View Log"), move |window, cx| {
                         let message = message.clone();
                         let action = action.clone();
                         workspace_weak

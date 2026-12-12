@@ -168,7 +168,7 @@ impl Addon for CommitDiffAddon {
         menu.when_some(file_to_open, |menu, file| {
             let commit_view = self.commit_view.clone();
             menu.entry(
-                "Open File in Project",
+                ui::t("Open File in Project"),
                 Some(Box::new(OpenFileAtHead)),
                 move |window, cx| {
                     commit_view
@@ -485,7 +485,7 @@ impl CommitView {
         let raw_new_text = file.new_text.unwrap_or_default();
         let old_text = if is_binary { None } else { raw_old_text };
         let new_text = if is_binary {
-            "(binary file not shown)".to_string()
+            ui::t("(binary file not shown)").to_string()
         } else {
             raw_new_text
         };
@@ -684,12 +684,12 @@ impl CommitView {
             .justify_center()
             .gap_2()
             .child(
-                Label::new("This commit is at the boundary of a shallow clone.")
+                Label::new(ui::t("This commit is at the boundary of a shallow clone."))
                     .color(Color::Muted),
             )
             .child(
                 Label::new(
-                    "Its parent history was not fetched, so the changes it introduced cannot be shown.",
+                    ui::t("Its parent history was not fetched, so the changes it introduced cannot be shown."),
                 )
                 .color(Color::Muted),
             )
@@ -706,15 +706,15 @@ impl CommitView {
                             Button::new(
                                 "fetch-unshallow",
                                 if fetch_in_flight {
-                                    "Fetching…"
+                                    ui::t("Fetching…")
                                 } else {
-                                    "Fetch Missing History"
+                                    ui::t("Fetch Missing History")
                                 },
                             )
                                 .style(ButtonStyle::Filled)
                                 .disabled(fetch_in_flight)
                                 .tooltip(Tooltip::text(
-                                    "Run `git fetch --unshallow` to download the full history, then show this commit's changes.",
+                                    ui::t("Run `git fetch --unshallow` to download the full history, then show this commit's changes."),
                                 ))
                                 .on_click(move |_, window, cx| {
                                     let fetch = crate::commit_tooltip::fetch_unshallow(
@@ -755,16 +755,16 @@ impl CommitView {
                         Button::new(
                             "load-shallow-snapshot",
                             if file_filter.is_some() {
-                                "Load File Snapshot"
+                                ui::t("Load File Snapshot")
                             } else {
-                                "Load Full Snapshot"
+                                ui::t("Load Full Snapshot")
                             },
                         )
                             .style(ButtonStyle::Outlined)
                             .tooltip(Tooltip::text(if file_filter.is_some() {
-                                "Show this file's full contents at this commit as added."
+                                ui::t("Show this file's full contents at this commit as added.")
                             } else {
-                                "Show every file at this commit as added. This can be slow in large repositories."
+                                ui::t("Show every file at this commit as added. This can be slow in large repositories.")
                             }))
                             .on_click(move |_, window, cx| {
                                 Self::open_with_options(
@@ -898,9 +898,9 @@ impl CommitView {
         let has_more = self.commit.message.trim().contains('\n');
         let is_expanded = self.message_expanded;
         let expand_tooltip = if is_expanded {
-            "Fold Commit Description"
+            ui::t("Fold Commit Description")
         } else {
-            "Expand Commit Description"
+            ui::t("Expand Commit Description")
         };
 
         v_flex()
@@ -973,7 +973,7 @@ impl CommitView {
                     )
                     .when(self.stash.is_none(), |this| {
                         this.child(
-                            Button::new("sha", "Commit SHA")
+                            Button::new("sha", ui::t("Commit SHA"))
                                 .start_icon(
                                     Icon::new(copy_icon)
                                         .size(IconSize::Small)
@@ -983,7 +983,7 @@ impl CommitView {
                                     let commit_sha = commit_sha.clone();
                                     move |_, cx| {
                                         Tooltip::with_meta(
-                                            "Copy Commit SHA",
+                                            ui::t("Copy Commit SHA"),
                                             None,
                                             commit_sha.clone(),
                                             cx,
@@ -1056,13 +1056,13 @@ impl CommitView {
     fn apply_stash(workspace: &mut Workspace, window: &mut Window, cx: &mut App) {
         Self::stash_action(
             workspace,
-            "Apply",
+            ui::t("Apply"),
             window,
             cx,
             async move |repository, sha, stash, commit_view, workspace, cx| {
                 let result = repository.update(cx, |repo, cx| {
                     if !stash_matches_index(&sha, stash, repo) {
-                        return Err(anyhow::anyhow!("Stash has changed, not applying"));
+                        return Err(anyhow::anyhow!(ui::t("Stash has changed, not applying")));
                     }
                     Ok(repo.stash_apply(Some(stash), cx))
                 });
@@ -1083,13 +1083,13 @@ impl CommitView {
     fn pop_stash(workspace: &mut Workspace, window: &mut Window, cx: &mut App) {
         Self::stash_action(
             workspace,
-            "Pop",
+            ui::t("Pop"),
             window,
             cx,
             async move |repository, sha, stash, commit_view, workspace, cx| {
                 let result = repository.update(cx, |repo, cx| {
                     if !stash_matches_index(&sha, stash, repo) {
-                        return Err(anyhow::anyhow!("Stash has changed, pop aborted"));
+                        return Err(anyhow::anyhow!(ui::t("Stash has changed, pop aborted")));
                     }
                     Ok(repo.stash_pop(Some(stash), cx))
                 });
@@ -1110,13 +1110,13 @@ impl CommitView {
     fn remove_stash(workspace: &mut Workspace, window: &mut Window, cx: &mut App) {
         Self::stash_action(
             workspace,
-            "Drop",
+            ui::t("Drop"),
             window,
             cx,
             async move |repository, sha, stash, commit_view, workspace, cx| {
                 let result = repository.update(cx, |repo, cx| {
                     if !stash_matches_index(&sha, stash, repo) {
-                        return Err(anyhow::anyhow!("Stash has changed, drop aborted"));
+                        return Err(anyhow::anyhow!(ui::t("Stash has changed, drop aborted")));
                     }
                     Ok(repo.stash_drop(Some(stash), cx))
                 });
@@ -1160,9 +1160,16 @@ impl CommitView {
         let sha = commit_view.read(cx).commit.sha.clone();
         let answer = window.prompt(
             PromptLevel::Info,
-            &format!("{} stash@{{{}}}?", str_action, stash),
+            &if ui::is_chinese() {
+                format!("要{}贮藏 stash@{{{}}} 吗？", str_action, stash)
+            } else {
+                format!("{} stash@{{{}}}?", str_action, stash)
+            },
             None,
-            &[str_action, "Cancel"],
+            &[
+                gpui::PromptButton::new(str_action.to_owned()),
+                gpui::PromptButton::cancel(ui::t("Cancel")),
+            ],
             cx,
         );
 
@@ -1608,7 +1615,7 @@ impl Render for CommitViewToolbar {
                     .icon_size(IconSize::Small)
                     .tooltip(move |_, cx| {
                         Tooltip::for_action(
-                            "Buffer Search",
+                            ui::t("Buffer Search"),
                             &zed_actions::buffer_search::Deploy::find(),
                             cx,
                         )
@@ -1624,7 +1631,7 @@ impl Render for CommitViewToolbar {
                 this.child(
                     IconButton::new("show-in-git-graph", IconName::GitGraph)
                         .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text("Show in Git Graph"))
+                        .tooltip(Tooltip::text(ui::t("Show in Git Graph")))
                         .on_click(move |_, window, cx| {
                             window.dispatch_action(
                                 Box::new(crate::git_graph::OpenAtCommit {
@@ -1639,7 +1646,11 @@ impl Render for CommitViewToolbar {
 
                     IconButton::new("view_on_provider", icon)
                         .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text(format!("View on {}", provider_name)))
+                        .tooltip(Tooltip::text(if ui::is_chinese() {
+                            format!("在 {} 上查看", provider_name)
+                        } else {
+                            format!("View on {}", provider_name)
+                        }))
                         .on_click(move |_, _, cx| cx.open_url(&url))
                 }))
             })

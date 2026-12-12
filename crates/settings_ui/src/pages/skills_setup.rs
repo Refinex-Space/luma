@@ -275,11 +275,19 @@ pub(crate) fn render_skills_setup_page(
             if skills.is_empty() {
                 let message = match (&settings_window.current_file, &remote_host) {
                     (SettingsUiFile::User, Some(remote_host)) => {
-                        format!("No global skills installed on {remote_host}.")
+                        if ui::is_chinese() {
+                            format!("{remote_host} 上尚未安装全局技能。")
+                        } else {
+                            format!("No global skills installed on {remote_host}.")
+                        }
                     }
-                    (SettingsUiFile::User, None) => "No global skills installed.".to_string(),
-                    (SettingsUiFile::Project(_), _) => "No project skills found.".to_string(),
-                    _ => "No skills available for this context.".to_string(),
+                    (SettingsUiFile::User, None) => {
+                        ui::t("No global skills installed.").to_string()
+                    }
+                    (SettingsUiFile::Project(_), _) => {
+                        ui::t("No project skills found.").to_string()
+                    }
+                    _ => ui::t("No skills available for this context.").to_string(),
                 };
 
                 this.px_8().items_center().justify_center().child(
@@ -288,7 +296,7 @@ pub(crate) fn render_skills_setup_page(
                         .gap_2()
                         .child(Label::new(message).color(Color::Muted))
                         .child(
-                            Button::new("open-skill-creator-empty", "Create a Skill")
+                            Button::new("open-skill-creator-empty", ui::t("Create a Skill"))
                                 .tab_index(0_isize)
                                 .style(ButtonStyle::Outlined)
                                 .start_icon(
@@ -311,9 +319,13 @@ pub(crate) fn render_skills_setup_page(
                     .when_some(remote_host, |this, remote_host| {
                         this.child(
                             div().px_8().pb_1().child(
-                                Label::new(format!("Global skills on {remote_host}"))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
+                                Label::new(if ui::is_chinese() {
+                                    format!("{remote_host} 上的全局技能")
+                                } else {
+                                    format!("Global skills on {remote_host}")
+                                })
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
                             ),
                         )
                     })
@@ -357,9 +369,9 @@ fn render_skill_row(
     let skill_name = skill.name.clone();
 
     let (skill_scope, shared_scope) = match &skill.source {
-        SkillSource::ProjectLocal { .. } => ("project", "used in this project"),
-        _ if remote_project_id.is_some() => ("global", "on the remote machine"),
-        _ => ("global", "on this machine"),
+        SkillSource::ProjectLocal { .. } => (ui::t("project"), ui::t("used in this project")),
+        _ if remote_project_id.is_some() => (ui::t("global"), ui::t("on the remote machine")),
+        _ => (ui::t("global"), ui::t("on this machine")),
     };
 
     let delete_skill = skill.clone();
@@ -390,7 +402,7 @@ fn render_skill_row(
             .shape(ui::IconButtonShape::Square)
             .icon_size(IconSize::Small)
             .icon_color(share_icon_color)
-            .tooltip(Tooltip::text("Copy Share Link"))
+            .tooltip(Tooltip::text(ui::t("Copy Share Link")))
             .visible_on_hover(&group)
             .on_click(cx.listener(move |settings_window, _event, _window, cx| {
                 copy_skill_share_link(&share_skill, remote_project.clone(), settings_window, cx)
@@ -436,7 +448,7 @@ fn render_skill_row(
                     )
                     .tab_index(0_isize)
                     .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text("Delete Skill"))
+                    .tooltip(Tooltip::text(ui::t("Delete Skill")))
                     .on_click(cx.listener(
                         move |settings_window, _event, window, cx| {
                             let directory_path = directory_path.clone();
@@ -447,19 +459,33 @@ fn render_skill_row(
                                 return;
                             }
 
-                            let prompt_message =
-                                format!("Delete the {skill_scope} skill \"{skill_name}\"?");
-                            let prompt_detail = format!(
-                                "This will move {} to the trash. This skill is shared with other \
-                                 agent tools {shared_scope}, so it will no longer be available to \
-                                 them either.",
-                                directory_path.compact().display(),
-                            );
+                            let (prompt_message, prompt_detail) = if ui::is_chinese() {
+                                (
+                                    format!("要删除{skill_scope}技能“{skill_name}”吗？"),
+                                    format!(
+                                        "将把 {} 移到废纸篓。{shared_scope}的其他智能体工具也在共享此技能，删除后它们将无法再使用该技能。",
+                                        directory_path.compact().display(),
+                                    ),
+                                )
+                            } else {
+                                (
+                                    format!("Delete the {skill_scope} skill \"{skill_name}\"?"),
+                                    format!(
+                                        "This will move {} to the trash. This skill is shared with other \
+                                         agent tools {shared_scope}, so it will no longer be available to \
+                                         them either.",
+                                        directory_path.compact().display(),
+                                    ),
+                                )
+                            };
                             let answer = window.prompt(
                                 PromptLevel::Info,
                                 &prompt_message,
                                 Some(&prompt_detail),
-                                &["Delete", "Cancel"],
+                                &[
+                                    gpui::PromptButton::new(ui::t("Delete")),
+                                    gpui::PromptButton::cancel(ui::t("Cancel")),
+                                ],
                                 cx,
                             );
 
@@ -488,7 +514,7 @@ fn render_skill_row(
                     )),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("open-{}", skill.name)), "Open")
+                    Button::new(SharedString::from(format!("open-{}", skill.name)), ui::t("Open"))
                         .tab_index(0_isize)
                         .style(ButtonStyle::OutlinedGhost)
                         .size(ButtonSize::Medium)

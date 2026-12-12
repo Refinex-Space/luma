@@ -19,7 +19,8 @@ required-features = ["cli"]
 
 [features]
 no-bundled-uninstall = ["cli"]
-default = ["cli"]
+# The upstream uninstaller removes Zed's application and user directories.
+default = ["no-bundled-uninstall"]
 cli = [
     "dep:askpass",
     "dep:clap",

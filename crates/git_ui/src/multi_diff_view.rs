@@ -260,11 +260,20 @@ impl MultiDiffView {
 
     fn title(&self) -> SharedString {
         let suffix = if self.file_count == 1 {
-            "1 file".to_string()
+            ui::t("1 file").to_string()
         } else {
-            format!("{} files", self.file_count)
+            if ui::is_chinese() {
+                format!("{} 个文件", self.file_count)
+            } else {
+                format!("{} files", self.file_count)
+            }
         };
-        format!("Diff ({suffix})").into()
+        if ui::is_chinese() {
+            format!("差异（{suffix}）")
+        } else {
+            format!("Diff ({suffix})")
+        }
+        .into()
     }
 }
 

@@ -1,0 +1,75 @@
+Luma local code quality components
+==================================
+
+See inventory.json for the exact versions, SHA-256 digests, build sources
+and download URLs included with this installation. Third-party names and
+trademarks identify their respective projects, without endorsement.
+
+SonarLint Language Server        Copyright (C) 2009-2024 SonarSource SA
+SonarLint Core                   Copyright (C) 2016-2024 SonarSource SA
+Code Quality and Security for Java
+                                 Copyright (C) 2012-2024 SonarSource SA
+JavaScript                       Copyright (C) 2011-2024 SonarSource SA
+Python                           Copyright (C) 2011-2024 SonarSource SA
+SonarQube Go Plugin              Copyright (C) 2018-2024 SonarSource SA
+SonarSource Kotlin               Copyright (C) 2018-2023 SonarSource SA
+PHP                              Copyright (C) 2010-2024 SonarSource SA
+XML                              Copyright (C) 2010-2017 SonarSource SA
+mailto:info AT sonarsource DOT com
+
+This product includes software developed at
+SonarSource (http://www.sonarsource.com/).
+
+Luma uses SonarLint Core 10.7.1.79146 inside the unmodified SonarLint
+Language Server JAR and separate unmodified SonarSource analyzer JARs.
+The regular SonarSource components are licensed under the GNU Lesser
+General Public License version 3. See LICENSE-LGPL and LICENSE-GPL.
+Keep each JAR intact, including original licenses, notices and attributions
+in META-INF, license, and nested archives. The component licenses apply
+individually, including other licenses covering embedded third-party code.
+
+Source trees and build files
+https://github.com/SonarSource/sonarlint-language-server/tree/3.12.0.75621
+https://github.com/SonarSource/sonarlint-core/tree/10.7.1.79146
+https://github.com/SonarSource/sonar-java/tree/8.5.0.37199
+https://github.com/SonarSource/SonarJS/tree/10.16.0.27621
+https://github.com/SonarSource/sonar-go/tree/1.17.1.145
+https://github.com/SonarSource/sonar-kotlin/tree/2.20.0.4382
+https://github.com/SonarSource/sonar-php/tree/3.38.0.12239
+https://github.com/SonarSource/sonar-python/tree/4.23.0.17664
+https://github.com/SonarSource/sonar-xml/tree/2.11.0.5671
+Maven module sources are available by replacing the trailing .jar of each
+Maven Central URL with -sources.jar. Such archives can omit build files
+and embedded dependencies. Use the matching source trees as well.
+
+Local evaluation only, when marked optional in inventory.json
+SonarSource :: Web               Copyright (C) 2010-2017 SonarSource SA
+SonarQube IaC Plugin             Copyright (C) 2021-2024 SonarSource SA
+SonarQube Text Plugin            Copyright (C) 2021-2024 SonarSource SA
+* HTML (https://github.com/SonarSource/sonar-html) has differing source
+  (LGPL v3) and artifact (Apache 2.0) declarations. See LICENSE-APACHE.
+* IaC (https://github.com/SonarSource/sonar-iac) lists LGPL v3 in source,
+  but the JAR states SonarSource and its POM omits the license.
+* Text lists LGPL v3 in the JAR. The complete build source is unconfirmed.
+These entries do not grant redistribution rights. Resolve outstanding
+license and source questions before distributing any evaluation bundle.
+
+Eclipse Temurin OpenJDK 21
+GPL v2 with the Classpath Exception. See jre/NOTICE and jre/legal for
+terms, exceptions and third-party notices. Source and build materials
+https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk-sources_21.0.13.1_2.tar.gz
+Windows ARM64 only
+https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1%2B1/OpenJDK21U-jdk-sources_21.0.12.1_1.tar.gz
+Build revisions are recorded in jre/release.
+https://github.com/adoptium/temurin-build
+https://github.com/adoptium/jdk21u
+
+Node.js 22
+MIT and third-party licenses. See node/LICENSE for copyright and terms.
+Source archive in the same release folder as the runtime download
+https://nodejs.org/dist/v22.24.0/node-v22.24.0.tar.gz
+
+The Java bridge source is in tooling/code_quality with the Luma source.
+To rebuild with compatible modified libraries, update their pins in that
+source tree, run script/prepare-code-quality, and rebuild Luma. The LGPL
+rights to modify and debug modified libraries are preserved.

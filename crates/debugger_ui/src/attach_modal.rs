@@ -51,7 +51,9 @@ impl AttachModalDelegate {
             intent,
             selected_index: 0,
             matches: Vec::default(),
-            placeholder_text: Arc::from("Select the process you want to attach the debugger to"),
+            placeholder_text: Arc::from(ui::t(
+                "Select the process you want to attach the debugger to",
+            )),
         }
     }
 }

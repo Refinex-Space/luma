@@ -1984,6 +1984,15 @@ impl Buffer {
         }
     }
 
+    /// Drop a local-only diagnostic source without broadcasting an operation to collaborators.
+    pub fn clear_local_diagnostics(&mut self, server_id: LanguageServerId, cx: &mut Context<Self>) {
+        if self.diagnostics.remove(&server_id).is_some() {
+            self.non_text_state_update_count += 1;
+            cx.notify();
+            cx.emit(BufferEvent::DiagnosticsUpdated);
+        }
+    }
+
     /// Assign to the buffer a set of diagnostics created by a given language server.
     pub fn update_diagnostics(
         &mut self,

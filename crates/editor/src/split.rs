@@ -451,7 +451,7 @@ impl RenderOnce for DiffStyleControls {
                 IconButton::new("diff-style-unified", IconName::DiffUnified)
                     .icon_size(IconSize::Small)
                     .toggle_state(diff_view_style == DiffViewStyle::Unified)
-                    .tooltip(Tooltip::text("Unified"))
+                    .tooltip(Tooltip::text(ui::t("Unified")))
                     .on_click({
                         let splittable_editor = self.splittable_editor.clone();
                         move |_, window, cx| {
@@ -470,9 +470,14 @@ impl RenderOnce for DiffStyleControls {
                     .toggle_state(is_split_set)
                     .tooltip(Tooltip::element(move |_, cx| {
                         let message = if is_split_pending {
-                            format!("Split when wider than {} columns", min_columns).into()
+                            if ui::is_chinese() {
+                                format!("宽度超过 {} 列时拆分", min_columns)
+                            } else {
+                                format!("Split when wider than {} columns", min_columns)
+                            }
+                            .into()
                         } else {
-                            SharedString::from("Split")
+                            SharedString::from(ui::t("Split"))
                         };
 
                         v_flex()
@@ -489,7 +494,7 @@ impl RenderOnce for DiffStyleControls {
                                         Some(TextSize::Small.rems(cx).into()),
                                         false,
                                     ))
-                                    .child("click to change min width"),
+                                    .child(ui::t("click to change min width")),
                             )
                             .into_any_element()
                     }))

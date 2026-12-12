@@ -41,11 +41,28 @@ Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows) to custom
 
 #### Moving the Git Panel
 
-By default, the Git Panel docks on the left. Go to **Panels > Git Panel** and change **Git Panel Dock** to move it to the right or bottom.
+The Git Panel docks on the left by default. To move it to the right, change **Git Panel Dock** in **Panels > Git Panel**.
+
+#### Reviewing the Git Log
+
+Choose **Git Log** from **Changes** or **History** to open the log below the editor. The branch tree groups local branches, remote branches and tags by their slash-separated names. For example, expand **Local** → **feature** to find `feature/editor`. Searching reveals matching paths. Clearing the search restores the previous expansion state.
+
+Select a branch to filter the log without switching your working tree. Enter a commit message fragment or hash in the commit search field and press Enter. Select a commit to see its message and changed files.
+
+To locate a commit from **History**, select the commit and choose **Git Log**. The log clears its commit search and switches to **All Branches** to reveal the selected commit.
+
+#### Branch and commit actions
+
+Right-click a branch in the Git Log tree to switch branches, create a branch from its tip, compare changes since the merge base, or copy its name. Local branches also support renaming and safe deletion. **Tracked Branch** opens the corresponding remote-tracking branch's menu when available.
+
+- **Merge into…** merges the selected branch into the checked-out branch.
+- **Cherry-Pick Tip…** applies the latest commit on that branch. To apply a different commit, right-click its row in **Git Log** or **History** and choose **Cherry-Pick into…**.
+
+These write operations require a trusted, writable local repository. Commit or stash changes to tracked files before merging or cherry-picking. If Git reports conflicts, resolve them and stage the affected files, then run `git merge --continue` or `git cherry-pick --continue`. To cancel the operation, use the corresponding `--abort` command.
 
 #### Switching to Tree View
 
-The Git Panel shows a flat list of changed files by default. To see files organized by folder hierarchy instead, toggle **Tree View** in the panel's context menu, or enable it in **Panels > Git Panel**.
+The Git Panel shows a flat list of changed files by default. Use **Toggle Tree View** in the Changes toolbar or enable **Tree View** in **Panels > Git Panel** to group files by folder.
 
 #### Inline Blame
 
@@ -153,9 +170,9 @@ Similarly, stage all hunks at the same time with the {#action git::StageAll} ({#
 
 ### Using the Git Panel
 
-From the panel, you can simply type a commit message and hit the commit button, or {#action git::Commit}. This will automatically stage all tracked files (indicated by a `[·]` in the entry's checkbox) and commit them.
+Click a file name to review its diff. The checkbox beside it stages or unstages the file. A dash indicates partial staging. Click the staged count above the message editor to review the staged diff before committing.
 
-<!-- Show a set of changes with default staged -->
+When the index has staged changes, **Commit** includes only those changes. **Unstaging the last file changes the scope.** With an empty index, **Commit Tracked** stages and commits all modified or deleted tracked files. Untracked files require explicit staging.
 
 Entries can be staged using each individual entry's checkbox. All changes can be staged using the button at the top of the panel, or {#action git::StageAll}.
 

@@ -133,7 +133,10 @@ pub fn install_ipykernel_and_assign(
             anyhow::Ok(())
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("{}", stderr.lines().last().unwrap_or("unknown error"))
+            anyhow::bail!(
+                "{}",
+                stderr.lines().last().unwrap_or(ui::t("unknown error"))
+            )
         }
     });
 

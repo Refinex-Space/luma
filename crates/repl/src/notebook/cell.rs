@@ -870,8 +870,8 @@ impl CodeCell {
         cx: &mut Context<Self>,
     ) {
         self.outputs.push(Output::ErrorOutput(ErrorView {
-            ename: "Kernel Error".to_string(),
-            evalue: "cell could not be executed".to_string(),
+            ename: ui::t("Kernel Error").to_string(),
+            evalue: ui::t("cell could not be executed").to_string(),
             traceback: cx.new(|cx| TerminalOutput::from(error_message, window, cx)),
         }));
         self.execution_start_time = None;
@@ -1216,7 +1216,7 @@ impl Render for CodeCell {
                                                                 .text_color(
                                                                     cx.theme().colors().text_muted,
                                                                 )
-                                                                .child("Running..."),
+                                                                .child(ui::t("Running...")),
                                                         )
                                                         .into_any_element()
                                                 } else if let Some(duration_text) =

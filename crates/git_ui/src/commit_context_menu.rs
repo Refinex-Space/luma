@@ -50,14 +50,28 @@ pub(crate) fn commit_context_menu(
 ) -> Entity<ContextMenu> {
     let sha = commit.sha;
     let sha_short = sha.display_short();
+    let cherry_pick =
+        crate::branch_actions::cherry_pick_entry(&workspace, repository.as_ref(), sha, cx);
     let git_tasks = git_context_menu_tasks(
         git_task_context(&repository, sha, ref_name.as_deref(), cx),
         &workspace,
         cx,
     );
     let header = match &ref_name {
-        Some(ref_name) => format!("Ref {ref_name}"),
-        None => format!("Commit {sha_short}"),
+        Some(ref_name) => {
+            if ui::is_chinese() {
+                format!("引用 {ref_name}")
+            } else {
+                format!("Ref {ref_name}")
+            }
+        }
+        None => {
+            if ui::is_chinese() {
+                format!("提交 {sha_short}")
+            } else {
+                format!("Commit {sha_short}")
+            }
+        }
     };
 
     ContextMenu::build(window, cx, move |context_menu, _, _| {
@@ -67,7 +81,7 @@ pub(crate) fn commit_context_menu(
             })
             .context(focus_handle)
             .header(header)
-            .entry("View Diff", Some(OpenCommitView.boxed_clone()), {
+            .entry(ui::t("View Diff"), Some(OpenCommitView.boxed_clone()), {
                 let repository = repository.clone();
                 let workspace = workspace.clone();
                 move |window, cx| {
@@ -85,21 +99,21 @@ pub(crate) fn commit_context_menu(
                 }
             })
             .entry(
-                "Copy SHA",
+                ui::t("Copy SHA"),
                 Some(CopyCommitSha.boxed_clone()),
                 move |_window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(sha.to_string()));
                 },
             )
             .when_some(ref_name.clone(), |menu, ref_name| {
-                menu.entry("Copy Ref Name", None, move |_window, cx| {
+                menu.entry(ui::t("Copy Ref Name"), None, move |_window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));
                 })
             })
             .when(ref_name.is_none(), |menu| {
                 menu.map(|menu| {
                     let tag_names = commit.tag_names.clone();
-                    let copy_tag_label = "Copy Tag";
+                    let copy_tag_label = ui::t("Copy Tag");
 
                     match tag_names.as_slice() {
                         [] => menu.item(
@@ -136,7 +150,8 @@ pub(crate) fn commit_context_menu(
                     }
                 })
             })
-            .entry("Create Tag…", None, {
+            .when_some(cherry_pick, |menu, entry| menu.item(entry))
+            .entry(ui::t("Create Tag…"), None, {
                 let repository = repository.clone();
                 let workspace = workspace.clone();
                 move |window, cx| {
@@ -151,7 +166,7 @@ pub(crate) fn commit_context_menu(
                 }
             })
             .when(source == CommitContextMenuSource::GitPanel, |menu| {
-                menu.entry("Show in Git Graph", None, move |window, cx| {
+                menu.entry(ui::t("Show in Git Graph"), None, move |window, cx| {
                     window.dispatch_action(
                         Box::new(crate::git_graph::OpenAtCommit {
                             sha: sha.to_string(),
@@ -161,11 +176,11 @@ pub(crate) fn commit_context_menu(
                 })
             })
             .map(|mut menu| {
-                menu = menu.separator().header("Custom Commands");
+                menu = menu.separator().header(ui::t("Custom Commands"));
 
                 if git_tasks.is_empty() {
                     return menu.item(
-                        ContextMenuEntry::new("Learn More")
+                        ContextMenuEntry::new(ui::t("Learn More"))
                             .icon(IconName::ArrowUpRight)
                             .icon_color(Color::Muted)
                             .icon_position(IconPosition::End)

@@ -15,6 +15,7 @@
   - [Code Completions](./completions.md)
   - [Snippets](./snippets.md)
   - [Diagnostics & Quick Fixes](./diagnostics.md)
+  - [Local Code Quality](./code-quality.md)
   - [Multibuffers](./multibuffers.md)
 - [Finding & Navigating](./finding-navigating.md)
   - [Command Palette](./command-palette.md)
@@ -26,6 +27,7 @@
   - [Tasks](./tasks.md)
   - [Debugger](./debugger.md)
   - [REPL](./repl.md)
+- [Database](./database.md)
 - [Git](./git.md)
 - [Modelines](./modelines.md)
 
@@ -224,6 +226,9 @@
 # Developing Zed
 
 - [Developing Zed](./development.md)
+  - [Database internals](./development/database.md)
+  - [Code Quality internals](./development/code-quality.md)
+  - [Build the Code Quality bundle](./development/code-quality-bundle.md)
   - [macOS](./development/macos.md)
   - [Linux](./development/linux.md)
   - [Windows](./development/windows.md)

@@ -181,10 +181,12 @@ impl VsCodeSettings {
 
     pub fn settings_content(&self) -> SettingsContent {
         SettingsContent {
+            database_panel: None,
             agent: self.agent_settings_content(),
             agent_servers: None,
             audio: None,
             auto_update: None,
+            ui_language: None,
             base_keymap: Some(BaseKeymapContent::VSCode),
             calls: None,
             collaboration_panel: None,
@@ -542,6 +544,7 @@ impl VsCodeSettings {
                 file_types: self.file_types(),
             },
             worktree: self.worktree_settings_content(),
+            code_quality: None,
             lsp: Default::default(),
             terminal: None,
             dap: Default::default(),

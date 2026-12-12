@@ -1006,7 +1006,7 @@ impl Sidebar {
 
         let filter_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Search threads…", window, cx);
+            editor.set_placeholder_text(ui::t("Search threads…"), window, cx);
             editor
         });
         let rename_editor = cx.new(|cx| Editor::single_line(window, cx));
@@ -2507,7 +2507,7 @@ impl Sidebar {
                         .size(IconSize::XSmall)
                         .color(Color::Muted),
                 )
-                .tooltip(Tooltip::text("Remote Project"))
+                .tooltip(Tooltip::text(ui::t("Remote Project")))
                 .into_any_element(),
         )
     }
@@ -2629,7 +2629,9 @@ impl Sidebar {
                             )
                         })
                         .when(waiting_thread_count > 0, |this| {
-                            let tooltip_text = if waiting_thread_count == 1 {
+                            let tooltip_text = if ui::is_chinese() {
+                                format!("{waiting_thread_count} 个会话正在等待确认")
+                            } else if waiting_thread_count == 1 {
                                 "1 thread is waiting for confirmation".to_string()
                             } else {
                                 format!(
@@ -2735,7 +2737,7 @@ impl Sidebar {
                             Color::Custom(cx.theme().colors().icon_placeholder.opacity(0.1)),
                         ))
                         .child(
-                            Label::new("No threads yet")
+                            Label::new(ui::t("No threads yet"))
                                 .size(LabelSize::Small)
                                 .color(Color::Placeholder),
                         ),
@@ -2792,7 +2794,12 @@ impl Sidebar {
             let key = key.clone();
             return button
                 .tooltip(move |_, cx| {
-                    Tooltip::for_action_in("Start New Agent Thread", &NewThread, &focus_handle, cx)
+                    Tooltip::for_action_in(
+                        ui::t("Start New Agent Thread"),
+                        &NewThread,
+                        &focus_handle,
+                        cx,
+                    )
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_group_expanded(&key, true, cx);
@@ -2819,7 +2826,12 @@ impl Sidebar {
         )))
         .with_handle(menu_handle)
         .trigger_with_tooltip(button, move |_, cx| {
-            Tooltip::for_action_in("Start New Agent Thread", &NewThread, &focus_handle, cx)
+            Tooltip::for_action_in(
+                ui::t("Start New Agent Thread"),
+                &NewThread,
+                &focus_handle,
+                cx,
+            )
         })
         .anchor(gpui::Anchor::TopLeft)
         .on_open(Rc::new({
@@ -2853,7 +2865,7 @@ impl Sidebar {
                 window,
                 cx,
                 move |mut menu, _window, cx| {
-                    menu = menu.header("New Thread In…");
+                    menu = menu.header(ui::t("New Thread In…"));
 
                     for (workspace_index, (workspace, labels)) in open_workspaces
                         .iter()
@@ -2935,12 +2947,15 @@ impl Sidebar {
                             .and_then(|workspace_index| workspace_labels.get(workspace_index))
                             .filter(|_| is_named)
                             .map_or_else(
-                                || "Create New Worktree…".to_string(),
+                                || ui::t("Create New Worktree…").to_string(),
                                 |labels| {
-                                    format!(
-                                        "Create New Worktree in {}…",
-                                        labels.iter().map(|label| label.text()).join(" • ")
-                                    )
+                                    let location =
+                                        labels.iter().map(|label| label.text()).join(" • ");
+                                    if ui::is_chinese() {
+                                        format!("在 {location} 中新建工作树…")
+                                    } else {
+                                        format!("Create New Worktree in {location}…")
+                                    }
                                 },
                             );
                         if !has_creation_submenu {
@@ -2974,13 +2989,15 @@ impl Sidebar {
                                     current_branch.as_deref(),
                                 );
                                 for target in targets {
-                                    let label = format!(
-                                        "Based on {}",
-                                        target.branch_label(
-                                            has_multiple_repositories,
-                                            current_branch.as_deref(),
-                                        )
+                                    let branch_label = target.branch_label(
+                                        has_multiple_repositories,
+                                        current_branch.as_deref(),
                                     );
+                                    let label = if ui::is_chinese() {
+                                        format!("基于 {branch_label}")
+                                    } else {
+                                        format!("Based on {branch_label}")
+                                    };
                                     let branch_target = target.branch_target();
                                     let workspace = base_workspace.clone();
                                     submenu = submenu.entry(label, None, move |window, cx| {
@@ -3175,7 +3192,7 @@ impl Sidebar {
 
                         let menu = menu.when(show_multi_project_entries, |this| {
                             this.entry(
-                                "Open Project in New Window",
+                                ui::t("Open Project in New Window"),
                                 Some(Box::new(workspace::MoveProjectToNewWindow)),
                                 {
                                     let project_group_key = project_group_key.clone();
@@ -3213,9 +3230,9 @@ impl Sidebar {
                                             .child(Label::new("-click").color(Color::Muted));
 
                                         let label = if has_threads {
-                                            "Focus Last Project"
+                                            ui::t("Focus Last Project")
                                         } else {
-                                            "Focus Project"
+                                            ui::t("Focus Project")
                                         };
 
                                         h_flex()
@@ -3253,7 +3270,7 @@ impl Sidebar {
                         let menu = if open_workspaces.is_empty() {
                             menu
                         } else {
-                            let mut menu = menu.separator().header("Open Worktrees");
+                            let mut menu = menu.separator().header(ui::t("Open Worktrees"));
 
                             for (
                                 workspace_index,
@@ -3331,7 +3348,7 @@ impl Sidebar {
                                                     )
                                                     .icon_size(IconSize::Small)
                                                     .visible_on_hover(&row_group_name)
-                                                    .tooltip(Tooltip::text("Close Worktree"))
+                                                    .tooltip(Tooltip::text(ui::t("Close Worktree")))
                                                     .on_click(move |_, window, cx| {
                                                         cx.stop_propagation();
                                                         window.prevent_default();
@@ -3388,22 +3405,28 @@ impl Sidebar {
                                 let project_group_key = project_group_key.clone();
                                 let weak_menu = weak_menu.clone();
                                 menu = menu.separator();
-                                menu = menu.entry("Switch Worktree…", None, move |window, cx| {
-                                    let multi_workspace = multi_workspace.clone();
-                                    let project_group_key = project_group_key.clone();
-                                    let weak_menu = weak_menu.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        weak_menu.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+                                menu = menu.entry(
+                                    ui::t("Switch Worktree…"),
+                                    None,
+                                    move |window, cx| {
+                                        let multi_workspace = multi_workspace.clone();
+                                        let project_group_key = project_group_key.clone();
+                                        let weak_menu = weak_menu.clone();
                                         window.defer(cx, move |window, cx| {
-                                            open_worktree_picker(
-                                                &multi_workspace,
-                                                &project_group_key,
-                                                window,
-                                                cx,
-                                            );
+                                            weak_menu
+                                                .update(cx, |_, cx| cx.emit(DismissEvent))
+                                                .ok();
+                                            window.defer(cx, move |window, cx| {
+                                                open_worktree_picker(
+                                                    &multi_workspace,
+                                                    &project_group_key,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
                                         });
-                                    });
-                                });
+                                    },
+                                );
                             }
 
                             menu
@@ -3419,7 +3442,7 @@ impl Sidebar {
 
                             this.separator()
                                 .item(
-                                    ContextMenuEntry::new("Move Up")
+                                    ContextMenuEntry::new(ui::t("Move Up"))
                                         .action(Box::new(MoveProjectUp))
                                         .disabled(!can_move_up)
                                         .handler(move |window, cx| {
@@ -3432,7 +3455,7 @@ impl Sidebar {
                                         }),
                                 )
                                 .item(
-                                    ContextMenuEntry::new("Move Down")
+                                    ContextMenuEntry::new(ui::t("Move Down"))
                                         .action(Box::new(MoveProjectDown))
                                         .disabled(!can_move_down)
                                         .handler(move |window, cx| {
@@ -3448,16 +3471,17 @@ impl Sidebar {
 
                         let project_group_key = project_group_key.clone();
                         let remove_multi_workspace = multi_workspace.clone();
-                        menu.separator().entry("Remove", None, move |window, cx| {
-                            remove_multi_workspace
-                                .update(cx, |multi_workspace, cx| {
-                                    multi_workspace
-                                        .remove_project_group(&project_group_key, window, cx)
-                                        .detach_and_log_err(cx);
-                                })
-                                .ok();
-                            defer_menu_dismissal(&weak_menu, window, cx);
-                        })
+                        menu.separator()
+                            .entry(ui::t("Remove"), None, move |window, cx| {
+                                remove_multi_workspace
+                                    .update(cx, |multi_workspace, cx| {
+                                        multi_workspace
+                                            .remove_project_group(&project_group_key, window, cx)
+                                            .detach_and_log_err(cx);
+                                    })
+                                    .ok();
+                                defer_menu_dismissal(&weak_menu, window, cx);
+                            })
                     });
 
                 let this = this.clone();
@@ -4091,7 +4115,7 @@ impl Sidebar {
     fn show_no_thread_summary_model_toast(workspace: Entity<Workspace>, cx: &mut App) {
         Self::show_thread_title_toast(
             workspace,
-            "No model is configured for summarizing thread titles.",
+            ui::t("No model is configured for summarizing thread titles."),
             cx,
         );
     }
@@ -4186,7 +4210,7 @@ impl Sidebar {
                         if let Some(workspace) = this.active_workspace(cx) {
                             Self::show_thread_title_toast(
                                 workspace,
-                                "Failed to regenerate thread title.",
+                                ui::t("Failed to regenerate thread title."),
                                 cx,
                             );
                         }
@@ -6633,7 +6657,7 @@ impl Sidebar {
                         let focus_handle = focus_handle.clone();
                         move |_window, cx| {
                             Tooltip::for_action_in(
-                                "Rename Thread",
+                                ui::t("Rename Thread"),
                                 &RenameSelectedThread,
                                 &focus_handle,
                                 cx,
@@ -6661,9 +6685,9 @@ impl Sidebar {
                             .style(ButtonStyle::Tinted(TintColor::Error))
                             .tooltip(Tooltip::text(
                                 if thread.status == AgentThreadStatus::Unconfirmed {
-                                    "Request Stop (Activity Unconfirmed)"
+                                    ui::t("Request Stop (Activity Unconfirmed)")
                                 } else {
-                                    "Stop Generation"
+                                    ui::t("Stop Generation")
                                 },
                             ))
                             .on_click(cx.listener(move |this, _, _window, cx| {
@@ -6679,7 +6703,7 @@ impl Sidebar {
                                 .hover_background(button_hover_bg)
                                 .active_background(button_active_bg)
                                 .icon_size(IconSize::Small)
-                                .tooltip(Tooltip::text("Discard Draft"))
+                                .tooltip(Tooltip::text(ui::t("Discard Draft")))
                                 .on_click({
                                     let thread_workspace = thread_workspace.clone();
                                     cx.listener(move |this, _, window, cx| {
@@ -6702,7 +6726,7 @@ impl Sidebar {
                                     let focus_handle = focus_handle.clone();
                                     move |_window, cx| {
                                         Tooltip::for_action_in(
-                                            "Archive Thread",
+                                            ui::t("Archive Thread"),
                                             &ArchiveSelectedThread,
                                             &focus_handle,
                                             cx,
@@ -6789,7 +6813,7 @@ impl Sidebar {
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
                     ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
-                        menu = menu.entry("Rename Title", None, {
+                        menu = menu.entry(ui::t("Rename Title"), None, {
                             let sidebar = sidebar.clone();
                             let rename_title = rename_title.clone();
                             move |window, cx| {
@@ -6808,7 +6832,7 @@ impl Sidebar {
                         });
 
                         if is_zed_thread {
-                            menu = menu.entry("Regenerate Thread Title", None, {
+                            menu = menu.entry(ui::t("Regenerate Thread Title"), None, {
                                 let session_id = session_id.clone();
                                 let sidebar = sidebar.clone();
                                 let thread_workspace = thread_workspace.clone();
@@ -6830,7 +6854,7 @@ impl Sidebar {
                         }
 
                         if can_open_as_markdown {
-                            menu = menu.entry("Open Thread as Markdown", None, {
+                            menu = menu.entry(ui::t("Open Thread as Markdown"), None, {
                                 let session_id = session_id.clone();
                                 let markdown_title = markdown_title.clone();
                                 let thread_workspace = thread_workspace.clone();
@@ -6867,7 +6891,7 @@ impl Sidebar {
                             });
                         }
 
-                        menu.separator().entry("Archive Thread", None, {
+                        menu.separator().entry(ui::t("Archive Thread"), None, {
                             let session_id = session_id.clone();
                             move |window, cx| {
                                 sidebar
@@ -6949,7 +6973,7 @@ impl Sidebar {
                             let focus_handle = focus_handle.clone();
                             move |_window, cx| {
                                 Tooltip::for_action_in(
-                                    "Close Terminal",
+                                    ui::t("Close Terminal"),
                                     &ArchiveSelectedThread,
                                     &focus_handle,
                                     cx,
@@ -6987,7 +7011,7 @@ impl Sidebar {
                 let sidebar = sidebar.clone();
                 let rename_title = rename_title.clone();
                 ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                    menu.entry("Rename Title", None, move |window, cx| {
+                    menu.entry(ui::t("Rename Title"), None, move |window, cx| {
                         sidebar
                             .update(cx, |sidebar, cx| {
                                 sidebar.start_renaming_entry(
@@ -7054,7 +7078,7 @@ impl Sidebar {
                 IconButton::new("open-project", IconName::FolderAdd)
                     .icon_size(IconSize::Small)
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent)),
-                |_window, cx| Tooltip::for_action("Add Project", &OpenRecent::default(), cx),
+                |_window, cx| Tooltip::for_action(ui::t("Add Project"), &OpenRecent::default(), cx),
             )
             .offset(gpui::Point {
                 x: px(-2.0),
@@ -7609,9 +7633,9 @@ impl Sidebar {
     fn render_no_results(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let has_query = self.has_filter_query(cx);
         let message = if has_query {
-            "No threads match your search."
+            ui::t("No threads match your search.")
         } else {
-            "No threads yet"
+            ui::t("No threads yet")
         };
 
         v_flex()
@@ -7732,7 +7756,7 @@ impl Sidebar {
                                 this.child(
                                     IconButton::new("clear_filter", IconName::Close)
                                         .icon_size(IconSize::Small)
-                                        .tooltip(Tooltip::text("Clear Search"))
+                                        .tooltip(Tooltip::text(ui::t("Clear Search")))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.reset_filter_editor_text(window, cx);
                                             this.update_entries(cx);
@@ -7795,7 +7819,7 @@ impl Sidebar {
                                 h_flex()
                                     .gap_2()
                                     .justify_between()
-                                    .child(Label::new("Toggle Sidebar"))
+                                    .child(Label::new(ui::t("Toggle Sidebar")))
                                     .child(KeyBinding::for_action(&ToggleWorkspaceSidebar, cx)),
                             )
                             .child(
@@ -7805,7 +7829,7 @@ impl Sidebar {
                                     .border_t_1()
                                     .border_color(cx.theme().colors().border_variant)
                                     .justify_between()
-                                    .child(Label::new("Focus Sidebar"))
+                                    .child(Label::new(ui::t("Focus Sidebar")))
                                     .child(KeyBinding::for_action(&FocusWorkspaceSidebar, cx)),
                             )
                             .into_any_element()
@@ -7837,9 +7861,9 @@ impl Sidebar {
                     .toggle_state(is_archive)
                     .tooltip(move |_, cx| {
                         let label = if is_archive {
-                            "Hide Thread History"
+                            ui::t("Hide Thread History")
                         } else {
-                            "Show Thread History"
+                            ui::t("Show Thread History")
                         };
                         Tooltip::for_action(label, &ToggleThreadHistory, cx)
                     })
@@ -7931,12 +7955,14 @@ impl Sidebar {
         });
         render_import_onboarding_banner(
             "acp",
-            "Looking for threads from external agents?",
-            "Import threads from agents like Claude Agent, Codex, and more, whether started in Zed or another client.",
+            ui::t("Looking for threads from external agents?"),
+            ui::t(
+                "Import threads from agents like Claude Agent, Codex, and more, whether started in Zed or another client.",
+            ),
             if verbose_labels {
-                "Import Threads from External Agents"
+                ui::t("Import Threads from External Agents")
             } else {
-                "Import Threads"
+                ui::t("Import Threads")
             },
             |_, _window, cx| AcpThreadImportOnboarding::dismiss(cx),
             on_import,
@@ -7958,12 +7984,16 @@ impl Sidebar {
             .cross_channel_import_channels
             .iter()
             .map(SharedString::as_str)
-            .join(" and ");
+            .join(if ui::is_chinese() { "和" } else { " and " });
 
-        let description = format!(
-            "Import threads from {} to continue where you left off.",
-            channel_names
-        );
+        let description = if ui::is_chinese() {
+            format!("从 {channel_names} 导入会话，继续之前的工作。")
+        } else {
+            format!(
+                "Import threads from {} to continue where you left off.",
+                channel_names
+            )
+        };
 
         let on_import = cx.listener(|this, _, _window, cx| {
             telemetry::event!(
@@ -7983,12 +8013,12 @@ impl Sidebar {
         });
         render_import_onboarding_banner(
             "channel",
-            "Threads found from other channels",
+            ui::t("Threads found from other channels"),
             description,
             if verbose_labels {
-                "Import Threads from Other Channels"
+                ui::t("Import Threads from Other Channels")
             } else {
-                "Import Threads"
+                ui::t("Import Threads")
             },
             |_, _window, cx| CrossChannelImportOnboarding::dismiss(cx),
             on_import,
