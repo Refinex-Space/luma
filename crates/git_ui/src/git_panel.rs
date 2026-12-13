@@ -5624,7 +5624,7 @@ impl GitPanel {
         Ok(url)
     }
 
-    fn askpass_delegate(
+    pub(super) fn askpass_delegate(
         &self,
         operation: impl Into<SharedString>,
         window: &mut Window,
@@ -5660,7 +5660,7 @@ impl GitPanel {
         !self.project.read(cx).is_via_collab()
     }
 
-    fn start_remote_operation(
+    pub(super) fn start_remote_operation(
         &mut self,
         kind: RemoteOperationKind,
         cx: &mut Context<Self>,
@@ -5674,7 +5674,7 @@ impl GitPanel {
         true
     }
 
-    fn clear_remote_operation(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clear_remote_operation(&mut self, cx: &mut Context<Self>) {
         self.pending_remote_operation.take();
         cx.notify();
     }

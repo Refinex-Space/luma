@@ -3,7 +3,7 @@ use collections::HashSet;
 use editor::{Editor, EditorEvent};
 use git::{
     Oid,
-    repository::{Branch, LogOrder, LogSource},
+    repository::{Branch, LogOrder, LogSource, UpstreamTrackingStatus},
 };
 use gpui::{
     Action, Entity, EventEmitter, FocusHandle, Focusable, ScrollStrategy, UniformListScrollHandle,
@@ -49,6 +49,7 @@ pub fn add_to_workspace(
             branch_search: None,
             branch_scroll: UniformListScrollHandle::new(),
             show_branches: None,
+            branch_width_ratio: None,
             references: ReferenceTree::default(),
         }
     });
@@ -79,11 +80,19 @@ pub(super) fn open(
     }
 }
 
+struct DraggedBranchDivider;
+
+fn branch_width(available: Pixels, desired: Pixels) -> Pixels {
+    let maximum = (available - px(320.)).max(px(144.)).min(available * 0.6);
+    desired.max(px(144.)).min(maximum)
+}
+
 #[derive(Default)]
 struct ReferenceTree {
     rows: Vec<ReferenceRow>,
     tags: Vec<SharedString>,
-    sorted_refs: Vec<(SharedString, bool)>,
+    sorted_refs: Vec<(SharedString, Option<UpstreamTrackingStatus>)>,
+    current: Option<SharedString>,
     expanded: HashSet<SharedString>,
     search_collapsed: HashSet<SharedString>,
     query: String,
@@ -97,21 +106,19 @@ struct ReferenceRow {
 }
 
 enum ReferenceKind {
-    Folder { expanded: bool },
-    Branch { current: bool },
+    Folder {
+        expanded: bool,
+    },
+    Branch {
+        tracking: Option<UpstreamTrackingStatus>,
+    },
     Tag,
 }
 
 impl ReferenceTree {
-    fn reset(&mut self, branches: &[Branch]) {
+    fn reset(&mut self) {
         *self = Self::default();
         self.expanded.insert("refs/heads".into());
-        if let Some(head) = branches.iter().find(|branch| branch.is_head) {
-            for (offset, _) in head.ref_name.match_indices('/').skip(2) {
-                self.expanded
-                    .insert(head.ref_name[..offset].to_owned().into());
-            }
-        }
     }
 
     fn toggle(&mut self, key: SharedString) {
@@ -126,10 +133,30 @@ impl ReferenceTree {
     }
 
     fn update_refs(&mut self, branches: &[Branch]) {
+        let current = branches
+            .iter()
+            .find(|branch| branch.is_head)
+            .map(|branch| branch.ref_name.clone());
+        if current != self.current {
+            if let Some(reference) = &current {
+                for (offset, _) in reference.match_indices('/').skip(1) {
+                    self.expanded.insert(reference[..offset].to_owned().into());
+                }
+            }
+            self.current = current;
+        }
         self.sorted_refs = branches
             .iter()
-            .map(|branch| (branch.ref_name.clone(), branch.is_head))
-            .chain(self.tags.iter().map(|reference| (reference.clone(), false)))
+            .map(|branch| {
+                (
+                    branch.ref_name.clone(),
+                    branch
+                        .upstream
+                        .as_ref()
+                        .and_then(|upstream| upstream.tracking.status()),
+                )
+            })
+            .chain(self.tags.iter().map(|reference| (reference.clone(), None)))
             .collect::<Vec<_>>();
         self.sorted_refs
             .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
@@ -142,7 +169,7 @@ impl ReferenceTree {
         // Sorted full refs keep every directory contiguous, even when local,
         // remote and tag names share the same prefix.
         let mut seen = HashSet::default();
-        'reference: for (reference, current) in &self.sorted_refs {
+        'reference: for (reference, tracking) in &self.sorted_refs {
             let Some((root, name)) = reference
                 .strip_prefix("refs/")
                 .and_then(|path| path.split_once('/'))
@@ -190,12 +217,34 @@ impl ReferenceTree {
                 kind: if root == "tags" {
                     ReferenceKind::Tag
                 } else {
-                    ReferenceKind::Branch { current: *current }
+                    ReferenceKind::Branch {
+                        tracking: *tracking,
+                    }
                 },
                 key: reference.clone(),
             });
         }
     }
+}
+
+fn tracking_counts(status: UpstreamTrackingStatus) -> impl IntoElement {
+    let count = |icon, number: u32, color| {
+        h_flex()
+            .child(Icon::new(icon).size(IconSize::XSmall).color(color))
+            .child(
+                Label::new(number.to_string())
+                    .size(LabelSize::XSmall)
+                    .color(color),
+            )
+    };
+    h_flex()
+        .gap_1()
+        .when(status.ahead > 0, |row| {
+            row.child(count(IconName::ArrowUp, status.ahead, Color::Success))
+        })
+        .when(status.behind > 0, |row| {
+            row.child(count(IconName::ArrowDown, status.behind, Color::Accent))
+        })
 }
 
 struct GitLogPanel {
@@ -207,6 +256,7 @@ struct GitLogPanel {
     branch_search: Option<Entity<Editor>>,
     branch_scroll: UniformListScrollHandle,
     show_branches: Option<bool>,
+    branch_width_ratio: Option<f32>,
     references: ReferenceTree,
 }
 
@@ -268,9 +318,8 @@ impl GitLogPanel {
         }
         if self.graph.as_ref().map(|(repo, _)| repo) != repository.as_ref() {
             let focused = self.focus_handle.contains_focused(window, cx);
-            self.references = ReferenceTree::default();
-            self.branch_search = repository.as_ref().map(|repo| {
-                self.references.reset(&repo.read(cx).branch_list);
+            self.references.reset();
+            self.branch_search = repository.as_ref().map(|_| {
                 let search = cx.new(|cx| {
                     let mut editor = Editor::single_line(window, cx);
                     editor.set_placeholder_text(ui::t("Branches or tags…"), window, cx);
@@ -391,7 +440,6 @@ impl GitLogPanel {
             ReferenceKind::Branch { .. } | ReferenceKind::Tag => {
                 let icon = match row.kind {
                     ReferenceKind::Tag => IconName::Bookmark,
-                    ReferenceKind::Branch { current: true } => IconName::GitCommit,
                     _ => IconName::GitBranch,
                 };
                 self.filter_item(
@@ -401,6 +449,14 @@ impl GitLogPanel {
                     LogSource::Branch(key.clone()),
                     cx,
                 )
+                .map(|item| match row.kind {
+                    ReferenceKind::Branch {
+                        tracking: Some(status),
+                    } if status.ahead > 0 || status.behind > 0 => {
+                        item.end_slot(tracking_counts(status))
+                    }
+                    _ => item,
+                })
                 .when(matches!(row.kind, ReferenceKind::Tag), |item| {
                     item.tooltip(move |_, cx| Tooltip::simple(key.clone(), cx))
                 })
@@ -422,7 +478,12 @@ impl GitLogPanel {
         let repository = repository.clone();
         let workspace = self.workspace.clone();
         let id: SharedString = format!("git-log-branch-menu-{reference}").into();
-        let tooltip = reference.clone();
+        let tooltip = if self.references.current.as_ref() == Some(&reference) {
+            format!("{} · {reference}", ui::t("Current Branch")).into()
+        } else {
+            reference.clone()
+        };
+        let item = item.aria_label(tooltip.clone());
         ui::right_click_menu(id)
             .trigger(move |active, _, _| {
                 if active {
@@ -449,23 +510,33 @@ impl GitLogPanel {
             .graph
             .as_ref()
             .is_some_and(|(_, graph)| graph.read(cx).log_filter() == &source);
-        let current_branch = matches!(&source, LogSource::Branch(name) if name != "HEAD")
-            && icon == IconName::GitCommit;
+        let current_branch = matches!(&source, LogSource::Branch(name) if self.references.current.as_ref() == Some(name));
         ListItem::new(("git-log-filter", index))
             .spacing(ListItemSpacing::Sparse)
             .toggle_state(selected)
-            .start_slot(Icon::new(icon).size(IconSize::Small).color(
-                if selected || current_branch {
+            .start_slot(
+                Icon::new(if current_branch {
+                    IconName::Check
+                } else {
+                    icon
+                })
+                .size(IconSize::Small)
+                .color(if current_branch {
+                    Color::Warning
+                } else if selected {
                     Color::Accent
                 } else {
                     Color::Muted
-                },
-            ))
+                }),
+            )
             .child(
-                Label::new(label.clone())
+                Label::new(label)
                     .size(LabelSize::Small)
                     .when(current_branch, |label| {
-                        label.weight(gpui::FontWeight::SEMIBOLD)
+                        label.weight(gpui::FontWeight::BOLD).when(
+                            cx.theme().appearance() == theme::Appearance::Dark,
+                            |label| label.color(Color::Warning),
+                        )
                     })
                     .truncate(),
             )
@@ -473,13 +544,42 @@ impl GitLogPanel {
                 if let Some((_, graph)) = &this.graph {
                     graph.update(cx, |graph, cx| graph.set_log_filter(source.clone(), cx));
                     window.focus(&graph.focus_handle(cx), cx);
-                    this.show_branches = None;
                     cx.notify();
                 }
             }))
     }
 
-    fn render_branches(&self, expanded: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn branch_divider(width: Pixels, cx: &Context<Self>) -> impl IntoElement {
+        let highlight = cx.theme().colors().border_focused;
+        div()
+            .id("git-log-branch-divider")
+            .debug_selector(|| "git-log-branch-divider".into())
+            .absolute()
+            .left(width - px(4.))
+            .w(px(8.))
+            .h_full()
+            .block_mouse_except_scroll()
+            .cursor_col_resize()
+            .group("branch-divider")
+            .child(
+                div()
+                    .ml(px(3.))
+                    .w(px(2.))
+                    .h_full()
+                    .group_hover("branch-divider", |line| line.bg(highlight)),
+            )
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.branch_width_ratio = None;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .on_drag(DraggedBranchDivider, |_, _, _, cx| cx.new(|_| gpui::Empty))
+    }
+
+    fn render_branches(&self, width: Option<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
+        let expanded = width.is_some();
         let colors = cx.theme().colors();
         let mut header = h_flex().h_8().min_w_0().gap_1().child(
             IconButton::new("git-log-branches", IconName::GitBranch)
@@ -541,7 +641,7 @@ impl GitLogPanel {
             .border_r_1()
             .border_color(colors.border_variant)
             .bg(colors.panel_background)
-            .when(expanded, |sidebar| sidebar.w(rems(13.)))
+            .when_some(width, |sidebar, width| sidebar.w(width).overflow_hidden())
             .child(
                 h_flex()
                     .p_1p5()
@@ -646,19 +746,43 @@ impl Render for GitLogPanel {
             .track_focus(&self.focus_handle)
             .size_full()
             .overflow_hidden()
-            .child(container_query(move |size, _, cx| {
+            .on_drag_move::<DraggedBranchDivider>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<DraggedBranchDivider>, _, cx| {
+                    let available = event.bounds.size.width;
+                    if available > px(0.) {
+                        let desired = event.event.position.x - event.bounds.left();
+                        this.branch_width_ratio =
+                            Some(branch_width(available, desired) / available);
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop::<DraggedBranchDivider>(|_, _, _| {})
+            .child(container_query(move |size, window, cx| {
                 panel.update(cx, |panel, cx| {
                     let expanded = panel.show_branches.unwrap_or(size.width >= px(840.));
                     let mut content = h_flex().size_full();
                     if let Some((_, graph)) = &panel.graph {
-                        content = content.child(panel.render_branches(expanded, cx)).child(
-                            div()
-                                .h_full()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(graph.clone()),
-                        );
+                        let width = expanded.then(|| {
+                            let desired = panel
+                                .branch_width_ratio
+                                .map_or(window.rem_size() * 13., |ratio| size.width * ratio);
+                            branch_width(size.width, desired)
+                        });
+                        content = content
+                            .relative()
+                            .child(panel.render_branches(width, cx))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(graph.clone()),
+                            )
+                            .when_some(width, |content, width| {
+                                content.child(Self::branch_divider(width, cx))
+                            });
                     } else {
                         content = content.justify_center().child(
                             Label::new(ui::t("No active Git repository")).color(Color::Muted),
@@ -763,7 +887,7 @@ mod tests {
             most_recent_commit: None,
         });
         let mut tree = ReferenceTree::default();
-        tree.reset(&branches);
+        tree.reset();
         tree.tags.push("refs/tags/feature/editor".into());
         tree.update_refs(&branches);
         let keys = |tree: &ReferenceTree| {
@@ -818,8 +942,33 @@ mod tests {
                 .iter()
                 .any(|row| row.label == "panel" && row.depth == 3)
         );
-        tree.reset(&[]);
+        tree.reset();
         assert!(tree.rows.is_empty() && tree.tags.is_empty());
+    }
+
+    #[test]
+    fn sidebar_preserves_room_for_the_log() {
+        assert_eq!(branch_width(px(1000.), px(-20.)), px(144.));
+        assert_eq!(branch_width(px(1000.), px(800.)), px(600.));
+        assert_eq!(branch_width(px(600.), px(590.)), px(280.));
+        assert_eq!(branch_width(px(0.), px(200.)), px(0.));
+    }
+
+    #[test]
+    fn switching_branches_reveals_new_head_once() {
+        let mut tree = ReferenceTree::default();
+        tree.reset();
+        let branch = Branch {
+            ref_name: "refs/heads/topic/nested/head".into(),
+            is_head: true,
+            upstream: None,
+            most_recent_commit: None,
+        };
+        tree.update_refs(std::slice::from_ref(&branch));
+        assert!(tree.rows.iter().any(|row| row.key == branch.ref_name));
+        tree.toggle("refs/heads/topic".into());
+        tree.update_refs(std::slice::from_ref(&branch));
+        assert!(!tree.rows.iter().any(|row| row.key == branch.ref_name));
     }
 
     #[gpui::test]
@@ -881,6 +1030,32 @@ mod tests {
             assert!(workspace.bottom_dock().read(cx).is_open());
             assert_eq!(workspace.items_of_type::<GitGraph>(cx).count(), 0);
         });
+
+        panel.update(cx, |panel, cx| {
+            panel.show_branches = Some(true);
+            cx.notify();
+        });
+        let divider = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("git-log-branch-divider")
+                .expect("branch resize handle")
+                .center()
+        };
+        let start = divider(cx);
+        let end = start + gpui::point(px(60.), px(0.));
+        let button = gpui::MouseButton::Left;
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_mouse_move(start, None, modifiers);
+        cx.simulate_mouse_down(start, button, modifiers);
+        cx.simulate_mouse_move(
+            start + gpui::point(px(10.), px(0.)),
+            Some(button),
+            modifiers,
+        );
+        cx.simulate_mouse_move(end, Some(button), modifiers);
+        cx.simulate_mouse_up(end, button, modifiers);
+        cx.run_until_parked();
+        assert!((divider(cx).x - end.x).abs() <= px(1.));
 
         second.update(cx, |repo, cx| repo.set_as_active_repository(cx));
         cx.run_until_parked();

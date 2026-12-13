@@ -30,6 +30,7 @@ A custom endpoint is configured.	已配置自定义端点。
 A mapping from languages to files and file extensions that should be treated as that language.	将文件名和扩展名关联到相应的编程语言。
 A newer version of Luma changed the database.	更新版本的应用更改了数据库。
 A pattern with that name already exists in this rule list.	此规则列表中已存在同名模式。
+A remote operation is already in progress	已有远程操作正在进行
 A unique name used to identify this provider.	用于标识此提供商的唯一名称。
 A worktree creation is already in progress	正在创建工作树
 A worktree with this name already exists	已存在同名工作树
@@ -1771,6 +1772,7 @@ Invalid image folder	图片文件夹无效
 Invalid image path	图片路径无效
 Invalid import statement	导入语句无效
 Invalid issue location	问题位置无效
+Invalid or ambiguous remote branch	远程分支无效或对应多个远程仓库
 Invalid or oversized SQL script	SQL 脚本无效或过大
 Invalid or oversized request	请求无效或过大
 Invalid or unsupported SQL syntax	SQL 语法无效或暂不支持
@@ -2553,6 +2555,7 @@ Pull in Progress…	正在拉取…
 Pull: Already up to date	拉取完成，已是最新版本
 Push	推送
 Push To	推送到
+Push and Set Upstream	推送并设置上游分支
 Push committed changes to remote	将已提交的更改推送到远程仓库
 Push in Progress…	正在推送…
 Push rejected: fetch and integrate remote changes before pushing again	推送被拒绝。请先获取并整合远程更改，再重新推送。
@@ -3430,6 +3433,7 @@ Switch Active Repository	切换活动仓库
 Switch Branch	切换分支
 Switch Direction	切换方向
 Switch Worktree…	切换工作树…
+Switch and Update	切换并更新
 Switch or type to create a branch…	切换分支或输入新分支名…
 Switch organizations or configure another provider to use edit predictions	切换组织或配置其他服务商以使用编辑预测
 Switch to Branch	切换到分支
