@@ -1,4 +1,5 @@
 mod agent_profile;
+mod git_prompt;
 mod user_agents_md;
 
 use std::cmp::Ordering::{Equal, Greater, Less};
@@ -29,6 +30,7 @@ use util::ResultExt as _;
 pub const DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES: u64 = 16 * 1024;
 
 pub use crate::agent_profile::*;
+pub use crate::git_prompt::{GitGenerationSettings, GitPromptKind};
 pub use crate::user_agents_md::{UserAgentsMd, UserAgentsMdState, init as init_user_agents_md};
 
 pub const SUMMARIZE_THREAD_PROMPT: &str = include_str!("prompts/summarize_thread_prompt.txt");

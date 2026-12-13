@@ -30,6 +30,7 @@ A custom endpoint is configured.	已配置自定义端点。
 A mapping from languages to files and file extensions that should be treated as that language.	将文件名和扩展名关联到相应的编程语言。
 A newer version of Luma changed the database.	更新版本的应用更改了数据库。
 A pattern with that name already exists in this rule list.	此规则列表中已存在同名模式。
+A private file is included in the changes. Unstage it before generating a commit message.	变更中包含私有文件，请将其排除后再生成提交信息。
 A remote operation is already in progress	已有远程操作正在进行
 A unique name used to identify this provider.	用于标识此提供商的唯一名称。
 A worktree creation is already in progress	正在创建工作树
@@ -37,6 +38,7 @@ A worktree with this name already exists	已存在同名工作树
 ACP Docs	ACP 文档
 ACP Registry	ACP 注册表
 AI	AI
+AI generation is disabled	已禁用 AI 生成
 AI-native developer workbench	AI 原生开发工作台
 API Error	API 错误
 API Key	API 密钥
@@ -290,6 +292,7 @@ Automatically open menus in the titlebar on hover.	鼠标悬停在标题栏菜�
 Automatically pull your settings from other editors	自动从其他编辑器导入设置
 Automatically show a signature help pop-up.	自动弹出签名帮助。
 Autoscroll On Clicks	点击时自动滚动
+Available context is added automatically.	可用的上下文会自动补充。
 Awaiting Confirmation	等待确认
 Back	后退
 Back to Issues	返回问题列表
@@ -300,6 +303,7 @@ Backup and Update	备份并更新
 Bad Prediction	预测不准确
 Bar	竖线
 Base	基础
+Base Branch	目标分支
 Base Keymap	基础键位方案
 Based off the current branch	基于当前分支
 Basedpyright (Python language server) support is built-in to Luma!	Luma 已内置 Basedpyright（Python 语言服务器）支持！
@@ -423,6 +427,7 @@ Choose File or Folder…	选择文件或文件夹…
 Choose Which Changes to Show	选择要显示的更改
 Choose a CSV or JSON file	请选择 CSV 或 JSON 文件
 Choose a Plan	选择套餐
+Choose a base branch	选择目标分支
 Choose a different model or configure other providers to get started	选择其他模型或配置其他服务商以开始使用
 Choose a file or directory in this project	选择此项目中的文件或目录
 Choose a folder name supported on both macOS and Windows.	请选择 macOS 和 Windows 都支持的文件夹名称。
@@ -512,6 +517,7 @@ Code Quality Settings	代码质量设置
 Code Quality components missing. Repair the installation	缺少代码质量组件，请修复安装
 Code Quality engine unavailable	代码质量引擎不可用
 Code Quality timed out	代码质量分析超时
+Code diff unavailable for private or unsupported paths	包含私有路径或不支持的路径，无法附加差异
 Codex CLI support is built-in to Luma!	Luma 已内置 Codex CLI 支持！
 Codex on Windows	Windows 上的 Codex
 Collab Panel	协作面板
@@ -552,6 +558,7 @@ Commands	命令
 Commands executed in the terminal	在终端中执行的命令
 Commit	提交
 Commit Editor	提交信息编辑器
+Commit Message	提交信息
 Commit SHA	提交 SHA
 Commit SHA Copied!	已复制提交 SHA
 Commit Title Max Length	提交标题长度上限
@@ -592,8 +599,11 @@ Configure SuperGrok	配置 SuperGrok
 Configure a Provider	配置服务商
 Configure a provider to get started	先配置服务商以开始使用
 Configure an LLM provider to generate commit messages.	配置大语言模型提供商以生成提交信息。
+Configure an available model in Git AI Generation.	请在 Git AI 生成设置中选择可用模型。
 Configure authentication in settings or enter static credentials. Luma lists inference profiles in your Region. If AWS listing is unavailable, Luma keeps earlier results or offers models from models.dev. A custom endpoint uses the models.dev list and your settings.	请在设置中配置身份验证，或输入静态凭据。Luma 会列出当前区域的推理配置。如果无法从 AWS 获取列表，Luma 将保留之前的结果或提供 models.dev 中的模型。自定义端点使用 models.dev 列表和你的设置。
 Configure natively-included model providers.	配置内置的模型提供商。
+Configure the model, language, rules, and prompt for Git commit messages.	设置生成 Git 提交信息时使用的模型、语言、规则和提示词。
+Configure the model, language, rules, and prompt for pull request titles and descriptions.	设置生成 PR 标题和描述时使用的模型、语言、规则和提示词。
 Configure unicode confusables warning	配置 Unicode 易混淆字符警告
 Configured Servers	已配置的服务器
 Confirm	确认
@@ -629,6 +639,7 @@ Context	上下文
 Context Compacted	上下文已压缩
 Context Compaction	上下文压缩
 Context Too Large	上下文过大
+Context Variables	上下文变量
 Context Window	上下文窗口
 Continue	继续
 Continue Iterating	继续迭代
@@ -671,6 +682,7 @@ Copy Commit SHA	复制提交 SHA
 Copy Context	复制上下文
 Copy Description	复制说明
 Copy Diagnostic	复制诊断信息
+Copy Draft	复制草稿
 Copy Email	复制邮箱地址
 Copy Error Message	复制错误消息
 Copy Extension ID	复制扩展 ID
@@ -707,6 +719,7 @@ Copy name	复制名称
 Copy qualified name	复制限定名
 Copy selection	复制选区
 Copy text	复制文本
+Copy the draft and paste it on the hosting site.	复制草稿后可在代码托管平台粘贴。
 Copy the original content and receipt evidence as JSON	将原始内容和回执证据复制为 JSON
 Cost	费用
 Could not confirm cancellation	未能确认取消结果
@@ -719,6 +732,7 @@ Could not open the file picker	无法打开文件选择器
 Could not reach GitHub. Check your connection and try again.	无法连接 GitHub，请检查网络后重试。
 Could not read the GitHub login from the system keychain.	无法从系统钥匙串读取 GitHub 登录信息。
 Could not remove the saved GitHub login. Try again.	无法移除已保存的 GitHub 登录信息，请重试。
+Could not save Git AI settings.	无法保存 Git AI 设置。
 Could not save rule. Check your user settings file.	无法保存规则，请检查用户设置文件。
 Could not save the organization change to Zed.	无法将组织切换结果保存到 Zed。
 Could not sign in to Zed. Please try again.	无法登录 Zed，请重试。
@@ -851,6 +865,7 @@ Default Alignment	默认对齐
 Default Branch	默认分支
 Default Height	默认高度
 Default Mode	默认模式
+Default Model	默认模型
 Default Open Behavior	默认打开方式
 Default Permission	默认权限
 Default Prettier options, in the format as in package.json section for Prettier.	Prettier 的默认选项，格式与 package.json 中的 Prettier 配置相同。
@@ -976,6 +991,7 @@ Discard changes to these files?	放弃这些文件的更改吗？
 Discard changes to this data source?	放弃对该数据源的更改？
 Discard draft	丢弃草稿
 Discard local copies only; does not cancel agent work	仅丢弃本地副本，不会取消智能体的工作
+Discard this draft?	放弃此草稿？
 Disconnect	断开连接
 Disconnect GitHub CLI	断开 GitHub CLI
 Disconnected	已断开连接
@@ -1024,6 +1040,8 @@ Download Ollama	下载 Ollama
 Download and install Ollama from	下载并安装 Ollama，下载地址：
 Download...	下载…
 Downloading Luma Update…	正在下载 Luma 更新…
+Draft Pull Request…	起草拉取请求…
+Draft copied	已复制草稿
 Drag And Drop Selection	拖放选区
 Drag and Drop	拖放
 Driver	驱动
@@ -1405,6 +1423,7 @@ Fold Excerpt	折叠摘录
 Folder	文件夹
 Folder Indicator	文件夹标记
 Folder to trust	要信任的文件夹
+Follow Display Language	跟随界面语言
 Font	字体
 Font Fallbacks	备用字体
 Font Family	字体系列
@@ -1474,12 +1493,15 @@ Gemini CLI support is built-in to Luma!	Luma 已内置 Gemini CLI 支持！
 General	常规
 General Settings	常规设置
 Generate Commit Message	生成提交信息
+Generate Draft	生成草稿
 Generating Changes…	正在生成更改…
 Generating Commit…	正在生成提交…
 Generating commit message...	正在生成提交信息…
+Generating…	正在生成…
 Get Started	开始使用
 Get help to write anything.	协助撰写各类内容。
 Get llama.cpp	获取 llama.cpp
+Git AI Generation	Git AI 生成
 Git Blame View	Git 追溯视图
 Git Commit View	Git 提交视图
 Git Diff	Git 差异
@@ -1683,7 +1705,9 @@ Inbound audio	接收音频
 Include Ignored	包含已忽略的文件
 Include Ignored Files	包含已忽略的文件
 Include Ignored in Search	搜索已忽略的文件
+Include Project Rules	包含项目规则
 Include Warnings	包含警告
+Include code diff	包含代码差异
 Include data	包含业务数据
 Include ignored files in search results by default.	搜索结果默认包含已忽略的文件。
 Include/exclude specific paths	包含或排除指定路径
@@ -1901,6 +1925,7 @@ Loading Commit History…	正在加载提交历史…
 Loading Credentials…	正在加载凭据…
 Loading agent skill instructions	加载智能体技能指令
 Loading branch changes…	正在加载分支更改…
+Loading changes…	正在加载变更…
 Loading commit message…	正在加载提交信息…
 Loading commit…	正在加载提交…
 Loading credentials...	正在加载凭据…
@@ -2141,6 +2166,7 @@ No changes to review	没有需要审查的更改
 No clipboard content available	剪贴板为空
 No commit message	缺少提交信息
 No commits found	没有找到提交
+No commits to propose	没有可提交的分支变更
 No commits yet	暂无提交
 No conflicting keybinds found	未找到冲突快捷键
 No conflicting keybinds found that match the provided query	未找到与查询匹配的冲突快捷键
@@ -2188,11 +2214,13 @@ No messages recorded yet	尚未记录任何消息
 No metadata found for active thread	未找到当前会话的元数据
 No model is configured for summarizing thread titles.	未配置用于生成会话标题的模型。
 No model selected	未选择模型
+No models configured	尚未配置模型
 No models found. Check your Ollama server URL.	未找到模型。请检查 Ollama 服务器 URL。
 No more matches	没有更多匹配项
 No new threads found to import.	未找到可导入的新会话。
 No not installed extensions that match your search.	未安装的扩展中没有匹配项。
 No not installed extensions.	所有扩展均已安装。
+No other branches available	没有其他可用分支
 No outgoing calls found	未找到传出调用
 No outlines available	暂无大纲
 No patterns configured	尚未配置模式
@@ -2325,6 +2353,7 @@ Open Menus on Hover	悬停时打开菜单
 Open Multiple	打开多个文件
 Open Notes	打开笔记
 Open Output in Editor	在编辑器中打开输出
+Open PR Page	打开 PR 页面
 Open Plan File	打开计划文件
 Open Project	打开项目
 Open Project Rules	打开项目规则
@@ -2368,6 +2397,7 @@ Open in WSL	在 WSL 中打开
 Open multiple	打开多个文件
 Open repo in new project	在新项目中打开仓库
 Open the Markdown preview in writing mode so you can edit blocks in place.	在写作模式下打开 Markdown 预览，可直接编辑文档块。
+Open the pull request page?	打开拉取请求页面？
 Open the settings to configure providers	打开设置以配置服务商
 Open the settings to configure the selected provider	打开设置以配置选中的服务商
 Open threads sidebar	打开会话侧栏
@@ -2390,6 +2420,7 @@ Outline Panel Default Width	大纲面板默认宽度
 Outline Panel Dock	大纲面板停靠位置
 Output Audio Device	音频输出设备
 Output Device	输出设备
+Output Language	生成语言
 Output Limit Reached	已达到输出上限
 Output was truncated	输出已截断
 Output:	输出：
@@ -2397,6 +2428,8 @@ Overridden by Organization	由组织设置覆盖
 Overridden by dev extension.	已被开发中的扩展覆盖。
 Overwrite	覆盖
 Overwrite Existing Configuration?	覆盖现有配置？
+PR description	PR 描述
+PR title	PR 标题
 Packet loss	丢包
 Padding	间距
 Padding between the end of the source line and the start of the inline blame in columns.	源码行尾与行内追溯信息起始位置之间的间距，单位为列。
@@ -2535,6 +2568,7 @@ Project settings from being applied	应用项目设置
 Promote to Admin	提升为管理员
 Promote to Member	升级为成员
 Prompt Format	提示词格式
+Prompt Template	提示词模板
 Property	属性
 Provider	服务商
 Provider Name	提供商名称
@@ -2551,11 +2585,14 @@ Publish	发布
 Publish branch to remote	将分支发布到远程仓库
 Pull	拉取
 Pull (Rebase)	拉取（变基）
+Pull Request	拉取请求
+Pull Request Draft	拉取请求草稿
 Pull in Progress…	正在拉取…
 Pull: Already up to date	拉取完成，已是最新版本
 Push	推送
 Push To	推送到
 Push and Set Upstream	推送并设置上游分支
+Push both branches to the same supported remote first.	需要将两个分支推送到同一受支持的远程仓库。
 Push committed changes to remote	将已提交的更改推送到远程仓库
 Push in Progress…	正在推送…
 Push rejected: fetch and integrate remote changes before pushing again	推送被拒绝。请先获取并整合远程更改，再重新推送。
@@ -2623,6 +2660,7 @@ Refresh	刷新
 Refresh Diagnostics	刷新诊断
 Refresh Models	刷新模型
 Refs	引用
+Regenerate	重新生成
 Regenerate Thread Title	重新生成会话标题
 Regex	正则表达式
 Regex Search	正则表达式搜索
@@ -2694,6 +2732,7 @@ Replace Next Match	替换下一个匹配项
 Replace Subsequence	替换子序列
 Replace Suffix	替换后缀
 Replace in project…	在项目中替换…
+Replace the current draft?	替换当前草稿？
 Replace with…	替换为…
 Report issues at or above INFO, MINOR, MAJOR, CRITICAL or BLOCKER.	仅报告达到或高于指定级别的问题，可选 INFO、MINOR、MAJOR、CRITICAL 或 BLOCKER。
 Repository access denied	无法访问此仓库
@@ -2749,6 +2788,7 @@ Restarting	正在重启
 Restore	还原
 Restore All	全部还原
 Restore All Changes	还原所有更改
+Restore Default	恢复默认
 Restore File	还原文件
 Restore File State	恢复文件状态
 Restore Hunk	还原差异块
@@ -2759,6 +2799,7 @@ Restore Tracked Files	还原已跟踪的文件
 Restore Unsaved Buffers	恢复未保存的缓冲区
 Restore document pane	还原文档窗格
 Restore previous file state when reopening.	重新打开文件时恢复上次的状态。
+Restore the default prompt?	恢复默认提示词？
 Restoring terminals…	正在恢复终端…
 Restricted Mode	受限模式
 Restricted Mode prevents:	受限模式会阻止以下操作：
@@ -2974,6 +3015,7 @@ Select a Model	选择模型
 Select a base keymap...	选择基础键位方案…
 Select a branch…	选择分支…
 Select a database identifier	请选择数据库标识符
+Select a different base branch.	请选择其他目标分支。
 Select a kernel...	选择内核…
 Select a language server command…	选择语言服务器命令…
 Select a language…	选择语言…
@@ -3282,6 +3324,7 @@ Snippet Sort Order	代码片段排序
 Snippets	代码片段
 Soft Wrap	软换行
 Soft Wrap Indent	软换行缩进
+Some context was truncated.	部分上下文已截断。
 Some messages were not confirmed. The agent may already have acted on them. Luma has not sent them again.	部分消息未经确认。智能体可能已处理这些消息，Luma 未再次发送。
 Some tools are disabled. Click to review trust settings.	部分工具已禁用。点击查看信任设置。
 Sort By	排序依据
@@ -3289,6 +3332,7 @@ Sort Mode	排序方式
 Sort Order	排序规则
 Sort order for entries in the project panel.	项目面板中的条目排序方式。
 Source	来源
+Source Branch	源分支
 Sources	源文件
 Space Whitespace Indicator	空格标记
 Space-separated arguments passed to the command.	传给命令的参数，以空格分隔。
@@ -3516,6 +3560,7 @@ The delay in milliseconds to show inline diagnostics after the last diagnostic u
 The device code expired. Start again to get a new code.	设备码已过期，请重新登录获取新码。
 The directory path to use (will be shell expanded).	要使用的目录路径，将由 Shell 展开。
 The dock position of the debug panel.	调试器面板的停靠位置。
+The draft will be replaced only after generation succeeds.	生成成功后才会替换当前草稿。
 The editor has no text, syntax, or semantic token highlights	编辑器没有文本、语法或语义标记高亮
 The font fallbacks to use for rendering in text buffers.	渲染文本缓冲区时使用的备用字体。
 The font fallbacks to use for rendering in the UI.	渲染界面时使用的备用字体。
@@ -3530,6 +3575,7 @@ The minimum column at which to display inline diagnostics.	显示行内诊断时
 The minimum column number at which to show the inline blame information.	显示行内追溯信息时允许的最小起始列。
 The minimum width (in columns) at which the split diff view is used. When the editor is narrower, the diff view automatically switches to unified mode. Set to 0 to disable.	使用并排差异视图所需的最小列数。编辑器更窄时自动切换到统一视图。设为 0 可禁用自动切换。
 The model context window size.	模型上下文窗口的大小。
+The model returned an empty draft.	模型返回了空草稿。
 The model string to pass to the OpenAI-compatible server.	传给兼容 OpenAI 的服务器的模型标识。
 The model's name in the provider's API.	提供商 API 中的模型名称。
 The multiplier for scrolling in the terminal with the mouse wheel	在终端中使用鼠标滚轮时的滚动倍数。
@@ -3539,7 +3585,9 @@ The name of your selected theme.	所选主题的名称。
 The number of characters to keep on either side when scrolling with the mouse.	使用鼠标滚动时在两侧保留的字符数。
 The number of lines to keep above/below the cursor when auto-scrolling.	自动滚动时在光标上方和下方保留的行数。
 The object catalog is incomplete	对象目录不完整
+The prompt cannot be empty.	提示词不能为空。
 The prompt format to use when requesting predictions. Set to Infer to have the format inferred based on the model name.	请求预测时使用的提示词格式。选择“推断”可根据模型名称自动判断格式。
+The selected branch changed. Reopen the draft.	所选分支已变化，请重新打开草稿。
 The session is attached, but the agent has not reported its activity. You can send manually; automatic sends wait for confirmed Idle.	会话已连接，但智能体尚未报告活动状态。你可手动发送，自动发送会等到确认空闲后再进行。
 The shell program to run.	要运行的 Shell 程序。
 The shell program to use.	要使用的 Shell 程序。
@@ -3597,6 +3645,7 @@ This provider will use an OpenAI-compatible API.	此提供商将使用兼容 Ope
 This tab is read-only	此标签页为只读
 This view lets you determine the current context stack for creating custom key bindings in Luma. When a keyboard shortcut is triggered, it also shows all the possible contexts it could have triggered in, and which one matched.	此视图显示当前上下文栈，可用于自定义 Luma 快捷键。触发快捷键时，还会列出所有可能的上下文以及实际匹配的上下文。
 This will make this tab editable	允许编辑此标签页
+This will replace your custom prompt and discard unsaved edits.	将替换自定义提示词，并放弃未保存的编辑。
 This will update your most recent commit.	此操作会更新最近一次提交。
 Thread copied to clipboard (base64 encoded)	会话已复制到剪贴板（Base64 编码）
 Thread loaded from clipboard	已从剪贴板加载会话
@@ -3768,6 +3817,7 @@ Unrecognized Project	未知项目
 Unresolved conflicts	存在未解决的冲突
 Unsafe or unsupported SQL expression	SQL 表达式不安全或暂不支持
 Unsandboxed execution is allowed for the rest of this thread.	本次会话余下的操作允许在沙箱外执行。
+Unsaved changes	未保存的更改
 Unset Breakpoint	移除断点
 Unset breakpoint	移除断点
 Unshare Project	停止共享项目
@@ -3785,6 +3835,7 @@ Unstaged Hollow	未暂存为空心
 Unsupported Code Quality bundle version	不支持此代码质量组件版本
 Unsupported Elasticsearch operation. Updates and deletes require the document version	不支持此 Elasticsearch 操作，更新和删除需要文档版本
 Unsupported GPU	不支持此 GPU
+Unsupported Git remote	不支持此 Git 远程仓库
 Unsupported Redis command or range. Use SCAN or a bounded read	不支持此 Redis 命令或范围，请用 SCAN 或有界读取
 Unsupported media type	不支持的媒体类型
 Unsupported operation. Use WHERE for UPDATE and DELETE	不支持该操作，UPDATE 和 DELETE 需要 WHERE 条件

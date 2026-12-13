@@ -1,0 +1,5 @@
+Draft a pull request for the changes from the base branch to the source branch.
+
+Start with one concise, imperative title on its own line, without a prefix or trailing punctuation. Leave a blank line before the Markdown description.
+Use the repository pull request template when available. Otherwise describe the problem, the important changes, their impact and how to verify them. Mention compatibility or migration risks when relevant.
+Cover the complete range of supplied commits. Clearly distinguish suggested checks from verified results. Never invent issue numbers, test results or approvals. Leave review checkboxes unchecked.

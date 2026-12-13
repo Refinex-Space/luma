@@ -299,6 +299,7 @@ DismissMessage	关闭消息
 DismissThreadSearch	关闭会话搜索
 DisplayCursorNames	显示光标名称
 DownloadFromRemote	从远程下载
+DraftPullRequest	起草拉取请求
 DropCurrentStash	删除当前储藏
 DropStashItem	删除储藏项
 DumpAccessibilityTree	导出无障碍树

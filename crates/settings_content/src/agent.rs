@@ -299,6 +299,18 @@ pub struct AgentSettingsContent {
     /// Custom instructions to include in the prompt when generating git commit messages.
     /// Applied in addition to any project rules files (such as `.rules` or `AGENTS.md`).
     pub commit_message_instructions: Option<String>,
+    /// Override the built-in Git commit prompt. Omit to follow the display language.
+    pub commit_message_prompt: Option<String>,
+    /// Language of generated commit messages. Omit to follow the display language.
+    pub commit_message_language: Option<crate::UiLanguage>,
+    /// Override the built-in pull request prompt. Omit to follow the display language.
+    pub pull_request_prompt: Option<String>,
+    /// Language of generated pull requests. Omit to follow the display language.
+    pub pull_request_language: Option<crate::UiLanguage>,
+    /// Model used for pull request drafts. Defaults to the default model.
+    pub pull_request_model: Option<LanguageModelSelection>,
+    /// Include user and project rules in pull request generation. Defaults to true.
+    pub pull_request_include_project_rules: Option<bool>,
     /// Model to use for generating thread summaries. Defaults to default_model when not specified.
     pub thread_summary_model: Option<LanguageModelSelection>,
     /// Model to use for context compaction (`/compact` and auto-compaction).

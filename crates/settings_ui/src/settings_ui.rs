@@ -1090,6 +1090,7 @@ pub struct SettingsWindow {
     /// mouse, where `focus_visible` styling would otherwise be suppressed).
     pub(crate) external_agent_add_focus_handle: FocusHandle,
     skill_creator_page: Option<(Entity<pages::SkillCreatorPage>, Subscription)>,
+    git_prompt_pages: pages::GitPromptPages,
 }
 
 fn matches_setting_word(word: &str, query: &str) -> bool {
@@ -2150,6 +2151,7 @@ impl SettingsWindow {
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
             skill_creator_page: None,
+            git_prompt_pages: Default::default(),
         };
 
         this.fetch_files(window, cx);
@@ -5824,6 +5826,7 @@ pub mod test {
                 custom_agent_form: None,
                 external_agent_add_focus_handle: cx.focus_handle(),
                 skill_creator_page: None,
+                git_prompt_pages: Default::default(),
             }
         }
     }
@@ -6020,6 +6023,52 @@ pub mod test {
     }
 
     #[gpui::test]
+    fn git_ai_prompts_are_searchable_only_in_user_settings(cx: &mut gpui::TestAppContext) {
+        cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            let page = page_data::settings_data(cx)
+                .into_iter()
+                .find(|page| page.title == "Version Control")
+                .expect("version control page");
+            let mut settings = settings_window_with_items(Vec::from(page.items), window, cx);
+            settings.build_search_index();
+            let index = settings.search_index.as_ref().expect("index built");
+            for (path, terms) in [
+                ("agent.commit_message_prompt", ["commit", "提交", "提示词"]),
+                ("agent.pull_request_prompt", ["pr", "拉取请求", "模板"]),
+            ] {
+                let document = index.documents.iter().find(|document| {
+                    index.key_lut.get(document.id).is_some_and(|key| key.json_path == Some(path))
+                }).expect("Git prompt settings");
+                for term in terms {
+                    assert!(document.words.iter().any(|word| matches_setting_word(word, term)));
+                }
+            }
+            for file in [
+                SettingsUiFile::Project((
+                    WorktreeId::from_usize(1),
+                    RelPath::empty().to_owned().into_arc(),
+                )),
+                SettingsUiFile::Server("test"),
+                SettingsUiFile::User,
+            ] {
+                settings.current_file = file;
+                settings.build_filter_table();
+                settings.filter_matches_to_file();
+                assert_eq!(
+                    settings.visible_page_items().filter(|(_, item)| matches!(
+                        item, SettingsPageItem::SubPageLink(link) if matches!(link.json_path, Some("agent.commit_message_prompt" | "agent.pull_request_prompt"))
+                    )).count(),
+                    if matches!(settings.current_file, SettingsUiFile::User) { 2 } else { 0 },
+                );
+            }
+            settings
+        });
+    }
+
+    #[gpui::test]
     fn language_search_preserves_the_settings_path(cx: &mut gpui::TestAppContext) {
         cx.add_window_view(|window, cx| {
             register_settings(cx);
@@ -6179,6 +6228,7 @@ pub mod test {
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
             skill_creator_page: None,
+            git_prompt_pages: Default::default(),
         };
 
         settings_window.build_filter_table();

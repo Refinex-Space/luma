@@ -9139,6 +9139,55 @@ fn version_control_page() -> SettingsPage {
         ]
     }
 
+    fn git_ai_section() -> [SettingsPageItem; 3] {
+        use agent_settings::GitPromptKind;
+
+        [
+            SettingsPageItem::SectionHeader("Git AI Generation"),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "Commit Message".into(),
+                description: Some("Configure the model, language, rules, and prompt for Git commit messages.".into()),
+                search_aliases: &[
+                    "Prompt Template",
+                    "Output Language",
+                    "Include Project Rules",
+                    "Model",
+                    "commit_message_model",
+                    "commit_message_language",
+                    "commit_message_include_project_rules",
+                ],
+                json_path: Some("agent.commit_message_prompt"),
+                r#type: Default::default(),
+                in_json: true,
+                files: USER,
+                render: |settings, _, window, cx| {
+                    settings.git_prompt_pages.render(GitPromptKind::Commit, window, cx)
+                },
+            }),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "Pull Request".into(),
+                description: Some("Configure the model, language, rules, and prompt for pull request titles and descriptions.".into()),
+                search_aliases: &[
+                    "PR",
+                    "Prompt Template",
+                    "Output Language",
+                    "Include Project Rules",
+                    "Model",
+                    "pull_request_model",
+                    "pull_request_language",
+                    "pull_request_include_project_rules",
+                ],
+                json_path: Some("agent.pull_request_prompt"),
+                r#type: Default::default(),
+                in_json: true,
+                files: USER,
+                render: |settings, _, window, cx| {
+                    settings.git_prompt_pages.render(GitPromptKind::PullRequest, window, cx)
+                },
+            }),
+        ]
+    }
+
     fn git_graph_section() -> [SettingsPageItem; 2] {
         [
             SettingsPageItem::SectionHeader("Git Graph"),
@@ -9326,6 +9375,7 @@ fn version_control_page() -> SettingsPage {
             git_blame_view_section(),
             branch_picker_section(),
             stash_picker_section(),
+            git_ai_section(),
             commit_view_section(),
             git_graph_section(),
             git_hunks_section(),

@@ -806,7 +806,74 @@ pub enum BranchOperation {
     CherryPick,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PullRequestContext {
+    pub commits: Vec<String>,
+    pub commit_count: usize,
+    pub files_changed: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    /// If a path cannot be checked for privacy, both paths and diff are omitted.
+    pub paths: Vec<String>,
+    pub diff: String,
+    pub template: Option<String>,
+    pub template_path: Option<String>,
+    pub truncated: bool,
+}
+
+impl PullRequestContext {
+    async fn read_numstat(
+        &mut self,
+        reader: &mut (impl smol::io::AsyncBufRead + Unpin),
+    ) -> Result<()> {
+        let mut record = Vec::new();
+        let mut path_bytes = 0;
+        loop {
+            record.clear();
+            if (&mut *reader)
+                .take(128 * 1024)
+                .read_until(0, &mut record)
+                .await?
+                == 0
+            {
+                break;
+            }
+            anyhow::ensure!(record.pop() == Some(0), "Invalid Git numstat record");
+            if record.is_empty() {
+                break;
+            }
+            let mut fields = record.splitn(3, |byte| *byte == b'\t');
+            let mut count = || -> Result<usize> {
+                match fields.next().context("Missing Git line count")? {
+                    b"-" => Ok(0),
+                    value => Ok(str::from_utf8(value)?.parse()?),
+                }
+            };
+            self.additions += count()?;
+            self.deletions += count()?;
+            self.files_changed += 1;
+            let path = fields.next().context("Missing Git file path")?;
+            path_bytes += path.len();
+            if self.files_changed <= 1024
+                && path_bytes <= 128 * 1024
+                && let Ok(path) = str::from_utf8(path)
+            {
+                self.paths.push(path.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
 pub trait GitRepository: Send + Sync {
+    fn pull_request_context(
+        &self,
+        _base: Oid,
+        _head: Oid,
+    ) -> BoxFuture<'_, Result<PullRequestContext>> {
+        async { bail!("Pull request context requires a local Git repository") }.boxed()
+    }
+
     /// Returns the contents of an entry in the repository's index, or None if there is no entry for the given path.
     ///
     /// Also returns `None` for symlinks.
@@ -1429,6 +1496,97 @@ fn parse_remote_urls(stdout: &str) -> HashMap<String, String> {
 }
 
 impl GitRepository for RealGitRepository {
+    fn pull_request_context(
+        &self,
+        base: Oid,
+        head: Oid,
+    ) -> BoxFuture<'_, Result<PullRequestContext>> {
+        let git = self.git_binary().envs(HashMap::from_iter([
+            ("GIT_NO_LAZY_FETCH".into(), "1".into()),
+            ("GIT_ALLOW_PROTOCOL".into(), String::new()),
+            ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
+            ("GIT_ATTR_SOURCE".into(), head.to_string()),
+        ]));
+        let trusted = self.is_trusted.clone();
+        self.executor
+            .spawn(async move {
+                let check_trust = || {
+                    anyhow::ensure!(
+                        git.is_trusted && trusted.load(std::sync::atomic::Ordering::Acquire),
+                        "Pull request context requires a trusted repository"
+                    );
+                    Ok(())
+                };
+                check_trust()?;
+                let range = format!("{base}..{head}");
+                let commit_count = git
+                    .run(&["rev-list", "--count", &range, "--"])
+                    .await?
+                    .parse::<usize>()?;
+                let (subjects, truncated) = git
+                    .read_pull_request_text(
+                        &[
+                            "log",
+                            "--no-notes",
+                            "--no-patch",
+                            "--format=%s",
+                            "-z",
+                            "--max-count=100",
+                            &range,
+                            "--",
+                        ],
+                        16 * 1024,
+                        None,
+                    )
+                    .await?;
+                let commits: Vec<_> = subjects.split_terminator('\0').map(str::to_owned).collect();
+                let mut context = PullRequestContext {
+                    truncated: truncated || commits.len() < commit_count,
+                    commits,
+                    commit_count,
+                    ..Default::default()
+                };
+
+                check_trust()?;
+                // The double NUL after --numstat separates the complete path list from the
+                // bounded patch. Disabling renames makes both paths subject to privacy checks.
+                let (diff, truncated) = git
+                    .read_pull_request_text(
+                        &[
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-renames",
+                            "--no-color",
+                            "--no-relative",
+                            "--submodule=short",
+                            "--ignore-submodules=none",
+                            "--numstat",
+                            "-z",
+                            "--patch",
+                            &format!("{base}...{head}"),
+                            "--",
+                        ],
+                        64 * 1024,
+                        Some(&mut context),
+                    )
+                    .await
+                    .context("Cannot compare branches. Check for a local common ancestor")?;
+                if context.paths.len() == context.files_changed {
+                    context.diff = diff;
+                } else {
+                    context.paths.clear();
+                    context.truncated = true;
+                }
+                context.truncated |= truncated;
+                check_trust()?;
+                git.load_pull_request_template(base, &mut context).await?;
+                check_trust()?;
+                Ok(context)
+            })
+            .boxed()
+    }
+
     fn path(&self) -> PathBuf {
         self.git_dir.clone()
     }
@@ -3866,6 +4024,81 @@ pub(crate) struct GitBinary {
 }
 
 impl GitBinary {
+    async fn read_pull_request_text(
+        &self,
+        args: &[&str],
+        limit: usize,
+        stats: Option<&mut PullRequestContext>,
+    ) -> Result<(String, bool)> {
+        let mut child = self
+            .build_command(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = BufReader::new(child.stdout.take().context("Missing Git output")?);
+        if let Some(context) = stats {
+            context.read_numstat(&mut stdout).await?;
+        }
+        let mut bytes = Vec::new();
+        stdout
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        let truncated = text.len() > limit;
+        if bytes.len() <= limit {
+            let status = child.status().await?;
+            anyhow::ensure!(
+                status.success(),
+                "Git failed to read pull request context: {status}"
+            );
+        }
+        text.truncate(text.floor_char_boundary(limit));
+        Ok((text, truncated))
+    }
+
+    async fn load_pull_request_template(
+        &self,
+        base: Oid,
+        context: &mut PullRequestContext,
+    ) -> Result<()> {
+        let paths = [
+            ".github/pull_request_template.md",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            "pull_request_template.md",
+            "PULL_REQUEST_TEMPLATE.md",
+            "docs/pull_request_template.md",
+            "docs/PULL_REQUEST_TEMPLATE.md",
+        ];
+        let base = base.to_string();
+        let mut args = vec!["ls-tree", "-z", "--full-tree", &base, "--"];
+        args.extend(paths);
+        let entries = self.run(&args).await?;
+        for path in paths {
+            let blob = entries.split_terminator('\0').find_map(|entry| {
+                let (metadata, name) = entry.split_once('\t')?;
+                if name != path {
+                    return None;
+                }
+                metadata
+                    .strip_prefix("100644 blob ")
+                    .or_else(|| metadata.strip_prefix("100755 blob "))
+            });
+            if let Some(blob) = blob {
+                let (template, truncated) = self
+                    .read_pull_request_text(&["cat-file", "blob", blob], 16 * 1024, None)
+                    .await?;
+                context.template = Some(template);
+                context.template_path = Some(path.to_owned());
+                context.truncated |= truncated;
+                break;
+            }
+        }
+        Ok(())
+    }
+
     async fn validate_branch_name(&self, name: &str) -> Result<()> {
         ensure_revision_is_not_an_option(name)?;
         // --branch expands checkout history expressions such as @{-1}.
@@ -5594,6 +5827,173 @@ mod tests {
             .parse()
             .expect("feature oid");
         (directory, repository, main, feature)
+    }
+
+    #[gpui::test]
+    async fn test_pull_request_context_uses_committed_range_and_base_template(
+        cx: &mut TestAppContext,
+    ) {
+        let (directory, repository, _, _) = branch_operation_repository(cx);
+        let path = directory.path();
+        let template = ".github/pull_request_template.md";
+        fs::create_dir(path.join(".github")).expect("create template directory");
+        fs::write(path.join(template), "# Base\n").expect("write base template");
+        git_command(path, ["add", template]);
+        git_command(path, ["commit", "-m", "base only"]);
+        let base = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("base");
+        git_command(path, ["switch", "feature"]);
+        fs::write(path.join("asset"), b"\0binary").expect("write binary file");
+        git_command(path, ["add", "asset"]);
+        git_command(path, ["commit", "-m", "add asset\n\nprivate body"]);
+        let head = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("head");
+        fs::write(path.join("common"), "staged").expect("write staged change");
+        git_command(path, ["add", "common"]);
+        fs::write(path.join("common"), "unstaged").expect("write unstaged change");
+        git_command(path, ["config", "diff.external", "missing-external"]);
+        git_command(
+            path,
+            ["config", "diff.custom.textconv", "missing-converter"],
+        );
+        fs::write(path.join(".git/info/attributes"), "common diff=custom\n")
+            .expect("set diff driver");
+        let before = git_command_output(path, ["status", "--porcelain"]);
+
+        let context = repository
+            .pull_request_context(base, head)
+            .await
+            .expect("load PR context");
+        assert_eq!(context.commits, ["add asset", "feature"]);
+        assert_eq!(context.commit_count, 2);
+        assert_eq!(context.paths, ["asset", "common"]);
+        assert_eq!(context.files_changed, 2);
+        assert_eq!((context.additions, context.deletions), (1, 1));
+        assert!(context.diff.contains("+feature"));
+        assert!(!context.diff.contains("staged"));
+        assert!(!context.diff.contains(template));
+        assert_eq!(context.template.as_deref(), Some("# Base\n"));
+        assert_eq!(context.template_path.as_deref(), Some(template));
+        assert!(!context.truncated);
+        assert_eq!(git_command_output(path, ["status", "--porcelain"]), before);
+    }
+
+    #[gpui::test]
+    async fn test_pull_request_context_requires_trust_and_common_ancestor(cx: &mut TestAppContext) {
+        let (directory, repository, main, feature) = branch_operation_repository(cx);
+        repository.set_trusted(false);
+        assert!(
+            repository
+                .pull_request_context(main, feature)
+                .await
+                .is_err()
+        );
+        repository.set_trusted(true);
+        let empty = repository
+            .pull_request_context(main, main)
+            .await
+            .expect("empty range");
+        assert_eq!(empty.commit_count, 0);
+        assert!(empty.diff.is_empty());
+        assert!(empty.template.is_none());
+        let unrelated = git_command_output(
+            directory.path(),
+            ["commit-tree", "HEAD^{tree}", "-m", "unrelated"],
+        )
+        .parse()
+        .expect("unrelated commit");
+        assert!(
+            repository
+                .pull_request_context(main, unrelated)
+                .await
+                .is_err()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_pull_request_context_skips_link_and_bounds_large_output(cx: &mut TestAppContext) {
+        let (directory, repository, _, _) = branch_operation_repository(cx);
+        let path = directory.path();
+        let target = git_command_output(path, ["rev-parse", "HEAD:common"]);
+        git_command(
+            path,
+            [
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "120000",
+                &target,
+                ".github/pull_request_template.md",
+            ],
+        );
+        let template = "PULL_REQUEST_TEMPLATE.md";
+        fs::write(path.join(template), "模".repeat(6000)).expect("write long template");
+        git_command(path, ["add", template]);
+        git_command(path, ["commit", "-m", "add templates"]);
+        let base = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("base");
+        git_command(path, ["commit", "--allow-empty", "-m", "earlier change"]);
+        fs::write(path.join("large"), "行\n".repeat(20000)).expect("write large file");
+        git_command(path, ["add", "large"]);
+        git_command(path, ["commit", "-m", &"题".repeat(6000)]);
+        let head = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("head");
+        let context = repository
+            .pull_request_context(base, head)
+            .await
+            .expect("load PR context");
+        assert!(context.truncated);
+        assert_eq!(context.commit_count, 2);
+        assert_eq!(context.commits, ["题".repeat(16 * 1024 / 3)]);
+        assert_eq!(context.template_path.as_deref(), Some(template));
+        let contents = context.template.expect("regular template");
+        assert!(contents.starts_with('模') && contents.len() <= 16 * 1024);
+        assert_eq!(context.additions, 20000);
+        assert_eq!(context.files_changed, 1);
+        assert!(context.diff.contains("+行") && context.diff.len() <= 64 * 1024);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_pull_request_context_withholds_patch_for_unreadable_path(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let (directory, repository, base, _) = branch_operation_repository(cx);
+        let path = directory.path();
+        // Some filesystems reject invalid UTF-8 before Git can index the file.
+        let blob = git_command_output(path, ["rev-parse", "HEAD:common"]);
+        for name in [OsStr::from_bytes(b"invalid-\xff"), OsStr::new("valid")] {
+            git_command(
+                path,
+                [
+                    OsStr::new("update-index"),
+                    OsStr::new("--add"),
+                    OsStr::new("--cacheinfo"),
+                    OsStr::new("100644"),
+                    OsStr::new(&blob),
+                    name,
+                ],
+            );
+        }
+        git_command(path, ["commit", "-m", "unrepresentable path"]);
+        let head = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("head");
+        let context = repository
+            .pull_request_context(base, head)
+            .await
+            .expect("load PR context");
+        assert_eq!(context.files_changed, 2);
+        assert_eq!(context.additions, 2);
+        assert!(context.paths.is_empty());
+        assert!(context.diff.is_empty());
+        assert!(context.truncated);
     }
 
     #[gpui::test]

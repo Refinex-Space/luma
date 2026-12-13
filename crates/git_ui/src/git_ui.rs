@@ -56,6 +56,7 @@ mod git_timestamp;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
+mod pull_request;
 pub(crate) mod remote_output;
 pub mod repository_selector;
 pub mod solo_diff_view;
@@ -169,6 +170,7 @@ pub fn init(cx: &mut App) {
             return;
         }
         if !project.is_via_collab() {
+            crate::pull_request::register(workspace);
             workspace.register_action(
                 |workspace, _: &zed_actions::git::CreatePullRequest, window, cx| {
                     if let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) {
@@ -1313,6 +1315,11 @@ mod remote_button {
                         .action(ui::t("Push"), git::Push.boxed_clone())
                         .action(ui::t("Push To"), git::PushTo.boxed_clone())
                         .action(ui::t("Force Push"), git::ForcePush.boxed_clone())
+                        .separator()
+                        .action(
+                            ui::t("Draft Pull Request…"),
+                            crate::pull_request::DraftPullRequest.boxed_clone(),
+                        )
                 }))
             })
             .anchor(Anchor::TopRight)

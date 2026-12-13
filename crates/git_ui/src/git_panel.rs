@@ -21,7 +21,7 @@ use crate::{branch_picker, picker_prompt, render_remote_button};
 use crate::{
     git_panel_settings::GitPanelSettings, git_status_icon, repository_selector::RepositorySelector,
 };
-use agent_settings::{AgentSettings, UserAgentsMd};
+use agent_settings::{AgentSettings, GitGenerationSettings, GitPromptKind, UserAgentsMd};
 use anyhow::Context as _;
 use askpass::AskPassDelegate;
 use branch_mode::{BranchBase, ChangesMode};
@@ -4845,7 +4845,26 @@ impl GitPanel {
         compressed
     }
 
-    async fn load_project_rules(
+    pub(super) fn path_allowed_for_generation(
+        repository: &Repository,
+        path: &RepoPath,
+        cx: &App,
+    ) -> bool {
+        let global = project::WorktreeSettings::get_global(cx);
+        if global.is_path_private(path) || global.is_path_excluded(path) {
+            return false;
+        }
+        let Some(project_path) = repository.repo_path_to_project_path(path, cx) else {
+            return false;
+        };
+        let local = project::WorktreeSettings::get(Some((&project_path).into()), cx);
+        !global.is_path_private(&project_path.path)
+            && !local.is_path_private(&project_path.path)
+            && !global.is_path_excluded(&project_path.path)
+            && !local.is_path_excluded(&project_path.path)
+    }
+
+    pub(super) async fn load_project_rules(
         project: &Entity<Project>,
         repo_work_dir: &Arc<Path>,
         cx: &mut AsyncApp,
@@ -4861,11 +4880,33 @@ impl GitPanel {
                 for rules_name in RULES_FILE_NAMES {
                     if let Ok(rel_path) = RelPath::from_unix_str(rules_name) {
                         if let Some(entry) = worktree_snapshot.entry_for_path(rel_path) {
-                            if entry.is_file() {
-                                return Some(ProjectPath {
+                            if entry.is_file()
+                                && !entry.is_external
+                                && !entry.is_private
+                                && !entry.is_fifo
+                                && entry.canonical_path.is_none()
+                                && entry.size <= 64 * 1024
+                            {
+                                let path = ProjectPath {
                                     worktree_id: worktree.read(cx).id(),
                                     path: entry.path.clone(),
-                                });
+                                };
+                                let global = project::WorktreeSettings::get_global(cx);
+                                let local =
+                                    project::WorktreeSettings::get(Some((&path).into()), cx);
+                                let (owner, _) = project
+                                    .read(cx)
+                                    .git_store()
+                                    .read(cx)
+                                    .repository_and_path_for_project_path(&path, cx)?;
+                                if owner.read(cx).work_directory_abs_path == *repo_work_dir
+                                    && !global.is_path_private(rel_path)
+                                    && !local.is_path_private(rel_path)
+                                    && !global.is_path_excluded(rel_path)
+                                    && !local.is_path_excluded(rel_path)
+                                {
+                                    return Some(path);
+                                }
                             }
                         }
                     }
@@ -4944,9 +4985,28 @@ impl GitPanel {
             format!("\nHere is the user's subject line:\n{subject}")
         };
 
-        format!(
-            "{prompt}{user_agents_md_section}{rules_section}{instructions_section}{recent_commit_messages_section}{subject_section}\nHere are the changes in this commit:\n{diff_text}"
-        )
+        let mut rendered = GitPromptKind::Commit.render(
+            prompt,
+            &[
+                ("{{recent_commits}}", &recent_commit_messages_section),
+                ("{{subject}}", subject),
+                ("{{diff}}", diff_text),
+            ],
+        );
+        rendered.push_str(&user_agents_md_section);
+        rendered.push_str(&rules_section);
+        rendered.push_str(&instructions_section);
+        if !prompt.contains("{{recent_commits}}") {
+            rendered.push_str(&recent_commit_messages_section);
+        }
+        if !prompt.contains("{{subject}}") {
+            rendered.push_str(&subject_section);
+        }
+        if !prompt.contains("{{diff}}") {
+            rendered.push_str("\nHere are the changes in this commit:\n");
+            rendered.push_str(diff_text);
+        }
+        rendered
     }
 
     /// Generates a commit message using an LLM.
@@ -4959,6 +5019,20 @@ impl GitPanel {
         let Some(model) = registry.commit_message_model(cx) else {
             return;
         };
+        if let Some(selected) = &AgentSettings::get_global(cx).commit_message_model
+            && (model.provider_id.0.as_ref() != selected.provider.0
+                || model.id.0.as_ref() != selected.model)
+        {
+            if let Some(workspace) = self.workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_error(
+                        ui::t("Configure an available model in Git AI Generation."),
+                        cx,
+                    )
+                });
+            }
+            return;
+        }
         let provider = match registry.provider_for_model(&model) {
             Ok(provider) => provider,
             Err(error) => {
@@ -4982,6 +5056,21 @@ impl GitPanel {
             return;
         };
 
+        let staged = self.has_staged_changes();
+        let repository = repo.read(cx);
+        if repository.cached_status().any(|entry| {
+            let included = if staged {
+                entry.status.staging().has_staged()
+            } else {
+                !entry.status.is_untracked() && !entry.status.is_ignored()
+            };
+            included && !Self::path_allowed_for_generation(repository, &entry.repo_path, cx)
+        }) {
+            if let Some(workspace) = self.workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| workspace.show_error(ui::t("A private file is included in the changes. Unstage it before generating a commit message."), cx));
+            }
+            return;
+        }
         telemetry::event!("Git Commit Message Generated");
 
         let diff = repo.update(cx, |repo, cx| {
@@ -5013,6 +5102,7 @@ impl GitPanel {
         let instructions = AgentSettings::get_global(cx)
             .commit_message_instructions
             .clone();
+        let generation = GitGenerationSettings::get_global(cx).clone();
         let project = self.project.clone();
         let repo_work_dir = repo.read(cx).work_directory_abs_path.clone();
 
@@ -5080,7 +5170,8 @@ impl GitPanel {
                     None
                 };
 
-                let prompt = include_str!("../src/commit_message_prompt.txt");
+                let kind = GitPromptKind::Commit;
+                let prompt = generation.prompt(kind, ui::is_chinese());
 
                 let subject = this.update(cx, |this, cx| {
                     this.commit_editor
@@ -5092,8 +5183,8 @@ impl GitPanel {
                         .unwrap_or_default()
                 })?;
 
-                let content = Self::build_commit_message_prompt(
-                    &prompt,
+                let mut content = Self::build_commit_message_prompt(
+                    prompt,
                     user_agents_md.as_deref(),
                     rules_content.as_deref(),
                     instructions.as_deref(),
@@ -5101,6 +5192,8 @@ impl GitPanel {
                     &subject,
                     &diff_text,
                 );
+                content.push_str("\n\n");
+                content.push_str(generation.output_instruction(kind, ui::is_chinese()));
 
                 let request = LanguageModelRequest {
                     thread_id: None,
@@ -5587,6 +5680,10 @@ impl GitPanel {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!(ui::t("No active repository")))?
             .read(cx);
+        Self::pull_request_url(repository, cx)
+    }
+
+    pub(super) fn pull_request_url(repository: &Repository, cx: &App) -> anyhow::Result<Url> {
         let branch = repository
             .branch
             .as_ref()
@@ -5603,18 +5700,16 @@ impl GitPanel {
             .as_ref()
             .and_then(|upstream| match upstream.remote_name() {
                 Some("upstream") => repository.remote_upstream_url.as_deref(),
-                Some(_) => repository.remote_origin_url.as_deref(),
-                None => None,
+                Some("origin") => repository.remote_origin_url.as_deref(),
+                _ => None,
             })
-            .or(repository.remote_origin_url.as_deref())
-            .or(repository.remote_upstream_url.as_deref())
             .ok_or_else(|| anyhow::anyhow!(ui::t("No remote configured for repository")))?;
 
         let provider_registry = GitHostingProviderRegistry::global(cx);
         let Some((provider, parsed_remote)) =
             git::parse_git_remote_url(provider_registry, remote_url)
         else {
-            return Err(anyhow::anyhow!("Unsupported remote URL: {remote_url}"));
+            return Err(anyhow::anyhow!(ui::t("Unsupported Git remote")));
         };
 
         let url = provider
@@ -15870,6 +15965,22 @@ mod tests {
     }
 
     #[test]
+    fn commit_template_inserts_diff_once_and_preserves_legacy_instructions() {
+        let prompt = GitPanel::build_commit_message_prompt(
+            "中文 {{subject}}\n{{diff}}",
+            None,
+            None,
+            Some("legacy rule"),
+            &[],
+            "Title",
+            "+ literal {{subject}}",
+        );
+        assert!(prompt.starts_with("中文 Title\n+ literal {{subject}}"));
+        assert_eq!(prompt.matches("literal").count(), 1);
+        assert!(prompt.contains("legacy rule"));
+    }
+
+    #[test]
     fn test_commit_message_prompt_omits_blank_instructions() {
         let prompt = GitPanel::build_commit_message_prompt(
             "Write a commit message.",
@@ -15905,11 +16016,35 @@ mod tests {
                 registry.set_commit_message_model(Some(model.clone()), cx);
             });
         });
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(
+                        r#"{"agent":{
+                    "commit_message_prompt":"Commit template {{subject}}",
+                    "commit_message_instructions":"Keep the scope",
+                    "commit_message_language":"zh-CN",
+                    "pull_request_prompt":"Do not use PR template here"
+                }}"#,
+                        cx,
+                    )
+                    .expect("valid Git settings")
+            });
+        });
         let buffer = panel.read_with(&cx, |panel, cx| panel.commit_message_buffer(cx));
         buffer.update(&mut cx, |buffer, cx| buffer.set_text("Draft subject", cx));
 
         panel.update(&mut cx, |panel, cx| panel.generate_commit_message(cx));
         cx.executor().run_until_parked();
+        let requests = provider.pending_completions_for(&model);
+        let prompt = requests
+            .first()
+            .and_then(|request| request.messages.first())
+            .expect("commit request")
+            .string_contents();
+        assert!(prompt.starts_with("Commit template Draft subject"));
+        assert!(prompt.contains("Keep the scope") && prompt.contains("简体中文"));
+        assert!(!prompt.contains("Do not use PR template here"));
         provider.send_last_error(&model, anyhow::anyhow!("provider unavailable"));
         provider.end_last(&model);
         cx.executor().run_until_parked();
