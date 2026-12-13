@@ -872,6 +872,9 @@ pub struct ExternalDatabaseDraft {
 impl ConversationView {
     fn agent_display_name(&self, connection: &dyn AgentConnection, cx: &App) -> SharedString {
         let id = self.agent.agent_id();
+        if id == *agent::ZED_AGENT_ID {
+            return agent::NATIVE_AGENT_NAME.into();
+        }
         self.agent_server_store
             .read(cx)
             .agent_display_name(&id)
@@ -2477,8 +2480,11 @@ impl ConversationView {
                             session_capabilities.set_available_skills(available_skills);
                             session_capabilities.has_slash_completions()
                         };
-                        let new_placeholder =
-                            placeholder_text(agent_display_name.as_ref(), has_slash_completions);
+                        let new_placeholder = placeholder_text(
+                            &thread_view.agent_id,
+                            &agent_display_name,
+                            has_slash_completions,
+                        );
                         thread_view.message_editor.update(cx, |editor, cx| {
                             editor.set_placeholder_text(&new_placeholder, window, cx);
                         });
@@ -4184,15 +4190,16 @@ fn native_available_skills(
         .collect()
 }
 
-fn placeholder_text(agent_name: &str, has_commands: bool) -> String {
+fn placeholder_text(agent_id: &AgentId, agent_name: &str, has_commands: bool) -> String {
+    let is_native = agent_id == &*agent::ZED_AGENT_ID;
     if ui::is_chinese() {
-        return if has_commands || agent_name == agent::ZED_AGENT_ID.as_ref() {
+        return if has_commands || is_native {
             format!("向 {agent_name} 发送消息，@ 添加上下文，/ 使用命令")
         } else {
             format!("向 {agent_name} 发送消息，@ 添加上下文")
         };
     }
-    if agent_name == agent::ZED_AGENT_ID.as_ref() {
+    if is_native {
         format!(
             "Message the {}, @ to include context, / for commands",
             agent_name
@@ -7153,14 +7160,40 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_hidden_command_marker_keeps_empty_editor_mode(cx: &mut TestAppContext) {
+    async fn test_empty_thread_composer_and_first_visible_message(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
         let (conversation_view, cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, cx| {
+            assert!(matches!(
+                view.message_editor.read(cx).editor().read(cx).mode(),
+                editor::EditorMode::AutoHeight { .. }
+            ));
+        });
+        let welcome = cx.debug_bounds("agent-empty-state").expect("empty thread");
+        let composer = cx.debug_bounds("agent-composer").expect("composer");
+        assert!(welcome.size.height > composer.size.height);
+        assert!(welcome.bottom() <= composer.top());
+        cx.simulate_click(welcome.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        thread_view.update_in(cx, |view, window, cx| {
+            assert!(view.message_editor.focus_handle(cx).is_focused(window));
+        });
+        for expanded in [true, false] {
+            thread_view.update_in(cx, |view, window, cx| {
+                view.expand_message_editor(&ExpandMessageEditor, window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("agent-empty-state").is_none(), expanded);
+            let bounds = cx.debug_bounds("agent-composer").expect("composer");
+            assert_eq!(bounds.size.height > composer.size.height, expanded);
+            assert_eq!(bounds.bottom(), composer.bottom());
+        }
         thread.update(cx, |thread, cx| {
             thread
                 .upsert_local_user_message(acp_thread::ClientUserMessageId::new(), Vec::new(), cx)
@@ -7172,9 +7205,10 @@ pub(crate) mod tests {
             assert!(!view.can_edit_user_message(0, cx));
             assert!(matches!(
                 view.message_editor.read(cx).editor().read(cx).mode(),
-                editor::EditorMode::Full { .. }
+                editor::EditorMode::AutoHeight { .. }
             ));
         });
+        assert!(cx.debug_bounds("agent-empty-state").is_some());
         thread.update(cx, |thread, cx| {
             thread
                 .upsert_local_user_message(
@@ -7185,6 +7219,8 @@ pub(crate) mod tests {
                 .expect("visible prompt");
         });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-empty-state").is_none());
+        assert_eq!(cx.debug_bounds("agent-composer"), Some(composer));
         thread_view.read_with(cx, |view, cx| {
             assert!(matches!(
                 view.message_editor.read(cx).editor().read(cx).mode(),

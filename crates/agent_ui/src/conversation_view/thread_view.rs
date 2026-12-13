@@ -1066,7 +1066,7 @@ impl ThreadView {
         }));
 
         let has_slash_completions = session_capabilities.read().has_slash_completions();
-        let placeholder = placeholder_text(agent_display_name.as_ref(), has_slash_completions);
+        let placeholder = placeholder_text(&agent_id, &agent_display_name, has_slash_completions);
 
         let mut should_auto_submit = false;
         let mut show_external_source_prompt_warning = false;
@@ -3375,9 +3375,6 @@ impl ThreadView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_visible_conversation(cx) {
-            return;
-        }
         self.set_editor_is_expanded(!self.editor_expanded, cx);
         cx.stop_propagation();
     }
@@ -5717,8 +5714,6 @@ impl ThreadView {
         };
 
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
-        let has_messages = self.has_visible_conversation(cx);
-        let fills_container = !has_messages || editor_expanded;
         let composer_is_read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
@@ -5738,24 +5733,19 @@ impl ThreadView {
         });
 
         h_flex()
+            .debug_selector(|| "agent-composer".into())
             .p(DynamicSpacing::Base08.rems(cx))
             .bg(cx.theme().colors().panel_background)
             .justify_center()
             .on_action(cx.listener(Self::handle_message_editor_move_up))
-            .map(|this| {
-                if has_messages {
-                    this.on_action(cx.listener(Self::expand_message_editor))
-                        .when(editor_expanded, |this| this.h(vh(0.8, window)))
-                } else {
-                    this.flex_1().size_full()
-                }
-            })
+            .on_action(cx.listener(Self::expand_message_editor))
+            .when(editor_expanded, |this| this.min_h_0().h(relative(0.8)))
             .child(
                 v_flex()
                     .when_some(max_content_width, |this, max_w| this.flex_basis(max_w))
                     .when(max_content_width.is_none(), |this| this.w_full())
                     .min_w_0()
-                    .when(fills_container, |this| this.h_full())
+                    .when(editor_expanded, |this| this.h_full())
                     .bg(editor_bg_color)
                     .rounded_lg()
                     .border_1()
@@ -5771,42 +5761,40 @@ impl ThreadView {
                             .relative()
                             .w_full()
                             .min_h_0()
-                            .when(fills_container, |this| this.flex_1())
+                            .when(editor_expanded, |this| this.flex_1())
                             .pt_1()
                             .pr_2p5()
                             .child(self.message_editor.clone())
-                            .when(has_messages, |this| {
-                                this.child(
-                                    h_flex()
-                                        .absolute()
-                                        .top_0()
-                                        .right_0()
-                                        .opacity(0.5)
-                                        .hover(|s| s.opacity(1.0))
-                                        .child(
-                                            IconButton::new("toggle-height", expand_icon)
-                                                .icon_size(IconSize::Small)
-                                                .icon_color(Color::Muted)
-                                                .tooltip({
-                                                    move |_window, cx| {
-                                                        Tooltip::for_action_in(
-                                                            expand_tooltip,
-                                                            &ExpandMessageEditor,
-                                                            &focus_handle,
-                                                            cx,
-                                                        )
-                                                    }
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.expand_message_editor(
+                            .child(
+                                h_flex()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .opacity(0.5)
+                                    .hover(|s| s.opacity(1.0))
+                                    .child(
+                                        IconButton::new("toggle-height", expand_icon)
+                                            .icon_size(IconSize::Small)
+                                            .icon_color(Color::Muted)
+                                            .tooltip({
+                                                move |_window, cx| {
+                                                    Tooltip::for_action_in(
+                                                        expand_tooltip,
                                                         &ExpandMessageEditor,
-                                                        window,
+                                                        &focus_handle,
                                                         cx,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                            }),
+                                                    )
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.expand_message_editor(
+                                                    &ExpandMessageEditor,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -8931,24 +8919,11 @@ impl ThreadView {
     }
 
     pub(crate) fn sync_editor_mode(&mut self, cx: &mut Context<Self>) {
-        let has_messages = self.has_visible_conversation(cx);
-        let v2_empty_state = !has_messages;
-
-        if !has_messages {
-            self.editor_expanded = false;
-        }
-
         let mode = if self.editor_expanded {
             EditorMode::Full {
                 scale_ui_elements_with_buffer_font_size: false,
                 show_active_line_background: false,
                 sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
-            }
-        } else if v2_empty_state {
-            EditorMode::Full {
-                scale_ui_elements_with_buffer_font_size: false,
-                show_active_line_background: false,
-                sizing_behavior: SizingBehavior::Default,
             }
         } else {
             EditorMode::AutoHeight {
@@ -13637,6 +13612,36 @@ impl ThreadView {
             }))
     }
 
+    fn render_empty_state(&self, cx: &Context<Self>) -> impl IntoElement {
+        let icon = self
+            .agent_icon_from_external_svg
+            .clone()
+            .map(Icon::from_external_svg)
+            .unwrap_or_else(|| Icon::new(self.agent_icon));
+        let focus_handle = self.message_editor.focus_handle(cx);
+
+        v_flex()
+            .debug_selector(|| "agent-empty-state".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .px_3()
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                window.prevent_default();
+                focus_handle.focus(window, cx);
+            })
+            .child(icon.size(IconSize::XLarge).color(Color::Muted))
+            .child(
+                Label::new(self.agent_display_name.clone())
+                    .weight(gpui::FontWeight::MEDIUM)
+                    .color(Color::Muted)
+                    .truncate(),
+            )
+    }
+
     fn render_resume_notice(_cx: &Context<Self>) -> AnyElement {
         let description = ui::t(
             "This agent does not support viewing previous messages. However, your session will still continue from where you last left off.",
@@ -14374,18 +14379,25 @@ impl Render for ThreadView {
         let list_state = self.list_state.clone();
 
         let conversation = v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .when(self.resumed_without_history, |this| {
                 this.child(Self::render_resume_notice(cx))
             })
             .map(|this| {
                 if has_messages {
-                    this.flex_1()
-                        .size_full()
-                        .child(self.render_entries(cx))
+                    this.child(self.render_entries(cx))
                         .vertical_scrollbar_for(&list_state, window, cx)
                         .into_any()
                 } else {
-                    this.into_any()
+                    this.when(
+                        !self.is_subagent()
+                            && !self.resumed_without_history
+                            && !self.editor_expanded,
+                        |this| this.child(self.render_empty_state(cx)),
+                    )
+                    .into_any()
                 }
             });
 
