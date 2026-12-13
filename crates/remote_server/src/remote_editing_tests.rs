@@ -569,6 +569,24 @@ async fn test_remote_telemetry_event_forwarding(
     server_session
         .send(proto::TelemetryEvent {
             project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            event_json: event_json.clone(),
+        })
+        .expect("forward event before opting in");
+    cx.executor().run_until_parked();
+    project.read_with(cx, |project, _| {
+        assert!(project.client().telemetry().queued_events().is_empty());
+    });
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.telemetry.get_or_insert_default().metrics = Some(true);
+            });
+        });
+    });
+
+    server_session
+        .send(proto::TelemetryEvent {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
             event_json,
         })
         .unwrap();

@@ -27,6 +27,7 @@
   - [Tasks](./tasks.md)
   - [Debugger](./debugger.md)
   - [REPL](./repl.md)
+- [Browser](./browser.md)
 - [Database](./database.md)
 - [Git](./git.md)
 - [Modelines](./modelines.md)
@@ -53,6 +54,7 @@
   - [External Agents](./ai/external-agents.md)
   - [Terminal Threads](./ai/terminal-threads.md)
 - [Agent Panel](./ai/agent-panel.md)
+  - [Enhance Prompt](./ai/prompt-enhancer.md)
   - [Agent Settings](./ai/agent-settings.md)
   - [Agent Profiles](./ai/agent-profiles.md)
   - [Tools](./ai/tools.md)
@@ -226,6 +228,7 @@
 # Developing Luma
 
 - [Developing Luma](./development.md)
+  - [Browser internals](./development/browser.md)
   - [Database internals](./development/database.md)
   - [Code Quality internals](./development/code-quality.md)
   - [Build the Code Quality bundle](./development/code-quality-bundle.md)
@@ -237,5 +240,6 @@
   - [Performance](./performance.md)
   - [UI/UX Checklist](./development/ui-checklist.md)
   - [Glossary](./development/glossary.md)
+- [Luma 桌面版发布手册](./development/luma-release.md)
 - [Release Notes](./development/release-notes.md)
 - [Debugging Crashes](./development/debugging-crashes.md)

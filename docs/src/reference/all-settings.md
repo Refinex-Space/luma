@@ -4223,6 +4223,8 @@ Changes apply without restarting Zed.
 
 ## Markdown Preview {#markdown-preview}
 
+In **Settings → Markdown → Reading → Document Width**, choose **Default** (800 px), **Wide** (1120 px), or **Full Width**. Both preview and writing mode use this setting. Full Width keeps side margins and leaves room for the table of contents. For a custom width, choose Default or Wide and edit **Max Width**.
+
 - Description: Appearance and opening behavior of Markdown previews.
 - Setting: `markdown_preview`
 - Default:
@@ -4382,7 +4384,7 @@ If you wish to exclude certain hosts from using the proxy, set the `NO_PROXY` en
 - Setting: `server_url`
 - Default: `"https://zed.dev"`
 
-The `ZED_SERVER_URL` environment variable takes precedence over this setting.
+The `ZED_SERVER_URL` environment variable takes precedence over this setting. Restart Luma after changing the server. Each server uses a separate [Zed account session](../authentication.md#zed-services) in the current Luma data directory. The optional `credentials_url` setting further separates sessions on the same server. Changing it also requires a restart.
 
 ## Default Open Behavior {#default-open-behavior}
 
@@ -5510,15 +5512,15 @@ List of `integer` column numbers
 
 ## Telemetry
 
-- Description: Control what info is collected by Zed.
+- Description: Control optional client telemetry in Luma.
 - Setting: `telemetry`
 - Default:
 
 ```json [settings]
 {
   "telemetry": {
-    "diagnostics": true,
-    "metrics": true,
+    "diagnostics": false,
+    "metrics": false,
     "anthropic_retention": false
   }
 }
@@ -5528,9 +5530,9 @@ List of `integer` column numbers
 
 ### Diagnostics
 
-- Description: Setting for sending debug-related data, such as crash reports.
+- Description: Send crash reports to the reporting endpoint configured for this build, if available.
 - Setting: `diagnostics`
-- Default: `true`
+- Default: `false`
 
 **Options**
 
@@ -5538,9 +5540,9 @@ List of `integer` column numbers
 
 ### Metrics
 
-- Description: Setting for sending anonymized usage data, such as what languages you're using Zed with.
+- Description: Send usage data and device identifiers to the configured server (Zed by default).
 - Setting: `metrics`
-- Default: `true`
+- Default: `false`
 
 **Options**
 
@@ -6466,9 +6468,9 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 - `show_worktree_name`: Whether to show the worktree name button in the titlebar
 - `show_project_items`: Whether to show the project host and name in the titlebar
 - `show_onboarding_banner`: Whether to show onboarding banners in the titlebar
-- `show_user_picture`: Whether to show user picture in the titlebar
+- `show_user_picture`: Whether to show your GitHub avatar in the title bar
 - `show_user_menu`: Whether to show the user menu button in the titlebar (the one that displays your avatar by default and contains options like Settings, Keymap, Themes, etc.)
-- `show_sign_in`: Whether to show the sign in button in the titlebar
+- `show_sign_in`: Whether to show the GitHub sign-in button in the title bar
 - `show_menus`: Whether to show the menus in the titlebar
 - `open_menus_on_hover`: Whether to open title-bar menus on hover. Once a menu is open, hovering always switches between menus.
 - `button_layout`: The layout of window control buttons in the title bar (Linux only). Can be set to `"platform_default"` to follow the system setting, `"standard"` to use Zed's built-in layout, or a custom format like `"close:minimize,maximize"`
@@ -7187,7 +7189,16 @@ Both types also accept:
 - `default_config_options`: Default values for the agent's session options, keyed by option ID.
 - `favorite_config_option_values`: Favorited values for the agent's session options, keyed by option ID.
 
+## Enable Team Collaboration
+
+- Setting: `enable_collaboration`
+- Default: `false`
+
+Enable [team collaboration](../collaboration/overview.md) in your user settings to use Zed channels, calls, and shared editing. Disabling it ends calls and sharing in all windows. GitHub, SSH and Zed-hosted AI remain available.
+
 ## Collaboration Panel
+
+The `button` option controls visibility only while team collaboration is enabled.
 
 - Description: Customizations for the collaboration panel.
 - Setting: `collaboration_panel`

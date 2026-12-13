@@ -1619,8 +1619,8 @@ impl Render for PanelButtons {
                                 .render(window, cx)
                                 .when(rail, |button| {
                                     button
-                                        .width(rems_from_px(34_f32))
-                                        .height(rems_from_px(34_f32).into())
+                                        .width(crate::workbench::tool_button_size())
+                                        .height(crate::workbench::tool_button_size().into())
                                 })
                                 .when(labels, |button| {
                                     button.child(

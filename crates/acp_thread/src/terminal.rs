@@ -392,6 +392,13 @@ pub(crate) async fn prepare_sandbox_wrap(
     ))
 }
 
+#[derive(Default)]
+pub struct TerminalLaunchOptions {
+    pub interactive: bool,
+    /// Environment lookup and sandbox preparation may outlive an approval.
+    pub before_spawn: Option<Box<dyn FnOnce(&App) -> Result<()>>>,
+}
+
 pub struct Terminal {
     id: acp_v2::TerminalId,
     command: Entity<Markdown>,
@@ -400,6 +407,7 @@ pub struct Terminal {
     started_at: Instant,
     output: Option<TerminalOutput>,
     output_byte_limit: Option<usize>,
+    pub(crate) retain_tail: bool,
     execution: TerminalExecution,
     /// Flag indicating whether this terminal was stopped by explicit user action
     /// (e.g., clicking the Stop button). This is set before kill() is called
@@ -536,6 +544,7 @@ impl Terminal {
             started_at: Instant::now(),
             output: None,
             output_byte_limit,
+            retain_tail: false,
             user_stopped: Arc::new(AtomicBool::new(false)),
             execution: TerminalExecution::Process(
                 cx.spawn(async move |this, cx| {
@@ -593,6 +602,7 @@ impl Terminal {
             started_at: Instant::now(),
             output: None,
             output_byte_limit,
+            retain_tail: false,
             execution: TerminalExecution::Display(DisplayTerminalState {
                 command: command_label
                     .map(|command| DisplayCommand::LegacyCaption(command.to_owned()))
@@ -629,6 +639,23 @@ impl Terminal {
         self.terminal.update(cx, |terminal, _cx| {
             terminal.kill_active_task();
         });
+    }
+
+    pub fn write_input(&mut self, input: Vec<u8>, cx: &mut App) -> Result<()> {
+        if !self.is_process_backed() || self.output.is_some() || self.was_stopped_by_user() {
+            bail!("Terminal is not running");
+        }
+        self.terminal.update(cx, |terminal, _cx| {
+            if !terminal.has_active_pty_resources()
+                || !terminal
+                    .task()
+                    .is_some_and(|task| task.status == terminal::TaskStatus::Running)
+            {
+                bail!("Terminal has no active interactive process");
+            }
+            terminal.input(input);
+            Ok(())
+        })
     }
 
     /// Marks this terminal as stopped by user action and then kills it.
@@ -854,6 +881,10 @@ impl Terminal {
         if let Some(limit) = self.output_byte_limit
             && content.len() > limit
         {
+            if self.retain_tail {
+                let start = content.ceil_char_boundary(content.len() - limit);
+                return (content.split_off(start), original_content_len);
+            }
             let mut end_ix = limit.min(content.len());
             while !content.is_char_boundary(end_ix) {
                 end_ix -= 1;

@@ -189,6 +189,7 @@ impl VsCodeSettings {
             ui_language: None,
             base_keymap: Some(BaseKeymapContent::VSCode),
             calls: None,
+            enable_collaboration: None,
             collaboration_panel: None,
             command_palette: self
                 .read_u64("workbench.commandPalette.history")
@@ -239,7 +240,8 @@ impl VsCodeSettings {
             tab_bar: self.tab_bar_settings_content(),
             tab_switcher: None,
             tabs: self.item_settings_content(),
-            telemetry: self.telemetry_settings_content(),
+            // Consent to send data to another editor's service does not extend to Luma.
+            telemetry: None,
             terminal: self.terminal_settings_content(),
             theme: Box::new(self.theme_settings_content()),
             title_bar: None,
@@ -911,22 +913,6 @@ impl VsCodeSettings {
         skip_default(project_panel_settings)
     }
 
-    fn telemetry_settings_content(&self) -> Option<TelemetrySettingsContent> {
-        self.read_enum("telemetry.telemetryLevel", |level| {
-            let (metrics, diagnostics) = match level {
-                "all" => (true, true),
-                "error" | "crash" => (false, true),
-                "off" => (false, false),
-                _ => return None,
-            };
-            Some(TelemetrySettingsContent {
-                metrics: Some(metrics),
-                diagnostics: Some(diagnostics),
-                anthropic_retention: None,
-            })
-        })
-    }
-
     fn terminal_settings_content(&self) -> Option<TerminalSettingsContent> {
         let (font_family, font_fallbacks) = self.read_fonts("terminal.integrated.fontFamily");
         skip_default(TerminalSettingsContent {
@@ -1527,6 +1513,19 @@ mod tests {
             serde_json::to_value(&inherited.read_only_files)?,
             serde_json::json!(["**/*.lock"])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn import_keeps_luma_telemetry_choices() -> Result<()> {
+        for source in [VsCodeSettingsSource::VsCode, VsCodeSettingsSource::Cursor] {
+            for level in ["all", "error", "crash", "off"] {
+                let input = serde_json::json!({"telemetry.telemetryLevel": level});
+                let imported =
+                    VsCodeSettings::from_str(&input.to_string(), source)?.settings_content();
+                assert_eq!(imported.telemetry, None, "{source} {level}");
+            }
+        }
         Ok(())
     }
 

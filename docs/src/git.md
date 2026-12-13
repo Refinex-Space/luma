@@ -316,42 +316,35 @@ To view a stash's contents, select it in the stash picker and press {#kb stash_p
 
 ## AI Support in Git
 
-Zed currently supports LLM-powered commit message generation.
-You can ask AI to generate a commit message by focusing on the message editor within the Git Panel and either clicking on the pencil icon in the bottom left, or reaching for the {#action git::GenerateCommitMessage}, or through the {#kb git::GenerateCommitMessage} keybinding.
+In **Settings → Version Control → Git AI Generation**, open **Commit Message** or **Pull Request**. Each page has its own model, output language, project rules switch and editable prompt. Configure a [model provider](./ai/quick-start.md) to generate text.
 
-> Note that you need to have an LLM provider configured either via your own API keys or through Zed's hosted AI models.
-> Visit [AI Quick Start](./ai/quick-start.md) to learn how to configure AI.
+The built-in prompts follow the display language when Luma starts. **Output Language** can follow the interface or use English or Simplified Chinese independently. Choose **Save** to keep a custom prompt across language changes. **Restore Default** removes only that prompt override. Other settings stay in place.
 
-You can specify your preferred model for this task by adding a `commit_message_model` field to your agent settings.
-See [Feature-specific models](./ai/agent-settings.md#feature-specific-models) for more information.
+### Commit messages
 
-```json [settings]
-{
-  "agent": {
-    "commit_message_model": {
-      "provider": "anthropic",
-      "model": "claude-4-5-haiku"
-    }
-  }
-}
-```
+Click the generation icon in the Git panel or use {#action git::GenerateCommitMessage}. Luma uses the staged diff when available and otherwise uses tracked changes. The built-in template requests Conventional Commits. The editor offers variables for the subject, recent commits and diff. Unused context is included automatically.
 
-To add custom commit instructions for the model, use the global `AGENTS.md` file located at `~/.config/zed/AGENTS.md` on macOS and Linux, `%APPDATA%\Zed\AGENTS.md` on Windows.
+### Pull request drafts
 
-To add custom instructions that apply only to commit message generation, use the `commit_message_instructions` field in your agent settings:
+In a trusted local project, open the Git panel’s remote menu and choose **Draft Pull Request…**. Pick a base branch and review the committed changes. **Generate Draft** sends branch names, commit subjects, change statistics, the available pull request template from the base revision and enabled rules to the selected model. Select **Include code diff** to send a bounded patch as well. Uncommitted changes stay out of this comparison.
+
+Edit the title and description, then use **Copy Draft**. For supported GitHub and GitLab branches that match their remote revisions, **Open PR Page** opens the branch comparison or creation page after confirmation. Paste the draft there and review it before publishing. Luma does not put draft text in the URL or push either branch.
+
+### User settings
+
+The template keys are `agent.commit_message_prompt` and `agent.pull_request_prompt`. Omit a language key to follow the display language. The existing `commit_message_instructions` field still supplies additional guidance to the commit generator.
 
 ```json [settings]
 {
   "agent": {
-    "commit_message_instructions": "Use the Conventional Commits format: <type>(<scope>): <description>."
+    "commit_message_language": "zh-CN",
+    "pull_request_language": "en",
+    "commit_message_include_project_rules": true,
+    "pull_request_include_project_rules": false,
+    "commit_message_instructions": "Include a scope when one module owns the change."
   }
 }
 ```
-
-These instructions are sent to the model in addition to any instruction files, such as `.rules` or `AGENTS.md`. To add instructions that apply to both commit messages and the agent more broadly, use the global `AGENTS.md` file located at `~/.config/zed/AGENTS.md` on macOS and Linux, `%APPDATA%\Zed\AGENTS.md` on Windows.
-
-> Before Zed v1.4.0, this was done through the Rules Library, which has been removed.
-> See [Migrating from Rules](./ai/instructions.md#migrating-from-rules) for more information.
 
 ## Git Integrations
 

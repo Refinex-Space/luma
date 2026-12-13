@@ -154,6 +154,7 @@ impl OpenRequest {
             }));
         }
 
+        let mut ignored_collaboration_link = false;
         for url in request.urls {
             let desktop_path = client::desktop_link_path(&url);
             let strip_action =
@@ -197,6 +198,10 @@ impl OpenRequest {
             } else if url.starts_with("ssh://") {
                 this.parse_ssh_file_path(&url, cx)?
             } else if let Some(zed_link) = parse_zed_link(&url, cx) {
+                if !client::CollaborationSettings::get_global(cx).enabled {
+                    ignored_collaboration_link = true;
+                    continue;
+                }
                 match zed_link {
                     ZedLink::Channel { channel_id } => {
                         this.join_channel = Some(channel_id);
@@ -213,6 +218,16 @@ impl OpenRequest {
             }
         }
 
+        if ignored_collaboration_link
+            && this.kind.is_none()
+            && this.remote_connection.is_none()
+            && this.open_paths.is_empty()
+            && this.diff_paths.is_empty()
+        {
+            this.kind = Some(OpenRequestKind::Setting {
+                setting_path: Some("enable_collaboration".into()),
+            });
+        }
         Ok(this)
     }
 
@@ -1611,8 +1626,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn team_collaboration_links_do_not_queue_while_disabled(cx: &mut TestAppContext) {
+        let _app_state = init_test(cx);
+        cx.update(|cx| {
+            let parse = |urls: Vec<String>| OpenRequest::parse(RawOpenRequest { urls, ..Default::default() }, cx).expect("valid links");
+            let links = vec!["luma://channel/project-42".to_string(), "zed://channel/project-42/notes".to_string()];
+            let blocked = parse(links.clone());
+            assert!(blocked.join_channel.is_none() && blocked.open_channel_notes.is_empty());
+            assert!(matches!(blocked.kind, Some(OpenRequestKind::Setting { setting_path: Some(path) }) if path == "enable_collaboration"));
+            let mut mixed = links;
+            mixed.push("luma://file/tmp/notes.md".into());
+            let files = parse(mixed);
+            assert_eq!(files.open_paths, ["/tmp/notes.md"]);
+            assert!(files.kind.is_none() && files.join_channel.is_none() && files.open_channel_notes.is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn test_desktop_url_schemes(cx: &mut TestAppContext) {
         let _app_state = init_test(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.enable_collaboration = Some(true);
+                })
+            });
+        });
         for scheme in ["luma", "zed"] {
             cx.update(|cx| {
                 let parse = |path: &str| {

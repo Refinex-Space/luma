@@ -121,6 +121,37 @@ mod tests {
     }
 
     #[test]
+    fn browser_prompt_defaults_to_open_before_snapshot_for_local_previews() {
+        let project = prompt_store::ProjectContext::default();
+        let mut template = SystemPromptTemplate {
+            project: &project,
+            available_tools: vec!["terminal".into()],
+            model_name: None,
+            date: "2026-01-01".to_string(),
+            user_agents_md: None,
+            sandboxing: false,
+            is_linux: false,
+            is_windows: false,
+            shell: "bash".to_string(),
+        };
+        let templates = Templates::new();
+        let disabled = template.render(&templates).expect("render terminal prompt");
+        assert!(disabled.contains("xdg-open"));
+        assert!(!disabled.contains("action=open"));
+        template.available_tools.push("browser".into());
+        let enabled = template.render(&templates).expect("render browser prompt");
+        for instruction in [
+            "Luma Browser",
+            "action=open",
+            "action=snapshot",
+            "--open",
+            "actual URL and port",
+        ] {
+            assert!(enabled.contains(instruction), "missing {instruction}");
+        }
+    }
+
+    #[test]
     fn test_system_prompt_renders_user_agents_md_before_project_rules() {
         use prompt_store::{ProjectContext, RulesFileContext, WorktreeContext};
         use util::rel_path::RelPath;

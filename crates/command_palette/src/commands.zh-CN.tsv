@@ -6,6 +6,7 @@ auto_update	自动更新
 bedrock	Bedrock
 branch_picker	分支选择器
 branches	分支
+browser	浏览器
 buffer_search	文件内搜索
 call_hierarchy	调用层次结构
 channel_modal	频道对话框
@@ -299,6 +300,7 @@ DismissMessage	关闭消息
 DismissThreadSearch	关闭会话搜索
 DisplayCursorNames	显示光标名称
 DownloadFromRemote	从远程下载
+DraftPullRequest	起草拉取请求
 DropCurrentStash	删除当前储藏
 DropStashItem	删除储藏项
 DumpAccessibilityTree	导出无障碍树
@@ -338,11 +340,13 @@ FetchFrom	从指定远程获取更新
 FileBugReport	报告问题
 FileHistory	文件历史
 FindAllReferences	查找所有引用
+FindInPage	在页面中查找
 FindNextMatch	查找下一个匹配项
 FindPreviousMatch	查找上一个匹配项
 Finish	完成
 FirstEntry	第一项
 FitToView	适应视图
+FocusAddress	聚焦地址栏
 FocusAgent	聚焦智能体
 FocusBreakpointList	聚焦断点列表
 FocusChanges	聚焦更改
@@ -673,10 +677,12 @@ RemoveFromProject	从项目中移除
 RemoveSelected	移除选中项
 RemoveSelectedThread	移除选中会话
 RemoveWatch	移除监视
+ReloadPage	重新加载页面
 Rename	重命名
 RenameSelectedThread	重命名选中会话
 ReopenClosedItem	重新打开已关闭的项
 ReopenLastPicker	重新打开上次的选择器
+ReopenClosedTab	重新打开已关闭的标签页
 ReplaceAll	全部替换
 ReplaceNext	替换下一项
 RequestFeature	请求新功能
@@ -954,6 +960,7 @@ ToggleFillCoAuthors	切换自动填充共同作者
 ToggleFillCommitEditor	切换填充提交编辑器
 ToggleFilterMenu	切换筛选菜单
 ToggleFilters	切换筛选条件
+ToggleDevTools	切换开发者工具
 ToggleFocus	切换焦点
 ToggleFocusNav	切换导航焦点
 ToggleFold	切换折叠

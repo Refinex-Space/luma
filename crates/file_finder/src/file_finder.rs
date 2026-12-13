@@ -402,7 +402,6 @@ pub struct FileFinderDelegate {
     file_finder: WeakEntity<FileFinder>,
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
-    channel_store: Option<Entity<ChannelStore>>,
     search_count: usize,
     latest_search_id: usize,
     latest_search_did_cancel: bool,
@@ -1072,16 +1071,10 @@ impl FileFinderDelegate {
         cx: &mut Context<FileFinder>,
     ) -> Self {
         Self::subscribe_to_updates(&project, window, cx);
-        let channel_store = if FileFinderSettings::get_global(cx).include_channels {
-            ChannelStore::try_global(cx)
-        } else {
-            None
-        };
         Self {
             file_finder,
             workspace,
             project,
-            channel_store,
             search_count: 0,
             latest_search_id: 0,
             latest_search_did_cancel: false,
@@ -1104,11 +1097,37 @@ impl FileFinderDelegate {
         }
     }
 
+    fn include_channels(cx: &App) -> bool {
+        client::CollaborationSettings::get_global(cx).enabled
+            && FileFinderSettings::get_global(cx).include_channels
+    }
+
     fn subscribe_to_updates(
         project: &Entity<Project>,
         window: &mut Window,
         cx: &mut Context<FileFinder>,
     ) {
+        let mut include_channels = Self::include_channels(cx);
+        cx.observe_global_in::<SettingsStore>(window, move |finder, window, cx| {
+            let enabled = Self::include_channels(cx);
+            if include_channels != enabled {
+                include_channels = enabled;
+                finder.picker.update(cx, |picker, cx| {
+                    if !enabled {
+                        let delegate = &mut picker.delegate;
+                        delegate
+                            .matches
+                            .matches
+                            .retain(|entry| !matches!(entry, Match::Channel { .. }));
+                        delegate.selected_index = delegate
+                            .selected_index
+                            .min(delegate.matches.len().saturating_sub(1));
+                    }
+                    picker.refresh(window, cx);
+                });
+            }
+        })
+        .detach();
         cx.subscribe_in(project, window, |file_finder, _, event, window, cx| {
             match event {
                 project::Event::WorktreeUpdatedEntries(_, _) => {
@@ -1428,7 +1447,9 @@ impl FileFinderDelegate {
             );
 
             // Add channel matches
-            if let Some(channel_store) = &self.channel_store {
+            if Self::include_channels(cx)
+                && let Some(channel_store) = ChannelStore::try_global(cx)
+            {
                 let channel_store = channel_store.read(cx);
                 let channels: Vec<_> = channel_store.channels().cloned().collect();
                 if !channels.is_empty() {
@@ -1942,6 +1963,9 @@ impl FileFinderDelegate {
 
         // Channel matches always dismiss the finder.
         if let Match::Channel { channel_id, .. } = &m {
+            if !Self::include_channels(cx) {
+                return;
+            }
             let channel_id = channel_id.0;
             let finder = self.file_finder.clone();
             window.dispatch_action(OpenChannelNotesById { channel_id }.boxed_clone(), cx);

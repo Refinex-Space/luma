@@ -1,10 +1,10 @@
 use anyhow::{Result, anyhow};
 use credentials_provider::CredentialsProvider;
-use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 
 use gpui::{App, AsyncApp, Context, Entity, SharedString, Task, Window};
-use http_client::HttpClient;
+use http_client::{HttpClient, StatusCode};
 use language_model::{
     AuthenticateError, CompactionResult, FastModeConfirmation, IconOrSvg, InlineDescription,
     LanguageModel, LanguageModelClient, LanguageModelCompletionError,
@@ -12,12 +12,66 @@ use language_model::{
     LanguageModelProviderName, LanguageModelProviderState, LanguageModelRequest, ModelRateLimiters,
     ProviderSettingsView, unavailable_error,
 };
-use openai_subscribed::{ChatGptModel, PROVIDER_ID, PROVIDER_NAME, State, language_model};
+use openai_subscribed::{
+    ChatGptModel, PROVIDER_ID, PROVIDER_NAME, State, SubscriptionError, language_model,
+};
 use std::sync::Arc;
 use ui::{ConfiguredApiCard, prelude::*};
 
-const SUBSCRIPTION_DESCRIPTION: &str =
-    "Sign in with your ChatGPT Plus or Pro subscription to use OpenAI models in Luma's agent.";
+fn subscription_description() -> &'static str {
+    ui::t("Sign in with your ChatGPT subscription to use OpenAI models in Luma.")
+}
+
+fn subscription_error_message(error: SubscriptionError) -> &'static str {
+    match error {
+        SubscriptionError::Http(StatusCode::UNAUTHORIZED)
+        | SubscriptionError::SessionExpired
+        | SubscriptionError::NoCredentials => ui::t("Sign in to ChatGPT again."),
+        SubscriptionError::Http(StatusCode::FORBIDDEN) => {
+            ui::t("ChatGPT denied access. Check your subscription.")
+        }
+        SubscriptionError::Http(StatusCode::TOO_MANY_REQUESTS) => {
+            ui::t("Too many ChatGPT requests. Try again later.")
+        }
+        SubscriptionError::Http(status) if status.is_server_error() => {
+            ui::t("ChatGPT is temporarily unavailable. Try again later.")
+        }
+        SubscriptionError::Http(_) => ui::t("ChatGPT could not complete this request."),
+        SubscriptionError::Connection
+        | SubscriptionError::TimedOut
+        | SubscriptionError::ResponseRead => {
+            ui::t("Could not connect to ChatGPT. Check your connection and retry.")
+        }
+        SubscriptionError::InvalidResponse => {
+            ui::t("ChatGPT returned an invalid response. Try again.")
+        }
+        SubscriptionError::NoVisibleModels => ui::t("ChatGPT returned no available models."),
+        SubscriptionError::SignIn => ui::t("ChatGPT sign-in failed. Try again."),
+        SubscriptionError::SessionChanged => ui::t("Your ChatGPT account changed. Please retry."),
+        SubscriptionError::ReadCredentials => ui::t("Cannot read system credentials"),
+        SubscriptionError::SaveCredentials => ui::t("Cannot store system credentials"),
+        SubscriptionError::DeleteCredentials => {
+            ui::t("Could not remove saved ChatGPT credentials. Retry signing out.")
+        }
+    }
+}
+
+fn translate_completion_error(
+    mut error: LanguageModelCompletionError,
+) -> LanguageModelCompletionError {
+    match &mut error {
+        LanguageModelCompletionError::ProviderRejection { message, .. } => {
+            *message = ui::t(message).to_owned();
+        }
+        LanguageModelCompletionError::Other(source) => {
+            if let Some(error) = source.downcast_ref::<SubscriptionError>() {
+                *source = anyhow!(subscription_error_message(*error));
+            }
+        }
+        _ => {}
+    }
+    error
+}
 
 pub struct OpenAiSubscribedProvider {
     state: Entity<State>,
@@ -140,7 +194,7 @@ impl LanguageModelProvider for OpenAiSubscribedProvider {
         let description = if is_authenticated {
             None
         } else {
-            Some(InlineDescription::Text(SUBSCRIPTION_DESCRIPTION.into()))
+            Some(InlineDescription::Text(subscription_description().into()))
         };
 
         Some(ProviderSettingsView::Inline(
@@ -150,9 +204,12 @@ impl LanguageModelProvider for OpenAiSubscribedProvider {
                 create_view: Arc::new({
                     let state = self.state.clone();
                     move |_window, cx| {
-                        cx.new(|_cx| ConfigurationView {
-                            state: state.clone(),
-                            compact: true,
+                        cx.new(|cx| {
+                            cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                            ConfigurationView {
+                                state: state.clone(),
+                                compact: true,
+                            }
                         })
                         .into()
                     }
@@ -162,15 +219,11 @@ impl LanguageModelProvider for OpenAiSubscribedProvider {
     }
 
     fn authentication_error_message(&self) -> SharedString {
-        "Your ChatGPT subscription session is invalid or has expired. \
-        Sign in again via Settings > AI > LLM Providers to continue."
-            .into()
+        ui::t("Your ChatGPT session expired. Sign out and sign in again in Settings > AI > LLM Providers.").into()
     }
 
     fn missing_credentials_error_message(&self) -> SharedString {
-        "You are not signed in to your ChatGPT account. \
-        Sign in via Settings > AI > LLM Providers to continue."
-            .into()
+        ui::t("Sign in to ChatGPT in Settings > AI > LLM Providers.").into()
     }
 
     fn fast_mode_confirmation(&self, _cx: &App) -> Option<FastModeConfirmation> {
@@ -197,7 +250,21 @@ impl LanguageModelClient for OpenAiSubscribedProvider {
             Err(error) => return async move { Err(error) }.boxed(),
         };
         let request_limiter = self.request_limiters.for_model(&model.id);
-        openai_subscribed::stream_completion(&config, &self.state, &request_limiter, request, cx)
+        let stream = openai_subscribed::stream_completion(
+            &config,
+            &self.state,
+            &request_limiter,
+            request,
+            cx,
+        );
+        async move {
+            Ok(stream
+                .await
+                .map_err(translate_completion_error)?
+                .map_err(translate_completion_error)
+                .boxed())
+        }
+        .boxed()
     }
 
     fn compact(
@@ -211,7 +278,9 @@ impl LanguageModelClient for OpenAiSubscribedProvider {
             Err(error) => return async move { Err(error) }.boxed(),
         };
         let request_limiter = self.request_limiters.for_model(&model.id);
-        openai_subscribed::compact(&config, &self.state, &request_limiter, request, cx)
+        let compaction =
+            openai_subscribed::compact(&config, &self.state, &request_limiter, request, cx);
+        async move { compaction.await.map_err(translate_completion_error) }.boxed()
     }
 }
 
@@ -229,10 +298,16 @@ impl Render for ConfigurationView {
         if state.is_authenticated() {
             let label = state
                 .email()
-                .map(|e| format!("Signed in as {e}"))
+                .map(|email| ui::t("Signed in as {}").replace("{}", email))
                 .unwrap_or_else(|| ui::t("Signed in").to_string());
             let model_catalog_error = state.model_catalog_error();
-
+            let source = if state.uses_account_models() {
+                ui::t("Models from your ChatGPT account")
+            } else if model_catalog_error.is_none() {
+                ui::t("Using built-in models while loading your account’s list…")
+            } else {
+                ui::t("Using the built-in model list. Availability may vary.")
+            };
             let state_entity = self.state.clone();
 
             return v_flex()
@@ -246,17 +321,31 @@ impl Render for ConfigurationView {
                                 .detach_and_log_err(cx);
                         })),
                 )
+                .child(
+                    Label::new(source)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
                 .when_some(model_catalog_error, |this, error| {
                     this.child(
                         h_flex()
+                            .min_w_0()
+                            .flex_wrap()
                             .gap_1()
-                            .justify_center()
                             .child(
-                                Icon::new(IconName::XCircle)
-                                    .color(Color::Error)
-                                    .size(IconSize::Small),
+                                Label::new(subscription_error_message(error))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Warning),
                             )
-                            .child(Label::new(error).color(Color::Muted)),
+                            .child(
+                                Button::new("retry-chatgpt-models", ui::t("Refresh Models"))
+                                    .size(ButtonSize::Default)
+                                    .start_icon(Icon::new(IconName::RotateCw).size(IconSize::Small))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state
+                                            .update(cx, |state, cx| state.retry_model_catalog(cx));
+                                    })),
+                            ),
                     )
                 })
                 .into_any_element();
@@ -277,7 +366,7 @@ impl Render for ConfigurationView {
         v_flex()
             .gap_2()
             .when(!self.compact, |this| {
-                this.child(Label::new(SUBSCRIPTION_DESCRIPTION))
+                this.child(Label::new(subscription_description()))
             })
             .child(
                 h_flex()
@@ -315,7 +404,18 @@ impl Render for ConfigurationView {
                                 .color(Color::Error)
                                 .size(IconSize::Small),
                         )
-                        .child(Label::new(error).color(Color::Muted)),
+                        .child(Label::new(subscription_error_message(error)).color(Color::Error))
+                        .when(error == SubscriptionError::DeleteCredentials, |this| {
+                            this.child(
+                                Button::new("retry-chatgpt-sign-out", ui::t("Retry Sign Out"))
+                                    .size(ButtonSize::Default)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state
+                                            .update(cx, |state, cx| state.sign_out(cx))
+                                            .detach_and_log_err(cx);
+                                    })),
+                            )
+                        }),
                 )
             })
             .into_any_element()

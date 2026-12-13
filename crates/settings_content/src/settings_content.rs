@@ -422,6 +422,11 @@ pub struct SettingsContent {
     /// Default: Zed
     pub base_keymap: Option<BaseKeymapContent>,
 
+    /// Enable real-time collaboration through Zed. Turning this off ends calls and sharing.
+    ///
+    /// Default: false
+    pub enable_collaboration: Option<bool>,
+
     /// Configuration for the collab panel visual settings.
     pub collaboration_panel: Option<PanelSettingsContent>,
 
@@ -489,19 +494,16 @@ pub struct SettingsContent {
     /// Default: off
     pub reduce_motion: Option<ReduceMotionMode>,
 
-    /// The URL of the Zed server to connect to.
+    /// The URL of the Zed server to connect to. Changes apply after restarting Luma.
     pub server_url: Option<String>,
 
-    /// The URL used as the key for credential storage.
-    ///
-    /// When set, credentials are stored under this URL instead of `server_url`.
-    /// This allows running multiple Zed instances side by side without them
-    /// overwriting each other's keychain entries.
+    /// Optional partition for Luma's Zed account credentials on this server.
+    /// Changing the partition takes effect after restart and requires signing in again.
     pub credentials_url: Option<String>,
 
     /// Configuration for session-related features
     pub session: Option<SessionSettingsContent>,
-    /// Control what info is collected by Zed.
+    /// Control optional client telemetry.
     pub telemetry: Option<TelemetrySettingsContent>,
 
     /// Configuration of the terminal in Zed.
@@ -607,7 +609,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
         ui_language, call_hierarchy, command_palette, file_finder, database_panel, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
-        agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
+        agent_servers, audio, auto_update, base_keymap, enable_collaboration, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
@@ -810,13 +812,13 @@ impl From<Option<String>> for AudioOutputDeviceName {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Debug, MergeFrom)]
 pub struct TelemetrySettingsContent {
-    /// Send debug info like crash reports.
+    /// Send crash reports to the endpoint configured for this build, if available.
     ///
-    /// Default: true
+    /// Default: false
     pub diagnostics: Option<bool>,
-    /// Send anonymized usage data like what languages you're using Luma with.
+    /// Send usage data and device identifiers to the configured server (Zed by default).
     ///
-    /// Default: true
+    /// Default: false
     pub metrics: Option<bool>,
     /// Allow sending requests to Anthropic models that cannot be offered with
     /// Zero Data Retention.
@@ -828,8 +830,8 @@ pub struct TelemetrySettingsContent {
 impl Default for TelemetrySettingsContent {
     fn default() -> Self {
         Self {
-            diagnostics: Some(true),
-            metrics: Some(true),
+            diagnostics: Some(false),
+            metrics: Some(false),
             anthropic_retention: Some(false),
         }
     }

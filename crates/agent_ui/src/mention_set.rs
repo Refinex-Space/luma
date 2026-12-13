@@ -13,8 +13,8 @@ use editor::{
 use fs::Fs;
 use futures::{AsyncReadExt as _, FutureExt as _, future::Shared};
 use gpui::{
-    AppContext, Context, Empty, Entity, EntityId, Image, ImageFormat, Img, SharedString, Task,
-    WeakEntity,
+    AppContext, Context, Empty, Entity, EntityId, Image, ImageFormat, Img, SharedString,
+    StyledImage, Task, WeakEntity,
 };
 use http_client::{AsyncBody, HttpClientWithUrl};
 use language::Buffer;
@@ -33,7 +33,7 @@ use std::{
     sync::Arc,
 };
 use text::OffsetRangeExt;
-use ui::{Disclosure, Toggleable, prelude::*};
+use ui::{Disclosure, Toggleable, Tooltip, prelude::*, utils::replace_control_characters};
 use util::{ResultExt, debug_panic, rel_path::RelPath};
 use workspace::{Workspace, notifications::NotifyResultExt as _};
 
@@ -110,19 +110,26 @@ impl MentionSet {
         }
     }
 
+    pub(super) fn attachment(&self, id: CreaseId, cx: &App) -> Option<&Entity<LoadingContext>> {
+        self.crease_entities
+            .get(&id)
+            .filter(|entity| entity.read(cx).is_attachment())
+    }
+
     pub fn insert_mention(
         &mut self,
         crease_id: CreaseId,
         uri: MentionUri,
         task: MentionTask,
         crease_entity: Option<Entity<LoadingContext>>,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) {
         self.mentions.insert(crease_id, (uri, task));
         if let Some(entity) = crease_entity {
             self.crease_entities.insert(crease_id, entity);
         }
         self.recompute_disambiguation(cx);
+        cx.notify();
     }
 
     /// Creates the appropriate confirmation task for a mention based on its URI type.
@@ -363,6 +370,9 @@ impl MentionSet {
             drop(tx);
             if result.is_none() {
                 this.update(cx, |this, cx| {
+                    if !this.mentions.contains_key(&crease_id) {
+                        return;
+                    }
                     editor.update(cx, |editor, cx| {
                         // Remove mention
                         editor.edit([(start_anchor..end_anchor, "")], cx);
@@ -1077,6 +1087,9 @@ pub(crate) async fn insert_images_as_context(
             .notify_workspace_async_err(workspace.clone(), cx)
             .is_none()
         {
+            if !mention_set.read_with(cx, |store, _| store.mentions.contains_key(&crease_id)) {
+                continue;
+            }
             editor.update(cx, |editor, cx| {
                 editor.edit([(start_anchor..end_anchor, "")], cx);
             });
@@ -1106,7 +1119,7 @@ fn image_format_from_external_content(format: image::ImageFormat) -> Option<Imag
 
 // Case-insensitive so that e.g. `foo.PNG` is recognized the same as `foo.png`.
 // SVG is excluded because it is handled separately.
-fn is_raster_image_path(path: &Path) -> bool {
+pub(super) fn is_raster_image_path(path: &Path) -> bool {
     let Some(extension) = path.extension().and_then(OsStr::to_str) else {
         return false;
     };
@@ -1174,10 +1187,22 @@ pub(crate) fn insert_crease_for_mention(
             cx.weak_entity(),
             cx,
         );
-        let placeholder = FoldPlaceholder {
-            render,
-            merge_adjacent: false,
-            ..Default::default()
+        let attachment = crease_entity.read(cx).is_attachment();
+        // Keep the source range for serialization, selection and prompt enhancement.
+        // Only the display fold absorbs the separator inserted after an attachment.
+        let placeholder = if attachment {
+            FoldPlaceholder {
+                render: Arc::new(|_, _, _| div().size_0().into_any_element()),
+                constrain_width: false,
+                merge_adjacent: false,
+                ..Default::default()
+            }
+        } else {
+            FoldPlaceholder {
+                render,
+                merge_adjacent: false,
+                ..Default::default()
+            }
         };
 
         let crease = Crease::Inline {
@@ -1192,9 +1217,16 @@ pub(crate) fn insert_crease_for_mention(
         };
 
         let ids = editor.insert_creases(vec![crease.clone()], cx);
-        editor.fold_creases(vec![crease], false, window, cx);
+        let mut display = crease;
+        if attachment
+            && snapshot.chars_at(end).next() == Some(' ')
+            && let Crease::Inline { range, .. } = &mut display
+        {
+            range.end = snapshot.anchor_before(end.to_offset(&snapshot) + 1usize);
+        }
+        editor.fold_creases(vec![display], false, window, cx);
 
-        Some((ids[0], crease_entity))
+        Some((*ids.first()?, crease_entity))
     })?;
 
     let (crease_id, crease_entity) = crease_id;
@@ -1396,7 +1428,22 @@ fn render_mention_fold_button(
     Entity<LoadingContext>,
 ) {
     let loading = cx.new(|cx| {
+        let is_image =
+            image_task.is_some() || matches!(mention_uri, Some(MentionUri::PastedImage { .. }));
         let loading = cx.spawn(async move |this, cx| {
+            if let Some(preview) = image_task {
+                match preview.await {
+                    Ok(image) => {
+                        this.update(cx, |this: &mut LoadingContext, cx| {
+                            image.claim_asset(cx);
+                            this.image = Some(image);
+                            cx.notify();
+                        })
+                        .log_err();
+                    }
+                    Err(error) => log::warn!("Attachment preview unavailable: {error}"),
+                }
+            }
             loading_finished.recv().await;
             this.update(cx, |this: &mut LoadingContext, cx| {
                 this.loading = None;
@@ -1404,6 +1451,12 @@ fn render_mention_fold_button(
             })
             .ok();
         });
+        cx.on_release(|this: &mut LoadingContext, cx| {
+            if let Some(image) = this.image.take() {
+                image.release_asset(cx);
+            }
+        })
+        .detach();
         LoadingContext {
             id: cx.entity_id(),
             label,
@@ -1414,7 +1467,8 @@ fn render_mention_fold_button(
             range,
             editor,
             loading: Some(loading),
-            image: image_task.clone(),
+            is_image,
+            image: None,
         }
     });
     let loading_clone = loading.clone();
@@ -1433,11 +1487,118 @@ pub struct LoadingContext {
     range: Range<Anchor>,
     editor: WeakEntity<Editor>,
     loading: Option<Task<()>>,
-    image: Option<Shared<Task<Result<Arc<Image>, String>>>>,
+    pub(super) is_image: bool,
+    image: Option<Arc<Image>>,
+}
+
+impl LoadingContext {
+    fn is_attachment(&self) -> bool {
+        self.is_image || matches!(self.mention_uri, Some(MentionUri::File { .. }))
+    }
+
+    fn attachment_card(&self, cx: &App) -> AnyElement {
+        use gpui::ObjectFit;
+        let colors = cx.theme().colors();
+        let card = h_flex()
+            .id(("preview", self.id))
+            .size_full()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(colors.border_variant)
+            .bg(colors.panel_background)
+            .when_some(
+                self.mention_uri.clone().zip(self.workspace.clone()),
+                |card, (uri, workspace)| {
+                    card.when(matches!(uri, MentionUri::File { .. }), |card| {
+                        card.cursor_pointer().on_click(move |_, window, cx| {
+                            crate::ui::open_mention_uri(uri.clone(), &workspace, window, cx);
+                        })
+                    })
+                },
+            );
+        if self.is_image {
+            let fallback = || {
+                Icon::new(IconName::Image)
+                    .color(Color::Muted)
+                    .into_any_element()
+            };
+            let image = self.image.clone();
+            return card
+                .justify_center()
+                .map(|card| {
+                    if let Some(image) = image {
+                        card.child(
+                            gpui::img(image.clone())
+                                .size_full()
+                                .rounded_lg()
+                                .object_fit(ObjectFit::Cover)
+                                .with_fallback(fallback),
+                        )
+                        .tooltip(move |_, cx| cx.new(|_| ImageHover(image.clone())).into())
+                        .tooltip_show_delay(std::time::Duration::from_millis(850))
+                    } else {
+                        card.child(fallback())
+                            .tooltip(Tooltip::text(self.label.clone()))
+                    }
+                })
+                .into_any_element();
+        }
+        let file_type = Path::new(self.label.as_ref())
+            .extension()
+            .and_then(OsStr::to_str)
+            .filter(|ext| {
+                !ext.is_empty() && ext.len() <= 12 && ext.chars().all(char::is_alphanumeric)
+            })
+            .map(str::to_uppercase)
+            .unwrap_or_else(|| ui::t("File").into());
+        let name = replace_control_characters(&self.label).into_owned();
+        card.px_2()
+            .gap_2()
+            .hover(|card| card.border_color(colors.border))
+            .tooltip(Tooltip::text(
+                self.tooltip.clone().unwrap_or_else(|| self.label.clone()),
+            ))
+            .child(
+                h_flex()
+                    .size_9()
+                    .flex_none()
+                    .justify_center()
+                    .rounded_md()
+                    .bg(colors.element_background)
+                    .child(Icon::from_path(self.icon.clone()).size(IconSize::Medium)),
+            )
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .pr_1()
+                    .child(
+                        Label::new(name)
+                            .truncate_middle()
+                            .weight(gpui::FontWeight::MEDIUM),
+                    )
+                    .child(
+                        Label::new(if self.loading.is_some() {
+                            ui::t("Loading…").to_owned()
+                        } else {
+                            file_type
+                        })
+                        .color(Color::Muted)
+                        .size(LabelSize::Small)
+                        .truncate(),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for LoadingContext {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_attachment() {
+            return self.attachment_card(cx);
+        }
         let is_in_text_selection = self
             .editor
             .update(cx, |editor, cx| editor.is_range_selected(&self.range, cx))
@@ -1453,45 +1614,21 @@ impl Render for LoadingContext {
             .when_some(self.tooltip.clone(), |this, tooltip_text| {
                 this.tooltip(tooltip_text)
             })
-            .when_some(self.image.clone(), |this, image_task| {
-                this.image_preview(move |_, cx| {
-                    let image = image_task.peek().cloned().transpose().ok().flatten();
-                    let image_task = image_task.clone();
-                    cx.new::<ImageHover>(|cx| ImageHover {
-                        image,
-                        _task: cx.spawn(async move |this, cx| {
-                            if let Ok(image) = image_task.clone().await {
-                                this.update(cx, |this, cx| {
-                                    if this.image.replace(image).is_none() {
-                                        cx.notify();
-                                    }
-                                })
-                                .ok();
-                            }
-                        }),
-                    })
-                    .into()
-                })
-            })
+            .into_any_element()
     }
 }
 
-struct ImageHover {
-    image: Option<Arc<Image>>,
-    _task: Task<()>,
-}
+struct ImageHover(Arc<Image>);
 
 impl Render for ImageHover {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(image) = self.image.clone() {
-            div()
-                .p_1p5()
-                .elevation_2(cx)
-                .child(gpui::img(image).h_auto().max_w_96().rounded_sm())
-                .into_any_element()
-        } else {
-            gpui::Empty.into_any_element()
-        }
+        div().p_1().elevation_2(cx).child(
+            gpui::img(self.0.clone())
+                .w(px(216.))
+                .h(px(144.))
+                .object_fit(gpui::ObjectFit::ScaleDown)
+                .rounded_md(),
+        )
     }
 }
 

@@ -1,3 +1,6 @@
+mod work_plan;
+pub use work_plan::{WorkPhase, WorkPlan, WorkStepState};
+
 use crate::{
     ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
     CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
@@ -40,13 +43,13 @@ use gpui::{
 };
 use heck::ToSnakeCase as _;
 use language_model::{
-    CompletionIntent, LanguageModel, LanguageModelCompletionError, LanguageModelCompletionEvent,
-    LanguageModelId, LanguageModelImage, LanguageModelProviderId, LanguageModelRegistry,
-    LanguageModelRequest, LanguageModelRequestMessage, LanguageModelRequestTool,
-    LanguageModelToolChoice, LanguageModelToolResult, LanguageModelToolResultContent,
-    LanguageModelToolUse, LanguageModelToolUseId, MessageContent, PromptCompactionStrategy,
-    ProviderErrorCategory, Role, SelectedModel, Speed, StopReason, TokenUsage,
-    ZED_CLOUD_PROVIDER_ID,
+    CompactedContext, CompletionIntent, LanguageModel, LanguageModelCompletionError,
+    LanguageModelCompletionEvent, LanguageModelId, LanguageModelImage, LanguageModelProviderId,
+    LanguageModelRegistry, LanguageModelRequest, LanguageModelRequestMessage,
+    LanguageModelRequestTool, LanguageModelToolChoice, LanguageModelToolResult,
+    LanguageModelToolResultContent, LanguageModelToolUse, LanguageModelToolUseId, MessageContent,
+    PromptCompactionStrategy, ProviderErrorCategory, Role, SelectedModel, Speed, StopReason,
+    TokenUsage, ZED_CLOUD_PROVIDER_ID,
 };
 use project::{Project, trusted_worktrees::TrustedWorktrees};
 use prompt_store::ProjectContext;
@@ -224,27 +227,80 @@ pub enum Message {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum CompactionInfo {
     Summary(SharedString),
+    // Older recordings lack the model and payload format needed for safe replay.
     ProviderNative {
         provider: LanguageModelProviderId,
         items: Vec<serde_json::Value>,
     },
+    Explicit {
+        provider: LanguageModelProviderId,
+        model: LanguageModelId,
+        context: CompactedContext,
+    },
 }
 
 impl CompactionInfo {
-    fn to_request(&self) -> Vec<LanguageModelRequestMessage> {
+    fn summary(&self) -> Option<&str> {
         match self {
-            Self::Summary(summary) => vec![LanguageModelRequestMessage {
-                role: Role::User,
-                content: vec![format!(
-                    "The previous conversation was compacted. Use this summary as context:\n\n{}",
-                    summary
-                )
-                .into()],
-                cache: false,
-                reasoning_details: None,
-            }],
-            Self::ProviderNative { .. } => Vec::new(),
+            Self::Summary(summary) => Some(summary),
+            Self::Explicit {
+                context: CompactedContext::Summary { content, .. },
+                ..
+            } if !content.trim().is_empty() => Some(content),
+            _ => None,
         }
+    }
+
+    fn valid_context(model: &LanguageModel, context: &CompactedContext) -> bool {
+        let state = match context {
+            CompactedContext::ProviderState(state) => Some(state),
+            CompactedContext::Summary {
+                content,
+                provider_state,
+            } => {
+                if content.trim().is_empty() {
+                    return false;
+                }
+                provider_state.as_ref()
+            }
+        };
+        state.is_none_or(|state| {
+            state.provider_id() == &model.upstream_provider_id()
+                && !state.format().trim().is_empty()
+                && !state.payload().trim().is_empty()
+        })
+    }
+
+    fn context_for(&self, target: &LanguageModel) -> Option<&CompactedContext> {
+        match self {
+            Self::Explicit {
+                provider,
+                model,
+                context,
+            } if target.supports_explicit_compaction()
+                && provider == &target.provider_id
+                && model == &target.id
+                && Self::valid_context(target, context) =>
+            {
+                Some(context)
+            }
+            _ => None,
+        }
+    }
+
+    fn to_request(&self) -> Vec<LanguageModelRequestMessage> {
+        let Some(summary) = self.summary() else {
+            return Vec::new();
+        };
+        vec![LanguageModelRequestMessage {
+            role: Role::User,
+            content: vec![format!(
+                "The previous conversation was compacted. Use this summary as context:\n\n{summary}"
+            )
+            .into()],
+            cache: false,
+            reasoning_details: None,
+        }]
     }
 }
 
@@ -281,12 +337,10 @@ impl Message {
             Message::User(message) => message.to_markdown(),
             Message::Agent(message) => message.to_markdown(),
             Message::Resume => "[resume]\n".into(),
-            Message::Compaction(CompactionInfo::Summary(summary)) => {
-                format!("## Context Compaction (Completed)\n\n{summary}\n\n")
-            }
-            Message::Compaction(CompactionInfo::ProviderNative { .. }) => {
-                "## Context Compaction (Completed)\n\n".into()
-            }
+            Message::Compaction(info) => match info.summary() {
+                Some(summary) => format!("## Context Compaction (Completed)\n\n{summary}\n\n"),
+                None => "## Context Compaction (Completed)\n\n".into(),
+            },
         }
     }
 
@@ -300,6 +354,8 @@ impl Message {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sent_at: Option<DateTime<Utc>>,
     pub id: ClientUserMessageId,
     pub content: Arc<[UserMessageContent]>,
 }
@@ -756,6 +812,8 @@ impl AgentMessage {
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sent_at: Option<DateTime<Utc>>,
     pub(crate) content: Vec<AgentMessageContent>,
     pub(crate) tool_results: IndexMap<LanguageModelToolUseId, LanguageModelToolResult>,
     pub(crate) reasoning_details: Option<Arc<serde_json::Value>>,
@@ -774,6 +832,9 @@ pub enum AgentMessageContent {
 
 pub trait TerminalHandle {
     fn id(&self, cx: &AsyncApp) -> Result<acp_v2::TerminalId>;
+    fn write_input(&self, _input: Vec<u8>, _cx: &AsyncApp) -> Result<()> {
+        Err(anyhow!("Terminal input is not supported"))
+    }
     fn current_output(&self, cx: &AsyncApp) -> Result<ProcessOutput>;
     fn wait_for_exit(&self, cx: &AsyncApp) -> Result<Shared<Task<acp_v2::TerminalExitStatus>>>;
     fn kill(&self, cx: &AsyncApp) -> Result<()>;
@@ -800,6 +861,24 @@ pub trait ThreadEnvironment {
         sandbox_wrap: Option<acp_thread::SandboxWrap>,
         cx: &mut AsyncApp,
     ) -> Task<Result<Rc<dyn TerminalHandle>>>;
+
+    fn create_terminal_with_options(
+        &self,
+        command: String,
+        extra_env: Vec<(String, String)>,
+        cwd: Option<PathBuf>,
+        output_byte_limit: Option<u64>,
+        sandbox_wrap: Option<acp_thread::SandboxWrap>,
+        options: acp_thread::TerminalLaunchOptions,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<Rc<dyn TerminalHandle>>> {
+        if let Some(before_spawn) = options.before_spawn
+            && let Err(error) = cx.update(|cx| before_spawn(cx))
+        {
+            return Task::ready(Err(error));
+        }
+        self.create_terminal(command, extra_env, cwd, output_byte_limit, sandbox_wrap, cx)
+    }
 
     fn create_subagent(
         &self,
@@ -914,7 +993,7 @@ pub struct AvailableModel {
 #[derive(Debug)]
 pub enum ThreadEvent {
     UserMessage(UserMessage),
-    AgentText(String),
+    AgentText(String, Option<DateTime<Utc>>),
     AgentThinking(String),
     ToolCallUpdate(acp_thread::ToolCallUpdate),
     ToolCallAuthorization(ToolCallAuthorization),
@@ -1106,6 +1185,11 @@ impl ToolPermissionContext {
                     extract_url_pattern(value),
                     extract_url_pattern_display(value),
                 )
+            } else if tool_name == crate::browser::BrowserTool::NAME {
+                (
+                    Some(format!("^{}$", regex::escape(value))),
+                    Some(value.to_owned()),
+                )
             } else {
                 (None, None)
             }
@@ -1150,14 +1234,18 @@ impl ToolPermissionContext {
             };
 
         if shell_supports_always_allow {
-            push_choice(
-                format!("Always for {}", tool_name.replace('_', " ")),
-                format!("always_allow:{}", tool_name),
-                format!("always_deny:{}", tool_name),
-                acp_v2::PermissionOptionKind::AllowAlways,
-                acp_v2::PermissionOptionKind::RejectAlways,
-                vec![],
-            );
+            // Persisting a snapshot grant must not silently permit opening
+            // other origins or submitting input on a subsequent page.
+            if tool_name != crate::browser::BrowserTool::NAME {
+                push_choice(
+                    format!("Always for {}", tool_name.replace('_', " ")),
+                    format!("always_allow:{}", tool_name),
+                    format!("always_deny:{}", tool_name),
+                    acp_v2::PermissionOptionKind::AllowAlways,
+                    acp_v2::PermissionOptionKind::RejectAlways,
+                    vec![],
+                );
+            }
 
             if let (Some(pattern), Some(display)) = (pattern, pattern_display) {
                 let button_text = if tool_name == TerminalTool::NAME {
@@ -1323,9 +1411,11 @@ pub(crate) struct StreamingSaveKey {
     profile_downgraded_for_restricted_workspace: bool,
     sandboxed_terminal_temp_dir: Option<PathBuf>,
     sandbox_grants: crate::db::DbSandboxGrants,
+    work_plan: Option<WorkPlan>,
 }
 
 pub struct Thread {
+    work_plan: Option<WorkPlan>,
     id: acp_v2::SessionId,
     prompt_id: PromptId,
     updated_at: DateTime<Utc>,
@@ -1387,6 +1477,7 @@ pub struct Thread {
     running_subagents: Vec<WeakEntity<Thread>>,
     inherits_parent_model_settings: bool,
     sandboxed_terminal_temp_dir: Option<PathBuf>,
+    terminal_sessions: crate::TerminalSessions,
     /// Sandbox permissions the user approved "for the rest of the thread".
     /// Shared with each tool call's event stream so repeated requests for
     /// already-granted permissions skip the approval prompt.
@@ -1485,6 +1576,7 @@ impl Thread {
         Self {
             id: acp_v2::SessionId::new(uuid::Uuid::new_v4().to_string()),
             prompt_id: PromptId::new(),
+            work_plan: None,
             updated_at: Utc::now(),
             title: None,
             pending_title_generation: None,
@@ -1530,6 +1622,7 @@ impl Thread {
             running_subagents: Vec::new(),
             inherits_parent_model_settings: true,
             sandboxed_terminal_temp_dir: None,
+            terminal_sessions: crate::TerminalSessions::new(cx.weak_entity()),
             sandbox_grants: Rc::new(RefCell::new(ThreadSandboxGrants::default())),
         }
     }
@@ -1616,7 +1709,9 @@ impl Thread {
                 Message::Agent(assistant_message) => {
                     for content in &assistant_message.content {
                         match content {
-                            AgentMessageContent::Text(text) => stream.send_text(text),
+                            AgentMessageContent::Text(text) => {
+                                stream.send_text(text, assistant_message.sent_at)
+                            }
                             AgentMessageContent::Thinking { text, .. } => {
                                 stream.send_thinking(text)
                             }
@@ -1638,20 +1733,12 @@ impl Thread {
                     let compaction_id = acp_thread::ContextCompactionId(
                         format!("replay-compaction-{message_ix}").into(),
                     );
-                    match info {
-                        CompactionInfo::Summary(summary) => {
-                            stream.send_context_compaction(
-                                compaction_id.clone(),
-                                acp_thread::ContextCompactionStatus::Completed,
-                            );
-                            stream.send_context_compaction_update(compaction_id, summary);
-                        }
-                        CompactionInfo::ProviderNative { .. } => {
-                            stream.send_context_compaction(
-                                compaction_id,
-                                acp_thread::ContextCompactionStatus::Completed,
-                            );
-                        }
+                    stream.send_context_compaction(
+                        compaction_id.clone(),
+                        acp_thread::ContextCompactionStatus::Completed,
+                    );
+                    if let Some(summary) = info.summary() {
+                        stream.send_context_compaction_update(compaction_id, summary);
                     }
                 }
             }
@@ -1862,6 +1949,7 @@ impl Thread {
         Self {
             id,
             prompt_id: PromptId::new(),
+            work_plan: db_thread.work_plan.map(WorkPlan::restored),
             title: if db_thread.title.is_empty() {
                 None
             } else {
@@ -1910,6 +1998,7 @@ impl Thread {
             running_subagents: Vec::new(),
             inherits_parent_model_settings: true,
             sandboxed_terminal_temp_dir: db_thread.sandboxed_terminal_temp_dir,
+            terminal_sessions: crate::TerminalSessions::new(cx.weak_entity()),
             sandbox_grants: Rc::new(RefCell::new(ThreadSandboxGrants::from_db(
                 &db_thread.sandbox_grants,
             ))),
@@ -2008,6 +2097,7 @@ impl Thread {
             }),
             sandboxed_terminal_temp_dir: self.sandboxed_terminal_temp_dir.clone(),
             sandbox_grants: self.sandbox_grants.borrow().to_db(),
+            work_plan: self.work_plan.clone(),
         };
 
         cx.background_spawn(async move {
@@ -2037,6 +2127,7 @@ impl Thread {
                 .profile_downgraded_for_restricted_workspace,
             sandboxed_terminal_temp_dir: self.sandboxed_terminal_temp_dir.clone(),
             sandbox_grants: self.sandbox_grants.borrow().to_db(),
+            work_plan: self.work_plan.clone(),
         }
     }
 
@@ -2331,6 +2422,10 @@ impl Thread {
 
         let language_registry = self.project.read(cx).languages().clone();
         if self.parent_thread_id().is_none() && self.project.read(cx).is_local() {
+            self.add_tool(crate::browser::BrowserTool::new(
+                self.project.clone(),
+                cx.weak_entity(),
+            ));
             self.add_tool(crate::DatabaseTool {
                 project: self.project.clone(),
                 thread: cx.entity_id(),
@@ -2366,11 +2461,14 @@ impl Thread {
         ));
         // Register terminal tool variants; `enabled_tools` exposes the one
         // matching the current sandbox state to the model as `terminal`.
-        self.add_tool(TerminalTool::new(self.project.clone(), environment.clone()));
-        self.add_tool(SandboxedTerminalTool::new(
-            self.project.clone(),
-            environment.clone(),
-        ));
+        let mut terminal = TerminalTool::new(self.project.clone(), environment.clone());
+        terminal.sessions = self.terminal_sessions.clone();
+        self.add_tool(terminal);
+        let mut sandboxed = SandboxedTerminalTool::new(self.project.clone(), environment.clone());
+        sandboxed.sessions = self.terminal_sessions.clone();
+        self.add_tool(sandboxed);
+        cx.on_release(|thread, cx| thread.stop_running_terminals(cx))
+            .detach();
         self.add_tool(WebSearchTool);
 
         self.add_tool(AskUserTool);
@@ -2386,9 +2484,10 @@ impl Thread {
         self.add_tool(ApplyCodeActionTool::new(
             self.project.clone(),
             code_action_store,
+            cx.weak_entity(),
         ));
         self.add_tool(GoToDefinitionTool::new(self.project.clone()));
-        self.add_tool(RenameTool::new(self.project.clone()));
+        self.add_tool(RenameTool::new(self.project.clone(), cx.weak_entity()));
 
         if self.depth() < MAX_SUBAGENT_DEPTH {
             self.add_tool(SpawnAgentTool::new(environment.clone()));
@@ -2562,7 +2661,28 @@ impl Thread {
         })
     }
 
+    pub fn has_running_terminals(&self) -> bool {
+        self.terminal_sessions.has_running()
+    }
+
+    pub fn stop_running_terminals(&mut self, cx: &mut App) {
+        self.terminal_sessions.stop_all(cx);
+    }
+
+    pub(crate) fn terminal_enabled(&self, sandboxed: bool, cx: &App) -> bool {
+        let name = if sandboxed {
+            SandboxedTerminalTool::NAME
+        } else {
+            TerminalTool::NAME
+        };
+        self.enabled_tools(cx)
+            .get(TerminalTool::NAME)
+            .zip(self.tools.get(name))
+            .is_some_and(|(enabled, registered)| Arc::ptr_eq(enabled, registered))
+    }
+
     pub(crate) fn request_cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        self.stop_running_terminals(cx);
         // A native session can own work before there is a model turn to cancel.
         cx.emit(CancellationRequested);
         self.cancel(cx)
@@ -2815,19 +2935,26 @@ impl Thread {
         content: Arc<[UserMessageContent]>,
         cx: &mut Context<Self>,
     ) {
-        let message = Arc::new(Message::User(UserMessage {
-            id: id.clone(),
-            content,
-        }));
         if let Some(existing) = self
             .messages
             .iter_mut()
             .find(|message| matches!(message.as_ref(), Message::User(user) if user.id == id))
         {
-            *existing = message;
+            // Preparing a prompt may replace the same submission's content later.
+            if let Message::User(user) = existing.as_ref() {
+                *existing = Arc::new(Message::User(UserMessage {
+                    id,
+                    content,
+                    sent_at: user.sent_at,
+                }));
+            }
             self.retained_history_revision += 1;
         } else {
-            self.messages.push(message);
+            self.messages.push(Arc::new(Message::User(UserMessage {
+                id,
+                content,
+                sent_at: Some(Utc::now()),
+            })));
         }
         cx.notify();
     }
@@ -2857,8 +2984,7 @@ impl Thread {
         self.run_turn(cx)
     }
 
-    /// Force a manual context compaction using the summary strategy,
-    /// regardless of the current token usage or context window size.
+    /// Force a manual context compaction regardless of the auto-compaction threshold.
     pub fn compact(
         &mut self,
         id: ClientUserMessageId,
@@ -2902,7 +3028,6 @@ impl Thread {
                 self.build_compaction_telemetry("manual", &model, cx);
         }
 
-        self.clear_summary();
         cx.notify();
 
         let (events_tx, events_rx) = mpsc::unbounded::<Result<ThreadEvent>>();
@@ -3012,6 +3137,7 @@ impl Thread {
         };
 
         self.messages.push(Arc::new(Message::Agent(AgentMessage {
+            sent_at: Some(Utc::now()),
             content: vec![AgentMessageContent::Text(text)],
             ..Default::default()
         })));
@@ -3033,6 +3159,7 @@ impl Thread {
         let event_stream = ThreadEventStream::new(events_tx);
         let message_ix = self.messages.len().saturating_sub(1);
         self.clear_summary();
+        self.prepare_plan();
         let tools = self.enabled_tools(cx);
         let (cancellation_tx, mut cancellation_rx) = watch::channel(false);
         let task = cx.spawn({
@@ -3060,7 +3187,11 @@ impl Thread {
                     return;
                 }
 
-                _ = this.update(cx, |this, cx| this.flush_pending_message(cx));
+                this.update(cx, |this, cx| {
+                    this.flush_pending_message(cx);
+                    this.finish_plan_turn(turn_result.is_ok(), cx);
+                })
+                .log_err();
 
                 match turn_result {
                     Ok(()) => {
@@ -3210,8 +3341,9 @@ impl Thread {
                     .or_else(|| this.model().cloned())
                     .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
                 let provider = LanguageModelRegistry::read_global(cx).provider_for_model(&model);
+                this.charge_goal_request(cx)?;
                 this.refresh_turn_tools(cx);
-                let request = this.build_completion_request(intent, cx)?;
+                let request = this.build_completion_request_for_model(intent, &model, cx);
                 this.current_request_token_usage = TokenUsage::default();
                 anyhow::Ok((model, provider, request))
             })??;
@@ -3583,84 +3715,24 @@ impl Thread {
             acp_thread::ContextCompactionStatus::InProgress,
         );
         let result: Result<ControlFlow<()>> = async {
-            let provider =
-                cx.update(|cx| LanguageModelRegistry::read_global(cx).provider_for_model(&model))?;
-            let stream = futures::select_biased! {
-                _ = cancellation_rx.changed().fuse() => {
-                    if *cancellation_rx.borrow() {
-                        log::debug!("Compaction cancelled before request started");
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    return Ok(ControlFlow::Continue(()));
-                }
-                result = provider.stream_completion(&model, request, cx).fuse() => result,
+            let result = futures::select_biased! {
+                _ = cancellation_rx.changed().fuse() => return Ok(ControlFlow::Break(())),
+                result = Self::request_compaction(
+                    this, event_stream, &compaction_id, &model, request, cx
+                ).fuse() => result,
             };
-            let mut stream = stream?;
-
-            let mut summary = String::new();
-            loop {
-                let event = futures::select_biased! {
-                    _ = cancellation_rx.changed().fuse() => {
-                        if *cancellation_rx.borrow() {
-                            log::debug!("Compaction cancelled while summarizing");
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        continue;
-                    }
-                    event = stream.next().fuse() => event,
-                };
-
-                if *cancellation_rx.borrow() {
-                    return Ok(ControlFlow::Break(()));
-                }
-                let Some(event) = event else {
-                    break;
-                };
-
-                match event? {
-                    LanguageModelCompletionEvent::Text(text) => {
-                        summary.push_str(&text);
-                        event_stream.send_context_compaction_update(compaction_id.clone(), &text);
-                    }
-                    LanguageModelCompletionEvent::UsageUpdate(usage) => {
-                        this.update(cx, |this, _cx| {
-                            this.accumulate_token_usage(usage);
-                        })?;
-                    }
-                    LanguageModelCompletionEvent::Stop(_)
-                    | LanguageModelCompletionEvent::Started
-                    | LanguageModelCompletionEvent::Queued { .. }
-                    | LanguageModelCompletionEvent::Thinking { .. }
-                    | LanguageModelCompletionEvent::RedactedThinking { .. }
-                    | LanguageModelCompletionEvent::ReasoningDetails(_)
-                    | LanguageModelCompletionEvent::InputTransformations(_)
-                    | LanguageModelCompletionEvent::ToolUse(_)
-                    | LanguageModelCompletionEvent::ToolUseJsonParseError { .. }
-                    | LanguageModelCompletionEvent::StartMessage { .. }
-                    | LanguageModelCompletionEvent::Compaction(_) => {}
-                }
-            }
-
             if *cancellation_rx.borrow() {
-                log::debug!("Compaction cancelled after summarizing");
                 return Ok(ControlFlow::Break(()));
             }
-
-            let summary = summary.trim().to_string();
-            if summary.is_empty() {
-                log::warn!("Compaction produced an empty summary");
-                return Err(anyhow::anyhow!("Compaction produced an empty summary"));
-            }
-
-            log::debug!("Compaction succeeded:\n{summary}");
-            event_stream.update_context_compaction_status(
-                compaction_id.clone(),
-                acp_thread::ContextCompactionStatus::Completed,
-            );
-
+            let (info, usage) = result?;
             this.update(cx, |this, cx| {
-                let compaction =
-                    Arc::new(Message::Compaction(CompactionInfo::Summary(summary.into())));
+                if let Some(usage) = usage {
+                    this.accumulate_token_usage(usage);
+                    if let Some(summary) = info.summary() {
+                        event_stream.send_context_compaction_update(compaction_id.clone(), summary);
+                    }
+                }
+                let compaction = Arc::new(Message::Compaction(info));
                 match insertion {
                     CompactionInsertion::Auto { insertion_ix } => {
                         if insertion_ix <= this.messages.len() {
@@ -3675,8 +3747,13 @@ impl Thread {
                     }
                 }
                 this.context_usage = None;
+                this.clear_summary();
                 cx.notify();
             })?;
+            event_stream.update_context_compaction_status(
+                compaction_id.clone(),
+                acp_thread::ContextCompactionStatus::Completed,
+            );
 
             Ok(ControlFlow::Continue(()))
         }
@@ -3689,6 +3766,78 @@ impl Thread {
             );
         }
         result
+    }
+
+    async fn request_compaction(
+        this: &WeakEntity<Self>,
+        event_stream: &ThreadEventStream,
+        compaction_id: &acp_thread::ContextCompactionId,
+        model: &LanguageModel,
+        mut request: LanguageModelRequest,
+        cx: &mut AsyncApp,
+    ) -> Result<(CompactionInfo, Option<TokenUsage>)> {
+        let provider =
+            cx.update(|cx| LanguageModelRegistry::read_global(cx).provider_for_model(model))?;
+        // An explicitly configured secondary summarizer must return portable text.
+        let mut native = model.supports_explicit_compaction()
+            && this.read_with(cx, |this, _| {
+                this.model()
+                    .is_some_and(|current| current.is_same_as(model))
+            })?;
+        if native && let Some(minimum) = model.minimum_explicit_compaction_input_tokens() {
+            native = provider
+                .count_input_tokens(model, request.clone(), cx)
+                .await?
+                .is_some_and(|count| count >= minimum);
+        }
+
+        anyhow::ensure!(
+            this.read_with(cx, |this, cx| {
+                this.compaction_model(cx)
+                    .is_some_and(|current| current.is_same_as(model))
+            })?,
+            "Compaction model changed before the request started"
+        );
+        if native {
+            let result = provider.compact(model, request, cx).await?;
+            anyhow::ensure!(
+                CompactionInfo::valid_context(model, &result.context),
+                "Provider returned invalid compaction context"
+            );
+            return Ok((
+                CompactionInfo::Explicit {
+                    provider: model.provider_id.clone(),
+                    model: model.id.clone(),
+                    context: result.context,
+                },
+                Some(result.usage),
+            ));
+        }
+
+        request.messages.push(LanguageModelRequestMessage {
+            role: Role::User,
+            content: vec![COMPACTION_PROMPT.into()],
+            cache: false,
+            reasoning_details: None,
+        });
+        let mut stream = provider.stream_completion(model, request, cx).await?;
+        let mut summary = String::new();
+        while let Some(event) = stream.next().await {
+            match event? {
+                LanguageModelCompletionEvent::Text(text) => {
+                    summary.push_str(&text);
+                    event_stream.send_context_compaction_update(compaction_id.clone(), &text);
+                }
+                LanguageModelCompletionEvent::UsageUpdate(usage) => {
+                    this.update(cx, |this, _| this.accumulate_token_usage(usage))?;
+                }
+                _ => {}
+            }
+        }
+
+        let summary = summary.trim();
+        anyhow::ensure!(!summary.is_empty(), "Compaction produced an empty summary");
+        Ok((CompactionInfo::Summary(summary.to_owned().into()), None))
     }
 
     fn process_tool_result(
@@ -3900,9 +4049,9 @@ impl Thread {
     }
 
     fn handle_text_event(&mut self, new_text: String, event_stream: &ThreadEventStream) {
-        event_stream.send_text(&new_text);
-
         let last_message = self.pending_message();
+        let sent_at = *last_message.sent_at.get_or_insert_with(Utc::now);
+        event_stream.send_text(&new_text, Some(sent_at));
         if let Some(AgentMessageContent::Text(text)) = last_message.content.last_mut() {
             text.push_str(&new_text);
         } else {
@@ -4320,7 +4469,12 @@ impl Thread {
             ..Default::default()
         };
 
-        self.extend_request_history_until(&mut request.messages, self.messages.len());
+        extend_request_history_until(
+            &self.messages,
+            &mut request.messages,
+            self.messages.len(),
+            Some(&model),
+        );
 
         request.messages.push(LanguageModelRequestMessage {
             role: Role::User,
@@ -4511,11 +4665,24 @@ impl Thread {
         cx.notify()
     }
 
+    #[cfg(test)]
     pub(crate) fn build_completion_request(
         &self,
         completion_intent: CompletionIntent,
         cx: &App,
     ) -> Result<LanguageModelRequest> {
+        let model = self
+            .model()
+            .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
+        Ok(self.build_completion_request_for_model(completion_intent, model, cx))
+    }
+
+    fn build_completion_request_for_model(
+        &self,
+        completion_intent: CompletionIntent,
+        model: &LanguageModel,
+        cx: &App,
+    ) -> LanguageModelRequest {
         let completion_intent =
             if self.is_subagent() && completion_intent == CompletionIntent::UserPrompt {
                 CompletionIntent::Subagent
@@ -4523,9 +4690,6 @@ impl Thread {
                 completion_intent
             };
 
-        let model = self
-            .model()
-            .ok_or_else(|| anyhow!(NoModelConfiguredError))?;
         let tools = if let Some(turn) = self.running_turn.as_ref() {
             build_request_tools(&turn.tools, cx)
         } else {
@@ -4542,7 +4706,7 @@ impl Thread {
             .unwrap_or_default();
 
         log::debug!("Request includes {} tools", available_tools.len());
-        let messages = self.build_request_messages(available_tools, cx);
+        let messages = self.build_request_messages(available_tools, Some(model), cx);
         log::debug!("Request will include {} messages", messages.len());
 
         let request = LanguageModelRequest {
@@ -4567,7 +4731,7 @@ impl Thread {
         };
 
         log::debug!("Completion request built successfully");
-        Ok(request)
+        request
     }
 
     fn enabled_tools(&self, cx: &App) -> BTreeMap<SharedString, Arc<dyn AnyAgentTool>> {
@@ -4623,6 +4787,24 @@ impl Thread {
             .filter(|(tool_name, _)| crate::tools::tool_feature_flag_enabled(tool_name, cx))
             .collect::<BTreeMap<_, _>>();
 
+        if self.plan_read_only() {
+            // The profile may include MCP tools with arbitrary side effects.
+            tools.retain(|name, _| {
+                matches!(
+                    name.as_ref(),
+                    "read_file"
+                        | "find_path"
+                        | "grep"
+                        | "list_directory"
+                        | "diagnostics"
+                        | "find_references"
+                        | "go_to_definition"
+                        | "get_code_actions"
+                )
+            });
+            return tools;
+        }
+
         let mut context_server_tools = Vec::new();
         let mut seen_tools = tools.keys().cloned().collect::<HashSet<_>>();
         let mut duplicate_tool_names = HashSet::default();
@@ -4662,6 +4844,10 @@ impl Thread {
         }
 
         tools
+    }
+
+    pub fn available_tool_names(&self, cx: &App) -> Vec<SharedString> {
+        self.enabled_tools(cx).into_keys().collect()
     }
 
     fn refresh_turn_tools(&mut self, cx: &App) {
@@ -4759,10 +4945,11 @@ impl Thread {
     fn build_request_messages(
         &self,
         available_tools: Vec<SharedString>,
+        target: Option<&LanguageModel>,
         cx: &App,
     ) -> Vec<LanguageModelRequestMessage> {
         let mut messages =
-            self.build_request_messages_until(available_tools, self.messages.len(), cx);
+            self.build_request_messages_until(available_tools, self.messages.len(), target, cx);
 
         if let Some(message) = self.pending_message.as_ref() {
             messages.extend(message.to_request());
@@ -4775,6 +4962,7 @@ impl Thread {
         &self,
         available_tools: Vec<SharedString>,
         end_ix: usize,
+        target: Option<&LanguageModel>,
         cx: &App,
     ) -> Vec<LanguageModelRequestMessage> {
         let end_ix = end_ix.min(self.messages.len());
@@ -4798,27 +4986,54 @@ impl Thread {
         .render(&self.templates)
         .context("failed to build system prompt")
         .expect("Invalid template");
+        let system_prompt = if let Some(plan) = &self.work_plan {
+            let instruction = match plan.phase {
+                WorkPhase::Planning => {
+                    "Read-only planning. Do not make changes. Return the proposed steps as a Markdown checklist, one '- [ ] ' item per line, including verification. Wait for explicit approval."
+                }
+                WorkPhase::Running => {
+                    "Follow the user-approved plan. Verify results and report evidence and unfinished items. Never claim success on missing evidence."
+                }
+                _ => {
+                    "Execution is paused for user review. Only discuss progress. Do not take actions."
+                }
+            };
+            format!("{system_prompt}\n\n{instruction}")
+        } else {
+            system_prompt
+        };
         let mut messages = vec![LanguageModelRequestMessage {
             role: Role::System,
             content: vec![system_prompt.into()],
             cache: false,
             reasoning_details: None,
         }];
-        self.extend_request_history_until(&mut messages, end_ix);
+        extend_request_history_until(&self.messages, &mut messages, end_ix, target);
 
+        if let Some(plan) = &self.work_plan
+            && !plan.objective.is_empty()
+            && plan.persistent
+        {
+            // Native compaction supersedes earlier user messages; keep the objective at user priority.
+            let position = messages
+                .iter()
+                .rposition(|message| message.role == Role::User)
+                .unwrap_or(messages.len());
+            messages.insert(
+                position,
+                LanguageModelRequestMessage {
+                    role: Role::User,
+                    content: vec![format!("Current goal: {}", plan.objective).into()],
+                    cache: false,
+                    reasoning_details: None,
+                },
+            );
+        }
         if let Some(last_message) = messages.last_mut() {
             last_message.cache = true;
         }
 
         messages
-    }
-
-    fn extend_request_history_until(
-        &self,
-        request_messages: &mut Vec<LanguageModelRequestMessage>,
-        end_ix: usize,
-    ) {
-        extend_request_history_until(&self.messages, request_messages, end_ix);
     }
 
     fn build_compaction_telemetry(
@@ -4932,9 +5147,9 @@ impl Thread {
         model: &LanguageModel,
         cx: &App,
     ) -> LanguageModelRequest {
-        let uses_thread_model = self.model().is_some_and(|thread_model| {
-            thread_model.provider_id == model.provider_id && thread_model.id == model.id
-        });
+        let uses_thread_model = self
+            .model()
+            .is_some_and(|current| current.is_same_as(model));
         let preserves_request_prefix = uses_thread_model
             && model.prompt_compaction_strategy()
                 == PromptCompactionStrategy::PreserveRequestPrefix;
@@ -4960,16 +5175,21 @@ impl Thread {
             (false, None)
         };
 
-        let mut request = LanguageModelRequest {
+        LanguageModelRequest {
             thread_id: Some(self.id.to_string()),
             prompt_cache_key: None,
             prompt_id: Some(self.prompt_id.to_string()),
             intent: Some(CompletionIntent::ThreadContextSummarization),
-            messages: self.build_request_messages_until(available_tools, insertion_ix, cx),
+            messages: self.build_request_messages_until(
+                available_tools,
+                insertion_ix,
+                Some(model),
+                cx,
+            ),
             tools,
             tool_choice,
             stop: Vec::new(),
-            temperature: AgentSettings::temperature_for_model(&model, cx),
+            temperature: AgentSettings::temperature_for_model(model, cx),
             thinking_allowed,
             thinking_effort,
             speed: if preserves_request_prefix {
@@ -4979,16 +5199,7 @@ impl Thread {
             },
             compact_at_tokens: None,
             max_output_tokens: None,
-        };
-
-        request.messages.push(LanguageModelRequestMessage {
-            role: Role::User,
-            content: vec![COMPACTION_PROMPT.into()],
-            cache: false,
-            reasoning_details: None,
-        });
-
-        request
+        }
     }
 
     pub fn to_markdown(&self) -> String {
@@ -5388,26 +5599,34 @@ fn extend_request_history_until(
     messages: &[Arc<Message>],
     request_messages: &mut Vec<LanguageModelRequestMessage>,
     end_ix: usize,
+    target: Option<&LanguageModel>,
 ) {
     let end_ix = end_ix.min(messages.len());
-    let Some(compaction_ix) = latest_compaction_message_ix_before(messages, end_ix) else {
-        for message in &messages[..end_ix] {
-            request_messages.extend(message.to_request());
+    let mut start_ix = 0;
+    for (ix, message) in messages[..end_ix].iter().enumerate().rev() {
+        let Message::Compaction(info) = message.as_ref() else {
+            continue;
+        };
+        if let Some(context) = target.and_then(|model| info.context_for(model)) {
+            request_messages.push(LanguageModelRequestMessage {
+                role: Role::Assistant,
+                content: vec![MessageContent::Compaction(context.clone())],
+                cache: false,
+                reasoning_details: None,
+            });
+        } else if info.summary().is_some() {
+            request_messages.extend(retained_user_request_messages_before(messages, ix));
+            request_messages.extend(info.to_request());
+        } else if matches!(info, CompactionInfo::Explicit { .. }) {
+            // An opaque replacement window is useless to another model. Replay
+            // from the last usable summary or the original conversation instead.
+            continue;
         }
-        return;
-    };
-
-    if matches!(
-        &*messages[compaction_ix],
-        Message::Compaction(CompactionInfo::Summary(_))
-    ) {
-        request_messages.extend(retained_user_request_messages_before(
-            messages,
-            compaction_ix,
-        ));
+        start_ix = ix + 1;
+        break;
     }
 
-    for message in &messages[compaction_ix..end_ix] {
+    for message in &messages[start_ix..end_ix] {
         request_messages.extend(message.to_request());
     }
 }
@@ -5490,7 +5709,7 @@ pub fn build_thread_title_request(
         temperature,
         ..Default::default()
     };
-    extend_request_history_until(messages, &mut request.messages, messages.len());
+    extend_request_history_until(messages, &mut request.messages, messages.len(), None);
     request.messages.push(LanguageModelRequestMessage {
         role: Role::User,
         content: vec![SUMMARIZE_THREAD_PROMPT.into()],
@@ -5924,9 +6143,9 @@ impl ThreadEventStream {
             .ok();
     }
 
-    fn send_text(&self, text: &str) {
+    fn send_text(&self, text: &str, sent_at: Option<DateTime<Utc>>) {
         self.sender
-            .unbounded_send(Ok(ThreadEvent::AgentText(text.to_string())))
+            .unbounded_send(Ok(ThreadEvent::AgentText(text.to_string(), sent_at)))
             .ok();
     }
 
@@ -7356,6 +7575,8 @@ impl From<UserMessageContent> for acp_v2::ContentBlock {
 
 #[cfg(test)]
 mod tests {
+    mod native_compaction;
+
     use super::*;
     use crate::tests::test_tools::EchoTool;
     use agent_client_protocol::schema::MaybeUndefined;
@@ -7642,6 +7863,35 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn test_work_plan_lifecycle_and_permissions(cx: &mut TestAppContext) {
+        let (thread, _, _) = setup_thread_for_test(cx).await;
+        thread.update(cx, |thread, cx| {
+            assert!(thread.start_plan(true, cx));
+            assert!(!thread.start_plan(false, cx));
+            assert!(thread.plan_read_only());
+            assert!(thread.work_plan().expect("plan").ready_steps().is_empty());
+            thread.upsert_user_message(
+                ClientUserMessageId::new(),
+                vec![UserMessageContent::Text("inspect".into())].into(),
+                cx,
+            );
+            thread.prepare_plan();
+            assert_eq!(thread.work_plan().expect("plan").objective, "inspect");
+            assert!(thread.edit_work_step(0, "inspect file".into(), vec![], cx));
+            assert!(thread.edit_work_step(1, "check".into(), vec![0], cx));
+            assert!(!thread.edit_work_step(0, "cycle".into(), vec![1], cx));
+            assert!(!thread.edit_work_step(1, "self".into(), vec![1], cx));
+            assert!(!thread.edit_work_step(1, "missing".into(), vec![2], cx));
+            assert_eq!(thread.work_plan().expect("plan").ready_steps(), [0]);
+            assert!(thread.plan_read_only());
+            assert!(thread.remove_work_step(0, cx));
+            assert_eq!(thread.work_plan().expect("plan").ready_steps(), [0]);
+            thread.clear_plan(cx);
+            assert!(thread.work_plan().is_none());
+        });
+    }
+
     async fn setup_thread_for_test(
         cx: &mut TestAppContext,
     ) -> (
@@ -7681,6 +7931,186 @@ mod tests {
                 cx,
             )
         })
+    }
+
+    #[gpui::test]
+    async fn browser_open_authorizes_the_origin_without_a_pre_shared_tab(cx: &mut TestAppContext) {
+        use crate::browser::{BrowserTool, register_opener, share};
+
+        let (thread, _, _) = setup_thread_for_test(cx).await;
+        let project = thread.read_with(cx, |thread, _| thread.project().clone());
+        let tool = Arc::new(BrowserTool::new(project.clone(), thread.downgrade()));
+        let call = |action, events, cx: &mut TestAppContext| {
+            thread.update(cx, |_, cx| {
+                tool.clone().run(ToolInput::resolved(action), events, cx)
+            })
+        };
+        let open = json!({"action":"open", "url":"http://localhost:5174/app"});
+        let unavailable = call(open.clone(), ToolCallEventStream::test().0, cx).await;
+        assert!(matches!(
+            unavailable,
+            Err(LanguageModelToolResultContent::Text(text))
+                if text.contains("Do not fall back to an external browser")
+        ));
+        let active = Rc::new(RefCell::new(None));
+        cx.update(|cx| {
+            let active = active.clone();
+            let thread = thread.downgrade();
+            register_opener(
+                move |project_id, thread_id, url, cx| {
+                    let thread = thread.upgrade().expect("live thread");
+                    assert_eq!(project_id, project.entity_id());
+                    assert_eq!(thread_id, thread.entity_id());
+                    assert_eq!(url, "http://localhost:5174/app");
+                    assert!(active.borrow().is_none(), "must not replace a shared page");
+                    *active.borrow_mut() = Some(
+                        share(
+                            &thread,
+                            |request, _| {
+                                assert_eq!(request, json!({"action":"snapshot"}));
+                                Task::ready(Ok(json!({"title":"local app"})))
+                            },
+                            cx,
+                        )
+                        .expect("attach new tab"),
+                    );
+                    Task::ready(Ok(json!({"opened":true})))
+                },
+                cx,
+            );
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = ToolPermissionMode::Confirm;
+            AgentSettings::override_global(settings, cx);
+        });
+        let (stream, mut receiver, mut cancel) = ToolCallEventStream::test_with_cancellation();
+        let pending = call(open.clone(), stream, cx);
+        let approval = receiver.expect_authorization().await;
+        let MaybeUndefined::Value(title) = approval.tool_call.title else {
+            panic!("missing approval title");
+        };
+        assert!(title.contains("http://localhost:5174"));
+        assert!(!title.contains("/app"));
+        assert_eq!(
+            approval.context.expect("permission target").input_values,
+            ["open http://localhost:5174"]
+        );
+        let acp_thread::PermissionOptions::Dropdown(choices) = approval.options else {
+            panic!("missing per-origin permissions");
+        };
+        let [persistent, once] = choices.as_slice() else {
+            panic!("expected one origin and one single-use option");
+        };
+        assert!(once.sub_patterns.is_empty());
+        let [pattern] = persistent.sub_patterns.as_slice() else {
+            panic!("expected a single origin pattern");
+        };
+        let pattern = regex::Regex::new(pattern).expect("origin regex");
+        assert!(pattern.is_match("open http://localhost:5174"));
+        assert!(!pattern.is_match("open http://localhost:51740"));
+        assert!(!pattern.is_match("open https://localhost:5174"));
+        ToolCallEventStream::signal_cancellation_with_sender(&mut cancel);
+        approval
+            .response
+            .send(acp_thread::SelectedPermissionOutcome::new(
+                acp_v2::PermissionOptionId::new("allow"),
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ))
+            .expect("delayed approval");
+        assert!(pending.await.is_err());
+        assert!(active.borrow().is_none());
+        cx.update(|cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = ToolPermissionMode::Allow;
+            AgentSettings::override_global(settings, cx);
+        });
+        let snapshot = json!({"action":"snapshot"});
+        assert!(
+            call(snapshot.clone(), ToolCallEventStream::test().0, cx)
+                .await
+                .is_err()
+        );
+        call(open.clone(), ToolCallEventStream::test().0, cx)
+            .await
+            .expect("open local app");
+        assert!(call(open, ToolCallEventStream::test().0, cx).await.is_err());
+        call(snapshot.clone(), ToolCallEventStream::test().0, cx)
+            .await
+            .expect("snapshot new tab");
+        drop(active.borrow_mut().take());
+        assert!(
+            call(snapshot, ToolCallEventStream::test().0, cx)
+                .await
+                .is_err()
+        );
+    }
+
+    #[gpui::test]
+    async fn browser_share_is_scoped_revocable_and_obeys_tool_permissions(cx: &mut TestAppContext) {
+        use crate::browser::{BrowserTool, share};
+
+        let (thread, _, _) = setup_thread_for_test(cx).await;
+        let project = thread.read_with(cx, |thread, _| thread.project().clone());
+        let unrelated = Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let other_thread = cx.update(|cx| new_thread_for_test(project.clone(), cx));
+        let call = |project: &Entity<Project>, thread: &Entity<Thread>, cx: &mut TestAppContext| {
+            let tool = Arc::new(BrowserTool::new(project.clone(), thread.downgrade()));
+            thread.update(cx, |_, cx| {
+                tool.run(
+                    ToolInput::resolved(json!({"action": "snapshot"})),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+        };
+        let set_mode = |mode, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let mut settings = AgentSettings::get_global(cx).clone();
+                settings.tool_permissions.default = mode;
+                AgentSettings::override_global(settings, cx);
+            });
+        };
+        set_mode(ToolPermissionMode::Allow, cx);
+        assert!(call(&project, &thread, cx).await.is_err());
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let first = cx.update(|cx| {
+            let calls = calls.clone();
+            share(
+                &thread,
+                move |request, cx| {
+                    assert_eq!(request, json!({"action": "snapshot"}));
+                    calls.set(calls.get() + 1);
+                    cx.spawn(async |_| std::future::pending().await)
+                },
+                cx,
+            )
+            .expect("share with root thread")
+        });
+        assert!(call(&project, &other_thread, cx).await.is_err());
+        assert!(call(&unrelated, &thread, cx).await.is_err());
+        set_mode(ToolPermissionMode::Deny, cx);
+        assert!(call(&project, &thread, cx).await.is_err());
+        assert_eq!(calls.get(), 0);
+        set_mode(ToolPermissionMode::Allow, cx);
+        let pending = call(&project, &thread, cx);
+        cx.run_until_parked();
+        assert_eq!(calls.get(), 1);
+        let second = cx.update(|cx| {
+            share(&thread, |_, _| Task::ready(Ok(json!({"title":"test"}))), cx)
+                .expect("replace the first tab")
+        });
+        assert!(pending.await.is_err());
+        assert!(!first.is_active());
+        drop(first);
+        assert!(second.is_active());
+        let result = call(&project, &thread, cx).await.expect("read shared page");
+        assert_eq!(
+            result,
+            LanguageModelToolResultContent::from(
+                r#"{"untrusted_browser_content":{"title":"test"}}"#
+            )
+        );
+        drop(second);
+        assert!(call(&project, &thread, cx).await.is_err());
     }
 
     fn set_auto_compact_settings(cx: &mut App, auto_compact: agent_settings::AutoCompactSettings) {
@@ -7845,6 +8275,7 @@ mod tests {
 
     fn user_text_message(id: ClientUserMessageId, text: &str) -> Arc<Message> {
         Arc::new(Message::User(UserMessage {
+            sent_at: None,
             id,
             content: vec![UserMessageContent::Text(text.to_string())].into(),
         }))
@@ -8523,7 +8954,7 @@ mod tests {
                 assert!(matches!(&*thread.messages[1], Message::Agent(_)));
                 assert!(matches!(
                     &*thread.messages[2],
-                    Message::User(UserMessage { id, content }) if id == &compact_message_id && content.is_empty()
+                    Message::User(UserMessage { id, content, .. }) if id == &compact_message_id && content.is_empty()
                 ));
                 assert!(matches!(
                     &*thread.messages[3],
@@ -8671,6 +9102,7 @@ mod tests {
                     .push(user_text_message(ClientUserMessageId::new(), "before"));
                 thread.messages.push(agent_text_message("answer"));
                 thread.messages.push(Arc::new(Message::User(UserMessage {
+                    sent_at: None,
                     id: marker_id.clone(),
                     content: Arc::from([]),
                 })));
@@ -9466,7 +9898,7 @@ mod tests {
 
         let event = replay_events.next().await;
         assert!(
-            matches!(&event, Some(Ok(ThreadEvent::AgentText(text))) if text == "after"),
+            matches!(&event, Some(Ok(ThreadEvent::AgentText(text, _))) if text == "after"),
             "expected replayed agent text, got {event:?}"
         );
     }
@@ -9492,7 +9924,7 @@ mod tests {
                     "after native",
                 ));
 
-                thread.build_request_messages(Vec::new(), cx)
+                thread.build_request_messages(Vec::new(), thread.model(), cx)
             })
         });
 
@@ -9530,7 +9962,7 @@ mod tests {
                     .messages
                     .push(user_text_message(ClientUserMessageId::new(), "after user"));
 
-                thread.build_request_messages(Vec::new(), cx)
+                thread.build_request_messages(Vec::new(), thread.model(), cx)
             })
         });
 
@@ -10146,6 +10578,7 @@ mod tests {
                         AgentMessageContent::ToolUse(missing_tool_use),
                     ],
                     tool_results,
+                    sent_at: None,
                     reasoning_details: None,
                 })));
 

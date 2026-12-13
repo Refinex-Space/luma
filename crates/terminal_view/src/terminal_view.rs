@@ -94,6 +94,10 @@ actions!(
 #[action(namespace = terminal)]
 pub struct RenameTerminal;
 
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = browser, no_json, no_register)]
+pub struct OpenTerminalUrl(pub String);
+
 pub fn init(cx: &mut App) {
     terminal_panel::init(cx);
 
@@ -555,8 +559,22 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let selected_url = self
+            .terminal
+            .read(cx)
+            .selection_text()
+            .map(str::trim)
+            .filter(|text| text.starts_with("http://") || text.starts_with("https://"))
+            .filter(|text| text.len() <= 8192 && !text.contains(char::is_whitespace))
+            .map(str::to_owned);
         let context_menu = ContextMenu::build(window, cx, |menu, _, cx| {
             menu.context(self.focus_handle.clone())
+                .when_some(selected_url, |menu, url| {
+                    menu.action(
+                        ui::t("Open in Luma Browser"),
+                        Box::new(OpenTerminalUrl(url)),
+                    )
+                })
                 .when(self.shows_workspace_actions(), |menu| {
                     menu.action(ui::t("New Terminal"), Box::new(NewTerminal::default()))
                         .action(

@@ -329,6 +329,19 @@ impl Editor {
         self.markdown_writing_surface = enabled;
     }
 
+    pub fn set_markdown_slash_menu_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.markdown_slash_menu_enabled = enabled;
+        if !enabled && self.markdown_slash_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn can_use_markdown_slash_menu(&self, cx: &App) -> bool {
+        self.markdown_slash_menu_enabled
+            && EditorSettings::get_global(cx).markdown_slash_menu
+            && self.can_use_markdown_tools(cx)
+    }
+
     pub(super) fn can_use_markdown_tools(&self, cx: &App) -> bool {
         !self.read_only(cx)
             && self.selections.count() == 1
@@ -343,10 +356,7 @@ impl Editor {
     }
 
     pub(super) fn prepare_markdown_slash_input(&mut self, text: &str, cx: &mut Context<Self>) {
-        if !matches!(text, "/" | "、")
-            || !EditorSettings::get_global(cx).markdown_slash_menu
-            || !self.can_use_markdown_tools(cx)
-        {
+        if !matches!(text, "/" | "、") || !self.can_use_markdown_slash_menu(cx) {
             return;
         }
         let snapshot = self.buffer.read(cx).read(cx);
@@ -368,11 +378,7 @@ impl Editor {
         previous_edit_count: usize,
         cx: &App,
     ) -> bool {
-        if !EditorSettings::get_global(cx).markdown_slash_menu {
-            self.markdown_slash_menu = None;
-            return false;
-        }
-        if matches!(text, "/" | "、") && self.can_use_markdown_tools(cx) {
+        if matches!(text, "/" | "、") && self.can_use_markdown_slash_menu(cx) {
             let snapshot = self.buffer.read(cx).read(cx);
             let head = self.selections.newest_anchor().head().to_point(&snapshot);
             let line = snapshot
@@ -434,7 +440,7 @@ impl Editor {
         usize,
     )> {
         let menu = self.markdown_slash_menu.as_ref()?;
-        if !EditorSettings::get_global(cx).markdown_slash_menu || !self.can_use_markdown_tools(cx) {
+        if !self.can_use_markdown_slash_menu(cx) {
             return None;
         }
         let snapshot = self.buffer.read(cx).read(cx);
@@ -1012,6 +1018,44 @@ mod tests {
             .iter()
             .find(|command| command.name == name)
             .expect("writing command")
+    }
+
+    #[gpui::test]
+    async fn test_markdown_slash_in_full_document(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.update_buffer(|buffer, cx| buffer.set_language(Some(language::markdown_lang()), cx));
+        cx.update_editor(|editor, window, cx| {
+            editor.handle_input("/", window, cx);
+            assert!(
+                editor
+                    .key_context(window, cx)
+                    .contains("markdown_slash_menu")
+            );
+            editor.handle_input("h2", window, cx);
+            editor.newline(&Newline, window, cx);
+        });
+        cx.assert_editor_state("## ˇ");
+    }
+
+    #[gpui::test]
+    async fn test_disabling_markdown_slash_menu_dismisses_active_command(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.update_editor(|editor, window, cx| {
+            editor.set_markdown_writing_surface(true);
+            editor.handle_input("/", window, cx);
+            assert!(editor.markdown_slash_state(cx).is_some());
+            editor.set_markdown_slash_menu_enabled(false, cx);
+            assert!(!editor.markdown_slash_accept(window, cx));
+            editor.set_markdown_slash_menu_enabled(true, cx);
+            assert!(editor.markdown_slash_state(cx).is_none());
+            editor.set_markdown_slash_menu_enabled(false, cx);
+            editor.handle_input(" ", window, cx);
+            editor.handle_input("、", window, cx);
+            assert!(editor.markdown_slash_menu.is_none());
+        });
+        cx.assert_editor_state("/ 、ˇ");
     }
 
     #[gpui::test]

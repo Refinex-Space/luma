@@ -51,10 +51,17 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         MenuItem::separator(),
         MenuItem::action(ui::t("Project Panel"), project_panel::ToggleFocus),
         MenuItem::action(ui::t("Outline Panel"), outline_panel::ToggleFocus),
-        MenuItem::action(ui::t("Collab Panel"), collab_panel::ToggleFocus),
+    ];
+    if client::CollaborationSettings::get_global(cx).enabled {
+        view_items.push(MenuItem::action(
+            ui::t("Collab Panel"),
+            collab_panel::ToggleFocus,
+        ));
+    }
+    view_items.extend([
         MenuItem::action(ui::t("Terminal Panel"), terminal_panel::Toggle),
         MenuItem::action(ui::t("Debugger Panel"), debug_panel::ToggleFocus),
-    ];
+    ]);
 
     if !DisableAiSettings::get_global(cx).disable_ai {
         view_items.push(MenuItem::action(

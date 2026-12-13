@@ -874,16 +874,16 @@ impl ThreadsArchiveView {
             .h(header_height)
             .map(|header| {
                 if !title_bar_visible {
-                    return header.mt_px();
+                    return header;
                 }
                 match window.window_decorations() {
                     Decorations::Client { .. } => apply_title_bar_insets(
-                        header,
+                        header.h(header_height - theme::CLIENT_SIDE_DECORATION_BORDER),
                         left_window_controls,
                         right_window_controls,
                         false,
                     ),
-                    Decorations::Server => header.mt_px().pb_px(),
+                    Decorations::Server => header.pb_px(),
                 }
             })
             .when(left_window_controls, |this| {

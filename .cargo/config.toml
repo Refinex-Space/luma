@@ -22,3 +22,4 @@ rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 
 [env]
 MACOSX_DEPLOYMENT_TARGET = "12.0"
+LUMA_GITHUB_CLIENT_ID = "Iv23libzG0R6VKfm6CvA"

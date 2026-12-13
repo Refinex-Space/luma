@@ -4918,14 +4918,17 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
     cx.run_until_parked();
     events.collect::<Vec<_>>().await;
     thread.read_with(cx, |thread, _cx| {
+        let message = thread.last_received_or_pending_message();
+        let Some(Message::Agent(reply)) = message.as_deref() else {
+            panic!("expected an agent reply");
+        };
+        assert!(reply.sent_at.is_some());
         assert_eq!(
-            thread.last_received_or_pending_message().as_deref(),
-            Some(&Message::Agent(AgentMessage {
-                content: vec![AgentMessageContent::Text("Done".into())],
-                tool_results: IndexMap::default(),
-                reasoning_details: None,
-            }))
+            reply.content,
+            vec![AgentMessageContent::Text("Done".into())]
         );
+        assert_eq!(reply.tool_results, IndexMap::default());
+        assert_eq!(reply.reasoning_details, None);
     })
 }
 
@@ -6982,7 +6985,7 @@ async fn test_max_subagent_depth_prevents_tool_registration(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
+async fn test_lsp_tools_available_in_trusted_project_without_flags(cx: &mut TestAppContext) {
     let fake = init_test(cx);
 
     let fs = FakeFs::new(cx.executor());
@@ -7015,84 +7018,51 @@ async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
         GetCodeActionsTool::NAME,
         ApplyCodeActionTool::NAME,
         GoToDefinitionTool::NAME,
+        RenameTool::NAME,
+        DiagnosticsTool::NAME,
     ];
 
-    // All LSP tools and the rename tool should be registered on the thread
-    // regardless of the flag, since the feature flags only control exposure
-    // to the model rather than registration.
     thread.read_with(cx, |thread, _| {
-        for name in &lsp_tool_names {
-            assert!(
-                thread.has_registered_tool(name),
-                "expected LSP tool {name} to be registered"
-            );
+        for name in lsp_tool_names {
+            assert!(thread.has_registered_tool(name), "missing {name}");
         }
-        assert!(
-            thread.has_registered_tool(RenameTool::NAME),
-            "expected rename tool to be registered"
-        );
     });
-
-    // Without the `lsp-tool` flag, sending a message should produce a
-    // completion request whose tool list excludes the LSP tools.
-    // The rename tool is on its own `rename-tool` flag with
-    // `enabled_for_staff`, so it is already visible in debug builds.
     thread
         .update(cx, |thread, cx| {
             thread.send(ClientUserMessageId::new(), ["hello"], cx)
         })
-        .unwrap();
+        .expect("send tool request");
     cx.run_until_parked();
 
-    let completion = fake.pending_completions().pop().unwrap();
+    let completion = fake.pending_completions().pop().expect("completion");
     let tool_names = tool_names_for_completion(&completion);
-    for name in &lsp_tool_names {
+    for name in lsp_tool_names {
         assert!(
-            !tool_names.iter().any(|t| t == name),
-            "expected LSP tool {name} to be hidden without the lsp-tool flag, \
-             but completion tools were: {tool_names:?}"
+            tool_names.iter().any(|tool| tool == name),
+            "expected {name} for a trusted project, got {tool_names:?}"
         );
     }
-    assert!(
-        tool_names.iter().any(|t| t == RenameTool::NAME),
-        "expected rename tool to be visible (enabled_for_staff in debug builds), \
-         but completion tools were: {tool_names:?}"
-    );
-    // Sanity check: a non-LSP default tool should still be exposed.
-    assert!(
-        tool_names.iter().any(|t| t == ReadFileTool::NAME),
-        "expected non-LSP tools to still be exposed, got: {tool_names:?}"
-    );
+    assert!(tool_names.iter().any(|tool| tool == ReadFileTool::NAME));
     fake.end_last(&model);
     cx.run_until_parked();
 
-    // Enable the `lsp-tool` flag and send another message; the LSP tools
-    // should now appear in the completion request.
-    cx.update(|cx| {
-        cx.update_flags(false, vec!["lsp-tool".to_string()]);
-    });
-
     thread
         .update(cx, |thread, cx| {
-            thread.send(ClientUserMessageId::new(), ["hello again"], cx)
+            thread.set_profile(AgentProfileId("ask".into()), cx);
+            thread.send(ClientUserMessageId::new(), ["read only"], cx)
         })
-        .unwrap();
+        .expect("send read-only request");
     cx.run_until_parked();
-
-    let completion = fake.pending_completions().pop().unwrap();
+    let completion = fake.pending_completions().pop().expect("completion");
     let tool_names = tool_names_for_completion(&completion);
-    for name in &lsp_tool_names {
-        assert!(
-            tool_names.iter().any(|t| t == name),
-            "expected LSP tool {name} to be exposed when lsp-tool flag is on, \
-             but completion tools were: {tool_names:?}"
+    for name in lsp_tool_names {
+        let writes = matches!(name, ApplyCodeActionTool::NAME | RenameTool::NAME);
+        assert_eq!(
+            tool_names.iter().any(|tool| tool == name),
+            !writes,
+            "unexpected Ask profile exposure for {name}"
         );
     }
-    assert!(
-        tool_names.iter().any(|t| t == RenameTool::NAME),
-        "expected rename tool to still be exposed, \
-         but completion tools were: {tool_names:?}"
-    );
 }
 
 #[gpui::test]

@@ -141,6 +141,32 @@ impl ConfigOptionsView {
             .map(|selector| selector.clone().into_any_element())
     }
 
+    pub(crate) fn selected_label(
+        &self,
+        category: acp::SessionConfigOptionCategory,
+    ) -> Option<String> {
+        self.config_options
+            .config_options()
+            .iter()
+            .find_map(|option| {
+                if toolbar_category(option) != Some(&category) {
+                    return None;
+                }
+                let acp::SessionConfigKind::Select(select) = &option.kind else {
+                    return None;
+                };
+                find_option_name(&select.options, &select.current_value)
+            })
+    }
+
+    pub(crate) fn can_select(&self, category: acp::SessionConfigOptionCategory) -> bool {
+        !self.is_read_only()
+            && self.config_options.config_options().iter().any(|option| {
+                toolbar_category(option) == Some(&category)
+                    && matches!(&option.kind, acp::SessionConfigKind::Select(_))
+            })
+    }
+
     pub fn toggle_category_picker(
         &mut self,
         category: acp::SessionConfigOptionCategory,

@@ -75,6 +75,7 @@ pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;
 pub use conversation_view::{ConversationView, ExternalDatabaseDraft, StateChange};
+pub use conversation_view::{append_browser_context, browser_thread_id, share_browser_tab};
 pub use external_source_prompt::ExternalSourcePrompt;
 pub(crate) use mode_selector::ModeSelector;
 pub(crate) use model_selector::ModelSelector;
@@ -1149,6 +1150,8 @@ mod tests {
             max_content_width: Some(px(850.)),
             default_model: None,
             subagent_model: None,
+            prompt_enhancer_model: None,
+            prompt_enhancer_context: true,
             commit_message_model: None,
             commit_message_include_project_rules: true,
             commit_message_instructions: None,

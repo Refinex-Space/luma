@@ -4,6 +4,7 @@ mod engine;
 mod fixes;
 mod panel;
 
+use agent::{Recheck, TrackedFix};
 use anyhow::{Context as _, Result};
 use editor::Editor;
 use engine::Engine;
@@ -35,6 +36,8 @@ actions!(
         AnalyzeOpenFiles,
         /// Analyze eligible files up to the configured limit.
         AnalyzeWorkspace,
+        /// Analyze the file from the latest Agent fix draft and check the original issue.
+        RecheckFix,
         /// Stop pending and active quality checks.
         CancelAnalysis,
         /// Restart the local engine and recheck open documents.
@@ -129,6 +132,7 @@ struct QualityService {
     running: bool,
     current: Option<PathBuf>,
     results: BTreeMap<PathBuf, FileResult>,
+    tracked_fix: Option<TrackedFix>,
     engine: Option<Engine>,
     pending: VecDeque<PathBuf>,
     discovery: Option<Task<()>>,
@@ -186,6 +190,7 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
             status: ui::t("Waiting for a supported file").into(),
             running: false,
             results: BTreeMap::new(),
+            tracked_fix: None,
             current: None,
             engine: None,
             pending: VecDeque::new(),
@@ -256,6 +261,7 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
     register!(AnalyzeCurrentFile, scan, Scope::Current);
     register!(AnalyzeOpenFiles, scan, Scope::Open);
     register!(AnalyzeWorkspace, scan, Scope::Workspace);
+    register!(RecheckFix, recheck_fix);
     register!(CancelAnalysis, cancel);
     register!(RestartEngine, restart);
     cx.defer_in(window, move |workspace, _, cx| {
@@ -510,7 +516,13 @@ impl QualityService {
                         self.reconfigure(cx);
                         break;
                     }
-                    if self.results.contains_key(&path) && path.starts_with(root.as_ref()) {
+                    if (self.results.contains_key(&path)
+                        || self
+                            .tracked_fix
+                            .as_ref()
+                            .is_some_and(|fix| fix.path == path))
+                        && path.starts_with(root.as_ref())
+                    {
                         self.invalidate(&path, cx);
                         if self.tracked.values().any(|(open, _)| open == &path) {
                             self.schedule(path, cx);
@@ -525,6 +537,10 @@ impl QualityService {
     fn invalidate(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.timers.remove(path);
         self.pending.retain(|queued| queued != path);
+        if let Some(fix) = self.tracked_fix.as_mut().filter(|fix| fix.path == path) {
+            fix.state = Recheck::Stale;
+            cx.notify();
+        }
         if self.results.remove(path).is_some() {
             self.publish(path, &[], cx).log_err();
             cx.notify();
@@ -565,6 +581,11 @@ impl QualityService {
 
     fn reconfigure(&mut self, cx: &mut Context<Self>) {
         self.cancel(cx);
+        if self.blocked(cx).is_some() {
+            self.tracked_fix = None;
+        } else if let Some(fix) = &mut self.tracked_fix {
+            fix.state = Recheck::NoCoverage;
+        }
         if !self.results.is_empty() {
             self.results.clear();
             self.project.read(cx).lsp_store().update(cx, |store, cx| {
@@ -587,6 +608,11 @@ impl QualityService {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(fix) = &mut self.tracked_fix
+            && matches!(fix.state, Recheck::Analyzing(_))
+        {
+            fix.state = Recheck::Stopped;
+        }
         self.sequence += 1;
         self.pending.clear();
         self.timers.clear();
@@ -745,16 +771,33 @@ impl QualityService {
             return;
         }
         while let Some(path) = self.pending.pop_front() {
-            let Some((location, root, config)) = self.config(&path, cx) else {
+            let (Some((location, root, config)), Some(language)) =
+                (self.config(&path, cx), language_for(&path))
+            else {
+                if let Some(fix) = self.tracked_fix.as_mut().filter(|fix| fix.path == path) {
+                    fix.state = Recheck::NoCoverage;
+                }
                 self.skipped += 1;
                 continue;
             };
-            let Some(language) = language_for(&path) else {
+            let tracked = self.tracked_fix.as_mut().filter(|fix| fix.path == path);
+            if self
+                .project
+                .read(cx)
+                .entry_for_path(&location, cx)
+                .is_some_and(|entry| entry.size > file_limit(&config) as u64)
+            {
+                if let Some(fix) = tracked {
+                    fix.state = Recheck::NoCoverage;
+                }
                 self.skipped += 1;
                 continue;
-            };
+            }
             self.sequence += 1;
             let stamp = self.sequence;
+            if let Some(fix) = tracked {
+                fix.state = Recheck::Analyzing(stamp);
+            }
             self.idle = None;
             self.running = true;
 
@@ -766,17 +809,6 @@ impl QualityService {
             };
             self.status = format!("{state} · {} remaining", self.pending.len() + 1);
             cx.notify();
-            if self
-                .project
-                .read(cx)
-                .entry_for_path(&location, cx)
-                .is_some_and(|entry| entry.size > file_limit(&config) as u64)
-            {
-                self.running = false;
-                self.skipped += 1;
-                self.engine = engine;
-                continue;
-            }
             let open = self
                 .project
                 .update(cx, |project, cx| project.open_buffer(location, cx));
@@ -800,7 +832,6 @@ impl QualityService {
                     let version = snapshot.version().clone();
                     let request_path = path.clone();
                     let heap = config.heap_mb.unwrap_or(1024).clamp(384, 4096);
-                    let minimum = config.minimum_severity.clone().unwrap_or_default();
                     let started = std::time::Instant::now();
                     let executor = cx.background_executor().clone();
                     let (engine, result) = cx
@@ -838,15 +869,6 @@ impl QualityService {
                     let result = result.map(|mut result| {
                         result.buffer = Some((buffer.entity_id(), version));
                         result.stamp = stamp;
-                        let mut seen = std::collections::HashSet::new();
-                        result.issues.retain(|issue| {
-                            severity(&issue.severity) >= severity(&minimum)
-                                && seen.insert((
-                                    issue.rule.clone(),
-                                    issue.range,
-                                    issue.message.clone(),
-                                ))
-                        });
                         result
                     });
                     anyhow::Ok((engine, result, buffer))
@@ -862,23 +884,43 @@ impl QualityService {
                         this.cancel(cx);
                         return;
                     }
+                    let checking = this.tracked_fix.as_ref().is_some_and(|fix| {
+                        fix.path == path && fix.state == Recheck::Analyzing(stamp)
+                    });
                     let outcome = result.and_then(|(engine, result, buffer)| {
                         this.engine = engine;
                         let mut result = result?;
                         result.unsaved = buffer.read(cx).is_dirty();
-                        if result.unsaved && !this.tracked.values().any(|(open, _)| open == &path) {
-                            return Ok(());
-                        }
-                        if buffer_path(buffer.read(cx), cx).as_ref() != Some(&path)
+                        if (result.unsaved && !this.tracked.values().any(|(open, _)| open == &path))
+                            || buffer_path(buffer.read(cx), cx).as_ref() != Some(&path)
                             || !result.matches(&buffer, cx)
-                            || this.config(&path, cx).is_none()
                         {
-                            return Ok(());
+                            return Ok(Recheck::Stale);
                         }
+                        let Some((_, _, options)) = this.config(&path, cx) else {
+                            return Ok(Recheck::NoCoverage);
+                        };
+                        let check = this.tracked_fix.as_mut().filter(|_| checking).map(|fix| {
+                            fix.watch_buffer(&buffer, cx);
+                            fix.compare(&result, buffer.read(cx), &options)
+                        });
+                        let minimum = options.minimum_severity.as_deref().unwrap_or_default();
+                        let mut seen = std::collections::HashSet::new();
+                        result.issues.retain(|issue| {
+                            severity(&issue.severity) >= severity(minimum)
+                                && seen.insert((
+                                    issue.rule.clone(),
+                                    issue.range,
+                                    issue.message.clone(),
+                                ))
+                        });
                         this.publish(&path, &result.issues, cx)?;
                         this.results.insert(path.clone(), result);
-                        Ok(())
+                        Ok(check.unwrap_or(Recheck::Stale))
                     });
+                    if let Some(fix) = this.tracked_fix.as_mut().filter(|_| checking) {
+                        fix.state = outcome.as_ref().copied().unwrap_or(Recheck::Failed);
+                    }
                     if let Err(error) = outcome {
                         if this.results.remove(&path).is_some() {
                             this.publish(&path, &[], cx).log_err();
@@ -886,6 +928,11 @@ impl QualityService {
                         this.failures += 1;
                         this.last_error = Some(error.to_string());
                         if this.engine.is_none() {
+                            if let Some(fix) = &mut this.tracked_fix
+                                && this.pending.contains(&fix.path)
+                            {
+                                fix.state = Recheck::Failed;
+                            }
                             this.pending.clear();
                         }
                     }

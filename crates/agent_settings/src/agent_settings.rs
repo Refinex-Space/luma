@@ -1,4 +1,5 @@
 mod agent_profile;
+mod git_prompt;
 mod user_agents_md;
 
 use std::cmp::Ordering::{Equal, Greater, Less};
@@ -29,6 +30,7 @@ use util::ResultExt as _;
 pub const DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES: u64 = 16 * 1024;
 
 pub use crate::agent_profile::*;
+pub use crate::git_prompt::{GitGenerationSettings, GitPromptKind};
 pub use crate::user_agents_md::{UserAgentsMd, UserAgentsMdState, init as init_user_agents_md};
 
 pub const SUMMARIZE_THREAD_PROMPT: &str = include_str!("prompts/summarize_thread_prompt.txt");
@@ -241,6 +243,8 @@ pub struct AgentSettings {
     pub max_content_width: Option<Pixels>,
     pub default_model: Option<LanguageModelSelection>,
     pub subagent_model: Option<LanguageModelSelection>,
+    pub prompt_enhancer_model: Option<LanguageModelSelection>,
+    pub prompt_enhancer_context: bool,
     pub commit_message_model: Option<LanguageModelSelection>,
     pub commit_message_include_project_rules: bool,
     pub commit_message_instructions: Option<String>,
@@ -809,6 +813,8 @@ impl Settings for AgentSettings {
             flexible: agent.flexible.unwrap(),
             default_model: Some(agent.default_model.unwrap()),
             subagent_model: agent.subagent_model,
+            prompt_enhancer_model: agent.prompt_enhancer_model,
+            prompt_enhancer_context: agent.prompt_enhancer_context.unwrap_or(true),
             commit_message_include_project_rules: agent
                 .commit_message_include_project_rules
                 .unwrap(),

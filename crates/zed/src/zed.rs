@@ -771,6 +771,17 @@ fn show_software_emulation_warning_if_needed(
 }
 
 fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<anyhow::Result<()>> {
+    let mut collaboration_enabled = client::CollaborationSettings::get_global(cx).enabled;
+    cx.observe_global_in::<SettingsStore>(window, move |workspace, window, cx| {
+        let enabled = client::CollaborationSettings::get_global(cx).enabled;
+        if enabled != collaboration_enabled {
+            collaboration_enabled = enabled;
+            sync_collaboration_panel(workspace, window, cx).detach_and_log_err(cx);
+            cx.notify();
+        }
+    })
+    .detach();
+
     cx.spawn_in(window, async move |workspace_handle, cx| {
         workspace_handle.update_in(cx, git_ui::add_git_log_panel)?;
         workspace_handle.update_in(cx, database_ui::add_to_workspace)?;
@@ -778,8 +789,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
         let git_panel = GitPanel::load(workspace_handle.clone(), cx.clone());
-        let channels_panel =
-            collab_ui::collab_panel::CollabPanel::load(workspace_handle.clone(), cx.clone());
+        let channels_panel = workspace_handle.update_in(cx, sync_collaboration_panel)?;
         let debug_panel = DebugPanel::load(workspace_handle.clone(), cx);
 
         async fn add_panel_when_ready(
@@ -802,7 +812,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             add_panel_when_ready(outline_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
-            add_panel_when_ready(channels_panel, workspace_handle.clone(), cx.clone()),
+            channels_panel.map(|result| result.log_err()),
             add_panel_when_ready(debug_panel, workspace_handle.clone(), cx.clone()),
             initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
         );
@@ -815,35 +825,41 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
     })
 }
 
-fn setup_or_teardown_ai_panel<P: Panel>(
+fn sync_collaboration_panel(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
-    load_panel: impl FnOnce(
-        WeakEntity<Workspace>,
-        AsyncWindowContext,
-    ) -> Task<anyhow::Result<Entity<P>>>
-    + 'static,
 ) -> Task<anyhow::Result<()>> {
-    let disable_ai = SettingsStore::global(cx)
-        .get::<DisableAiSettings>(None)
-        .disable_ai
-        || cfg!(test);
+    sync_optional_panel(
+        workspace,
+        window,
+        cx,
+        |cx| client::CollaborationSettings::get_global(cx).enabled,
+        collab_ui::CollabPanel::load,
+    )
+}
+
+fn sync_optional_panel<P: Panel, F: Future<Output = anyhow::Result<Entity<P>>> + 'static>(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    enabled: fn(&App) -> bool,
+    load_panel: impl FnOnce(WeakEntity<Workspace>, AsyncWindowContext) -> F + 'static,
+) -> Task<anyhow::Result<()>> {
     let existing_panel = workspace.panel::<P>(cx);
-    match (disable_ai, existing_panel) {
-        (false, None) => cx.spawn_in(window, async move |workspace, cx| {
+    match (enabled(cx), existing_panel) {
+        (true, None) => cx.spawn_in(window, async move |workspace, cx| {
             let panel = load_panel(workspace.clone(), cx.clone()).await?;
             workspace.update_in(cx, |workspace, window, cx| {
-                let disable_ai = SettingsStore::global(cx)
-                    .get::<DisableAiSettings>(None)
-                    .disable_ai;
-                let have_panel = workspace.panel::<P>(cx).is_some();
-                if !disable_ai && !have_panel {
+                if enabled(cx) && workspace.panel::<P>(cx).is_none() {
                     workspace.add_panel(panel, window, cx);
                 }
             })
         }),
-        (true, Some(existing_panel)) => {
+        (false, Some(existing_panel)) => {
+            if existing_panel.focus_handle(cx).contains_focused(window, cx) {
+                workspace.active_pane().focus_handle(cx).focus(window, cx);
+            }
             workspace.remove_panel::<P>(&existing_panel, window, cx);
             Task::ready(Ok(()))
         }
@@ -857,9 +873,13 @@ fn ensure_agent_panel_for_workspace(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Task<anyhow::Result<()>> {
-    let task = setup_or_teardown_ai_panel(workspace, window, cx, move |workspace, cx| {
-        agent_ui::AgentPanel::load(workspace, cx)
-    });
+    let task = sync_optional_panel(
+        workspace,
+        window,
+        cx,
+        |cx| !cfg!(test) && !DisableAiSettings::get_global(cx).disable_ai,
+        agent_ui::AgentPanel::load,
+    );
 
     cx.spawn_in(window, async move |workspace, cx| {
         task.await?;
@@ -1322,14 +1342,6 @@ fn register_actions(
              window: &mut Window,
              cx: &mut Context<Workspace>| {
                 workspace.toggle_panel_focus::<OutlinePanel>(window, cx);
-            },
-        )
-        .register_action(
-            |workspace: &mut Workspace,
-             _: &collab_ui::collab_panel::ToggleFocus,
-             window: &mut Window,
-             cx: &mut Context<Workspace>| {
-                workspace.toggle_panel_focus::<collab_ui::collab_panel::CollabPanel>(window, cx);
             },
         )
         .register_action(
@@ -2192,6 +2204,7 @@ pub fn handle_keymap_file_changes(
     let mut old_vim_enabled = VimModeSetting::get_global(cx).0;
     let mut old_helix_enabled = vim_mode_setting::HelixModeSetting::get_global(cx).0;
     let mut old_disable_ai = DisableAiSettings::get_global(cx).disable_ai;
+    let mut old_collaboration = client::CollaborationSettings::get_global(cx).enabled;
 
     cx.observe_global::<SettingsStore>(move |cx| {
         let new_base_keymap = *BaseKeymap::get_global(cx);
@@ -2199,7 +2212,8 @@ pub fn handle_keymap_file_changes(
         let new_helix_enabled = vim_mode_setting::HelixModeSetting::get_global(cx).0;
         let new_disable_ai = DisableAiSettings::get_global(cx).disable_ai;
 
-        if new_disable_ai != old_disable_ai {
+        let collaboration = client::CollaborationSettings::get_global(cx).enabled;
+        if new_disable_ai != old_disable_ai || collaboration != old_collaboration {
             reload_menus(cx);
         }
 
@@ -2207,11 +2221,13 @@ pub fn handle_keymap_file_changes(
             || new_vim_enabled != old_vim_enabled
             || new_helix_enabled != old_helix_enabled
             || new_disable_ai != old_disable_ai
+            || collaboration != old_collaboration
         {
             old_base_keymap = new_base_keymap;
             old_vim_enabled = new_vim_enabled;
             old_helix_enabled = new_helix_enabled;
             old_disable_ai = new_disable_ai;
+            old_collaboration = collaboration;
 
             base_keymap_tx.unbounded_send(()).unwrap();
         }
@@ -2252,6 +2268,8 @@ pub fn handle_keymap_file_changes(
     cx.spawn(async move |cx| {
         let _user_keymap_watcher = user_keymap_watcher;
         let mut user_keymap_content = String::new();
+        let mut last_valid_bindings = Vec::new();
+        let mut collaboration_enabled = old_collaboration;
         let mut migrating_in_memory = false;
         loop {
             select_biased! {
@@ -2278,9 +2296,13 @@ pub fn handle_keymap_file_changes(
                         });
                     });
                 }
+                let enabled = client::CollaborationSettings::get_global(cx).enabled;
+                let collaboration_changed = enabled != collaboration_enabled;
+                collaboration_enabled = enabled;
                 let load_result = KeymapFile::load(&user_keymap_content, cx);
                 match load_result {
                     KeymapFileLoadResult::Success { key_bindings } => {
+                        last_valid_bindings = key_bindings.clone();
                         reload_keymaps(cx, key_bindings);
                         dismiss_app_notification(&notification_id, cx);
                     }
@@ -2289,11 +2311,18 @@ pub fn handle_keymap_file_changes(
                         error_message,
                     } => {
                         if !key_bindings.is_empty() {
+                            last_valid_bindings = key_bindings.clone();
                             reload_keymaps(cx, key_bindings);
+                        } else if collaboration_changed {
+                            reload_keymaps(cx, last_valid_bindings.clone());
                         }
                         show_keymap_file_load_error(notification_id.clone(), error_message, cx);
                     }
                     KeymapFileLoadResult::JsonParseFailure { error } => {
+                        // A malformed edit must not keep disabled collaboration shortcuts active.
+                        if collaboration_changed {
+                            reload_keymaps(cx, last_valid_bindings.clone());
+                        }
                         show_keymap_file_json_error(notification_id.clone(), &error, cx)
                     }
                 }
@@ -2385,7 +2414,7 @@ fn reload_keymaps(cx: &mut App, mut user_key_bindings: Vec<KeyBinding>) {
     for key_binding in &mut user_key_bindings {
         key_binding.set_meta(KeybindSource::User.meta());
     }
-    cx.bind_keys(filter_disabled_ai_bindings(user_key_bindings, cx));
+    cx.bind_keys(filter_disabled_bindings(user_key_bindings, cx));
     reload_menus(cx);
     // On Windows, this is set in the `update_jump_list` method of the `HistoryManager`.
     #[cfg(not(target_os = "windows"))]
@@ -2403,33 +2432,34 @@ pub fn load_default_keymap(cx: &mut App) {
         return;
     }
 
-    cx.bind_keys(filter_disabled_ai_bindings(
+    cx.bind_keys(filter_disabled_bindings(
         KeymapFile::load_asset(DEFAULT_KEYMAP_PATH, Some(KeybindSource::Default), cx).unwrap(),
         cx,
     ));
 
     if let Some(asset_path) = base_keymap.asset_path() {
-        cx.bind_keys(filter_disabled_ai_bindings(
+        cx.bind_keys(filter_disabled_bindings(
             KeymapFile::load_asset(asset_path, Some(KeybindSource::Base), cx).unwrap(),
             cx,
         ));
     }
 
     if VimModeSetting::get_global(cx).0 || vim_mode_setting::HelixModeSetting::get_global(cx).0 {
-        cx.bind_keys(filter_disabled_ai_bindings(
+        cx.bind_keys(filter_disabled_bindings(
             KeymapFile::load_asset(VIM_KEYMAP_PATH, Some(KeybindSource::Vim), cx).unwrap(),
             cx,
         ));
     }
 
-    cx.bind_keys(
+    cx.bind_keys(filter_disabled_bindings(
         KeymapFile::load_asset(
             SPECIFIC_OVERRIDES_KEYMAP_PATH,
             Some(KeybindSource::Default),
             cx,
         )
         .unwrap(),
-    );
+        cx,
+    ));
 }
 
 /// Namespaces of actions that are part of an AI feature. When the user opts out
@@ -2452,14 +2482,14 @@ fn is_ai_keybinding(binding: &KeyBinding) -> bool {
         .any(|namespace| name.starts_with(namespace))
 }
 
-fn filter_disabled_ai_bindings(bindings: Vec<KeyBinding>, cx: &App) -> Vec<KeyBinding> {
-    if !DisableAiSettings::get_global(cx).disable_ai {
-        return bindings;
-    }
+fn filter_disabled_bindings(mut bindings: Vec<KeyBinding>, cx: &App) -> Vec<KeyBinding> {
+    let ai_disabled = DisableAiSettings::get_global(cx).disable_ai;
+    let collaboration_enabled = client::CollaborationSettings::get_global(cx).enabled;
+    bindings.retain(|binding| {
+        (!ai_disabled || !is_ai_keybinding(binding))
+            && (collaboration_enabled || !workspace::is_collaboration_action(binding.action()))
+    });
     bindings
-        .into_iter()
-        .filter(|binding| !is_ai_keybinding(binding))
-        .collect()
 }
 
 /// Populates a freshly opened window according to the `on_new_window` setting.
@@ -6868,6 +6898,85 @@ mod tests {
             assert!(workspace.panel::<database_ui::DatabasePanel>(cx).is_some());
             assert!(workspace.panel::<OutlinePanel>(cx).is_some());
         });
+    }
+
+    #[gpui::test]
+    async fn team_collaboration_panel_follows_user_setting(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(init);
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.run_until_parked();
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        for enabled in [false, true, false, true] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.enable_collaboration = Some(enabled);
+                    });
+                });
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(
+                    workspace.panel::<collab_ui::CollabPanel>(cx).is_some(),
+                    enabled
+                );
+                assert!(workspace.panel::<OutlinePanel>(cx).is_some());
+            });
+            cx.update(|window, cx| {
+                let actions = window.available_actions(cx);
+                assert_eq!(
+                    actions
+                        .iter()
+                        .any(|action| action.name() == "collab_panel::ToggleFocus"),
+                    enabled
+                );
+                assert_eq!(
+                    actions
+                        .iter()
+                        .any(|action| action.name() == "collab::ShareProject"),
+                    enabled
+                );
+            });
+            cx.dispatch_action(collab_ui::collab_panel::ToggleFocus);
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn team_collaboration_keybindings_follow_user_setting(cx: &mut TestAppContext) {
+        let _app_state = init_keymap_test(cx);
+        for enabled in [None, Some(true), Some(false)] {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.enable_collaboration = enabled;
+                    })
+                });
+                reload_keymaps(
+                    cx,
+                    vec![KeyBinding::new("ctrl-alt-9", workspace::Mute, None)],
+                );
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                for name in [
+                    "collab_panel::ToggleFocus",
+                    "workspace::FollowNextCollaborator",
+                    "collab::Mute",
+                ] {
+                    assert_eq!(
+                        keymap
+                            .bindings()
+                            .any(|binding| binding.action().name() == name),
+                        enabled == Some(true),
+                        "{name}"
+                    );
+                }
+                assert!(keymap.bindings().any(is_ai_keybinding));
+            });
+        }
     }
 
     #[gpui::test]

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use client::{Client, UserStore, zed_urls};
+use client::{UserStore, zed_urls};
 use cloud_llm_client::UsageLimit;
 use copilot::Status;
 use edit_prediction::EditPredictionStore;
@@ -1190,21 +1190,13 @@ impl EditPredictionButton {
                             .into_any_element()
                     })
                     .separator()
-                    .entry(ui::t("Sign In"), None, |window, cx| {
+                    .entry(ui::t("Sign In via AI Settings"), None, |window, cx| {
                         telemetry::event!(
                             "Edit Prediction Menu Action",
                             action = "sign_in",
                             provider = "zed",
                         );
-                        let client = Client::global(cx);
-                        window
-                            .spawn(cx, async move |cx| {
-                                client
-                                    .sign_in_with_optional_connect(true, &cx)
-                                    .await
-                                    .log_err();
-                            })
-                            .detach();
+                        window.dispatch_action(Box::new(client::SignIn), cx);
                     })
                     .link_with_handler(
                         ui::t("Learn More"),

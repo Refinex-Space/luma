@@ -1,4 +1,15 @@
 [
+  {
+    "context": "Browser",
+    "bindings": {
+      "cmd-l": "browser::FocusAddress",
+      "cmd-r": "browser::ReloadPage",
+      "cmd-f": "browser::FindInPage",
+      "cmd-t": "browser::OpenBrowser",
+      "cmd-shift-t": "browser::ReopenClosedTab",
+      "f12": "browser::ToggleDevTools"
+    }
+  },
   // Standard macOS bindings
   {
     "use_key_equivalents": true,
@@ -415,7 +426,7 @@
     },
   },
   {
-    "context": "Elicitation || (Elicitation > Editor)",
+    "context": "Elicitation || (Elicitation > Editor) || AgentChecks || (AgentChecks > Editor)",
     "use_key_equivalents": true,
     "bindings": {
       "enter": "menu::Confirm",

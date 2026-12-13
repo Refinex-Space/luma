@@ -93,6 +93,8 @@ pub struct DbThread {
     /// [`crate::sandboxing::ThreadSandboxGrants`].
     #[serde(default)]
     pub sandbox_grants: DbSandboxGrants,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_plan: Option<crate::WorkPlan>,
 }
 
 /// Serialized form of the sandbox permissions the user granted "for the rest of
@@ -178,6 +180,7 @@ impl SharedThread {
             ui_scroll_position: None,
             sandboxed_terminal_temp_dir: None,
             sandbox_grants: DbSandboxGrants::default(),
+            work_plan: None,
         }
     }
 
@@ -256,6 +259,7 @@ impl DbThread {
                     last_user_message_id = Some(id.clone());
 
                     crate::Message::User(UserMessage {
+                        sent_at: None,
                         // MessageId from old format can't be meaningfully converted, so generate a new one
                         id,
                         content: Arc::from(content),
@@ -329,6 +333,7 @@ impl DbThread {
                     }
 
                     crate::Message::Agent(AgentMessage {
+                        sent_at: None,
                         content,
                         tool_results,
                         reasoning_details: None,
@@ -367,6 +372,7 @@ impl DbThread {
             ui_scroll_position: None,
             sandboxed_terminal_temp_dir: None,
             sandbox_grants: DbSandboxGrants::default(),
+            work_plan: None,
         })
     }
 }
@@ -993,6 +999,7 @@ mod tests {
             ui_scroll_position: None,
             sandboxed_terminal_temp_dir: None,
             sandbox_grants: DbSandboxGrants::default(),
+            work_plan: None,
         }
     }
 

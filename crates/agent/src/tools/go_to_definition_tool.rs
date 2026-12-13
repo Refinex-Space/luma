@@ -1,7 +1,6 @@
-use std::fmt::Write;
 use std::sync::Arc;
 
-use super::symbol_locator::{LocationDisplay, SymbolLocator};
+use super::symbol_locator::{LocationDisplay, SymbolLocator, UNAVAILABLE};
 use crate::{AgentTool, ToolCallEventStream, ToolInput};
 use agent_client_protocol::v2::schema as acp;
 use gpui::{App, Entity, SharedString, Task};
@@ -36,6 +35,10 @@ impl AgentTool for GoToDefinitionTool {
 
     const NAME: &'static str = "go_to_definition";
 
+    fn allow_in_restricted_mode() -> bool {
+        false
+    }
+
     fn kind() -> acp::ToolKind {
         acp::ToolKind::Search
     }
@@ -45,10 +48,15 @@ impl AgentTool for GoToDefinitionTool {
         input: Result<Self::Input, serde_json::Value>,
         _cx: &mut App,
     ) -> SharedString {
+        let title = ui::t("Go to Definition");
         if let Ok(input) = input {
-            format!("Go to definition of `{}`", input.symbol.symbol_name).into()
+            format!(
+                "{title} · {}",
+                util::markdown::MarkdownInlineCode(&input.symbol.symbol_name)
+            )
+            .into()
         } else {
-            "Go to definition".into()
+            title.into()
         }
     }
 
@@ -66,46 +74,34 @@ impl AgentTool for GoToDefinitionTool {
                 .map_err(|e| format!("Failed to receive tool input: {e}"))?;
 
             let resolved = input.symbol.resolve(&project, cx).await?;
-
-            let definitions_task = project.update(cx, |project, cx| {
-                project.definitions(&resolved.buffer, resolved.position, cx)
-            });
-
-            let definitions = definitions_task
+            let document = &resolved.document;
+            document.require_capability(
+                &project,
+                |capabilities| {
+                    !matches!(
+                        capabilities.definition_provider,
+                        None | Some(lsp::OneOf::Left(false))
+                    )
+                },
+                cx,
+            )?;
+            let definitions = project
+                .update(cx, |project, cx| {
+                    project.definitions(&document.buffer, resolved.position, cx)
+                })
                 .await
-                .map_err(|e| format!("Go to definition failed: {e}"))?
-                .unwrap_or_default();
-
-            if definitions.is_empty() {
-                return Ok(format!(
-                    "No definition found for '{}'.",
-                    input.symbol.symbol_name
-                ));
-            }
-
-            let mut output = String::new();
-
-            if definitions.len() == 1 {
-                write!(output, "Definition of `{}`:\n", input.symbol.symbol_name).ok();
-            } else {
-                write!(
-                    output,
-                    "Found {} definitions of `{}`:\n",
-                    definitions.len(),
-                    input.symbol.symbol_name
-                )
-                .ok();
-            }
-
-            for link in &definitions {
-                let display = link
-                    .target
-                    .buffer
-                    .read_with(cx, |_, cx| LocationDisplay::from_location(&link.target, cx));
-                write!(output, "\n## {display}\n").ok();
-            }
-
-            Ok(output)
+                .map_err(|_| "Language server query failed.")?
+                .ok_or(UNAVAILABLE)?;
+            project.read_with(cx, |project, cx| {
+                document.validate(project, cx)?;
+                Ok(LocationDisplay::render_locations(
+                    definitions.iter().map(|link| &link.target),
+                    "definition",
+                    &input.symbol.symbol_name,
+                    project,
+                    cx,
+                ))
+            })
         })
     }
 }

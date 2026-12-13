@@ -1,0 +1,6 @@
+Write a concise Git commit message for the supplied changes. Return only the message.
+
+Use Conventional Commits: <type>(<scope>): <summary>. Omit the scope if it adds no useful detail. Choose the type that best describes the change, such as feat, fix, refactor, perf, docs, test, build, ci or chore.
+Use an imperative summary without a trailing period. Aim for 50 characters. If the subject is already provided, return only the body that complements it.
+Add a short body only when the reason or impact needs explanation. Separate it from the title with a blank line and wrap at 72 characters.
+Respect project conventions. Use recent commits only as style examples. Do not repeat the diff or invent changes.

@@ -1,3 +1,8 @@
+mod attachments;
+mod enhancement;
+
+pub(crate) use enhancement::EnhancementDraft;
+
 use crate::DEFAULT_THREAD_TITLE;
 use crate::SendImmediately;
 use crate::{
@@ -105,6 +110,16 @@ impl SessionCapabilities {
         !self.available_commands.is_empty() || !self.available_skills.is_empty()
     }
 
+    pub(crate) fn claims_keyword(&self, keyword: &str) -> bool {
+        self.available_commands
+            .iter()
+            .any(|command| command.name() == keyword)
+            || self
+                .available_skills
+                .iter()
+                .any(|skill| skill.name.as_ref() == keyword)
+    }
+
     pub fn completion_commands(&self) -> Vec<AvailableCommand> {
         self.available_commands
             .iter()
@@ -156,6 +171,8 @@ pub(crate) struct QualityContext {
 }
 
 pub struct MessageEditor {
+    pub(crate) in_transcript: bool,
+    attachments: attachments::AttachmentStrip,
     mention_set: Entity<MentionSet>,
     editor: Entity<Editor>,
     workspace: WeakEntity<Workspace>,
@@ -585,6 +602,7 @@ impl MessageEditor {
             editor.set_show_indent_guides(false, cx);
             editor.set_show_wrap_guides(false, cx);
             editor.set_show_completions_on_input(Some(true));
+            editor.set_markdown_slash_menu_enabled(false, cx);
             editor.set_soft_wrap();
             editor.disable_mouse_wheel_zoom();
             editor.set_use_modal_editing(true);
@@ -631,6 +649,7 @@ impl MessageEditor {
         let mut has_hint = false;
         let mut subscriptions = Vec::new();
 
+        subscriptions.push(cx.observe(&mention_set, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe_in(&editor, window, {
             move |this, editor, event, window, cx| {
                 let input_attempted_text = match event {
@@ -700,6 +719,8 @@ impl MessageEditor {
         }
 
         Self {
+            in_transcript: false,
+            attachments: Default::default(),
             editor,
             mention_set,
             workspace,
@@ -1375,22 +1396,6 @@ impl MessageEditor {
                     let http_client = workspace.read(cx).client().http_client();
 
                     for (anchor, content_len, mention_uri) in all_mentions {
-                        let Some((crease_id, tx, crease_entity)) = insert_crease_for_mention(
-                            snapshot.anchor_to_buffer_anchor(anchor).unwrap().0,
-                            content_len,
-                            mention_uri.name().into(),
-                            mention_uri.icon_path(cx),
-                            mention_uri.tooltip_text(),
-                            Some(mention_uri.clone()),
-                            Some(self.workspace.clone()),
-                            None,
-                            self.editor.clone(),
-                            window,
-                            cx,
-                        ) else {
-                            continue;
-                        };
-
                         // Create the confirmation task based on the mention URI type.
                         // This properly loads file content, fetches URLs, etc.
                         let task = self.mention_set.update(cx, |mention_set, cx| {
@@ -1404,6 +1409,39 @@ impl MessageEditor {
                         let task = cx
                             .spawn(async move |_, _| task.await.map_err(|e| e.to_string()))
                             .shared();
+
+                        let preview = match &mention_uri {
+                            MentionUri::File { abs_path }
+                                if supports_images
+                                    && crate::mention_set::is_raster_image_path(abs_path) =>
+                            {
+                                let task = task.clone();
+                                Some(
+                                    cx.spawn(async move |_, _| {
+                                        image_preview_task_for_mention(&task.await?)
+                                            .ok_or_else(|| "Image preview unavailable".to_owned())?
+                                            .await
+                                    })
+                                    .shared(),
+                                )
+                            }
+                            _ => None,
+                        };
+                        let Some((crease_id, tx, crease_entity)) = insert_crease_for_mention(
+                            snapshot.anchor_to_buffer_anchor(anchor).unwrap().0,
+                            content_len,
+                            mention_uri.name().into(),
+                            mention_uri.icon_path(cx),
+                            mention_uri.tooltip_text(),
+                            Some(mention_uri.clone()),
+                            Some(self.workspace.clone()),
+                            preview,
+                            self.editor.clone(),
+                            window,
+                            cx,
+                        ) else {
+                            continue;
+                        };
 
                         self.mention_set.update(cx, |mention_set, cx| {
                             mention_set.insert_mention(
@@ -1751,55 +1789,45 @@ impl MessageEditor {
         }
     }
 
-    pub fn add_images_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.session_capabilities.read().supports_images() {
+    pub fn add_attachments_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let local = workspace.read(cx).project().read(cx).is_local();
+        if self.editor.read(cx).read_only(cx)
+            || (!local && !self.session_capabilities.read().supports_images())
+        {
             return;
         }
-
-        let editor = self.editor.clone();
-        let mention_set = self.mention_set.clone();
-        let workspace = self.workspace.clone();
-
-        let paths_receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(ui::t("Select Images").into()),
+            prompt: Some(
+                if local {
+                    ui::t("Attach files")
+                } else {
+                    ui::t("Select Images")
+                }
+                .into(),
+            ),
         });
-
-        window
-            .spawn(cx, async move |cx| {
-                let paths = match paths_receiver.await {
-                    Ok(Ok(Some(paths))) => paths,
-                    _ => return Ok::<(), anyhow::Error>(()),
-                };
-
-                let default_image_name: SharedString = "Image".into();
-                let images = cx
-                    .background_spawn(async move {
-                        paths
-                            .into_iter()
-                            .filter_map(|path| {
-                                crate::mention_set::load_external_image_from_path(
-                                    &path,
-                                    &default_image_name,
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .await;
-
-                crate::mention_set::insert_images_as_context(
-                    images,
-                    editor,
-                    mention_set,
-                    workspace,
-                    cx,
-                )
-                .await;
-                Ok(())
-            })
-            .detach_and_log_err(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(paths) = paths.await?? {
+                this.update_in(cx, |this, window, cx| {
+                    if !this.editor.read(cx).read_only(cx) {
+                        let selected = ClipboardItem {
+                            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                                paths.into(),
+                            ))],
+                        };
+                        this.handle_pasted_context(&selected, window, cx);
+                    }
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
@@ -2206,9 +2234,59 @@ impl Focusable for MessageEditor {
     }
 }
 
+impl MessageEditor {
+    fn text_style(cx: &App) -> TextStyle {
+        let settings = ThemeSettings::get_global(cx);
+
+        TextStyle {
+            color: cx.theme().colors().text,
+            font_family: settings.agent_buffer_font_family().clone(),
+            font_fallbacks: settings.buffer_font.fallbacks.clone(),
+            font_features: settings.buffer_font.features.clone(),
+            font_size: settings.agent_buffer_font_size(cx).into(),
+            font_weight: settings.buffer_font.weight,
+            line_height: relative(settings.buffer_line_height.value()),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn transcript_text_width(text: &str, window: &Window, cx: &App) -> Option<Pixels> {
+        if text.len() > 2048 || text.contains('\t') || text.contains("](") {
+            return None;
+        }
+        let style = Self::text_style(cx);
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let system = window.text_system();
+        let longest = text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                system
+                    .shape_line(
+                        line.to_owned().into(),
+                        font_size,
+                        &[style.to_run(line.len())],
+                        None,
+                    )
+                    .width
+            })
+            .max()?;
+        // Match AutoHeight's leading gutter and trailing scroll/cursor space.
+        let font = system.resolve_font(&style.font());
+        let gutter = -system.descent(font, font_size);
+        let em = system.em_width(font, font_size).ok()?;
+        Some((longest + gutter + em * 2.).ceil() + px(2.))
+    }
+}
+
 impl Render for MessageEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let attachments = if self.in_transcript {
+            None
+        } else {
+            self.attachment_strip(cx.weak_entity(), true, cx)
+        };
+        let editor = div()
             .key_context("MessageEditor")
             .on_action(cx.listener(Self::chat))
             .on_action(cx.listener(Self::send_immediately))
@@ -2220,31 +2298,34 @@ impl Render for MessageEditor {
             .capture_action(cx.listener(Self::paste))
             .flex_1()
             .child({
-                let settings = ThemeSettings::get_global(cx);
-
-                let text_style = TextStyle {
-                    color: cx.theme().colors().text,
-                    font_family: settings.agent_buffer_font_family().clone(),
-                    font_fallbacks: settings.buffer_font.fallbacks.clone(),
-                    font_features: settings.buffer_font.features.clone(),
-                    font_size: settings.agent_buffer_font_size(cx).into(),
-                    font_weight: settings.buffer_font.weight,
-                    line_height: relative(settings.buffer_line_height.value()),
-                    ..Default::default()
-                };
-
                 EditorElement::new(
                     &self.editor,
                     EditorStyle {
-                        background: cx.theme().colors().editor_background,
+                        background: if self.in_transcript {
+                            gpui::transparent_black()
+                        } else {
+                            cx.theme().colors().editor_background
+                        },
                         local_player: cx.theme().players().local(),
-                        text: text_style,
+                        text: Self::text_style(cx),
                         syntax: cx.theme().syntax().clone(),
                         inlay_hints_style: editor::make_inlay_hints_style(cx),
                         ..Default::default()
                     },
                 )
-            })
+            });
+        if let Some(strip) = attachments {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .flex_1()
+                .gap_1()
+                .child(div().w_full().min_w_0().flex_none().pr_3().child(strip))
+                .child(editor)
+                .into_any_element()
+        } else {
+            editor.into_any_element()
+        }
     }
 }
 
@@ -2461,14 +2542,15 @@ mod tests {
     use base64::Engine as _;
     use editor::{
         AnchorRangeExt as _, Editor, EditorMode, MultiBufferOffset, SelectionEffects,
-        actions::{Cut, Paste},
+        actions::{Cut, Paste, Redo, Undo},
     };
 
     use fs::FakeFs;
     use futures::{FutureExt as _, StreamExt as _};
     use gpui::{
-        AppContext, ClipboardEntry, ClipboardItem, Entity, EventEmitter, ExternalPaths,
-        FocusHandle, Focusable, Task, TestAppContext, VisualContext, VisualTestContext,
+        AppContext, ClipboardEntry, ClipboardItem, Entity, EntityInputHandler, EventEmitter,
+        ExternalPaths, FocusHandle, Focusable, Task, TestAppContext, VisualContext,
+        VisualTestContext,
     };
     use language_model::LanguageModelRegistry;
     use lsp::{CompletionContext, CompletionTriggerKind};
@@ -2510,6 +2592,9 @@ mod tests {
         );
 
         assert_eq!(session_capabilities.completion_commands().len(), 1);
+        assert!(session_capabilities.claims_keyword("help"));
+        assert!(session_capabilities.claims_keyword("deploy"));
+        assert!(!session_capabilities.claims_keyword("helpful"));
         let skills = session_capabilities.completion_skills();
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name.as_ref(), "deploy");
@@ -3322,7 +3407,7 @@ mod tests {
             assert!(editor.has_visible_completions_menu());
             assert_eq!(
                 current_completion_labels(editor),
-                &[PromptLocalCommand::ThumbsDown.label().to_string()],
+                &[PromptLocalCommand::ThumbsDown.menu_label()],
             );
         });
 
@@ -3362,6 +3447,8 @@ mod tests {
         });
 
         let project = Project::test(app_state.fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let markdown = language::markdown_lang();
+        project.read_with(cx, |project, _| project.languages().add(markdown.clone()));
         let window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = window
@@ -3370,12 +3457,20 @@ mod tests {
 
         let mut cx = VisualTestContext::from_window(window.into(), cx);
 
-        let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
+        let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::new(
+            AgentDescriptionFormat::PlainText,
             acp_v2::PromptCapabilities::default(),
             vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new(
                 "hello",
                 "Say hello",
             ))],
+            vec![AvailableSkill {
+                name: "deploy".into(),
+                description: "Deploy the app".into(),
+                source: "".into(),
+                skill_file_path: PathBuf::from("SKILL.md"),
+                warning: None,
+            }],
         )));
 
         // Track every event emitted by the message editor across the
@@ -3384,7 +3479,11 @@ mod tests {
         let received_events: Arc<parking_lot::Mutex<Vec<MessageEditorEvent>>> =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
 
-        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let collapsed = EditorMode::AutoHeight {
+            max_lines: None,
+            min_lines: 1,
+        };
+        let message_editor = workspace.update_in(&mut cx, |workspace, window, cx| {
             let workspace_handle = cx.weak_entity();
             let message_editor = cx.new(|cx| {
                 MessageEditor::new(
@@ -3394,10 +3493,7 @@ mod tests {
                     session_capabilities.clone(),
                     "Test Agent".into(),
                     "Test",
-                    EditorMode::AutoHeight {
-                        max_lines: None,
-                        min_lines: 1,
-                    },
+                    collapsed.clone(),
                     window,
                     cx,
                 )
@@ -3423,15 +3519,39 @@ mod tests {
             .detach();
 
             message_editor.read(cx).focus_handle(cx).focus(window, cx);
-            message_editor.read(cx).editor().clone()
+            message_editor
         });
 
-        cx.simulate_input("/");
-
-        editor.update_in(&mut cx, |editor, _window, cx| {
-            assert_eq!(editor.text(cx), "/");
-            assert!(editor.has_visible_completions_menu());
-        });
+        let editor =
+            message_editor.read_with(&cx, |message_editor, _| message_editor.editor().clone());
+        cx.run_until_parked();
+        for mode in [collapsed.clone(), EditorMode::full(), collapsed] {
+            message_editor.update(&mut cx, |message_editor, cx| {
+                message_editor.set_mode(mode.clone(), cx)
+            });
+            cx.simulate_input("/");
+            editor.update_in(&mut cx, |editor, window, cx| {
+                assert_eq!(editor.mode(), &mode);
+                assert!(
+                    editor
+                        .language_at(Point::default(), cx)
+                        .is_some_and(|language| Arc::ptr_eq(&language, &markdown))
+                );
+                assert_eq!(editor.text(cx), "/");
+                assert!(
+                    !editor
+                        .key_context(window, cx)
+                        .contains("markdown_slash_menu"),
+                    "{mode:?}"
+                );
+                assert!(editor.has_visible_completions_menu());
+                let mut labels = current_completion_labels(editor);
+                labels.sort();
+                assert_eq!(labels, ["deploy", "hello"]);
+                editor.cancel(&editor::actions::Cancel, window, cx);
+                editor.clear(window, cx);
+            });
+        }
 
         let events = received_events.lock();
         assert!(
@@ -5699,6 +5819,139 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn attachment_picker_preserves_mixed_order_and_cancellation(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"table.csv": "value"}), cx).await;
+        let file = write_test_png_file(Some("png"));
+        message.update_in(&mut cx, |message, window, cx| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new().image(acp_v2::PromptImageCapabilities::new()),
+                );
+            message.add_attachments_from_picker(window, cx);
+        });
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && options.multiple && !options.directories);
+            Some(vec![file.clone(), path!("/project/table.csv").into()])
+        });
+        cx.run_until_parked();
+        std::fs::remove_file(file).expect("remove test image");
+        let before =
+            message.read_with(&cx, |message, cx| message.draft_content_blocks_snapshot(cx));
+        assert!(matches!(
+            before.as_slice(),
+            [
+                acp_v2::ContentBlock::Image(_),
+                acp_v2::ContentBlock::Text(_),
+                acp_v2::ContentBlock::ResourceLink(_)
+            ]
+        ));
+        message.update_in(&mut cx, |message, window, cx| {
+            message.add_attachments_from_picker(window, cx)
+        });
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert_eq!(
+            message.read_with(&cx, |message, cx| message.draft_content_blocks_snapshot(cx)),
+            before
+        );
+    }
+
+    #[gpui::test]
+    async fn attachment_strip_scrolls_without_wrapping_or_shrinking(cx: &mut TestAppContext) {
+        use gpui::px;
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"table.csv": "value"}), cx).await;
+        cx.simulate_resize(gpui::size(px(480.), px(540.)));
+        insert_dragged_project_paths(&message, vec!["table.csv"; 12], &mut cx);
+        let strip = cx.debug_bounds("draft-attachments").expect("strip");
+        let first = cx.debug_bounds("attachment-0").expect("first");
+        let last = cx.debug_bounds("attachment-11").expect("last");
+        assert_eq!(first.size, last.size);
+        assert_eq!(first.top(), last.top());
+        assert!(
+            first.left() < strip.left() && last.right() <= strip.right() + px(1.),
+            "{strip:?} {first:?} {last:?}"
+        );
+        cx.simulate_event(gpui::ScrollEvent {
+            position: strip.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(5000.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("attachment-0").expect("scrolled to first");
+        assert!(strip.contains(&first.center()), "{strip:?} {first:?}");
+        message.update_in(&mut cx, |editor, window, cx| editor.clear(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("draft-attachments").is_none());
+    }
+
+    #[gpui::test]
+    async fn attachment_strip_removes_only_the_selected_item(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"table.csv": "value"}), cx).await;
+        let (_, image) = paste_test_image();
+        paste_image_context(
+            &message,
+            vec![ClipboardEntry::Image(image.clone())],
+            &mut cx,
+        );
+        insert_dragged_project_paths(&message, vec!["table.csv"], &mut cx);
+        paste_image_context(&message, vec![ClipboardEntry::Image(image)], &mut cx);
+        message.update_in(&mut cx, |editor, window, cx| {
+            editor.insert_text("分析图片和文件", window, cx);
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("attachment-0").expect("first image");
+        let file = cx.debug_bounds("attachment-1").expect("file");
+        let last = cx.debug_bounds("attachment-2").expect("second image");
+        assert!(first.right() < file.left() && file.right() < last.left());
+        assert_eq!(first.size.height, file.size.height);
+        assert_eq!(first.size, last.size);
+        assert!(file.size.width > first.size.width);
+        for index in [0, 1] {
+            let card = if index == 0 {
+                "attachment-0"
+            } else {
+                "attachment-1"
+            };
+            let remove = if index == 0 {
+                "remove-attachment-0"
+            } else {
+                "remove-attachment-1"
+            };
+            let bounds = cx.debug_bounds(card).expect("card");
+            cx.simulate_mouse_move(bounds.center(), None, Default::default());
+            cx.run_until_parked();
+            let remove = cx.debug_bounds(remove).expect("remove");
+            cx.simulate_mouse_move(remove.center(), None, Default::default());
+            cx.run_until_parked();
+            cx.simulate_click(remove.center(), Default::default());
+            cx.run_until_parked();
+            let current = message.read_with(&cx, |m, cx| m.text(cx));
+            assert_eq!(current.matches("[@Image]").count(), 1 - index);
+        }
+        let draft = message.read_with(&cx, |message, cx| message.draft_content_blocks_snapshot(cx));
+        let sent = message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect("contents")
+            .0;
+        assert_eq!(draft, sent);
+        assert!(
+            matches!(sent.as_slice(), [acp_v2::ContentBlock::ResourceLink(file), acp_v2::ContentBlock::Text(text)] if file.name == "table.csv" && text.text.trim() == "分析图片和文件")
+        );
+        assert!(cx.debug_bounds("attachment-1").is_none());
+    }
+
+    #[gpui::test]
     async fn test_paste_raw_image_takes_priority_over_image_files(cx: &mut TestAppContext) {
         init_test(cx);
         let directory = tempfile::tempdir().expect("create image directory");
@@ -6010,6 +6263,278 @@ mod tests {
 
         cx.run_until_parked();
         (message_editor, cx)
+    }
+
+    #[gpui::test]
+    async fn enhancement_is_one_edit_and_preserves_selections(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            let editor = message.editor.clone();
+            let buffer = editor
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("draft buffer");
+            buffer.update(cx, |buffer, _| {
+                buffer.set_group_interval(std::time::Duration::from_millis(300))
+            });
+            message.insert_text("修复中文输入", window, cx);
+            let original = message.enhancement_draft(cx).expect("original");
+            editor.update(cx, |editor, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(0, 6)..Point::new(0, 12)]);
+                });
+            });
+            let selection = |cx: &mut Context<MessageEditor>| {
+                editor.update(cx, |editor, cx| {
+                    let snapshot = editor.display_snapshot(cx);
+                    editor.selections.newest::<Point>(&snapshot).range()
+                })
+            };
+            let enhanced = "请修复中文输入，保留选区。\n并验证。";
+            assert!(message.apply_enhancement(&original, enhanced, window, cx));
+            assert_eq!(message.text(cx), enhanced);
+            assert_eq!(selection(cx), Point::new(0, 9)..Point::new(0, 15));
+            let result = message.enhancement_draft(cx).expect("enhanced");
+            message.insert_text("拼音", window, cx);
+            editor.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
+            assert_eq!(message.text(cx), enhanced);
+            assert!(!result.matches(message, cx));
+            editor.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
+            assert_eq!(message.text(cx), original.text());
+            assert_eq!(selection(cx), Point::new(0, 6)..Point::new(0, 12));
+            assert!(!message.apply_enhancement(&original, "旧请求", window, cx));
+            editor.update(cx, |editor, cx| editor.redo(&Redo, window, cx));
+            assert_eq!(message.text(cx), enhanced);
+            assert_eq!(selection(cx), Point::new(0, 9)..Point::new(0, 15));
+            let current = message.enhancement_draft(cx).expect("redone");
+            assert!(message.apply_enhancement(&current, original.text(), window, cx));
+            assert_eq!(message.text(cx), original.text());
+            assert_eq!(selection(cx), Point::new(0, 6)..Point::new(0, 12));
+        });
+    }
+
+    #[gpui::test]
+    async fn enhancement_is_bound_to_the_original_editor_and_tracks_the_caret(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let text = "检查输入法";
+        let draft = {
+            let (message, cx) = setup_message_editor(cx).await;
+            message.update_in(cx, |message, window, cx| {
+                message.set_text(text, window, cx);
+                message.enhancement_draft(cx).expect("first editor")
+            })
+        };
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            message.set_text(text, window, cx);
+            assert!(!message.apply_enhancement(&draft, "另一条草稿", window, cx));
+            assert_eq!(message.text(cx), text);
+            let current = message.enhancement_draft(cx).expect("current editor");
+            message.set_cursor_offset("检查".len(), window, cx);
+            assert!(message.apply_enhancement(&current, "请检查输入法\r\n及其配置", window, cx));
+            assert_eq!(message.text(cx), "请检查输入法\n及其配置");
+            message.insert_text("中文", window, cx);
+            assert_eq!(message.text(cx), "请检查中文输入法\n及其配置");
+        });
+    }
+
+    #[gpui::test]
+    async fn enhancement_rejects_read_only_ime_and_stale_drafts(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            for invalid in ["", " \n", "保留 [[LUMA_0]]"] {
+                message.set_text(invalid, window, cx);
+                assert!(message.enhancement_draft(cx).is_none());
+            }
+            message.set_text("分析问题", window, cx);
+            let draft = message.enhancement_draft(cx).expect("draft");
+            message.set_read_only(true, cx);
+            assert!(message.enhancement_draft(cx).is_none());
+            assert!(!message.apply_enhancement(&draft, "请分析问题", window, cx));
+            message.set_read_only(false, cx);
+            for invalid in ["", " \n", "分析问题", "分析 [[LUMA_0]]"] {
+                assert!(!message.apply_enhancement(&draft, invalid, window, cx));
+            }
+            assert!(draft.matches(message, cx));
+            message.editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+            });
+            assert!(message.enhancement_draft(cx).is_none());
+            assert!(!message.apply_enhancement(&draft, "误写", window, cx));
+            message.editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "中", window, cx);
+            });
+            assert!(message.enhancement_draft(cx).is_some());
+            message.set_text(draft.text(), window, cx);
+            assert!(!message.apply_enhancement(&draft, "误写", window, cx));
+            assert_eq!(message.text(cx), draft.text());
+        });
+    }
+
+    #[gpui::test]
+    async fn enhancement_preserves_file_and_image_and_checks_markers(cx: &mut TestAppContext) {
+        async fn contents(
+            message: &Entity<MessageEditor>,
+            cx: &mut VisualTestContext,
+        ) -> Vec<acp_v2::ContentBlock> {
+            message
+                .update(cx, |message, cx| message.contents(false, cx))
+                .await
+                .expect("message contents")
+                .0
+        }
+
+        init_test(cx);
+        let (message, editor, mut cx) =
+            setup_paste_test_message_editor(json!({"file.txt": "private file contents"}), cx).await;
+        let (_, raw_image) = paste_test_image();
+        paste_image_context(&message, vec![ClipboardEntry::Image(raw_image)], &mut cx);
+        paste_external_paths(&message, vec![path!("/project/file.txt").into()], &mut cx);
+        message.update_in(&mut cx, |message, window, cx| {
+            assert!(message.enhancement_draft(cx).is_none());
+            message.insert_text("请分析", window, cx);
+        });
+        let before = contents(&message, &mut cx).await;
+        let [
+            image @ acp_v2::ContentBlock::Image(_),
+            _,
+            file @ acp_v2::ContentBlock::ResourceLink(_),
+            acp_v2::ContentBlock::Text(_),
+        ] = before.as_slice()
+        else {
+            panic!("expected image and file mentions interleaved with text");
+        };
+        let original = message.update_in(&mut cx, |message, window, cx| {
+            let draft = message.enhancement_draft(cx).expect("draft");
+            assert_eq!(draft.text(), "[[LUMA_0]] [[LUMA_1]] 请分析");
+            for invalid in [
+                "分析 [[LUMA_1]]",
+                "分析 [[LUMA_1]] [[LUMA_0]]",
+                "分析 [[LUMA_0]] [[LUMA_0]] [[LUMA_1]]",
+                "分析 [[LUMA_0]] [[LUMA_1]] [[LUMA_2]]",
+                "分析 [[LUMA_0]] [[LUMA_01]]",
+                "[[LUMA_0]] [[LUMA_1]]",
+            ] {
+                assert!(!message.apply_enhancement(&draft, invalid, window, cx));
+                assert!(draft.matches(message, cx));
+            }
+            assert!(message.apply_enhancement(
+                &draft,
+                "对照 [[LUMA_0]] 和 [[LUMA_1]] 分析原因。",
+                window,
+                cx
+            ));
+            draft
+        });
+        let after = contents(&message, &mut cx).await;
+        assert_eq!(
+            after,
+            vec![
+                "对照 ".into(),
+                image.clone(),
+                " 和 ".into(),
+                file.clone(),
+                " 分析原因。".into()
+            ]
+        );
+        editor.update_in(&mut cx, |editor, window, cx| editor.undo(&Undo, window, cx));
+        assert_eq!(contents(&message, &mut cx).await, before);
+        editor.update_in(&mut cx, |editor, window, cx| editor.redo(&Redo, window, cx));
+        assert_eq!(contents(&message, &mut cx).await, after);
+        message.update_in(&mut cx, |message, window, cx| {
+            let result = message.enhancement_draft(cx).expect("result");
+            assert!(message.apply_enhancement(&result, original.text(), window, cx));
+        });
+        assert_eq!(contents(&message, &mut cx).await, before);
+        editor.update(&mut cx, |editor, cx| {
+            assert_eq!(fold_ranges(editor, cx).len(), 2)
+        });
+        message.update_in(&mut cx, |message, window, cx| {
+            let draft = message.enhancement_draft(cx).expect("restored");
+            let text = message.text(cx);
+            message.clear_mentions(cx);
+            assert!(!message.apply_enhancement(
+                &draft,
+                "[[LUMA_0]] [[LUMA_1]] 分析原因",
+                window,
+                cx
+            ));
+            assert_eq!(message.text(cx), text);
+        });
+    }
+
+    #[gpui::test]
+    async fn enhancement_keeps_text_outside_right_biased_mentions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new()
+                        .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+                );
+            message.set_text("错误", window, cx);
+            message.set_cursor_offset(0, window, cx);
+            message.insert_selections(
+                AgentContextSelection::Terminal(vec!["hidden log".to_owned()]),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let source = cx.new(|cx| language::Buffer::local("private code", cx));
+        message.update_in(cx, |message, window, cx| {
+            let buffer = source.read(cx);
+            let range = buffer.anchor_before(0)..buffer.anchor_after(buffer.len());
+            message.set_cursor_offset(0, window, cx);
+            message.insert_selections(
+                AgentContextSelection::Editor(vec![(source.clone(), range)]),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let (contents, tracked) = message
+            .update_in(cx, |message, window, cx| {
+                let original = message
+                    .enhancement_draft(cx)
+                    .expect("draft with selections");
+                assert_eq!(original.text(), "[[LUMA_0]] [[LUMA_1]] 错误");
+                assert!(!message.apply_enhancement(
+                    &original,
+                    "[[LUMA_0]] [[LUMA_1]]错误原因",
+                    window,
+                    cx
+                ));
+                assert!(message.apply_enhancement(
+                    &original,
+                    "请根据 [[LUMA_0]] 并结合 [[LUMA_1]] 解释错误原因",
+                    window,
+                    cx
+                ));
+                message.contents(false, cx)
+            })
+            .await
+            .expect("selection contents");
+        assert_eq!(tracked, vec![source]);
+        assert!(matches!(&contents[..], [
+            acp_v2::ContentBlock::Text(prefix),
+            acp_v2::ContentBlock::Resource(selection),
+            acp_v2::ContentBlock::Text(middle),
+            acp_v2::ContentBlock::Resource(terminal),
+            acp_v2::ContentBlock::Text(suffix)
+        ] if prefix.text == "请根据 " && middle.text == " 并结合 " && suffix.text == " 解释错误原因" &&
+            matches!(&selection.resource, acp_v2::EmbeddedResourceResource::TextResourceContents(text) if text.text == "private code") &&
+            matches!(&terminal.resource, acp_v2::EmbeddedResourceResource::TextResourceContents(text) if text.text == "hidden log")
+        ));
     }
 
     #[gpui::test]

@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
 
+pub mod github_account;
 mod llm_token;
 mod local_proxy;
 mod proxy;
@@ -30,13 +31,14 @@ use futures::{
 use gpui::{App, AsyncApp, Entity, Global, Task, TaskExt, WeakEntity, actions};
 use http_client::{HttpClient, HttpClientWithUrl, http};
 use parking_lot::{Mutex, RwLock};
-use postage::watch;
+use postage::{barrier, watch};
 use proxy::{connect_proxy_stream, excluded_from_proxy};
 use rand::prelude::*;
 use release_channel::{AppVersion, ReleaseChannel};
 use rpc::proto::{AnyTypedEnvelope, EnvelopedMessage, PeerId, RequestMessage};
 use serde::{Deserialize, Serialize};
 use settings::{RegisterSetting, Settings, SettingsContent};
+use std::cmp;
 use std::{
     any::TypeId,
     convert::TryFrom,
@@ -48,7 +50,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use std::{cmp, pin::Pin};
 use telemetry::Telemetry;
 use thiserror::Error;
 use tokio::net::TcpStream;
@@ -101,14 +102,7 @@ actions!(
 #[derive(Deserialize, RegisterSetting)]
 pub struct ClientSettings {
     pub server_url: String,
-    /// Overrides the key used to store credentials in the system keychain.
-    /// Defaults to `server_url` when unset.
-    ///
-    /// Useful when running multiple Zed instances side by side without them
-    /// overwriting each other's keychain entries.
-    ///
-    /// Note: changing this after signing in will require signing in again, as
-    /// existing credentials are stored under the old key.
+    /// Optional partition for this server's Luma credentials. Changes apply after restart.
     pub credentials_url: Option<String>,
 }
 
@@ -123,6 +117,19 @@ impl Settings for ClientSettings {
         Self {
             server_url: content.server_url.clone().unwrap(),
             credentials_url: content.credentials_url.clone(),
+        }
+    }
+}
+
+#[derive(RegisterSetting)]
+pub struct CollaborationSettings {
+    pub enabled: bool,
+}
+
+impl Settings for CollaborationSettings {
+    fn from_settings(content: &SettingsContent) -> Self {
+        Self {
+            enabled: content.enable_collaboration.unwrap_or(false),
         }
     }
 }
@@ -149,15 +156,6 @@ pub fn init(client: &Arc<Client>, cx: &mut App) {
     let client = Arc::downgrade(client);
     cx.on_action({
         let client = client.clone();
-        move |_: &SignIn, cx| {
-            if let Some(client) = client.upgrade() {
-                cx.spawn(async move |cx| client.sign_in_with_optional_connect(true, cx).await)
-                    .detach_and_log_err(cx);
-            }
-        }
-    })
-    .on_action({
-        let client = client.clone();
         move |_: &SignOut, cx| {
             if let Some(client) = client.upgrade() {
                 cx.spawn(async move |cx| {
@@ -171,10 +169,7 @@ pub fn init(client: &Arc<Client>, cx: &mut App) {
         let client = client;
         move |_: &Reconnect, cx| {
             if let Some(client) = client.upgrade() {
-                cx.spawn(async move |cx| {
-                    client.reconnect(cx);
-                })
-                .detach();
+                client.reconnect(&cx.to_async());
             }
         }
     });
@@ -192,11 +187,13 @@ pub struct Client {
     http: Arc<HttpClientWithUrl>,
     cloud_client: Arc<CloudApiClient>,
     telemetry: Arc<Telemetry>,
-    credentials_provider: ClientCredentialsProvider,
+    credentials_provider: Arc<dyn CredentialsProvider>,
+    zed_session: Option<ClientCredentialsProvider>,
+    session_generation: AtomicU64,
     state: RwLock<ClientState>,
     handler_set: Mutex<ProtoMessageHandlerSet>,
     message_to_client_handlers: Mutex<Vec<MessageToClientHandler>>,
-    sign_out_tx: Mutex<Option<mpsc::UnboundedSender<()>>>,
+    sign_out_tx: Mutex<Option<mpsc::UnboundedSender<u64>>>,
 
     #[cfg(any(test, feature = "test-support"))]
     authenticate:
@@ -312,6 +309,9 @@ impl Status {
 
 struct ClientState {
     credentials: Option<Credentials>,
+    // Dropping the sender cancels all attempts, even if collaboration is immediately re-enabled.
+    collaboration: Option<(barrier::Sender, barrier::Receiver)>,
+    collaboration_generation: u64,
     status: (watch::Sender<Status>, watch::Receiver<Status>),
     /// Bumped each time the cloud websocket finishes its handshake. Starts at `0` so
     /// subscribers can distinguish "no connection yet" from a real reconnect.
@@ -334,82 +334,121 @@ impl Credentials {
 
 pub struct ClientCredentialsProvider {
     provider: Arc<dyn CredentialsProvider>,
+    key: String,
+    marker: std::path::PathBuf,
+    operations: futures::lock::Mutex<()>,
 }
 
 impl ClientCredentialsProvider {
     pub fn new(cx: &App) -> Self {
+        Self::for_settings(
+            ClientSettings::get_global(cx),
+            paths::data_dir(),
+            zed_credentials_provider::system_keychain(),
+        )
+    }
+
+    fn for_settings(
+        settings: &ClientSettings,
+        data_dir: &std::path::Path,
+        provider: Arc<dyn CredentialsProvider>,
+    ) -> Self {
+        use sha2::{Digest as _, Sha256};
+
+        // The OS can update/delete every account matching the service key. Never use
+        // the original server URL or an arbitrary configured value as that key.
+        let mut hash = Sha256::new();
+        for part in [
+            data_dir.as_os_str().as_encoded_bytes(),
+            settings.server_url.as_bytes(),
+            settings
+                .credentials_url
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes(),
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        let scope = format!("{:x}", hash.finalize());
         Self {
-            provider: zed_credentials_provider::global(cx),
+            provider,
+            key: format!("luma://zed-account/{scope}"),
+            marker: data_dir.join(format!("zed-session-{scope}")),
+            operations: Default::default(),
         }
     }
 
-    fn server_url(&self, cx: &AsyncApp) -> Result<String> {
-        Ok(cx.update(|cx| ClientSettings::get_global(cx).server_url.clone()))
-    }
-
-    /// Returns the key used for credential storage in the system keychain.
-    fn credentials_url(&self, cx: &AsyncApp) -> Result<String> {
-        let from_settings = cx.update(|cx| ClientSettings::get_global(cx).credentials_url.clone());
-        Ok(from_settings.unwrap_or(self.server_url(cx)?))
-    }
-
-    /// Reads the credentials from the provider.
-    fn read_credentials<'a>(
-        &'a self,
-        cx: &'a AsyncApp,
-    ) -> Pin<Box<dyn Future<Output = Option<Credentials>> + 'a>> {
-        async move {
-            if IMPERSONATE_LOGIN.is_some() {
-                return None;
+    async fn read_credentials(&self, cx: &AsyncApp) -> Result<Option<Credentials>> {
+        let _guard = self.operations.lock().await;
+        let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+        if IMPERSONATE_LOGIN.is_some() || !fs.is_file(&self.marker).await {
+            return Ok(None);
+        }
+        let Some((user, token)) = self.provider.read_credentials(&self.key, cx).await? else {
+            self.remove_marker(&fs).await?;
+            return Ok(None);
+        };
+        match (user.parse(), String::from_utf8(token)) {
+            (Ok(user_id), Ok(access_token)) if !access_token.is_empty() => Ok(Some(Credentials {
+                user_id,
+                access_token,
+            })),
+            _ => {
+                self.remove_marker(&fs).await?;
+                Ok(None)
             }
-
-            let credentials_url = self.credentials_url(cx).ok()?;
-            let (user_id, access_token) = self
-                .provider
-                .read_credentials(&credentials_url, cx)
-                .await
-                .log_err()
-                .flatten()?;
-
-            Some(Credentials {
-                user_id: user_id.parse().ok()?,
-                access_token: String::from_utf8(access_token).ok()?,
-            })
         }
-        .boxed_local()
     }
 
-    /// Writes the credentials to the provider.
-    fn write_credentials<'a>(
-        &'a self,
-        user_id: u64,
-        access_token: String,
-        cx: &'a AsyncApp,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-        async move {
-            let credentials_url = self.credentials_url(cx)?;
+    async fn remove_marker(&self, fs: &Arc<dyn fs::Fs>) -> Result<()> {
+        fs.remove_file(
+            &self.marker,
+            fs::RemoveOptions {
+                ignore_if_not_exists: true,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn write_credentials(&self, credentials: &Credentials, cx: &AsyncApp) -> Result<()> {
+        let _guard = self.operations.lock().await;
+        let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+        fs.create_dir(
+            self.marker
+                .parent()
+                .context("missing Luma data directory")?,
+        )
+        .await?;
+        self.remove_marker(&fs).await?;
+        self.provider
+            .write_credentials(
+                &self.key,
+                &credentials.user_id.to_string(),
+                credentials.access_token.as_bytes(),
+                cx,
+            )
+            .await?;
+        if let Err(error) = fs.atomic_write(self.marker.clone(), "1".into()).await {
             self.provider
-                .write_credentials(
-                    &credentials_url,
-                    &user_id.to_string(),
-                    access_token.as_bytes(),
-                    cx,
-                )
+                .delete_credentials(&self.key, cx)
                 .await
+                .log_err();
+            return Err(error);
         }
-        .boxed_local()
+        Ok(())
     }
 
-    /// Deletes the credentials from the provider.
-    fn delete_credentials<'a>(
-        &'a self,
-        cx: &'a AsyncApp,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-        async move {
-            let credentials_url = self.credentials_url(cx)?;
-            self.provider.delete_credentials(&credentials_url, cx).await
+    async fn delete_credentials(&self, cx: &AsyncApp) -> Result<()> {
+        let _guard = self.operations.lock().await;
+        let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+        if fs.metadata(&self.marker).await?.is_none() {
+            return Ok(());
         }
-        .boxed_local()
+        let removed = self.remove_marker(&fs).await;
+        self.provider.delete_credentials(&self.key, cx).await?;
+        removed
     }
 }
 
@@ -417,6 +456,8 @@ impl Default for ClientState {
     fn default() -> Self {
         Self {
             credentials: None,
+            collaboration: None,
+            collaboration_generation: 0,
             status: watch::channel_with(Status::SignedOut),
             cloud_connection_id: watch::channel_with(0),
             _reconnect_task: None,
@@ -540,14 +581,30 @@ impl Client {
         http: Arc<HttpClientWithUrl>,
         cx: &mut App,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Self::new_with_session(clock, http, None, cx)
+    }
+
+    fn new_with_session(
+        clock: Arc<dyn SystemClock>,
+        http: Arc<HttpClientWithUrl>,
+        zed_session: Option<ClientCredentialsProvider>,
+        cx: &mut App,
+    ) -> Arc<Self> {
+        let desktop = zed_session.is_some();
+        let collaboration_enabled = !desktop || CollaborationSettings::get_global(cx).enabled;
+        let client = Arc::new(Self {
             id: AtomicU64::new(0),
             peer: Peer::new(0),
             telemetry: Telemetry::new(clock, http.clone(), cx),
             cloud_client: Arc::new(CloudApiClient::new(http.clone())),
             http,
-            credentials_provider: ClientCredentialsProvider::new(cx),
-            state: Default::default(),
+            credentials_provider: zed_credentials_provider::global(cx),
+            zed_session,
+            session_generation: AtomicU64::new(0),
+            state: RwLock::new(ClientState {
+                collaboration: collaboration_enabled.then(barrier::channel),
+                ..ClientState::default()
+            }),
             handler_set: Default::default(),
             message_to_client_handlers: Mutex::new(Vec::new()),
             sign_out_tx: Mutex::new(None),
@@ -558,17 +615,85 @@ impl Client {
             establish_connection: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             rpc_url: RwLock::default(),
-        })
+        });
+        if desktop {
+            let client = Arc::downgrade(&client);
+            cx.observe_global::<settings::SettingsStore>(move |cx| {
+                if let Some(client) = client.upgrade() {
+                    client.set_collaboration_enabled(CollaborationSettings::get_global(cx).enabled);
+                }
+            })
+            .detach();
+        }
+        client
+    }
+
+    pub fn collaboration_enabled(&self) -> bool {
+        self.state.read().collaboration.is_some()
+    }
+
+    pub fn collaboration_generation(&self) -> u64 {
+        self.state.read().collaboration_generation
+    }
+
+    fn collaboration_cancellation(&self) -> Option<barrier::Receiver> {
+        self.state
+            .read()
+            .collaboration
+            .as_ref()
+            .map(|(_, receiver)| receiver.clone())
+    }
+
+    fn set_collaboration_enabled(&self, enabled: bool) {
+        let mut state = self.state.write();
+        if enabled == state.collaboration.is_some() {
+            return;
+        }
+        state.collaboration = enabled.then(barrier::channel);
+        if enabled {
+            return;
+        }
+
+        state.collaboration_generation += 1;
+        state._reconnect_task.take();
+        self.peer.teardown();
+        if matches!(
+            *state.status.1.borrow(),
+            Status::Connected { .. }
+                | Status::Connecting
+                | Status::ConnectionLost
+                | Status::ConnectionError
+                | Status::Reconnecting
+                | Status::ReconnectionError { .. }
+        ) {
+            *state.status.0.borrow_mut() = if state.credentials.is_some() {
+                Status::Authenticated
+            } else {
+                Status::SignedOut
+            };
+        }
     }
 
     pub fn production(cx: &mut App) -> Arc<Self> {
+        Self::production_with_session(None, cx)
+    }
+
+    /// Only the desktop app may opt into restoring a user's Zed login.
+    pub fn desktop(cx: &mut App) -> Arc<Self> {
+        Self::production_with_session(Some(ClientCredentialsProvider::new(cx)), cx)
+    }
+
+    fn production_with_session(
+        session: Option<ClientCredentialsProvider>,
+        cx: &mut App,
+    ) -> Arc<Self> {
         let clock = Arc::new(clock::RealSystemClock);
         let http = Arc::new(HttpClientWithUrl::new_url(
             cx.http_client(),
             &ClientSettings::get_global(cx).server_url,
             cx.http_client().proxy().cloned(),
         ));
-        Self::new(clock, http, cx)
+        Self::new_with_session(clock, http, session, cx)
     }
 
     pub fn id(&self) -> u64 {
@@ -580,7 +705,7 @@ impl Client {
     }
 
     pub fn credentials_provider(&self) -> Arc<dyn CredentialsProvider> {
-        self.credentials_provider.provider.clone()
+        self.credentials_provider.clone()
     }
 
     pub fn cloud_client(&self) -> Arc<CloudApiClient> {
@@ -844,11 +969,74 @@ impl Client {
         }
     }
 
+    fn check_session(&self, generation: u64) -> Result<()> {
+        anyhow::ensure!(
+            generation == self.session_generation.load(Ordering::SeqCst),
+            "sign-in canceled"
+        );
+        Ok(())
+    }
+
     pub async fn has_credentials(&self, cx: &AsyncApp) -> bool {
-        self.credentials_provider
-            .read_credentials(cx)
-            .await
-            .is_some()
+        if let Some(session) = &self.zed_session {
+            return session
+                .read_credentials(cx)
+                .await
+                .log_err()
+                .flatten()
+                .is_some();
+        }
+        false
+    }
+
+    pub async fn restore_session(self: &Arc<Self>, cx: &AsyncApp) -> Result<()> {
+        if self.user_id().is_some() || !self.status().borrow().is_signed_out() {
+            return Ok(());
+        }
+        let cancellation = self.collaboration_cancellation();
+        if let Some(credentials) = self.existing_credentials(cx).await? {
+            self.activate_session(&credentials, false, cx);
+            self.start_cloud_session(credentials, cancellation, cx);
+        }
+        Ok(())
+    }
+
+    async fn existing_credentials(self: &Arc<Self>, cx: &AsyncApp) -> Result<Option<Credentials>> {
+        let generation = self.session_generation.load(Ordering::SeqCst);
+        let current = self.state.read().credentials.clone();
+        let credentials = if let Some(credentials) = current {
+            credentials
+        } else if let Some(session) = &self.zed_session
+            && let Some(credentials) = session.read_credentials(cx).await?
+        {
+            credentials
+        } else {
+            return Ok(None);
+        };
+        self.check_session(generation)?;
+        let validation = self
+            .cloud_client
+            .validate_credentials(credentials.user_id as u32, &credentials.access_token)
+            .await;
+        self.check_session(generation)?;
+        match validation {
+            Ok(true) => Ok(Some(credentials)),
+            Ok(false) => {
+                // Disconnecting cancels the reconnect task that may be running this check.
+                // Revoke persistent access before that can happen.
+                if let Some(session) = &self.zed_session {
+                    let removed = session.delete_credentials(cx).await;
+                    self.check_session(generation)?;
+                    self.clear_session(cx);
+                    removed?;
+                }
+                Ok(None)
+            }
+            Err(error) => {
+                self.set_status(Status::AuthenticationError, cx);
+                Err(error.context("failed to validate credentials"))
+            }
+        }
     }
 
     pub async fn sign_in(
@@ -856,66 +1044,57 @@ impl Client {
         try_provider: bool,
         cx: &AsyncApp,
     ) -> Result<Credentials> {
-        let is_reauthenticating = if self.status().borrow().is_signed_out() {
-            self.set_status(Status::Authenticating, cx);
-            false
-        } else {
-            self.set_status(Status::Reauthenticating, cx);
-            true
-        };
-
-        let mut credentials = None;
-
-        let old_credentials = self.state.read().credentials.clone();
-        if let Some(old_credentials) = old_credentials
-            && self.validate_credentials(&old_credentials, cx).await?
+        let is_reauthenticating = !self.status().borrow().is_signed_out();
+        if (self.user_id().is_some() || try_provider)
+            && let Some(credentials) = self.existing_credentials(cx).await?
         {
-            credentials = Some(old_credentials);
+            self.activate_session(&credentials, is_reauthenticating, cx);
+            return Ok(credentials);
         }
 
-        if credentials.is_none()
-            && try_provider
-            && let Some(stored_credentials) = self.credentials_provider.read_credentials(cx).await
-        {
-            if self.validate_credentials(&stored_credentials, cx).await? {
-                credentials = Some(stored_credentials);
+        let generation = self.session_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.set_status(
+            if is_reauthenticating {
+                Status::Reauthenticating
             } else {
-                self.credentials_provider
-                    .delete_credentials(cx)
-                    .await
-                    .log_err();
+                Status::Authenticating
+            },
+            cx,
+        );
+        let mut status = self.status();
+        let _ = status.next().await;
+        let result = futures::select_biased! {
+            result = self.authenticate(cx).fuse() => result,
+            _ = status.next().fuse() => return Err(anyhow!("authentication canceled")),
+        };
+        self.check_session(generation)?;
+        let credentials = match result {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                self.set_status(Status::AuthenticationError, cx);
+                return Err(error);
+            }
+        };
+        if IMPERSONATE_LOGIN.is_none()
+            && let Some(session) = &self.zed_session
+        {
+            let result = session.write_credentials(&credentials, cx).await;
+            self.check_session(generation)?;
+            if let Err(error) = result {
+                self.set_status(Status::AuthenticationError, cx);
+                return Err(error.context("could not save Luma's Zed session"));
             }
         }
+        self.activate_session(&credentials, is_reauthenticating, cx);
+        Ok(credentials)
+    }
 
-        if credentials.is_none() {
-            let mut status_rx = self.status();
-            let _ = status_rx.next().await;
-            futures::select_biased! {
-                authenticate = self.authenticate(cx).fuse() => {
-                    match authenticate {
-                        Ok(creds) => {
-                            if IMPERSONATE_LOGIN.is_none() {
-                                self.credentials_provider
-                                    .write_credentials(creds.user_id, creds.access_token.clone(), cx)
-                                    .await
-                                    .log_err();
-                            }
-
-                            credentials = Some(creds);
-                        },
-                        Err(err) => {
-                            self.set_status(Status::AuthenticationError, cx);
-                            return Err(err);
-                        }
-                    }
-                }
-                _ = status_rx.next().fuse() => {
-                    return Err(anyhow!("authentication canceled"));
-                }
-            }
-        }
-
-        let credentials = credentials.unwrap();
+    fn activate_session(
+        self: &Arc<Self>,
+        credentials: &Credentials,
+        is_reauthenticating: bool,
+        cx: &AsyncApp,
+    ) {
         self.set_id(credentials.user_id);
         self.cloud_client
             .set_credentials(credentials.user_id as u32, credentials.access_token.clone());
@@ -928,26 +1107,6 @@ impl Client {
             },
             cx,
         );
-
-        Ok(credentials)
-    }
-
-    async fn validate_credentials(
-        self: &Arc<Self>,
-        credentials: &Credentials,
-        cx: &AsyncApp,
-    ) -> Result<bool> {
-        match self
-            .cloud_client
-            .validate_credentials(credentials.user_id as u32, &credentials.access_token)
-            .await
-        {
-            Ok(valid) => Ok(valid),
-            Err(err) => {
-                self.set_status(Status::AuthenticationError, cx);
-                Err(err.context("failed to validate credentials"))
-            }
-        }
     }
 
     /// Maintains a WebSocket connection with Cloud for receiving updates from the server.
@@ -1023,43 +1182,59 @@ impl Client {
             return Ok(());
         }
 
+        let cancellation = self.collaboration_cancellation();
+        let credentials = self.sign_in(try_provider, cx).await?;
+        self.start_cloud_session(credentials, cancellation, cx);
+        Ok(())
+    }
+
+    fn start_cloud_session(
+        self: &Arc<Self>,
+        credentials: Credentials,
+        cancellation: Option<barrier::Receiver>,
+        cx: &AsyncApp,
+    ) {
+        self.connect_to_cloud(cx);
+        let Some(mut cancellation) = cancellation else {
+            return;
+        };
+        let generation = self.session_generation.load(Ordering::SeqCst);
         let (is_staff_tx, is_staff_rx) = oneshot::channel::<bool>();
         let mut is_staff_tx = Some(is_staff_tx);
         cx.update(|cx| {
-            cx.on_flags_ready(move |state, _cx| {
+            let subscription = cx.on_flags_ready(move |state, _cx| {
                 if let Some(is_staff_tx) = is_staff_tx.take() {
                     is_staff_tx.send(state.is_staff).log_err();
                 }
-            })
-            .detach();
-        });
-
-        let credentials = self.sign_in(try_provider, cx).await?;
-
-        self.connect_to_cloud(cx);
-
-        cx.update(move |cx| {
+            });
             cx.spawn({
                 let client = self.clone();
                 async move |cx| {
-                    let is_staff = is_staff_rx.await?;
-                    if is_staff {
-                        match client.connect_with_credentials(credentials, cx).await {
-                            ConnectionResult::Timeout => Err(anyhow!("connection timed out")),
-                            ConnectionResult::ConnectionReset => Err(anyhow!("connection reset")),
-                            ConnectionResult::Result(result) => {
-                                result.context("client auth and connect")
-                            }
-                        }
-                    } else {
-                        Ok(())
+                    let is_staff = futures::select_biased! {
+                        _ = cancellation.next().fuse() => return Ok(()),
+                        staff = is_staff_rx.fuse() => staff?,
+                    };
+                    drop(subscription);
+                    if !is_staff
+                        || client.check_session(generation).is_err()
+                        || !matches!(
+                            *client.status().borrow(),
+                            Status::Authenticated | Status::Reauthenticated
+                        )
+                    {
+                        return Ok(());
+                    }
+                    client.set_status(Status::Connecting, cx);
+                    futures::select_biased! {
+                        _ = cancellation.next().fuse() => Ok(()),
+                        result = client.connect_with_credentials(credentials, cx).fuse() => {
+                            result.into_response().context("client auth and connect")
+                        },
                     }
                 }
             })
             .detach_and_log_err(cx);
         });
-
-        Ok(())
     }
 
     pub async fn connect(
@@ -1067,6 +1242,9 @@ impl Client {
         try_provider: bool,
         cx: &AsyncApp,
     ) -> ConnectionResult<()> {
+        let Some(mut cancellation) = self.collaboration_cancellation() else {
+            return ConnectionResult::Result(Err(anyhow!("Team collaboration is disabled")));
+        };
         let was_disconnected = match *self.status().borrow() {
             Status::SignedOut | Status::Authenticated => true,
             Status::ConnectionError
@@ -1086,18 +1264,53 @@ impl Client {
                 );
             }
         };
-        let credentials = match self.sign_in(try_provider, cx).await {
-            Ok(credentials) => credentials,
-            Err(err) => return ConnectionResult::Result(Err(err)),
+        let credentials = if try_provider && self.zed_session.is_some() {
+            if self.status().borrow().is_signing_in() {
+                return ConnectionResult::Result(Err(anyhow!("Zed sign-in already in progress")));
+            }
+            let existing = futures::select_biased! {
+                _ = cancellation.next().fuse() => return ConnectionResult::ConnectionReset,
+                credentials = self.existing_credentials(cx).fuse() => credentials,
+            };
+            match existing {
+                Ok(Some(credentials)) => {
+                    if matches!(
+                        *self.status().borrow(),
+                        Status::Connected { .. } | Status::Connecting | Status::Reconnecting
+                    ) {
+                        return ConnectionResult::Result(Ok(()));
+                    }
+                    if self.user_id().is_none() {
+                        self.activate_session(&credentials, false, cx);
+                        self.connect_to_cloud(cx);
+                    }
+                    credentials
+                }
+                Ok(None) => {
+                    return ConnectionResult::Result(Err(anyhow!(
+                        "Sign in to Zed in Settings → AI first"
+                    )));
+                }
+                Err(error) => return ConnectionResult::Result(Err(error)),
+            }
+        } else {
+            match self.sign_in(try_provider, cx).await {
+                Ok(credentials) => credentials,
+                Err(err) => return ConnectionResult::Result(Err(err)),
+            }
         };
 
-        if was_disconnected {
-            self.set_status(Status::Connecting, cx);
-        } else {
-            self.set_status(Status::Reconnecting, cx);
+        futures::select_biased! {
+            _ = cancellation.next().fuse() => ConnectionResult::ConnectionReset,
+            result = async {
+                if was_disconnected {
+                    self.set_status(Status::Connecting, cx);
+                } else {
+                    self.set_status(Status::Reconnecting, cx);
+                }
+                self.connect_with_credentials(credentials, cx).await
+            }.fuse() => result,
         }
-
-        self.connect_with_credentials(credentials, cx).await
     }
 
     async fn connect_with_credentials(
@@ -1105,14 +1318,21 @@ impl Client {
         credentials: Credentials,
         cx: &AsyncApp,
     ) -> ConnectionResult<()> {
+        let generation = self.session_generation.load(Ordering::SeqCst);
         let mut timeout =
             futures::FutureExt::fuse(cx.background_executor().timer(CONNECTION_TIMEOUT));
         futures::select_biased! {
             connection = self.establish_connection(&credentials, cx).fuse() => {
+                if let Err(error) = self.check_session(generation) {
+                    return ConnectionResult::Result(Err(error));
+                }
                 match connection {
                     Ok(conn) => {
                         futures::select_biased! {
-                            result = self.set_connection(conn, cx).fuse() => {
+                            result = self.set_connection(conn, generation, cx).fuse() => {
+                                if let Err(error) = self.check_session(generation) {
+                                    return ConnectionResult::Result(Err(error));
+                                }
                                 match result.context("client auth and connect") {
                                     Ok(()) => ConnectionResult::Result(Ok(())),
                                     Err(err) => {
@@ -1122,7 +1342,9 @@ impl Client {
                                 }
                             },
                             _ = timeout => {
-                                self.set_status(Status::ConnectionError, cx);
+                                if self.check_session(generation).is_ok() {
+                                    self.set_status(Status::ConnectionError, cx);
+                                }
                                 ConnectionResult::Timeout
                             }
                         }
@@ -1142,13 +1364,20 @@ impl Client {
                 }
             }
             _ = &mut timeout => {
-                self.set_status(Status::ConnectionError, cx);
+                if self.check_session(generation).is_ok() {
+                    self.set_status(Status::ConnectionError, cx);
+                }
                 ConnectionResult::Timeout
             }
         }
     }
 
-    async fn set_connection(self: &Arc<Self>, conn: Connection, cx: &AsyncApp) -> Result<()> {
+    async fn set_connection(
+        self: &Arc<Self>,
+        conn: Connection,
+        generation: u64,
+        cx: &AsyncApp,
+    ) -> Result<()> {
         let executor = cx.background_executor();
         log::debug!("add connection to peer");
         let (connection_id, handle_io, mut incoming) = self.peer.add_connection(conn, {
@@ -1175,7 +1404,10 @@ impl Client {
             Ok(peer_id)
         };
 
-        let peer_id = match peer_id.await {
+        let peer_id = match peer_id.await.and_then(|peer_id| {
+            self.check_session(generation)?;
+            Ok(peer_id)
+        }) {
             Ok(peer_id) => peer_id,
             Err(error) => {
                 self.peer.disconnect(connection_id);
@@ -1222,8 +1454,10 @@ impl Client {
                     }
                 }
                 Err(err) => {
-                    log::error!("connection error: {:?}", err);
-                    this.set_status(Status::ConnectionLost, cx);
+                    if this.connection_id().ok() == Some(connection_id) {
+                        log::error!("connection error: {:?}", err);
+                        this.set_status(Status::ConnectionLost, cx);
+                    }
                 }
             }
         })
@@ -1432,8 +1666,6 @@ impl Client {
                         IMPERSONATE_LOGIN.as_ref().zip(ADMIN_API_TOKEN.as_ref())
                     {
                         if !*USE_WEB_LOGIN {
-                            eprintln!("authenticate as admin {login}, {token}");
-
                             return this
                                 .authenticate_as_admin(http, login.clone(), token.clone())
                                 .await;
@@ -1584,13 +1816,14 @@ impl Client {
         llm_token: &LlmApiToken,
         organization_id: OrganizationId,
     ) -> Result<String, ClientApiError> {
+        let generation = self.session_generation.load(Ordering::SeqCst);
         let system_id = self.telemetry().system_id().map(|x| x.to_string());
         let cloud_client = self.cloud_client();
         let result = llm_token
             .cached(&cloud_client, system_id, organization_id)
             .await;
         if let Err(ClientApiError::Unauthorized) = result {
-            self.request_sign_out();
+            self.request_session_sign_out(generation);
         }
         result
     }
@@ -1605,10 +1838,12 @@ impl Client {
         organization_id: OrganizationId,
         build_request: impl Fn(&str) -> Result<http_client::Request<http_client::AsyncBody>>,
     ) -> Result<http_client::Response<http_client::AsyncBody>> {
+        let generation = self.session_generation.load(Ordering::SeqCst);
         let http_client = self.http_client();
         let token = self
             .cached_llm_token(llm_token, organization_id.clone())
             .await?;
+        self.check_session(generation)?;
         let response = http_client.send(build_request(&token)?).await?;
         if !response.needs_llm_token_refresh()
             && response.status() != http_client::http::StatusCode::UNAUTHORIZED
@@ -1616,7 +1851,9 @@ impl Client {
             return Ok(response);
         }
         log::info!("LLM token rejected; refreshing and retrying request");
+        self.check_session(generation)?;
         let token = self.refresh_llm_token(llm_token, organization_id).await?;
+        self.check_session(generation)?;
         http_client.send(build_request(&token)?).await
     }
 
@@ -1625,13 +1862,14 @@ impl Client {
         llm_token: &LlmApiToken,
         organization_id: OrganizationId,
     ) -> Result<String, ClientApiError> {
+        let generation = self.session_generation.load(Ordering::SeqCst);
         let system_id = self.telemetry().system_id().map(|x| x.to_string());
         let cloud_client = self.cloud_client();
         let result = llm_token
             .refresh(&cloud_client, system_id, organization_id)
             .await;
         if let Err(ClientApiError::Unauthorized) = result {
-            self.request_sign_out();
+            self.request_session_sign_out(generation);
         }
         result
     }
@@ -1641,34 +1879,45 @@ impl Client {
         llm_token: &LlmApiToken,
         organization_id: OrganizationId,
     ) -> Result<String, ClientApiError> {
+        let generation = self.session_generation.load(Ordering::SeqCst);
         let system_id = self.telemetry().system_id().map(|x| x.to_string());
         let cloud_client = self.cloud_client();
         let result = llm_token
             .clear_and_refresh(&cloud_client, system_id, organization_id)
             .await;
         if let Err(ClientApiError::Unauthorized) = result {
-            self.request_sign_out();
+            self.request_session_sign_out(generation);
         }
         result
     }
 
     pub async fn sign_out(self: &Arc<Self>, cx: &AsyncApp) {
+        self.sign_out_checked(cx).await.log_err();
+    }
+
+    fn clear_session(self: &Arc<Self>, cx: &AsyncApp) {
+        self.session_generation.fetch_add(1, Ordering::SeqCst);
         self.state.write().credentials = None;
         self.cloud_client.clear_credentials();
         self.disconnect(cx);
+    }
 
-        if self.has_credentials(cx).await {
-            self.credentials_provider
-                .delete_credentials(cx)
-                .await
-                .log_err();
+    pub async fn sign_out_checked(self: &Arc<Self>, cx: &AsyncApp) -> Result<()> {
+        self.clear_session(cx);
+        if let Some(session) = &self.zed_session {
+            session.delete_credentials(cx).await?;
         }
+        Ok(())
     }
 
     /// Requests a sign out to be performed asynchronously.
     pub fn request_sign_out(&self) {
-        if let Some(sign_out_tx) = self.sign_out_tx.lock().clone() {
-            sign_out_tx.unbounded_send(()).ok();
+        self.request_session_sign_out(self.session_generation.load(Ordering::SeqCst));
+    }
+
+    fn request_session_sign_out(&self, generation: u64) {
+        if let Some(sign_out_tx) = self.sign_out_tx.lock().as_ref() {
+            sign_out_tx.unbounded_send(generation).log_err();
         }
     }
 
@@ -1678,12 +1927,20 @@ impl Client {
     }
 
     pub fn reconnect(self: &Arc<Self>, cx: &AsyncApp) {
+        if !self.collaboration_enabled() {
+            return;
+        }
         self.peer.teardown();
         self.set_status(Status::ConnectionLost, cx);
     }
 
     fn connection_id(&self) -> Result<ConnectionId> {
-        if let Status::Connected { connection_id, .. } = *self.status().borrow() {
+        let state = self.state.read();
+        anyhow::ensure!(
+            state.collaboration.is_some(),
+            "Team collaboration is disabled"
+        );
+        if let Status::Connected { connection_id, .. } = *state.status.1.borrow() {
             Ok(connection_id)
         } else {
             anyhow::bail!("not connected");
@@ -1778,6 +2035,9 @@ impl Client {
 
     fn handle_message(self: &Arc<Client>, message: Box<dyn AnyTypedEnvelope>, cx: &AsyncApp) {
         let sender_id = message.sender_id();
+        if self.zed_session.is_some() && self.connection_id().ok() != Some(sender_id.into()) {
+            return;
+        }
         let request_id = message.message_id();
         let type_name = message.payload_type_name();
         let original_sender_id = message.original_sender_id();
@@ -1975,6 +2235,449 @@ mod tests {
     use proto::TypedEnvelope;
     use settings::SettingsStore;
     use std::future;
+
+    #[derive(Default)]
+    struct RecordingKeychain {
+        calls: Mutex<Vec<(&'static str, String)>>,
+        stored: Mutex<Option<(String, Vec<u8>)>>,
+        deny: std::sync::atomic::AtomicBool,
+    }
+
+    impl CredentialsProvider for RecordingKeychain {
+        fn read_credentials<'a>(
+            &'a self,
+            key: &'a str,
+            _: &'a AsyncApp,
+        ) -> futures::future::LocalBoxFuture<'a, Result<Option<(String, Vec<u8>)>>> {
+            Box::pin(async move {
+                self.calls.lock().push(("read", key.to_owned()));
+                anyhow::ensure!(!self.deny.load(Ordering::SeqCst), "keychain unavailable");
+                Ok(self.stored.lock().clone())
+            })
+        }
+
+        fn write_credentials<'a>(
+            &'a self,
+            key: &'a str,
+            username: &'a str,
+            password: &'a [u8],
+            _: &'a AsyncApp,
+        ) -> futures::future::LocalBoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.calls.lock().push(("write", key.to_owned()));
+                anyhow::ensure!(!self.deny.load(Ordering::SeqCst), "keychain unavailable");
+                *self.stored.lock() = Some((username.to_owned(), password.to_vec()));
+                Ok(())
+            })
+        }
+
+        fn delete_credentials<'a>(
+            &'a self,
+            key: &'a str,
+            _: &'a AsyncApp,
+        ) -> futures::future::LocalBoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.calls.lock().push(("delete", key.to_owned()));
+                anyhow::ensure!(!self.deny.load(Ordering::SeqCst), "keychain unavailable");
+                *self.stored.lock() = None;
+                Ok(())
+            })
+        }
+    }
+
+    fn session_client(keychain: &Arc<RecordingKeychain>, cx: &mut TestAppContext) -> Arc<Client> {
+        cx.update(|cx| {
+            let mut session = ClientCredentialsProvider::new(cx);
+            session.provider = keychain.clone();
+            let client = Client::new_with_session(
+                Arc::new(FakeSystemClock::new()),
+                FakeHttpClient::with_200_response(),
+                Some(session),
+                cx,
+            );
+            client.override_authenticate(|_| panic!("must not launch interactive login"));
+            client
+        })
+    }
+
+    #[gpui::test]
+    async fn first_launch_does_not_probe_zed_credentials(cx: &mut TestAppContext) {
+        init_test(cx);
+        let keychain = Arc::new(RecordingKeychain::default());
+        let client = session_client(&keychain, cx);
+        assert!(!client.has_credentials(&cx.to_async()).await);
+        client
+            .restore_session(&cx.to_async())
+            .await
+            .expect("no session");
+        assert!(
+            client
+                .connect(true, &cx.to_async())
+                .await
+                .into_response()
+                .is_err()
+        );
+        client.sign_out(&cx.to_async()).await;
+        assert!(
+            keychain.calls.lock().is_empty(),
+            "unexpected keychain access"
+        );
+    }
+
+    fn allow_test_login(client: &Arc<Client>) {
+        client.override_authenticate(|_| {
+            Task::ready(Ok(Credentials {
+                user_id: 42,
+                access_token: "test".to_owned(),
+            }))
+        });
+    }
+
+    fn set_collaboration(cx: &mut TestAppContext, enabled: bool) {
+        use gpui::UpdateGlobal as _;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.enable_collaboration = Some(enabled);
+                });
+            });
+        });
+    }
+
+    fn mock_cloud_connection(client: &Client, cx: &AsyncApp) {
+        // The real Cloud websocket uses Tokio even when the HTTP client is a fake.
+        client.state.write()._cloud_connection_task =
+            Some(cx.spawn(async |_| future::pending().await));
+    }
+
+    #[gpui::test]
+    async fn desktop_collaboration_is_opt_in_even_for_staff(cx: &mut TestAppContext) {
+        init_test(cx);
+        let client = session_client(&Arc::default(), cx);
+        let context = cx.to_async();
+        client.override_establish_connection(|_, _| panic!("unexpected collaboration attempt"));
+        assert!(
+            client
+                .connect(false, &context)
+                .await
+                .into_response()
+                .is_err()
+        );
+        client.reconnect(&context);
+        assert_eq!(*client.status().borrow(), Status::SignedOut);
+        allow_test_login(&client);
+        client
+            .sign_in_with_optional_connect(false, &context)
+            .await
+            .expect("Cloud login");
+        mock_cloud_connection(&client, &context);
+        cx.update(|cx| cx.update_flags(true, vec![]));
+        cx.run_until_parked();
+        assert_eq!(*client.status().borrow(), Status::Authenticated);
+        assert!(client.state.read()._cloud_connection_task.is_some());
+        client.teardown();
+    }
+
+    #[gpui::test]
+    async fn desktop_collaboration_disconnect_preserves_login(cx: &mut TestAppContext) {
+        init_test(cx);
+        let keychain = Arc::new(RecordingKeychain::default());
+        let client = session_client(&keychain, cx);
+        let context = cx.to_async();
+        set_collaboration(cx, true);
+        let server = FakeServer::for_client(42, &client, cx).await;
+        assert!(client.status().borrow().is_connected());
+        mock_cloud_connection(&client, &context);
+        let generation = client.collaboration_generation();
+        set_collaboration(cx, false);
+        cx.run_until_parked();
+        assert_ne!(client.collaboration_generation(), generation);
+        assert_eq!(*client.status().borrow(), Status::Authenticated);
+        assert!(client.connection_id().is_err());
+        assert!(
+            client
+                .connect(true, &context)
+                .await
+                .into_response()
+                .is_err()
+        );
+        assert_eq!(client.user_id(), Some(42));
+        assert!(client.cloud_client().has_credentials());
+        assert!(client.state.read()._cloud_connection_task.is_some());
+        assert!(client.has_credentials(&context).await);
+        set_collaboration(cx, true);
+        client
+            .connect(true, &context)
+            .await
+            .into_response()
+            .expect("connect again");
+        assert!(client.status().borrow().is_connected());
+        let mut status = client.status();
+        server.forbid_connections();
+        server.disconnect();
+        while !matches!(status.next().await, Some(Status::ReconnectionError { .. })) {}
+        set_collaboration(cx, false);
+        set_collaboration(cx, true);
+        server.allow_connections();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(*client.status().borrow(), Status::Authenticated);
+        assert!(client.state.read()._reconnect_task.is_none());
+        client.teardown();
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn desktop_collaboration_does_not_resume_old_attempts(cx: &mut TestAppContext) {
+        init_test(cx);
+        let client = session_client(&Arc::default(), cx);
+        allow_test_login(&client);
+        set_collaboration(cx, true);
+        let context = cx.to_async();
+        client
+            .sign_in_with_optional_connect(false, &context)
+            .await
+            .expect("Cloud login");
+        mock_cloud_connection(&client, &context);
+        let (started, waiting) = async_channel::bounded(1);
+        client.override_establish_connection(move |_, cx| {
+            started.try_send(()).expect("only one attempt");
+            cx.spawn(async |_| future::pending().await)
+        });
+        let connecting = cx.spawn({
+            let client = client.clone();
+            move |cx| async move { client.connect(true, &cx).await }
+        });
+        waiting.recv().await.expect("attempt started");
+        set_collaboration(cx, false);
+        set_collaboration(cx, true);
+        cx.update(|cx| cx.update_flags(true, vec![]));
+        cx.run_until_parked();
+        assert_eq!(*client.status().borrow(), Status::Authenticated);
+        assert!(connecting.await.into_response().is_err());
+        assert!(waiting.try_recv().is_err(), "stale staff auto-connect");
+        client.teardown();
+    }
+
+    #[test]
+    fn zed_key_is_bound_to_luma_data_directory_server_and_partition() {
+        let store = |data: &str, server: &str, alias: Option<&str>| {
+            ClientCredentialsProvider::for_settings(
+                &ClientSettings {
+                    server_url: server.into(),
+                    credentials_url: alias.map(str::to_owned),
+                },
+                std::path::Path::new(data),
+                Arc::new(RecordingKeychain::default()),
+            )
+        };
+        let default = store("a", "https://zed.dev", None);
+        assert!(default.key.starts_with("luma://zed-account/"));
+        for other in [
+            store("b", "https://zed.dev", None),
+            store("a", "https://other.example", None),
+            store("a", "https://zed.dev", Some("https://zed.dev")),
+            store("a", "https://zed.dev", Some("luma://github.com/example")),
+            store("a", "https://zed.dev", Some(&default.key)),
+        ] {
+            assert_ne!(other.key, default.key);
+            assert_ne!(other.marker, default.marker);
+            assert!(other.key.starts_with("luma://zed-account/"));
+        }
+    }
+
+    #[gpui::test]
+    async fn zed_login_restores_once_and_sign_out_revokes_only_luma(cx: &mut TestAppContext) {
+        init_test(cx);
+        let keychain = Arc::new(RecordingKeychain::default());
+        let first = session_client(&keychain, cx);
+        allow_test_login(&first);
+        let context = cx.to_async();
+        first
+            .sign_in(false, &context)
+            .await
+            .expect("explicit sign-in");
+        let session = first.zed_session.as_ref().expect("persistent client");
+        let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+        assert_eq!(fs.load(&session.marker).await.expect("marker"), "1");
+        let next = session_client(&keychain, cx);
+        next.restore_session(&context).await.expect("restore");
+        assert_eq!(next.user_id(), Some(42));
+        assert!(next.cloud_client().has_credentials());
+        next.sign_out_checked(&context).await.expect("sign out");
+        assert!(next.user_id().is_none());
+        assert!(!next.cloud_client().has_credentials());
+        next.restore_session(&context).await.expect("signed out");
+        assert_eq!(
+            *keychain.calls.lock(),
+            [
+                ("write", session.key.clone()),
+                ("read", session.key.clone()),
+                ("delete", session.key.clone()),
+            ]
+        );
+        assert!(!fs.is_file(&session.marker).await);
+    }
+
+    #[gpui::test]
+    async fn zed_restore_never_opens_a_browser_on_failure(cx: &mut TestAppContext) {
+        init_test(cx);
+        let context = cx.to_async();
+        let keychain = Arc::new(RecordingKeychain::default());
+        let first = session_client(&keychain, cx);
+        allow_test_login(&first);
+        first
+            .sign_in(false, &context)
+            .await
+            .expect("explicit sign-in");
+        let next = session_client(&keychain, cx);
+        keychain.deny.store(true, Ordering::SeqCst);
+        assert!(next.restore_session(&context).await.is_err());
+        keychain.deny.store(false, Ordering::SeqCst);
+        next.http.as_fake().replace_handler(|_, _| async {
+            Ok(http_client::Response::builder()
+                .status(401)
+                .body("".into())?)
+        });
+        next.restore_session(&context)
+            .await
+            .expect("expired session");
+        assert!(next.user_id().is_none());
+        assert!(keychain.stored.lock().is_none());
+        keychain.calls.lock().clear();
+        next.restore_session(&context).await.expect("revoked");
+        assert!(keychain.calls.lock().is_empty());
+    }
+
+    #[gpui::test]
+    async fn zed_keychain_write_and_delete_fail_closed(cx: &mut TestAppContext) {
+        init_test(cx);
+        let context = cx.to_async();
+        let keychain = Arc::new(RecordingKeychain::default());
+        let client = session_client(&keychain, cx);
+        allow_test_login(&client);
+        keychain.deny.store(true, Ordering::SeqCst);
+        assert!(client.sign_in(false, &context).await.is_err());
+        assert!(client.user_id().is_none());
+        let next = session_client(&keychain, cx);
+        next.restore_session(&context).await.expect("no marker");
+        assert_eq!(keychain.calls.lock().len(), 1);
+        keychain.deny.store(false, Ordering::SeqCst);
+        client
+            .sign_in(false, &context)
+            .await
+            .expect("explicit retry");
+        keychain.deny.store(true, Ordering::SeqCst);
+        assert!(client.sign_out_checked(&context).await.is_err());
+        assert!(client.user_id().is_none());
+        keychain.calls.lock().clear();
+        next.restore_session(&context).await.expect("revoked");
+        assert!(keychain.calls.lock().is_empty());
+    }
+
+    #[gpui::test]
+    async fn sign_out_during_zed_restore_discards_late_validation(cx: &mut TestAppContext) {
+        init_test(cx);
+        let context = cx.to_async();
+        let keychain = Arc::new(RecordingKeychain::default());
+        let first = session_client(&keychain, cx);
+        allow_test_login(&first);
+        first
+            .sign_in(false, &context)
+            .await
+            .expect("explicit sign-in");
+        let client = session_client(&keychain, cx);
+        let (started, waiting) = async_channel::bounded(1);
+        let (resume, paused) = async_channel::bounded(1);
+        client.http.as_fake().replace_handler(move |_, _| {
+            let started = started.clone();
+            let paused = paused.clone();
+            async move {
+                started.send(()).await?;
+                paused.recv().await?;
+                Ok(http_client::Response::new("".into()))
+            }
+        });
+        let restore = cx.spawn({
+            let client = client.clone();
+            move |cx| async move { client.restore_session(&cx).await }
+        });
+        waiting.recv().await.expect("validating");
+        client.sign_out_checked(&context).await.expect("sign out");
+        resume.send(()).await.expect("unpause");
+        assert!(restore.await.is_err());
+        assert!(client.user_id().is_none());
+        assert!(!client.cloud_client().has_credentials());
+        assert!(client.status().borrow().is_signed_out());
+    }
+
+    #[gpui::test]
+    fn zed_session_is_not_shared_with_headless_tools(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let tool = Client::production(cx);
+            assert!(tool.zed_session.is_none());
+            assert!(Client::desktop(cx).zed_session.is_some());
+        });
+    }
+
+    #[gpui::test]
+    async fn zed_session_ignores_previous_accounts_unauthorized_response(cx: &mut TestAppContext) {
+        init_test(cx);
+        let keychain = Arc::new(RecordingKeychain::default());
+        let client = session_client(&keychain, cx);
+        let context = cx.to_async();
+        allow_test_login(&client);
+        client.sign_in(false, &context).await.expect("first login");
+        let (started, waiting) = async_channel::bounded(1);
+        let (resume, paused) = async_channel::bounded(1);
+        client.http.as_fake().replace_handler(move |_, request| {
+            let started = started.clone();
+            let paused = paused.clone();
+            async move {
+                if request.uri().path() == "/client/llm_tokens" {
+                    started.send(()).await?;
+                    paused.recv().await?;
+                    Ok(http_client::Response::builder()
+                        .status(401)
+                        .body("".into())?)
+                } else {
+                    Ok(http_client::Response::builder()
+                        .status(404)
+                        .body("".into())?)
+                }
+            }
+        });
+        let _user_store = cx.new(|cx| UserStore::new(client.clone(), cx));
+        let pending = cx.spawn({
+            let client = client.clone();
+            move |_| async move {
+                client
+                    .refresh_llm_token(&LlmApiToken::default(), OrganizationId("test".into()))
+                    .await
+            }
+        });
+        waiting.recv().await.expect("pending request");
+        client
+            .sign_out_checked(&context)
+            .await
+            .expect("first logout");
+        client.override_authenticate(|_| {
+            Task::ready(Ok(Credentials {
+                user_id: 43,
+                access_token: "second".to_owned(),
+            }))
+        });
+        client.sign_in(false, &context).await.expect("second login");
+        resume.send(()).await.expect("resume response");
+        assert!(matches!(pending.await, Err(ClientApiError::Unauthorized)));
+        cx.run_until_parked();
+        assert_eq!(client.user_id(), Some(43));
+        assert!(keychain.stored.lock().is_some());
+        client.request_sign_out();
+        cx.run_until_parked();
+        assert_eq!(client.user_id(), None);
+        assert!(keychain.stored.lock().is_none());
+    }
 
     #[test]
     fn proxy_rejects_unsupported_manual_scheme() {
@@ -2443,7 +3146,9 @@ mod tests {
     }
 
     fn init_test(cx: &mut TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
         cx.update(|cx| {
+            <dyn fs::Fs>::set_global(fs, cx);
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });

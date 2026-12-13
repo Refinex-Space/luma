@@ -1784,6 +1784,19 @@ impl AgentConnection for AcpV2Connection {
         Some(self.auth_status.as_ref()?.receiver())
     }
 
+    fn quota_status(&self, cx: &App) -> Option<Task<Result<Vec<String>>>> {
+        self.initialize_response.capabilities.quota.as_ref()?;
+        Some(super::quota::query(
+            self.auth_status(),
+            || {
+                self.connection
+                    .send_request(acp::QuotaStatusRequest::new())
+                    .block_task()
+            },
+            cx,
+        ))
+    }
+
     fn refresh_auth_status(&self, cx: &App) {
         if let Some(status) = &self.auth_status {
             let request = self

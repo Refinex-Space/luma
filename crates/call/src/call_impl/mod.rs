@@ -4,7 +4,10 @@ pub mod room;
 
 use anyhow::{Context as _, Result, anyhow};
 use audio::Audio;
-use client::{ChannelId, Client, TypedEnvelope, User, UserStore, ZED_ALWAYS_ACTIVE, proto};
+use client::{
+    ChannelId, Client, CollaborationSettings, TypedEnvelope, User, UserStore, ZED_ALWAYS_ACTIVE,
+    proto,
+};
 use collections::HashSet;
 use futures::{Future, FutureExt, channel::oneshot, future::Shared};
 use gpui::{
@@ -14,7 +17,7 @@ use gpui::{
 use postage::watch;
 use project::Project;
 use room::Event;
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use std::sync::Arc;
 use workspace::{
     ActiveCallEvent, AnyActiveCall, GlobalAnyActiveCall, MultiWorkspace, MultiWorkspaceEvent, Pane,
@@ -409,6 +412,24 @@ impl EventEmitter<Event> for ActiveCall {}
 
 impl ActiveCall {
     fn new(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut Context<Self>) -> Self {
+        let mut enabled = CollaborationSettings::get_global(cx).enabled;
+        cx.observe_global::<SettingsStore>(move |this, cx| {
+            let was_enabled =
+                std::mem::replace(&mut enabled, CollaborationSettings::get_global(cx).enabled);
+            if was_enabled && !enabled {
+                this._join_debouncer.cancel.take();
+                this.pending_room_creation.take();
+                this.pending_invites.clear();
+                this.incoming_call.0.borrow_mut().take();
+                if let Some(room) = this.room() {
+                    room.update(cx, Room::stop_collaboration);
+                    this.hang_up(cx).detach_and_log_err(cx);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+
         Self {
             room: None,
             last_call_diagnostics: None,
@@ -435,7 +456,13 @@ impl ActiveCall {
         envelope: TypedEnvelope<proto::IncomingCall>,
         mut cx: AsyncApp,
     ) -> Result<proto::Ack> {
-        let user_store = this.read_with(&cx, |this, _| this.user_store.clone());
+        let (user_store, client) = this.read_with(&cx, |this, _| {
+            (this.user_store.clone(), this.client.clone())
+        });
+        if !client.collaboration_enabled() {
+            return Ok(proto::Ack {});
+        }
+        let generation = client.collaboration_generation();
         let call = IncomingCall {
             room_id: envelope.payload.room_id,
             participants: user_store
@@ -451,7 +478,9 @@ impl ActiveCall {
             initial_project: envelope.payload.initial_project,
         };
         this.update(&mut cx, |this, _| {
-            *this.incoming_call.0.borrow_mut() = Some(call);
+            if client.collaboration_enabled() && generation == client.collaboration_generation() {
+                *this.incoming_call.0.borrow_mut() = Some(call);
+            }
         });
 
         Ok(proto::Ack {})
@@ -489,14 +518,18 @@ impl ActiveCall {
         initial_project: Option<Entity<Project>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if !self.client.collaboration_enabled() {
+            return Task::ready(Err(anyhow!("collaboration is disabled")));
+        }
+        if self._join_debouncer.running() && self.pending_room_creation.is_none() {
+            return Task::ready(Ok(()));
+        }
         if !self.pending_invites.insert(called_user_id) {
             return Task::ready(Err(anyhow!("user was already invited")));
         }
         cx.notify();
 
-        if self._join_debouncer.running() {
-            return Task::ready(Ok(()));
-        }
+        let generation = self.client.collaboration_generation();
 
         let room = if let Some(room) = self.room().cloned() {
             Some(Task::ready(Ok(room)).shared())
@@ -527,29 +560,31 @@ impl ActiveCall {
         } else {
             let client = self.client.clone();
             let user_store = self.user_store.clone();
+            let create = self._join_debouncer.spawn(cx, move |cx| async move {
+                cx.update(|cx| {
+                    Room::create(called_user_id, initial_project, client, user_store, cx)
+                })
+                .await
+            });
             let room = cx
                 .spawn(async move |this, cx| {
                     let create_room = async {
-                        let room = cx
-                            .update(|cx| {
-                                Room::create(
-                                    called_user_id,
-                                    initial_project,
-                                    client,
-                                    user_store,
-                                    cx,
-                                )
-                            })
-                            .await?;
+                        let room = create.await?.context("room creation canceled")?;
 
-                        this.update(cx, |this, cx| this.set_room(Some(room.clone()), cx))?
-                            .await?;
+                        this.update(cx, |this, cx| {
+                            this.set_joined_room(room.clone(), generation, cx)
+                        })?
+                        .await?;
 
                         anyhow::Ok(room)
                     };
 
                     let room = create_room.await;
-                    this.update(cx, |this, _| this.pending_room_creation = None)?;
+                    this.update(cx, |this, _| {
+                        if this.client.collaboration_generation() == generation {
+                            this.pending_room_creation = None;
+                        }
+                    })?;
                     room.map_err(Arc::new)
                 })
                 .shared();
@@ -562,6 +597,9 @@ impl ActiveCall {
 
         cx.spawn(async move |this, cx| {
             let result = invite.await;
+            if this.read_with(cx, |this, _| this.client.collaboration_generation())? != generation {
+                return Ok(());
+            }
             if result.is_ok() {
                 this.update(cx, |this, cx| {
                     this.report_call_event("Participant Invited", cx)
@@ -590,14 +628,12 @@ impl ActiveCall {
             return Task::ready(Err(anyhow!("no active call")));
         };
 
-        let client = self.client.clone();
+        let request = self.client.request(proto::CancelCall {
+            room_id,
+            called_user_id,
+        });
         cx.background_spawn(async move {
-            client
-                .request(proto::CancelCall {
-                    room_id,
-                    called_user_id,
-                })
-                .await?;
+            request.await?;
             anyhow::Ok(())
         })
     }
@@ -607,6 +643,9 @@ impl ActiveCall {
     }
 
     pub fn accept_incoming(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        if !self.client.collaboration_enabled() {
+            return Task::ready(Err(anyhow!("collaboration is disabled")));
+        }
         if self.room.is_some() {
             return Task::ready(Err(anyhow!("cannot join while on another call")));
         }
@@ -622,6 +661,7 @@ impl ActiveCall {
         }
 
         let room_id = call.room_id;
+        let generation = self.client.collaboration_generation();
         let client = self.client.clone();
         let user_store = self.user_store.clone();
         let join = self
@@ -629,8 +669,8 @@ impl ActiveCall {
             .spawn(cx, move |cx| Room::join(room_id, client, user_store, cx));
 
         cx.spawn(async move |this, cx| {
-            let room = join.await?;
-            this.update(cx, |this, cx| this.set_room(room.clone(), cx))?
+            let room = join.await?.context("joining call canceled")?;
+            this.update(cx, |this, cx| this.set_joined_room(room, generation, cx))?
                 .await?;
             this.update(cx, |this, cx| {
                 this.report_call_event("Incoming Call Accepted", cx)
@@ -658,11 +698,15 @@ impl ActiveCall {
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Entity<Room>>>> {
+        if !self.client.collaboration_enabled() {
+            return Task::ready(Ok(None));
+        }
+        let generation = self.client.collaboration_generation();
         if let Some(room) = self.room().cloned() {
             if room.read(cx).channel_id() == Some(channel_id) {
                 return Task::ready(Ok(Some(room)));
             } else {
-                room.update(cx, |room, cx| room.clear_state(cx));
+                room.update(cx, |room, cx| room.clear_state(true, cx));
             }
         }
 
@@ -677,12 +721,31 @@ impl ActiveCall {
         });
 
         cx.spawn(async move |this, cx| {
-            let room = join.await?;
-            this.update(cx, |this, cx| this.set_room(room.clone(), cx))?
-                .await?;
+            let Some(room) = join.await? else {
+                return Ok(None);
+            };
+            this.update(cx, |this, cx| {
+                this.set_joined_room(room.clone(), generation, cx)
+            })?
+            .await?;
             this.update(cx, |this, cx| this.report_call_event("Channel Joined", cx))?;
-            Ok(room)
+            Ok(Some(room))
         })
+    }
+
+    fn set_joined_room(
+        &mut self,
+        room: Entity<Room>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if !self.client.collaboration_enabled()
+            || self.client.collaboration_generation() != generation
+        {
+            room.update(cx, Room::stop_collaboration);
+            return Task::ready(Err(anyhow!("joining call canceled")));
+        }
+        self.set_room(Some(room), cx)
     }
 
     pub fn hang_up(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
@@ -695,6 +758,9 @@ impl ActiveCall {
         self.retain_room_diagnostics(cx);
         if let Some((room, _)) = self.room.take() {
             cx.emit(Event::RoomLeft { channel_id });
+            if room.read(cx).status().is_offline() {
+                return Task::ready(Ok(()));
+            }
             room.update(cx, |room, cx| room.leave(cx))
         } else {
             Task::ready(Ok(()))
@@ -822,9 +888,42 @@ impl ActiveCall {
 
 #[cfg(test)]
 mod test {
-    use gpui::TestAppContext;
+    use client::CollaborationSettings;
+    use gpui::{AppContext as _, TestAppContext};
+    use settings::Settings;
 
-    use crate::OneAtATime;
+    use crate::{ActiveCall, IncomingCall, OneAtATime};
+
+    #[gpui::test]
+    async fn test_disabling_collaboration_cancels_pending_calls(cx: &mut TestAppContext) {
+        let call = cx.update(|cx| {
+            let state = workspace::AppState::test(cx);
+            CollaborationSettings::override_global(CollaborationSettings { enabled: true }, cx);
+            cx.new(|cx| ActiveCall::new(state.client.clone(), state.user_store.clone(), cx))
+        });
+        let join = call.update(cx, |call, cx| {
+            *call.incoming_call.0.borrow_mut() = Some(IncomingCall {
+                room_id: 1,
+                calling_user: Default::default(),
+                participants: Vec::new(),
+                initial_project: None,
+            });
+            call.pending_invites.insert(2);
+            call._join_debouncer.spawn(cx, |_| async { Ok(1) })
+        });
+
+        cx.update(|cx| {
+            CollaborationSettings::override_global(CollaborationSettings { enabled: false }, cx);
+        });
+        cx.update(|cx| {
+            CollaborationSettings::override_global(CollaborationSettings { enabled: true }, cx);
+        });
+        call.read_with(cx, |call, _| {
+            assert!(call.incoming().borrow().is_none());
+            assert!(call.pending_invites().is_empty());
+        });
+        assert!(matches!(join.await, Ok(None)));
+    }
 
     #[gpui::test]
     async fn test_one_at_a_time(cx: &mut TestAppContext) {

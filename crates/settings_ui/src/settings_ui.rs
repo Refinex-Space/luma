@@ -455,6 +455,22 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &OpenSettings, cx| {
         open_settings_editor(None, None, None, cx);
     });
+    cx.on_action(|_: &client::SignIn, cx| {
+        let origin = cx.active_window();
+        // The cloud provider can dispatch this action from the settings window itself.
+        cx.defer(move |cx| {
+            let workspace = origin.and_then(|window| {
+                window.downcast::<MultiWorkspace>().or_else(|| {
+                    window
+                        .downcast::<SettingsWindow>()?
+                        .read(cx)
+                        .ok()?
+                        .original_window
+                })
+            });
+            open_settings_editor_to_page("AI", Some(SettingsFileTarget::User), workspace, cx);
+        });
+    });
     cx.on_action(|_: &zed_actions::assistant::OpenSkillCreator, cx| {
         open_skill_creator(pages::SkillCreatorOpenMode::Form, None, cx);
     });
@@ -549,6 +565,7 @@ fn init_renderers(cx: &mut App) {
             },
         )
         .add_basic_renderer::<bool>(render_toggle_button)
+        .add_basic_renderer::<page_data::MarkdownWidth>(render_markdown_width)
         .add_basic_renderer::<String>(|field, file, metadata, title, description, window, cx| {
             if field.json_path == Some("markdown_preview.image_asset_directory") {
                 render_image_location(field, file, title, description, window, cx)
@@ -778,6 +795,9 @@ fn open_settings_editor_to_page(
             window,
             cx,
         );
+        settings_window
+            .list_state
+            .scroll_to(gpui::ListOffset::default());
     });
 }
 
@@ -1070,6 +1090,7 @@ pub struct SettingsWindow {
     /// mouse, where `focus_visible` styling would otherwise be suppressed).
     pub(crate) external_agent_add_focus_handle: FocusHandle,
     skill_creator_page: Option<(Entity<pages::SkillCreatorPage>, Subscription)>,
+    git_prompt_pages: pages::GitPromptPages,
 }
 
 fn matches_setting_word(word: &str, query: &str) -> bool {
@@ -1152,11 +1173,13 @@ enum SettingsPageItem {
     SubPageLink(SubPageLink),
     DynamicItem(DynamicItem),
     ActionLink(ActionLink),
+    ZedAccount,
 }
 
 impl std::fmt::Debug for SettingsPageItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SettingsPageItem::ZedAccount => write!(f, "ZedAccount"),
             SettingsPageItem::SectionHeader(header) => write!(f, "SectionHeader({})", header),
             SettingsPageItem::SettingItem(setting_item) => {
                 write!(f, "SettingItem({})", setting_item.title)
@@ -1416,6 +1439,11 @@ impl SettingsPageItem {
 
                 return content.into_any_element();
             }
+            SettingsPageItem::ZedAccount => v_flex()
+                .px_8()
+                .child(components::zed_account::render(window, cx).map(apply_padding))
+                .when(bottom_border, |this| this.child(Divider::horizontal()))
+                .into_any_element(),
             SettingsPageItem::ActionLink(action_link) => v_flex()
                 .group("setting-item")
                 .px_8()
@@ -2123,6 +2151,7 @@ impl SettingsWindow {
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
             skill_creator_page: None,
+            git_prompt_pages: Default::default(),
         };
 
         this.fetch_files(window, cx);
@@ -2314,6 +2343,7 @@ impl SettingsWindow {
                         any_found_since_last_header = false;
                     }
                     SettingsPageItem::SettingItem(SettingItem { files, .. })
+                    | SettingsPageItem::ActionLink(ActionLink { files, .. })
                     | SettingsPageItem::SubPageLink(SubPageLink { files, .. })
                     | SettingsPageItem::DynamicItem(DynamicItem {
                         discriminant: SettingItem { files, .. },
@@ -2325,8 +2355,8 @@ impl SettingsWindow {
                             any_found_since_last_header = true;
                         }
                     }
-                    SettingsPageItem::ActionLink(ActionLink { files, .. }) => {
-                        if !files.contains(current_file) {
+                    SettingsPageItem::ZedAccount => {
+                        if !USER.contains(current_file) {
                             page_filter[index] = false;
                         } else {
                             any_found_since_last_header = true;
@@ -2575,6 +2605,25 @@ impl SettingsWindow {
                         );
                         for alias in sub_page_link.search_aliases {
                             push_candidates(&mut fuzzy_match_candidates, key_index, alias);
+                        }
+                    }
+                    SettingsPageItem::ZedAccount => {
+                        let terms = [
+                            page.title,
+                            header_str,
+                            "Zed Account",
+                            "Sign In to Zed",
+                            "Sign Out of Zed",
+                            "Manage Subscription",
+                            "Organization",
+                            "Agent",
+                        ];
+                        documents.push(SearchDocument {
+                            id: key_index,
+                            words: split_into_words(&terms),
+                        });
+                        for term in terms.iter().skip(2) {
+                            push_candidates(&mut fuzzy_match_candidates, key_index, term);
                         }
                     }
                     SettingsPageItem::ActionLink(action_link) => {
@@ -5392,6 +5441,56 @@ fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
         .into_any_element()
 }
 
+fn render_markdown_width(
+    field: SettingField<page_data::MarkdownWidth>,
+    file: SettingsUiFile,
+    _: Option<&SettingsFieldMetadata>,
+    _: &'static str,
+    _: &'static str,
+    _: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    use page_data::MarkdownWidth;
+    let current = get_current_value(SettingsStore::global(cx), &file, &field, cx)
+        .map(|value| *value.value)
+        .unwrap_or(MarkdownWidth::Default);
+    let options = [
+        (MarkdownWidth::Default, ui::t("Default")),
+        (MarkdownWidth::Wide, ui::t("Wide")),
+        (MarkdownWidth::Full, ui::t("Full Width")),
+    ];
+    // A custom pixel value belongs to the number field, outside the three presets.
+    let selected = options
+        .iter()
+        .position(|(width, _)| *width == current)
+        .unwrap_or(options.len());
+    ui::ToggleButtonGroup::single_row(
+        "markdown-width",
+        options.map(|(width, label)| {
+            let file = file.clone();
+            ui::ToggleButtonSimple::new(label, move |_, window, cx| {
+                if width != current {
+                    update_settings_file(
+                        file.clone(),
+                        field.json_path,
+                        window,
+                        cx,
+                        move |settings, cx| {
+                            (field.write)(settings, Some(width), cx);
+                        },
+                    )
+                    .log_err();
+                }
+            })
+        }),
+    )
+    .tab_index(&mut 0)
+    .selected_index(selected)
+    .auto_width()
+    .style(ui::ToggleButtonGroupStyle::Outlined)
+    .into_any_element()
+}
+
 fn render_dropdown<T>(
     field: SettingField<T>,
     file: SettingsUiFile,
@@ -5727,6 +5826,7 @@ pub mod test {
                 custom_agent_form: None,
                 external_agent_add_focus_handle: cx.focus_handle(),
                 skill_creator_page: None,
+                git_prompt_pages: Default::default(),
             }
         }
     }
@@ -5777,6 +5877,7 @@ pub mod test {
                 for item in &page.items {
                     match item {
                         SettingsPageItem::SectionHeader(title) => check(title),
+                        SettingsPageItem::ZedAccount => check("Zed Account"),
                         SettingsPageItem::SettingItem(field) => check_field(field),
                         SettingsPageItem::DynamicItem(item) => {
                             check_field(&item.discriminant);
@@ -5802,6 +5903,168 @@ pub mod test {
                     }
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn sign_in_opens_user_ai_settings_without_authenticating(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            register_settings(cx);
+            release_channel::init("0.0.0".parse().expect("version"), cx);
+            cx.set_global(zed_credentials_provider::ZedCredentialsProvider(Arc::new(
+                FakeCredentialsProvider::default(),
+            )));
+            let app_state = AppState::test(cx);
+            app_state.client.override_authenticate(|_| {
+                panic!("opening account settings must not start browser sign-in")
+            });
+            AppState::set_global(app_state, cx);
+            crate::init(cx);
+        });
+        let cx = cx.add_empty_window();
+        cx.dispatch_action(client::SignIn);
+        cx.run_until_parked();
+        let settings = cx
+            .windows()
+            .into_iter()
+            .find_map(|window| window.downcast::<SettingsWindow>())
+            .expect("sign-in should open settings");
+        settings
+            .update(cx, |settings, window, cx| {
+                assert!(
+                    settings
+                        .visible_page_items()
+                        .any(|(_, item)| matches!(item, SettingsPageItem::ZedAccount))
+                );
+                settings.current_file = SettingsUiFile::Project((
+                    WorktreeId::from_usize(1),
+                    RelPath::empty().to_owned().into_arc(),
+                ));
+                settings.search_bar.update(cx, |editor, cx| {
+                    editor.set_text("font", window, cx);
+                });
+                window.dispatch_action(Box::new(client::SignIn), cx);
+            })
+            .expect("dispatch from the settings window");
+        cx.run_until_parked();
+        settings
+            .read_with(cx, |settings, cx| {
+                assert_eq!(settings.current_file, SettingsUiFile::User);
+                assert!(settings.search_bar.read(cx).is_empty(cx));
+                assert!(settings.sub_page_stack.is_empty());
+                assert!(
+                    settings
+                        .visible_page_items()
+                        .any(|(_, item)| matches!(item, SettingsPageItem::ZedAccount))
+                );
+                assert_eq!(
+                    settings.list_state.logical_scroll_top(),
+                    gpui::ListOffset::default()
+                );
+                assert!(
+                    AppState::global(cx)
+                        .client
+                        .status()
+                        .borrow()
+                        .is_signed_out()
+                );
+            })
+            .expect("reuse the existing settings window");
+    }
+
+    #[gpui::test]
+    fn zed_account_is_searchable_only_in_user_ai_settings(cx: &mut gpui::TestAppContext) {
+        cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            let page = page_data::settings_data(cx)
+                .into_iter()
+                .find(|page| page.title == "AI")
+                .expect("AI page");
+            let mut settings = settings_window_with_items(Vec::from(page.items), window, cx);
+            settings.build_search_index();
+            let index = settings.search_index.as_ref().expect("index built");
+            let account = settings
+                .visible_page_items()
+                .find_map(|(index, item)| {
+                    matches!(item, SettingsPageItem::ZedAccount).then_some(index)
+                })
+                .expect("Zed account row");
+            let document = index.documents.get(account).expect("account search terms");
+            for query in ["zed", "subscription", "登录", "组织", "订阅"] {
+                assert!(
+                    document
+                        .words
+                        .iter()
+                        .any(|word| matches_setting_word(word, query))
+                );
+            }
+            for file in [
+                SettingsUiFile::Project((
+                    WorktreeId::from_usize(1),
+                    RelPath::empty().to_owned().into_arc(),
+                )),
+                SettingsUiFile::Server("test"),
+                SettingsUiFile::User,
+            ] {
+                settings.current_file = file;
+                settings.build_filter_table();
+                settings.filter_matches_to_file();
+                assert_eq!(
+                    settings
+                        .visible_page_items()
+                        .any(|(index, _)| index == account),
+                    matches!(settings.current_file, SettingsUiFile::User),
+                );
+            }
+            settings
+        });
+    }
+
+    #[gpui::test]
+    fn git_ai_prompts_are_searchable_only_in_user_settings(cx: &mut gpui::TestAppContext) {
+        cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            let page = page_data::settings_data(cx)
+                .into_iter()
+                .find(|page| page.title == "Version Control")
+                .expect("version control page");
+            let mut settings = settings_window_with_items(Vec::from(page.items), window, cx);
+            settings.build_search_index();
+            let index = settings.search_index.as_ref().expect("index built");
+            for (path, terms) in [
+                ("agent.commit_message_prompt", ["commit", "提交", "提示词"]),
+                ("agent.pull_request_prompt", ["pr", "拉取请求", "模板"]),
+            ] {
+                let document = index.documents.iter().find(|document| {
+                    index.key_lut.get(document.id).is_some_and(|key| key.json_path == Some(path))
+                }).expect("Git prompt settings");
+                for term in terms {
+                    assert!(document.words.iter().any(|word| matches_setting_word(word, term)));
+                }
+            }
+            for file in [
+                SettingsUiFile::Project((
+                    WorktreeId::from_usize(1),
+                    RelPath::empty().to_owned().into_arc(),
+                )),
+                SettingsUiFile::Server("test"),
+                SettingsUiFile::User,
+            ] {
+                settings.current_file = file;
+                settings.build_filter_table();
+                settings.filter_matches_to_file();
+                assert_eq!(
+                    settings.visible_page_items().filter(|(_, item)| matches!(
+                        item, SettingsPageItem::SubPageLink(link) if matches!(link.json_path, Some("agent.commit_message_prompt" | "agent.pull_request_prompt"))
+                    )).count(),
+                    if matches!(settings.current_file, SettingsUiFile::User) { 2 } else { 0 },
+                );
+            }
+            settings
         });
     }
 
@@ -5965,6 +6228,7 @@ pub mod test {
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
             skill_creator_page: None,
+            git_prompt_pages: Default::default(),
         };
 
         settings_window.build_filter_table();

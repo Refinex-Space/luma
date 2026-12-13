@@ -286,6 +286,12 @@ pub struct AgentSettingsContent {
     /// thinking, effort, and speed settings when not specified. If the configured
     /// model is unavailable, the parent thread's model is used instead.
     pub subagent_model: Option<LanguageModelSelection>,
+    /// Model for Enhance Prompt. Uses the current Luma model when omitted.
+    /// External agents require an explicit choice.
+    pub prompt_enhancer_model: Option<LanguageModelSelection>,
+    /// Include relevant local project hints and short same-provider follow-ups
+    /// when enhancing a draft. Defaults to true.
+    pub prompt_enhancer_context: Option<bool>,
     /// Favorite models to show at the top of the model selector.
     #[serde(default)]
     pub favorite_models: Vec<LanguageModelSelection>,
@@ -299,6 +305,18 @@ pub struct AgentSettingsContent {
     /// Custom instructions to include in the prompt when generating git commit messages.
     /// Applied in addition to any project rules files (such as `.rules` or `AGENTS.md`).
     pub commit_message_instructions: Option<String>,
+    /// Override the built-in Git commit prompt. Omit to follow the display language.
+    pub commit_message_prompt: Option<String>,
+    /// Language of generated commit messages. Omit to follow the display language.
+    pub commit_message_language: Option<crate::UiLanguage>,
+    /// Override the built-in pull request prompt. Omit to follow the display language.
+    pub pull_request_prompt: Option<String>,
+    /// Language of generated pull requests. Omit to follow the display language.
+    pub pull_request_language: Option<crate::UiLanguage>,
+    /// Model used for pull request drafts. Defaults to the default model.
+    pub pull_request_model: Option<LanguageModelSelection>,
+    /// Include user and project rules in pull request generation. Defaults to true.
+    pub pull_request_include_project_rules: Option<bool>,
     /// Model to use for generating thread summaries. Defaults to default_model when not specified.
     pub thread_summary_model: Option<LanguageModelSelection>,
     /// Model to use for context compaction (`/compact` and auto-compaction).
@@ -630,6 +648,7 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
     let tool_names = [
         "apply_code_action",
         "ask_user",
+        "browser",
         "copy_path",
         "create_directory",
         "create_thread",

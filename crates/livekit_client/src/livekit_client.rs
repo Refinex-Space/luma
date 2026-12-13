@@ -39,6 +39,7 @@ pub struct LocalParticipant(livekit::participant::LocalParticipant);
 
 pub struct Room {
     room: livekit::Room,
+    _close: util::Deferred<Box<dyn FnOnce() + Send + Sync>>,
     _task: Task<()>,
     playback: playback::AudioStack,
 }
@@ -56,8 +57,21 @@ impl Room {
     ) -> Result<(Self, mpsc::UnboundedReceiver<RoomEvent>)> {
         let mut config = livekit::RoomOptions::default();
         config.tls_config = livekit::TlsConfig(Some(http_client_tls::tls_config()));
-        let (room, mut events) = Tokio::spawn(cx, async move {
-            livekit::Room::connect(&url, &token, config).await
+        let runtime = cx.update(|cx| Tokio::handle(cx));
+        let (room, mut events, close) = Tokio::spawn(cx, async move {
+            let (room, events) = livekit::Room::connect(&url, &token, config).await?;
+            // The SDK keeps its own room handle. Arm cleanup before returning to
+            // GPUI so cancellation between connect and delivery also closes RTC.
+            let connected = room.clone();
+            let close: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                drop(runtime.spawn(async move {
+                    match connected.close().await {
+                        Ok(()) | Err(livekit::RoomError::AlreadyClosed) => {}
+                        Err(error) => log::warn!("Failed to close LiveKit room: {error}"),
+                    }
+                }));
+            });
+            livekit::RoomResult::Ok((room, events, util::defer(close)))
         })
         .await??;
 
@@ -73,6 +87,7 @@ impl Room {
         Ok((
             Self {
                 room,
+                _close: close,
                 _task: task,
                 playback: playback::AudioStack::new(cx.background_executor().clone()),
             },

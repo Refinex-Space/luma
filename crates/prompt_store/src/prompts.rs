@@ -15,10 +15,14 @@ pub const RULES_FILE_NAMES: &[&str] = &[
     "GEMINI.md",
 ];
 
+pub const PROJECT_MEMORY_PATH: &str = ".luma/memory.md";
+
 #[derive(Default, Debug, Clone, Eq, PartialEq, Serialize)]
 pub struct ProjectContext {
     pub worktrees: Vec<WorktreeContext>,
-    /// Whether any worktree has a rules_file. Provided as a field because handlebars can't do this.
+    pub rules_root: Option<Arc<Path>>,
+    pub scoped_rules: Vec<ScopedRule>,
+    pub memory_file: Option<RulesFileContext>,
     pub has_rules: bool,
     pub os: String,
     pub arch: String,
@@ -33,12 +37,16 @@ pub struct ProjectContext {
 
 impl ProjectContext {
     pub fn new(worktrees: Vec<WorktreeContext>) -> Self {
-        let has_rules = worktrees
+        let rules_root = worktrees
             .iter()
-            .any(|worktree| worktree.rules_file.is_some());
+            .find(|worktree| worktree.rules_file.is_some())
+            .map(|worktree| worktree.abs_path.clone());
         Self {
             worktrees,
-            has_rules,
+            has_rules: rules_root.is_some(),
+            rules_root,
+            scoped_rules: Vec::new(),
+            memory_file: None,
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             skills: Vec::new(),
@@ -46,14 +54,25 @@ impl ProjectContext {
         }
     }
 
+    pub fn rules_files(&self) -> impl Iterator<Item = &RulesFileContext> {
+        self.worktrees
+            .iter()
+            .filter_map(|worktree| worktree.rules_file.as_ref())
+            .chain(self.scoped_rules.iter().map(|rule| &rule.file))
+    }
+
     // Hidden skills (`disable_model_invocation: true`) and any skills
     // dropped to fit the catalog description budget are excluded
     // upstream by `select_catalog_skills` in `agent.rs`, which already
     // returns only catalog `SkillSummary` values.
     pub fn with_skills(mut self, skills: Vec<SkillSummary>) -> Self {
+        self.set_skills(skills);
+        self
+    }
+
+    pub fn set_skills(&mut self, skills: Vec<SkillSummary>) {
         self.has_skills = !skills.is_empty();
         self.skills = skills;
-        self
     }
 
     pub fn skills(&self) -> &[SkillSummary] {
@@ -70,6 +89,12 @@ pub struct WorktreeContext {
     pub root_name: String,
     pub abs_path: Arc<Path>,
     pub rules_file: Option<RulesFileContext>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct ScopedRule {
+    pub directory: Arc<RelPath>,
+    pub file: RulesFileContext,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize)]

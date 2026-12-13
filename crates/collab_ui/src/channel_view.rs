@@ -16,6 +16,7 @@ use gpui::{
 };
 use project::Project;
 use rpc::proto::ChannelVisibility;
+use settings::Settings;
 use std::{
     any::{Any, TypeId},
     sync::Arc,
@@ -152,8 +153,13 @@ impl ChannelView {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
+        if !client::CollaborationSettings::get_global(cx).enabled {
+            return Task::ready(Err(anyhow::anyhow!("Team collaboration is disabled")));
+        }
         let weak_workspace = workspace.downgrade();
         let workspace = workspace.read(cx);
+        let client = workspace.client().clone();
+        let generation = client.collaboration_generation();
         let project = workspace.project().to_owned();
         let channel_store = ChannelStore::global(cx);
         let language_registry = workspace.app_state().languages.clone();
@@ -164,6 +170,10 @@ impl ChannelView {
         window.spawn(cx, async move |cx| {
             let channel_buffer = channel_buffer.await?;
             let markdown = markdown.await.log_err();
+            anyhow::ensure!(
+                client.collaboration_enabled() && client.collaboration_generation() == generation,
+                "Team collaboration was disabled"
+            );
 
             channel_buffer.update(cx, |channel_buffer, cx| {
                 channel_buffer.buffer().update(cx, |buffer, cx| {
@@ -206,6 +216,9 @@ impl ChannelView {
                 channel_buffer.clone(),
             )));
             editor.set_custom_context_menu(move |_, position, window, cx| {
+                if !client::CollaborationSettings::get_global(cx).enabled {
+                    return None;
+                }
                 let this = this.clone();
                 Some(ui::ContextMenu::build(window, cx, move |menu, _, _| {
                     menu.entry(ui::t("Copy Link to Section"), None, move |window, cx| {
@@ -425,7 +438,10 @@ impl Render for ChannelView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
-            .on_action(cx.listener(Self::copy_link))
+            .when(
+                client::CollaborationSettings::get_global(cx).enabled,
+                |div| div.on_action(cx.listener(Self::copy_link)),
+            )
             .child(self.editor.clone())
     }
 }

@@ -10414,6 +10414,21 @@ impl LspStore {
             .unwrap_or_default()
     }
 
+    pub fn is_current_document_version(
+        &self,
+        buffer: &Buffer,
+        server_id: LanguageServerId,
+        version: i32,
+    ) -> bool {
+        self.as_local()
+            .and_then(|local| local.buffer_snapshots.get(&buffer.remote_id()))
+            .and_then(|servers| servers.get(&server_id))
+            .and_then(|snapshots| snapshots.last())
+            .is_some_and(|latest| {
+                latest.version == version && latest.snapshot.version() == &buffer.version()
+            })
+    }
+
     pub fn language_server_ids_for_opened_buffer(
         &self,
         buffer_id: BufferId,

@@ -107,6 +107,68 @@ const TOKEN_THRESHOLD: u64 = 250;
 
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
+fn browser_conversation(
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> Result<Entity<ConversationView>> {
+    use workspace::dock::Panel as _;
+
+    workspace
+        .read(cx)
+        .panel::<AgentPanel>(cx)
+        .filter(|panel| panel.read(cx).enabled(cx))
+        .and_then(|panel| panel.read(cx).visible_conversation_view().cloned())
+        .context(ui::t(
+            "Open an editable Agent conversation in this trusted local workspace.",
+        ))
+}
+
+fn native_browser_thread(workspace: &Entity<Workspace>, cx: &App) -> Result<Entity<agent::Thread>> {
+    let conversation = browser_conversation(workspace, cx)?;
+    let view = conversation.read(cx);
+    view.browser_thread(workspace, cx)?;
+    view.as_native_thread(cx)
+        .filter(|thread| thread.read(cx).project() == workspace.read(cx).project())
+        .context(ui::t("Open a native Agent conversation to share this tab."))
+}
+
+pub fn browser_thread_id(workspace: &Entity<Workspace>, cx: &App) -> Result<gpui::EntityId> {
+    Ok(native_browser_thread(workspace, cx)?.entity_id())
+}
+
+pub fn share_browser_tab(
+    workspace: &Entity<Workspace>,
+    handler: impl Fn(serde_json::Value, &mut App) -> Task<Result<serde_json::Value>> + 'static,
+    cx: &mut App,
+) -> Result<agent::browser::BrowserShare> {
+    let thread = native_browser_thread(workspace, cx)?;
+    agent::browser::share(&thread, handler, cx)
+}
+
+pub fn append_browser_context(
+    workspace: &Entity<Workspace>,
+    context: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let conversation = browser_conversation(workspace, cx)?;
+    conversation.read(cx).browser_thread(workspace, cx)?;
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx)
+        })
+        .context(ui::t(
+            "Open an editable Agent conversation in this trusted local workspace.",
+        ))?;
+    anyhow::ensure!(
+        browser_conversation(workspace, cx)? == conversation,
+        ui::t("Open an editable Agent conversation in this trusted local workspace.")
+    );
+    conversation.update(cx, |view, cx| {
+        view.append_browser_draft(workspace, context, window, cx)
+    })
+}
+
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
@@ -839,6 +901,7 @@ pub struct ConversationView {
     thread_store: Option<Entity<ThreadStore>>,
     pub(crate) thread_id: ThreadId,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
+    created_here: bool,
     server_state: ServerState,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
@@ -872,6 +935,9 @@ pub struct ExternalDatabaseDraft {
 impl ConversationView {
     fn agent_display_name(&self, connection: &dyn AgentConnection, cx: &App) -> SharedString {
         let id = self.agent.agent_id();
+        if id == *agent::ZED_AGENT_ID {
+            return agent::NATIVE_AGENT_NAME.into();
+        }
         self.agent_server_store
             .read(cx)
             .agent_display_name(&id)
@@ -909,7 +975,10 @@ impl ConversationView {
     }
 
     pub(crate) fn has_saved_input(&self) -> bool {
-        self.recovery.is_some() || !self.saved_submissions.is_empty()
+        self.recovery
+            .as_ref()
+            .is_some_and(ThreadRecovery::has_input)
+            || !self.saved_submissions.is_empty()
     }
 
     pub fn pending_tool_call<'a>(
@@ -1187,6 +1256,7 @@ impl ConversationView {
             thread_store,
             thread_id,
             root_session_id: resume_session_id.clone(),
+            created_here: resume_session_id.is_none(),
             server_state: Self::initial_state(
                 agent.clone(),
                 connection_store,
@@ -1219,9 +1289,14 @@ impl ConversationView {
     }
 
     fn set_server_state(&mut self, state: ServerState, cx: &mut Context<Self>) {
+        if matches!(&state, ServerState::LoadError { .. }) {
+            self.auth_task.take();
+        }
         if matches!(&state, ServerState::LoadError { .. })
             && let Some(view) = self.root_thread_view()
-            && let Some(recovery) = view.read(cx).snapshot_recovery(cx)
+            && let Some(recovery) = view
+                .read(cx)
+                .snapshot_recovery(self.created_here && self.saved_submissions.is_empty(), cx)
         {
             self.draft_prompt_persist_task.take();
             self.recovery = Some(recovery);
@@ -1322,7 +1397,7 @@ impl ConversationView {
             .or_else(|| {
                 self.recovery.as_ref().map(|recovery| {
                     (
-                        Some(recovery.session_id.clone()),
+                        (!recovery.recreate_draft).then(|| recovery.session_id.clone()),
                         recovery.work_dirs.clone(),
                         recovery.title.clone(),
                     )
@@ -1616,11 +1691,8 @@ impl ConversationView {
                         }
                     }
                     Err(err) => {
-                        this.handle_load_error(
-                            LoadError::Other(err.to_string().into()),
-                            window,
-                            cx,
-                        );
+                        let error = Self::session_load_error(&err, resume_session_id.as_ref());
+                        this.handle_load_error(error, window, cx);
                     }
                 };
             })
@@ -1636,6 +1708,27 @@ impl ConversationView {
             connection: None,
             _request_elicitation_subscription: None,
         }
+    }
+
+    fn session_load_error(
+        error: &anyhow::Error,
+        session_id: Option<&acp_v2::SessionId>,
+    ) -> LoadError {
+        if let Some(session_id) = session_id
+            && let Some(info) = ProtocolErrorInfo::from_error(error)
+            && info.code == i32::from(acp_v2::ErrorCode::ResourceNotFound)
+            && info
+                .data
+                .and_then(|data| data.get("sessionId"))
+                .and_then(|id| id.as_str())
+                == Some(session_id.0.as_ref())
+        {
+            return LoadError::Other(
+                ui::t("The agent could not restore this session. Retry or start a new thread.")
+                    .into(),
+            );
+        }
+        LoadError::Other(error.to_string().into())
     }
 
     async fn preflight_auth(
@@ -2477,8 +2570,11 @@ impl ConversationView {
                             session_capabilities.set_available_skills(available_skills);
                             session_capabilities.has_slash_completions()
                         };
-                        let new_placeholder =
-                            placeholder_text(agent_display_name.as_ref(), has_slash_completions);
+                        let new_placeholder = placeholder_text(
+                            &thread_view.agent_id,
+                            &agent_display_name,
+                            has_slash_completions,
+                        );
                         thread_view.message_editor.update(cx, |editor, cx| {
                             editor.set_placeholder_text(&new_placeholder, window, cx);
                         });
@@ -2565,6 +2661,9 @@ impl ConversationView {
         else {
             return;
         };
+        if pending_auth_method.is_some() {
+            return;
+        }
 
         let agent_telemetry_id = connection.telemetry_id();
 
@@ -2622,6 +2721,7 @@ impl ConversationView {
 
         pending_auth_method.replace(method.clone());
 
+        self.focus_handle.focus(window, cx);
         let authenticate = connection.authenticate(method, cx);
         cx.emit(StateChange);
         cx.notify();
@@ -2650,6 +2750,45 @@ impl ConversationView {
                 .ok();
             }
         }));
+    }
+
+    fn can_cancel_login(&self) -> bool {
+        self.as_connected().is_some_and(|connected| {
+            let AuthState::Unauthenticated {
+                pending_auth_method: Some(method_id),
+                ..
+            } = &connected.auth_state
+            else {
+                return false;
+            };
+            // A terminal login is owned by its terminal and must be stopped there.
+            connected.connection.auth_methods().iter().any(|method| {
+                matches!(method, acp_v2::AuthMethod::Agent(_)) && method.method_id() == method_id
+            })
+        })
+    }
+
+    fn cancel_pending_login(&mut self, cx: &mut Context<Self>) {
+        if !self.can_cancel_login() {
+            return;
+        }
+        let Some(ConnectedServerState {
+            auth_state:
+                AuthState::Unauthenticated {
+                    pending_auth_method,
+                    ..
+                },
+            ..
+        }) = self.as_connected_mut()
+        else {
+            return;
+        };
+        pending_auth_method.take();
+        // Dropping the login future cancels its scoped ACP request. Keep any deferred
+        // startup so the same draft can continue after a subsequent sign-in.
+        self.auth_task.take();
+        cx.emit(StateChange);
+        cx.notify();
     }
 
     fn authentication_failed(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
@@ -2971,6 +3110,7 @@ impl ConversationView {
 
                     Button::new(method_id.0.clone(), name)
                         .label_size(LabelSize::Small)
+                        .tab_index(0_isize)
                         .map(|this| {
                             if ix == 0 {
                                 this.style(ButtonStyle::Tinted(TintColor::Accent))
@@ -3002,12 +3142,29 @@ impl ConversationView {
         if pending_auth_method.is_some() {
             return Callout::new()
                 .icon(IconName::Info)
-                .title(format!("Authenticating to {}…", agent_display_name))
+                .title(format!("{} · {}", agent_display_name, ui::t("Signing in…")))
                 .actions_slot(
-                    Icon::new(IconName::ArrowCircle)
-                        .size(IconSize::Small)
-                        .color(Color::Muted)
-                        .with_rotate_animation(2)
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::ArrowCircle)
+                                .size(IconSize::Small)
+                                .color(Color::Muted)
+                                .with_rotate_animation(2),
+                        )
+                        .when(self.can_cancel_login(), |this| {
+                            this.child(
+                                div().debug_selector(|| "cancel-agent-login".into()).child(
+                                    Button::new("cancel-agent-login", ui::t("Cancel"))
+                                        .label_size(LabelSize::Small)
+                                        .tab_index(0_isize)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.focus_handle.focus(window, cx);
+                                            this.cancel_pending_login(cx);
+                                        })),
+                                ),
+                            )
+                        })
                         .into_any_element(),
                 )
                 .into_any_element();
@@ -3015,7 +3172,11 @@ impl ConversationView {
 
         Callout::new()
             .icon(IconName::Info)
-            .title(format!("Authenticate to {}", agent_display_name))
+            .title(format!(
+                "{} · {}",
+                agent_display_name,
+                ui::t("Authentication Required")
+            ))
             .when(auth_methods.len() == 1, |this| {
                 this.actions_slot(auth_buttons())
             })
@@ -3346,6 +3507,7 @@ impl ConversationView {
                 store.cancel_elicitation(&elicitation_id, cx);
             });
         }
+        self.cancel_pending_login(cx);
         self.notify_request_elicitation_renderers(cx);
     }
 
@@ -3919,6 +4081,58 @@ impl ConversationView {
         }
     }
 
+    fn browser_thread(
+        &self,
+        workspace: &Entity<Workspace>,
+        cx: &App,
+    ) -> Result<Entity<ThreadView>> {
+        let unavailable =
+            ui::t("Open an editable Agent conversation in this trusted local workspace.");
+        anyhow::ensure!(
+            self.workspace.entity_id() == workspace.entity_id()
+                && workspace.read(cx).project() == &self.project
+                && agent::browser::trusted_project(self.project.read(cx), cx),
+            unavailable
+        );
+        self.as_connected()
+            .filter(|state| state.auth_state.is_ok() && state.active_id == self.root_session_id)
+            .and_then(ConnectedServerState::active_view)
+            .filter(|thread| !thread.read(cx).thread.read(cx).is_observation_closed())
+            .cloned()
+            .context(unavailable)
+    }
+
+    fn append_browser_draft(
+        &self,
+        workspace: &Entity<Workspace>,
+        context: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        let thread = self.browser_thread(workspace, cx)?;
+        let thread = thread.read(cx);
+        let editor = thread.message_editor.clone();
+        anyhow::ensure!(
+            !self.has_saved_input()
+                && !self.has_pending_selections()
+                && !thread.is_submitting_draft()
+                && thread.editing_message.is_none()
+                && !editor.read(cx).editor().read(cx).read_only(cx),
+            ui::t("Open an editable Agent conversation in this trusted local workspace.")
+        );
+        let invalid = ui::t("Browser context is empty or too large. Select fewer items.");
+        anyhow::ensure!(context.len() <= 64 * 1024, invalid);
+        let context = crate::ExternalSourcePrompt::new(context.trim()).context(invalid)?;
+        editor.update(cx, |editor, cx| {
+            let end = editor.editor().read(cx).buffer().read(cx).len(cx).0;
+            let separator = if end == 0 { "" } else { "\n\n" };
+            editor.set_cursor_offset(end, window, cx);
+            editor.insert_text(&format!("{separator}{}\n", context.as_str()), window, cx);
+        });
+        editor.focus_handle(cx).focus(window, cx);
+        Ok(())
+    }
+
     pub fn external_database_draft(
         &self,
         workspace: &Entity<Workspace>,
@@ -4184,15 +4398,16 @@ fn native_available_skills(
         .collect()
 }
 
-fn placeholder_text(agent_name: &str, has_commands: bool) -> String {
+fn placeholder_text(agent_id: &AgentId, agent_name: &str, has_commands: bool) -> String {
+    let is_native = agent_id == &*agent::ZED_AGENT_ID;
     if ui::is_chinese() {
-        return if has_commands || agent_name == agent::ZED_AGENT_ID.as_ref() {
+        return if has_commands || is_native {
             format!("向 {agent_name} 发送消息，@ 添加上下文，/ 使用命令")
         } else {
             format!("向 {agent_name} 发送消息，@ 添加上下文")
         };
     }
-    if agent_name == agent::ZED_AGENT_ID.as_ref() {
+    if is_native {
         format!(
             "Message the {}, @ to include context, / for commands",
             agent_name
@@ -4318,6 +4533,17 @@ impl Render for ConversationView {
 
         v_flex()
             .track_focus(&self.focus_handle)
+            .when(self.as_connected().is_some_and(|state| !state.auth_state.is_ok()), |this| {
+                this.tab_group()
+                    .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
+                    .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+            })
+            .when(self.can_cancel_login(), |this| {
+                this.on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.cancel_pending_login(cx);
+                }))
+            })
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .child(v_flex().flex_1().min_h_0().child(content))
@@ -5485,6 +5711,45 @@ pub(crate) mod tests {
 
         store.update(cx, |store, cx| store.clear(cx));
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn browser_feedback_appends_without_sending_or_replacing_a_draft(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let workspace = conversation
+            .read_with(cx, |view, _| view.workspace.upgrade())
+            .expect("workspace");
+        let editor = message_editor(&conversation, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("My draft", window, cx);
+            editor.set_cursor_offset(0, window, cx);
+        });
+        let append = |context: &str, cx: &mut VisualTestContext| {
+            conversation.update_in(cx, |view, window, cx| {
+                view.append_browser_draft(&workspace, context, window, cx)
+            })
+        };
+        assert!(append(&"x".repeat(65537), cx).is_err());
+        append(
+            "{\"untrusted_browser_feedback\":{\"text\":\"Fix \u{202e}spacing\"}}",
+            cx,
+        )
+        .expect("append annotation");
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "My draft\n\n{\"untrusted_browser_feedback\":{\"text\":\"Fix spacing\"}}\n"
+        );
+        active_thread(&conversation, cx).read_with(cx, |thread, cx| {
+            assert!(thread.thread.read(cx).entries().is_empty());
+            assert!(!thread.has_queued_messages());
+        });
+        editor.update(cx, |editor, cx| editor.set_read_only(true, cx));
+        assert!(append("ignored", cx).is_err());
     }
 
     #[gpui::test]
@@ -6796,6 +7061,149 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_expired_empty_draft_restarts_without_replaying_input(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new()
+            .with_receipt_submissions(true)
+            .with_supports_load_session(true);
+        let (view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let old = view.read_with(cx, |view, cx| view.root_thread(cx).expect("draft"));
+        let id = old.read_with(cx, |thread, _| thread.session_id().clone());
+        old.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+        cx.run_until_parked();
+        connection.set_next_load_error(anyhow!(acp_v2::Error::session_not_found(id.clone())));
+        view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let next = view
+                .root_thread(cx)
+                .expect("the ephemeral draft should be recreated");
+            assert_ne!(next.read(cx).session_id(), &id);
+            assert!(!view.has_saved_input());
+        });
+        assert!(connection.take_receipt_prompt().is_none());
+    }
+
+    #[gpui::test]
+    async fn test_draft_reconnect_preserves_unsent_input_and_does_not_replace_history(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        for history in [false, true] {
+            let connection = StubAgentConnection::new()
+                .with_receipt_submissions(true)
+                .with_supports_load_session(true);
+            let (view, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            add_to_workspace_with_size(view.clone(), true, cx);
+            let old = view.read_with(cx, |view, cx| view.root_thread(cx).expect("thread"));
+            let id = old.read_with(cx, |thread, _| thread.session_id().clone());
+            if history {
+                old.update(cx, |thread, cx| {
+                    thread
+                        .upsert_local_user_message(
+                            acp_thread::ClientUserMessageId::new(),
+                            vec!["earlier prompt".into()],
+                            cx,
+                        )
+                        .expect("previous message");
+                });
+            }
+            message_editor(&view, cx).update_in(cx, |editor, window, cx| {
+                editor.set_text("private draft", window, cx)
+            });
+            old.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+            cx.run_until_parked();
+            connection.set_next_load_error(anyhow!(acp_v2::Error::session_not_found(id.clone())));
+            view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
+            cx.run_until_parked();
+            if history {
+                view.read_with(cx, |view, _| {
+                    assert!(matches!(&view.server_state, ServerState::LoadError {
+                        error: LoadError::Other(message)
+                    } if message.as_ref() == ui::t("The agent could not restore this session. Retry or start a new thread.")));
+                    assert_eq!(view.root_session_id.as_ref(), Some(&id));
+                    assert!(view.has_saved_input());
+                });
+                view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
+                cx.run_until_parked();
+                assert_eq!(
+                    view.read_with(cx, |view, _| view.root_session_id.clone()),
+                    Some(id)
+                );
+            }
+            assert_eq!(
+                message_editor(&view, cx).read_with(cx, |editor, cx| editor.text(cx)),
+                "private draft"
+            );
+            assert!(connection.take_receipt_prompt().is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_pending_agent_login_can_be_cancelled_and_retried(cx: &mut TestAppContext) {
+        init_test(cx);
+        let method = acp_v2::AuthMethodId::new("login");
+        let connection = StubAgentConnection::new()
+            .with_receipt_submissions(true)
+            .with_auth_methods(vec![acp_v2::AuthMethod::Agent(
+                acp_v2::AuthMethodAgent::new(method.clone(), "Sign in"),
+            )]);
+        let (view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let editor = message_editor(&view, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("unsent draft", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.reauthenticate(window, cx));
+        cx.run_until_parked();
+        let pending = connection.defer_next_authenticate_response();
+        view.update_in(cx, |view, window, cx| {
+            view.authenticate(method.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        let cancel = cx
+            .debug_bounds("cancel-agent-login")
+            .expect("cancel before the provider replies");
+        cx.simulate_click(cancel.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(pending.send(Ok(())).is_err());
+        view.read_with(cx, |view, _| {
+            assert!(view.auth_task.is_none());
+            assert!(matches!(
+                view.as_connected().expect("connected").auth_state,
+                AuthState::Unauthenticated {
+                    pending_auth_method: None,
+                    ..
+                }
+            ));
+        });
+        let keyboard_attempt = connection.defer_next_authenticate_response();
+        view.update_in(cx, |view, window, cx| {
+            view.authenticate(method.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.dispatch_action(menu::Cancel.boxed_clone(), cx));
+        cx.run_until_parked();
+        assert!(keyboard_attempt.send(Ok(())).is_err());
+        let retry = connection.defer_next_authenticate_response();
+        view.update_in(cx, |view, window, cx| view.authenticate(method, window, cx));
+        retry.send(Ok(())).expect("login retried");
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| {
+            view.as_connected().expect("connection").auth_state.is_ok()
+        }));
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "unsent draft"
+        );
+        assert!(connection.take_receipt_prompt().is_none());
+    }
+
+    #[gpui::test]
     async fn test_authentication_preserves_receipt_session_and_input(cx: &mut TestAppContext) {
         init_test(cx);
         for inserted in [false, true] {
@@ -7153,14 +7561,85 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_hidden_command_marker_keeps_empty_editor_mode(cx: &mut TestAppContext) {
+    async fn test_workspace_checks_are_local_and_preserve_history(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let editor = message_editor(&conversation, cx);
+        for command in ["/review", "/debug", "/test"] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_text(command, window, cx)
+            });
+            view.update_in(cx, |view, window, cx| view.send(window, cx));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("session-checks").is_some());
+            assert!(editor.read_with(cx, |editor, cx| editor.is_empty(cx)));
+            view.read_with(cx, |view, cx| {
+                assert!(view.thread.read(cx).entries().is_empty())
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_session_details_local_command_never_sends(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let editor = message_editor(&conversation, cx);
+        cx.run_until_parked();
+        for opened in [true, false] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_text("/status", window, cx)
+            });
+            view.update_in(cx, |view, window, cx| view.send(window, cx));
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("session-details").is_some(), opened);
+            assert!(editor.read_with(cx, |editor, cx| editor.is_empty(cx)));
+            view.read_with(cx, |view, cx| {
+                assert!(view.thread.read(cx).entries().is_empty())
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_empty_thread_composer_and_first_visible_message(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
         let (conversation_view, cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, cx| {
+            assert!(matches!(
+                view.message_editor.read(cx).editor().read(cx).mode(),
+                editor::EditorMode::AutoHeight { .. }
+            ));
+        });
+        let welcome = cx.debug_bounds("agent-empty-state").expect("empty thread");
+        let composer = cx.debug_bounds("agent-composer").expect("composer");
+        assert!(welcome.size.height > composer.size.height);
+        assert!(welcome.bottom() <= composer.top());
+        cx.simulate_click(welcome.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        thread_view.update_in(cx, |view, window, cx| {
+            assert!(view.message_editor.focus_handle(cx).is_focused(window));
+        });
+        for expanded in [true, false] {
+            thread_view.update_in(cx, |view, window, cx| {
+                view.expand_message_editor(&ExpandMessageEditor, window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("agent-empty-state").is_none(), expanded);
+            let bounds = cx.debug_bounds("agent-composer").expect("composer");
+            assert_eq!(bounds.size.height > composer.size.height, expanded);
+            assert_eq!(bounds.bottom(), composer.bottom());
+        }
         thread.update(cx, |thread, cx| {
             thread
                 .upsert_local_user_message(acp_thread::ClientUserMessageId::new(), Vec::new(), cx)
@@ -7172,9 +7651,10 @@ pub(crate) mod tests {
             assert!(!view.can_edit_user_message(0, cx));
             assert!(matches!(
                 view.message_editor.read(cx).editor().read(cx).mode(),
-                editor::EditorMode::Full { .. }
+                editor::EditorMode::AutoHeight { .. }
             ));
         });
+        assert!(cx.debug_bounds("agent-empty-state").is_some());
         thread.update(cx, |thread, cx| {
             thread
                 .upsert_local_user_message(
@@ -7185,6 +7665,8 @@ pub(crate) mod tests {
                 .expect("visible prompt");
         });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-empty-state").is_none());
+        assert_eq!(cx.debug_bounds("agent-composer"), Some(composer));
         thread_view.read_with(cx, |view, cx| {
             assert!(matches!(
                 view.message_editor.read(cx).editor().read(cx).mode(),
@@ -16191,6 +16673,158 @@ pub(crate) mod tests {
             bar.read_with(cx, |bar, _| bar.active_match_index()),
             Some(0),
             "shift-f3 from outside the bar should return to the previous match",
+        );
+    }
+
+    #[gpui::test]
+    async fn user_message_bubble_measures_the_longest_explicit_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        cx.update(|window, cx| {
+            let width = |text: &str| MessageEditor::transcript_text_width(text, window, cx);
+            assert_eq!(
+                width("第一行\n启动前端并使用浏览器打开"),
+                width("启动前端并使用浏览器打开")
+            );
+            assert!(width("Luma Browser 预览").expect("mixed") > width("OK").expect("short"));
+            assert_eq!(width("abc\tdef"), None);
+        });
+    }
+
+    #[gpui::test]
+    async fn attachment_strip_sent_above_text_or_alone(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let active = active_thread(&view, cx);
+        let thread = active.read_with(cx, |view, _| view.thread.clone());
+        let id = ClientUserMessageId::new();
+        let image = acp_thread::content::from_v1(png_image()).expect("PNG");
+        for with_text in [true, false] {
+            let mut content = vec![image.clone()];
+            if with_text {
+                content.push("分析图片".into());
+            }
+            thread
+                .update(cx, |thread, cx| {
+                    thread.upsert_local_user_message(id.clone(), content, cx)
+                })
+                .expect("insert");
+            cx.run_until_parked();
+            let strip = cx.debug_bounds("sent-attachments").expect("sent strip");
+            let image = cx.debug_bounds("attachment-0").expect("thumbnail");
+            assert!(image.left() > strip.center().x);
+            assert!(cx.debug_bounds("remove-attachment-0").is_none());
+            let bubble = cx.debug_bounds("user-message-bubble-0");
+            if with_text {
+                let bubble = bubble.expect("caption");
+                assert!(bubble.top() >= image.bottom() && bubble.left() > strip.center().x);
+            } else {
+                assert!(bubble.is_none(), "unexpected empty bubble");
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn message_hover_actions_and_times_follow_their_speaker(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Response".into()),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let active = active_thread(&view, cx);
+        let thread = active.read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Hello", cx))
+            .await
+            .expect("sent");
+        cx.run_until_parked();
+
+        let row = cx.debug_bounds("user-message-row-0").expect("message row");
+        let bubble = cx.debug_bounds("user-message-bubble-0").expect("bubble");
+        cx.simulate_mouse_move(bubble.center(), None, Default::default());
+        cx.run_until_parked();
+        let user_time = cx.debug_bounds("message-time-0").expect("user time");
+        let copy = cx.debug_bounds("copy-user-message-0").expect("copy");
+        assert!(user_time.left() > row.center().x && user_time.right() <= copy.left());
+        let reply = cx.debug_bounds("agent-reply-1").expect("reply");
+        cx.simulate_mouse_move(reply.center(), None, Default::default());
+        cx.run_until_parked();
+        let copy = cx.debug_bounds("copy-agent-message-1").expect("agent copy");
+        let time = cx.debug_bounds("message-time-1").expect("agent time");
+        assert!(copy.right() <= time.left() && time.right() < reply.center().x);
+        let tooltip_shown = std::rc::Rc::new(std::cell::Cell::new(false));
+        let _observer = cx.update(|_, cx| {
+            let shown = tooltip_shown.clone();
+            cx.observe_new::<ui::Tooltip>(move |_, _, _| shown.set(true))
+        });
+        for bounds in [user_time, time] {
+            tooltip_shown.set(false);
+            cx.simulate_mouse_move(bounds.center(), None, Default::default());
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert!(
+                tooltip_shown.get(),
+                "missing timestamp tooltip at {bounds:?}"
+            );
+        }
+        cx.simulate_click(copy.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("Response")
+        );
+        assert_eq!(cx.debug_bounds("agent-reply-1"), Some(reply));
+    }
+
+    #[gpui::test]
+    async fn user_message_bubble_fits_text_and_keeps_actions_below(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let active = active_thread(&view, cx);
+        let thread = active.read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("卡住了吗？", cx))
+            .await
+            .expect("sent");
+        cx.run_until_parked();
+
+        let row = cx.debug_bounds("user-message-row-0").expect("message row");
+        let bubble = cx.debug_bounds("user-message-bubble-0").expect("bubble");
+        let line_height = cx.update(|window, cx| {
+            let settings = theme_settings::ThemeSettings::get_global(cx);
+            let font_size = settings.agent_buffer_font_size(cx);
+            font_size * settings.buffer_line_height.value() + window.rem_size()
+        });
+        assert!(
+            bubble.size.height <= line_height + px(1.),
+            "short text wrapped: {bubble:?}"
+        );
+        assert!(bubble.left() > row.center().x);
+        assert!(bubble.right() <= row.right());
+        cx.simulate_mouse_move(bubble.center(), None, Default::default());
+        cx.run_until_parked();
+        let copy = cx.debug_bounds("copy-user-message-0").expect("copy");
+        assert!(copy.top() >= bubble.bottom());
+        cx.simulate_click(copy.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("卡住了吗？")
+        );
+        assert_eq!(cx.debug_bounds("user-message-bubble-0"), Some(bubble));
+        let edit = cx.debug_bounds("edit-user-message-0").expect("edit");
+        cx.simulate_click(edit.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            active.read_with(cx, |view, _| view.editing_message),
+            Some(0)
         );
     }
 

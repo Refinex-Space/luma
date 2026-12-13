@@ -551,7 +551,7 @@ fn main() {
         extension::init(cx);
         let extension_host_proxy = ExtensionHostProxy::global(cx);
 
-        let client = Client::production(cx);
+        let client = Client::desktop(cx);
         cx.set_http_client(client.http_client());
         let mut languages = LanguageRegistry::new(cx.background_executor().clone());
         languages.set_language_server_download_dir(paths::languages_dir().clone());
@@ -732,6 +732,7 @@ fn main() {
         prewarm_fonts(cx);
 
         editor::init(cx);
+        browser_ui::init(cx);
         image_viewer::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
@@ -796,8 +797,6 @@ fn main() {
         etw_tracing::init(cx);
 
         cx.observe_global::<SettingsStore>({
-            let http = app_state.client.http_client();
-            let client = app_state.client.clone();
             move |cx| {
                 for &mut window in cx.windows().iter_mut() {
                     let background_appearance = cx.theme().window_background_appearance();
@@ -819,14 +818,6 @@ fn main() {
                         }
                     },
                 );
-
-                let new_host = &client::ClientSettings::get_global(cx).server_url;
-                if &http.base_url() != new_host {
-                    http.set_base_url(new_host);
-                    if client.status().borrow().is_connected() {
-                        client.reconnect(&cx.to_async());
-                    }
-                }
             }
         })
         .detach();
@@ -883,7 +874,7 @@ fn main() {
 
         cx.spawn({
             let client = app_state.client.clone();
-            async move |cx| authenticate(client, cx).await
+            async move |cx| client.restore_session(cx).await
         })
         .detach_and_log_err(cx);
 
@@ -1791,17 +1782,38 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
         }));
     }
 
-    if !request.open_channel_notes.is_empty() || request.join_channel.is_some() {
+    if (!request.open_channel_notes.is_empty() || request.join_channel.is_some())
+        && client::CollaborationSettings::get_global(cx).enabled
+    {
+        let generation = app_state.client.collaboration_generation();
         cx.spawn(async move |cx| {
             let result = maybe!(async {
                 if let Some(task) = task {
                     task.await?;
                 }
                 let client = app_state.client.clone();
-                // we continue even if connection fails as join_channel/ open channel notes will
-                // show a visible error message.
-                client.connect(true, cx).await.into_response().log_err();
-
+                let current = || {
+                    client.collaboration_enabled()
+                        && generation == client.collaboration_generation()
+                };
+                if !current() {
+                    return Ok(());
+                }
+                if let Err(error) = client.connect(true, cx).await.into_response() {
+                    if current() {
+                        let window = workspace::get_any_active_multi_workspace(
+                            app_state.clone(),
+                            cx.clone(),
+                        )
+                        .await?;
+                        let workspace = window.read_with(cx, |mw, _| mw.workspace().clone())?;
+                        workspace.update(cx, |workspace, cx| workspace.show_error(error, cx));
+                    }
+                    return Ok(());
+                }
+                if !current() {
+                    return Ok(());
+                }
                 if let Some(channel_id) = request.join_channel {
                     cx.update(|cx| {
                         workspace::join_channel(
@@ -1821,6 +1833,9 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 let workspace = workspace_window.read_with(cx, |mw, _| mw.workspace().clone())?;
                 let weak_workspace = workspace.downgrade();
 
+                if !current() {
+                    return Ok(());
+                }
                 let mut promises = Vec::new();
                 for (channel_id, heading) in request.open_channel_notes {
                     promises.push(cx.update_window(workspace_window.into(), |_, window, cx| {
@@ -1852,20 +1867,6 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
         })
         .detach();
     }
-}
-
-async fn authenticate(client: Arc<Client>, cx: &AsyncApp) -> Result<()> {
-    if stdout_is_a_pty() {
-        if client::IMPERSONATE_LOGIN.is_some() {
-            client.sign_in_with_optional_connect(false, cx).await?;
-        } else if client.has_credentials(cx).await {
-            client.sign_in_with_optional_connect(true, cx).await?;
-        }
-    } else if client.has_credentials(cx).await {
-        client.sign_in_with_optional_connect(true, cx).await?;
-    }
-
-    Ok(())
 }
 
 async fn system_id() -> Result<IdType> {

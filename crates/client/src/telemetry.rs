@@ -258,10 +258,20 @@ impl Telemetry {
 
         cx.observe_global::<SettingsStore>({
             let state = state.clone();
+            let clock = clock.clone();
 
             move |cx| {
                 let mut state = state.lock();
-                state.settings = *TelemetrySettings::get_global(cx);
+                let settings = *TelemetrySettings::get_global(cx);
+                if state.settings.metrics && !settings.metrics {
+                    state.flush_events_task = None;
+                    state.events_queue.clear();
+                    state.first_event_date_time = None;
+                    state.metrics_id = None;
+                    state.is_staff = None;
+                    state.event_coalescer = EventCoalescer::new(clock.clone());
+                }
+                state.settings = settings;
             }
         })
         .detach();
@@ -426,6 +436,9 @@ impl Telemetry {
         static LAST_EVENT_TIME: Mutex<Option<Instant>> = Mutex::new(None);
 
         let mut state = self.state.lock();
+        if !state.settings.metrics {
+            return;
+        }
         let period_data = state.event_coalescer.log_event(environment);
         drop(state);
 
@@ -708,6 +721,9 @@ impl Telemetry {
         };
 
         let request = self.build_request(json_bytes, &request_body)?;
+        if !self.metrics_enabled() {
+            return Ok(());
+        }
         let response = self.http_client.send(request).await?;
         if response.status() != 200 {
             log::error!("Failed to send events: HTTP {:?}", response.status());
@@ -752,12 +768,63 @@ mod tests {
     use util::rel_path::RelPath;
     use worktree::{PathChange, ProjectEntryId, WorktreeId};
 
+    fn set_metrics(cx: &mut TestAppContext, enabled: bool) {
+        use gpui::UpdateGlobal as _;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.telemetry.get_or_insert_default().metrics = Some(enabled);
+                });
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn telemetry_requires_opt_in_and_discards_pending_events(cx: &mut TestAppContext) {
+        init_test(cx);
+        let telemetry = cx.update(|cx| {
+            Telemetry::new(
+                Arc::new(FakeSystemClock::new()),
+                FakeHttpClient::with_200_response(),
+                cx,
+            )
+        });
+        let report = || {
+            telemetry.report_event(Event::Flexible(FlexibleEvent {
+                event_type: "test".into(),
+                event_properties: HashMap::new(),
+            }))
+        };
+        assert!(!telemetry.metrics_enabled());
+        assert!(!telemetry.diagnostics_enabled());
+        report();
+        assert!(is_empty_state(&telemetry));
+
+        set_metrics(cx, true);
+        assert!(!telemetry.diagnostics_enabled());
+        telemetry.set_authenticated_user_info(Some("test-user".into()), true);
+        report();
+        assert_eq!(telemetry.queued_events().len(), 1);
+
+        set_metrics(cx, false);
+        assert!(is_empty_state(&telemetry));
+        assert!(telemetry.metrics_id().is_none());
+        assert!(telemetry.is_staff().is_none());
+        telemetry
+            .flush_events_inner()
+            .await
+            .expect("flush after opt out");
+        set_metrics(cx, true);
+        assert!(is_empty_state(&telemetry));
+    }
+
     #[gpui::test]
     async fn test_telemetry_flush_on_max_queue_size(
         executor: BackgroundExecutor,
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        set_metrics(cx, true);
         let clock = Arc::new(FakeSystemClock::new());
         let http = FakeHttpClient::with_200_response();
         let system_id = Some("system_id".to_string());
@@ -835,6 +902,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        set_metrics(cx, true);
         let clock = Arc::new(FakeSystemClock::new());
         let http = FakeHttpClient::with_200_response();
         let system_id = Some("system_id".to_string());
@@ -884,6 +952,7 @@ mod tests {
     #[gpui::test]
     async fn test_report_remote_event_tags_origin(cx: &mut TestAppContext) {
         init_test(cx);
+        set_metrics(cx, true);
         let clock = Arc::new(FakeSystemClock::new());
         let http = FakeHttpClient::with_200_response();
 

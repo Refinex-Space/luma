@@ -67,15 +67,16 @@ pub fn init(client: Arc<Client>, workspace_store: Entity<WorkspaceStore>, cx: &m
             if !client.telemetry().diagnostics_enabled() {
                 return;
             }
+            // Fetching crash files consumes the remote copy.
+            let Some(endpoint) = MINIDUMP_ENDPOINT.as_ref() else {
+                return;
+            };
             let request = remote_client
                 .proto_client()
                 .request(proto::GetCrashFiles {});
             cx.background_spawn(async move {
                 let GetCrashFilesResponse { crashes } = request.await?;
 
-                let Some(endpoint) = MINIDUMP_ENDPOINT.as_ref() else {
-                    return Ok(());
-                };
                 for CrashReport {
                     metadata,
                     minidump_contents,
@@ -278,6 +279,9 @@ pub async fn upload_previous_minidumps(client: Arc<Client>) -> anyhow::Result<()
         else {
             continue;
         };
+        if !client.telemetry().diagnostics_enabled() {
+            break;
+        }
         if upload_minidump(
             client.clone(),
             minidump_endpoint,
@@ -434,6 +438,10 @@ async fn upload_minidump(
         .header("Content-Type", content_type)
         .body(AsyncBody::from(body_bytes))?;
     let mut response_text = String::new();
+    anyhow::ensure!(
+        client.telemetry().diagnostics_enabled(),
+        "Crash reporting disabled"
+    );
     let mut response = client.http_client().send(req).await?;
     response
         .body_mut()

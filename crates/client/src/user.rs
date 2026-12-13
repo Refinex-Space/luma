@@ -285,7 +285,7 @@ impl UserStore {
                 Ok(())
             }),
             _handle_sign_out: cx.spawn(async move |this, cx| {
-                while let Some(()) = sign_out_rx.next().await {
+                while let Some(generation) = sign_out_rx.next().await {
                     let Some(client) = this
                         .read_with(cx, |this, _cx| this.client.upgrade())
                         .ok()
@@ -294,7 +294,9 @@ impl UserStore {
                         break;
                     };
 
-                    client.sign_out(cx).await;
+                    if client.check_session(generation).is_ok() {
+                        client.sign_out(cx).await;
+                    }
                 }
             }),
             pending_contact_requests: Default::default(),

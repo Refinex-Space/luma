@@ -1,9 +1,11 @@
+pub mod browser;
 mod db;
 mod global_skills;
 mod legacy_thread;
 mod native_agent_server;
 pub mod outline;
 mod pattern_extraction;
+pub mod prompt_enhancer;
 mod sandboxing;
 mod templates;
 #[cfg(test)]
@@ -63,7 +65,10 @@ use project::{
     AgentId, Project, ProjectItem, ProjectPath, Worktree, WorktreeId,
     trusted_worktrees::TrustedWorktrees,
 };
-use prompt_store::{ProjectContext, RULES_FILE_NAMES, RulesFileContext, WorktreeContext};
+use prompt_store::{
+    PROJECT_MEMORY_PATH, ProjectContext, RULES_FILE_NAMES, RulesFileContext, ScopedRule,
+    WorktreeContext,
+};
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use settings::{LanguageModelSelection, Settings as _, update_settings_file};
@@ -93,10 +98,6 @@ pub(crate) fn maximum_retry_delay_with_jitter(delay: Duration) -> Duration {
 pub struct ProjectSnapshot {
     pub worktree_snapshots: Vec<project::telemetry_snapshot::TelemetryWorktreeSnapshot>,
     pub timestamp: DateTime<Utc>,
-}
-
-pub struct RulesLoadingError {
-    pub message: SharedString,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -210,6 +211,7 @@ fn ambiguous_mcp_prompt_names<'a>(
 struct ProjectState {
     project: Entity<Project>,
     project_context: Entity<ProjectContext>,
+    rule_contexts: HashMap<PathList, RuleContext>,
     skills: Arc<Vec<Skill>>,
     skill_loading_issues: Vec<SkillLoadingIssue>,
     project_context_needs_refresh: watch::Sender<()>,
@@ -218,12 +220,55 @@ struct ProjectState {
     _subscriptions: Vec<Subscription>,
 }
 
+struct RuleContext {
+    context: WeakEntity<ProjectContext>,
+    pending: Option<Task<()>>,
+    directory: Option<ProjectPath>,
+}
+
+impl ProjectState {
+    fn context_for_session(&mut self, work_dirs: PathList, cx: &mut App) -> Entity<ProjectContext> {
+        // An empty workspace uses the home directory as a placeholder until
+        // the first project folder is opened.
+        let work_dirs = if self.project.read(cx).visible_worktrees(cx).next().is_none() {
+            PathList::default()
+        } else {
+            work_dirs
+        };
+        if let Some(existing) = self.rule_contexts.get(&work_dirs)
+            && let Some(context) = existing.context.upgrade()
+        {
+            return context;
+        }
+        let context = if self.rule_contexts.is_empty() {
+            self.project_context.clone()
+        } else {
+            let skills = self.project_context.read(cx).skills().to_vec();
+            cx.new(|_| ProjectContext::new(Vec::new()).with_skills(skills))
+        };
+        let mut rules = RuleContext {
+            context: context.downgrade(),
+            pending: None,
+            directory: None,
+        };
+        rules.refresh(&self.project, &work_dirs, cx);
+        self.rule_contexts.insert(work_dirs, rules);
+        context
+    }
+
+    fn refresh_rules(&mut self, cx: &mut App) {
+        self.rule_contexts
+            .retain(|work_dirs, rules| rules.refresh(&self.project, work_dirs, cx));
+    }
+}
+
 /// A thread snapshot captured for persistence. Building it clones the thread's
 /// messages (cheap `Arc` clones) so the background save can serialize without
 /// racing the foreground mutation of the live thread.
 struct PendingThreadSave {
     folder_paths: PathList,
     db_thread: Task<DbThread>,
+    plan_checkpoint: Option<oneshot::Sender<bool>>,
 }
 
 /// Holds both the internal Thread and the AcpThread for a session
@@ -411,6 +456,7 @@ impl Session {
 }
 
 struct PendingSession {
+    project_id: EntityId,
     task: Shared<Task<Result<Entity<AcpThread>, Arc<anyhow::Error>>>>,
 }
 
@@ -592,6 +638,377 @@ static RULES_FILE_REL_PATHS: LazyLock<Vec<Arc<RelPath>>> = LazyLock::new(|| {
         })
         .collect()
 });
+
+const MAX_RULE_BYTES: usize = 32 * 1024;
+const MAX_TOTAL_RULE_BYTES: usize = 64 * 1024;
+const MAX_RULE_FILES: usize = 16;
+const MAX_MEMORY_BYTES: usize = 16 * 1024;
+
+fn rules_directory(project: &Project, work_dirs: &PathList, cx: &App) -> Option<ProjectPath> {
+    let active = project.active_entry().and_then(|id| {
+        let path = project.path_for_entry(id, cx)?;
+        let entry = project.entry_for_path(&path, cx)?;
+        Some(ProjectPath {
+            worktree_id: path.worktree_id,
+            path: if entry.is_dir() {
+                path.path
+            } else {
+                path.path.parent()?.into_arc()
+            },
+        })
+    });
+    if work_dirs.is_empty() {
+        return active.or_else(|| {
+            let worktree = project.visible_worktrees(cx).exactly_one().ok()?;
+            Some(ProjectPath::root_path(worktree.read(cx).id()))
+        });
+    }
+    let mut fallback = None;
+    for path in work_dirs.paths() {
+        let Some((worktree, directory)) = project
+            .visible_worktrees(cx)
+            .find(|tree| tree.read(cx).abs_path().as_ref() == path)
+            .map(|tree| (tree, RelPath::empty_arc()))
+            .or_else(|| project.find_worktree(path, cx))
+        else {
+            continue;
+        };
+        let worktree_id = worktree.read(cx).id();
+        if let Some(active) = &active
+            && active.worktree_id == worktree_id
+            && active.path.starts_with(&directory)
+        {
+            return Some(active.clone());
+        }
+        if work_dirs.paths().len() == 1 {
+            fallback = Some(ProjectPath {
+                worktree_id,
+                path: directory,
+            });
+        }
+    }
+    fallback
+}
+
+fn trusted_rule_worktree(
+    project: &Entity<Project>,
+    id: WorktreeId,
+    cx: &mut App,
+) -> Option<Entity<Worktree>> {
+    let tree = project.read(cx).worktree_for_id(id, cx)?;
+    if !tree.read(cx).is_visible() || tree.read(cx).is_single_file() {
+        return None;
+    }
+    let store = project.read(cx).worktree_store();
+    if let Some(trusted) = TrustedWorktrees::try_get_global(cx)
+        && !trusted.update(cx, |trusted, cx| trusted.can_trust(&store, id, cx))
+    {
+        return None;
+    }
+    Some(tree)
+}
+
+fn allowed_rule_path(
+    project: &Project,
+    tree: &Worktree,
+    path: &RelPath,
+    allow_missing: bool,
+    cx: &App,
+) -> bool {
+    let absolute = tree.absolutize(path);
+    if project.visible_worktrees(cx).any(|other| {
+        let other = other.read(cx);
+        other.id() != tree.id()
+            && other.abs_path().starts_with(tree.abs_path())
+            && absolute.starts_with(other.abs_path())
+    }) {
+        return false;
+    }
+    path.ancestors().all(|ancestor| {
+        let Some(entry) = tree.entry_for_path(ancestor) else {
+            return allow_missing && !ancestor.is_empty();
+        };
+        !entry.is_external
+            && entry.canonical_path.is_none()
+            && !entry.is_fifo
+            && !entry.is_private
+            && (ancestor == path || entry.is_dir())
+    })
+}
+
+fn memory_path_for_worktree(
+    project: &Entity<Project>,
+    worktree_id: WorktreeId,
+    cx: &mut App,
+) -> Option<ProjectPath> {
+    let worktree = trusted_rule_worktree(project, worktree_id, cx)?;
+    let tree = worktree.read(cx);
+    let path = RelPath::from_unix_str(PROJECT_MEMORY_PATH).ok()?;
+    if !allowed_rule_path(project.read(cx), tree, path, true, cx)
+        || tree
+            .entry_for_path(path)
+            .is_some_and(|entry| !entry.is_file())
+        || tree
+            .as_local()
+            .is_some_and(|local| local.is_path_private(path))
+    {
+        return None;
+    }
+    Some(ProjectPath {
+        worktree_id,
+        path: path.into_arc(),
+    })
+}
+
+pub fn project_memory_path(project: &Entity<Project>, cx: &mut App) -> Option<ProjectPath> {
+    let directory = rules_directory(project.read(cx), &PathList::default(), cx)?;
+    memory_path_for_worktree(project, directory.worktree_id, cx)
+}
+
+pub fn session_memory_path(thread: &Entity<Thread>, cx: &mut App) -> Option<ProjectPath> {
+    let thread = thread.read(cx);
+    let project = thread.project().clone();
+    let root = thread.project_context().read(cx).rules_root.as_ref()?;
+    let worktree = project
+        .read(cx)
+        .visible_worktrees(cx)
+        .find(|tree| tree.read(cx).abs_path() == *root)?;
+    memory_path_for_worktree(&project, worktree.read(cx).id(), cx)
+}
+
+impl RuleContext {
+    fn affected_by_path(&self, worktree_id: WorktreeId, path: &RelPath) -> bool {
+        let Some(directory) = &self.directory else {
+            return false;
+        };
+        if directory.worktree_id != worktree_id {
+            return false;
+        }
+        if directory.path.starts_with(path)
+            || matches!(path.as_unix_str(), PROJECT_MEMORY_PATH | ".luma")
+        {
+            return true;
+        }
+        RULES_FILE_REL_PATHS.iter().any(|name| {
+            path.ends_with(name)
+                && path
+                    .ancestors()
+                    .nth(name.len())
+                    .is_some_and(|scope| directory.path.starts_with(scope))
+        })
+    }
+
+    fn refresh(&mut self, project: &Entity<Project>, work_dirs: &PathList, cx: &mut App) -> bool {
+        let Some(context) = self.context.upgrade() else {
+            return false;
+        };
+        // Drop in-flight reads and remove obsolete inputs synchronously. A
+        // turn submitted while a new directory loads must not see old rules.
+        self.pending = None;
+        self.directory = rules_directory(project.read(cx), work_dirs, cx);
+        let target = self.directory.as_ref().and_then(|directory| {
+            let worktree = trusted_rule_worktree(project, directory.worktree_id, cx)?;
+            Some((worktree, directory.clone()))
+        });
+        let worktrees = project
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|tree| {
+                let tree = tree.read(cx);
+                WorktreeContext {
+                    root_name: tree.root_name_str().into(),
+                    abs_path: tree.abs_path(),
+                    rules_file: None,
+                }
+            })
+            .collect();
+        context.update(cx, |current, cx| {
+            let mut empty = ProjectContext::new(worktrees).with_skills(current.skills().to_vec());
+            empty.rules_root = target.as_ref().map(|(tree, _)| tree.read(cx).abs_path());
+            if *current != empty {
+                *current = empty;
+                cx.notify();
+            }
+        });
+        let Some((worktree, directory)) = target else {
+            return true;
+        };
+        let project = project.clone();
+        let scan_complete = worktree
+            .read(cx)
+            .as_local()
+            .map(|local| local.scan_complete());
+        let context = context.downgrade();
+        self.pending = Some(cx.spawn(async move |cx| {
+            if let Some(scan_complete) = scan_complete {
+                scan_complete.await;
+            }
+            let Some((candidates, memory)) = cx.update(|cx| {
+                let tree = worktree.read(cx);
+                let project = project.read(cx);
+                if !allowed_rule_path(project, tree, &directory.path, false, cx)
+                    || !tree.entry_for_path(&directory.path)?.is_dir()
+                {
+                    return None;
+                }
+                // Reserve the budget for more specific instructions first,
+                // then render from the root down to the active directory.
+                let mut remaining = MAX_TOTAL_RULE_BYTES;
+                let candidates = directory
+                    .path
+                    .ancestors()
+                    .filter_map(|scope| {
+                        let entry = RULES_FILE_REL_PATHS
+                            .iter()
+                            .filter_map(|name| tree.entry_for_path(&scope.join(name)))
+                            .find(|entry| {
+                                entry.is_file()
+                                    && entry.size <= remaining.min(MAX_RULE_BYTES) as u64
+                                    && allowed_rule_path(project, tree, &entry.path, false, cx)
+                            })?;
+                        remaining -= entry.size as usize;
+                        Some((scope.into_arc(), entry.path.clone()))
+                    })
+                    .take(MAX_RULE_FILES)
+                    .collect::<Vec<_>>();
+                let memory = RelPath::from_unix_str(PROJECT_MEMORY_PATH)
+                    .ok()
+                    .and_then(|path| tree.entry_for_path(path))
+                    .filter(|entry| {
+                        entry.is_file()
+                            && entry.size <= MAX_MEMORY_BYTES as u64
+                            && allowed_rule_path(project, tree, &entry.path, false, cx)
+                    })
+                    .map(|entry| entry.path.clone());
+                Some((candidates, memory))
+            }) else {
+                return;
+            };
+            let mut remaining = MAX_TOTAL_RULE_BYTES;
+            let mut root_file = None;
+            let mut scoped_rules = Vec::new();
+            for (directory, path) in candidates {
+                if let Some(file) =
+                    load_rule_file(&project, &worktree, path, remaining.min(MAX_RULE_BYTES), cx)
+                        .await
+                        .log_err()
+                {
+                    remaining -= file.text.len();
+                    if directory.is_empty() {
+                        root_file = Some(file);
+                    } else {
+                        scoped_rules.push(ScopedRule { directory, file });
+                    }
+                }
+            }
+            scoped_rules.reverse();
+            let memory_file = if let Some(path) = memory {
+                load_rule_file(&project, &worktree, path, MAX_MEMORY_BYTES, cx)
+                    .await
+                    .log_err()
+                    .filter(|file| !file.text.is_empty())
+            } else {
+                None
+            };
+            cx.update(|cx| {
+                if trusted_rule_worktree(&project, directory.worktree_id, cx).as_ref()
+                    != Some(&worktree)
+                {
+                    return;
+                }
+                let Some(context) = context.upgrade() else {
+                    return;
+                };
+                context.update(cx, |current, cx| {
+                    if let Some(root) = current
+                        .worktrees
+                        .iter_mut()
+                        .find(|root| root.abs_path == worktree.read(cx).abs_path())
+                    {
+                        root.rules_file = root_file;
+                        current.has_rules = root.rules_file.is_some() || !scoped_rules.is_empty();
+                        current.scoped_rules = scoped_rules;
+                        current.memory_file = memory_file;
+                        cx.notify();
+                    }
+                });
+            });
+        }));
+        true
+    }
+}
+
+async fn load_rule_file(
+    project: &Entity<Project>,
+    worktree: &Entity<Worktree>,
+    path: Arc<RelPath>,
+    limit: usize,
+    cx: &mut AsyncApp,
+) -> Result<RulesFileContext> {
+    let (worktree_id, entry_id, local) = cx.update(|cx| {
+        let tree = worktree.read(cx);
+        let entry = tree.entry_for_path(&path).context("rule file removed")?;
+        anyhow::ensure!(
+            entry.is_file()
+                && entry.size <= limit as u64
+                && allowed_rule_path(project.read(cx), tree, &path, false, cx),
+            "ineligible project file"
+        );
+        Ok::<_, anyhow::Error>((
+            tree.id(),
+            entry.id,
+            tree.as_local()
+                .map(|local| (local.fs().clone(), tree.abs_path(), tree.absolutize(&path))),
+        ))
+    })?;
+    let text = if let Some((fs, root, absolute)) = local {
+        let relative = path.clone();
+        cx.background_spawn(async move {
+            use std::io::Read as _;
+            let expected = fs.canonicalize(&root).await?.join(relative.as_std_path());
+            anyhow::ensure!(
+                fs.canonicalize(&absolute).await? == expected,
+                "linked project file"
+            );
+            let mut text = String::new();
+            fs.open_sync(&absolute)
+                .await?
+                .take(limit as u64 + 1)
+                .read_to_string(&mut text)?;
+            anyhow::ensure!(
+                fs.canonicalize(&absolute).await? == expected,
+                "project file changed during read"
+            );
+            anyhow::Ok(text)
+        })
+        .await?
+    } else {
+        // Remote project paths must never be resolved on the client.
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer((worktree_id, path.clone()), cx)
+            })
+            .await?;
+        buffer.read_with(cx, |buffer, cx| {
+            anyhow::ensure!(
+                buffer.entry_id(cx) == Some(entry_id)
+                    && buffer.len() <= limit
+                    && !buffer.is_dirty(),
+                "remote project file changed or exceeds the size limit"
+            );
+            anyhow::Ok(buffer.as_rope().to_string())
+        })?
+    };
+    anyhow::ensure!(
+        text.len() <= limit && !text.contains('\0'),
+        "invalid project text file"
+    );
+    Ok(RulesFileContext {
+        path_in_worktree: path,
+        project_entry_id: entry_id.to_usize(),
+        text: text.trim().to_owned(),
+    })
+}
 
 static AGENTS_PREFIX: LazyLock<Option<Arc<RelPath>>> = LazyLock::new(|| {
     RelPath::from_unix_str(AGENTS_DIR_NAME)
@@ -835,10 +1252,15 @@ impl NativeAgent {
     fn new_session(
         &mut self,
         project: Entity<Project>,
+        work_dirs: PathList,
         cx: &mut Context<Self>,
-    ) -> Entity<AcpThread> {
+    ) -> Result<Entity<AcpThread>> {
         let project_id = self.get_or_create_project_state(&project, cx);
-        let project_state = &self.projects[&project_id];
+        let project_state = self
+            .projects
+            .get_mut(&project_id)
+            .context("project state not found")?;
+        let project_context = project_state.context_for_session(work_dirs, cx);
 
         let registry = LanguageModelRegistry::read_global(cx);
         let available_count = registry.available_models(cx).count();
@@ -851,7 +1273,7 @@ impl NativeAgent {
         let thread = cx.new(|cx| {
             Thread::new(
                 project,
-                project_state.project_context.clone(),
+                project_context,
                 project_state.context_server_registry.clone(),
                 self.templates.clone(),
                 default_model,
@@ -859,7 +1281,7 @@ impl NativeAgent {
             )
         });
 
-        self.register_session(thread, project_id, cx)
+        Ok(self.register_session(thread, project_id, cx))
     }
 
     fn register_session(
@@ -1072,20 +1494,18 @@ impl NativeAgent {
                 Self::handle_context_server_registry_event,
             ),
         ];
-        // When the user trusts a worktree (or revokes trust), project-local
-        // skills become eligible (or ineligible) for loading. Trigger a
-        // refresh so the catalog and slash-command list update without a
-        // restart. This is unconditional — a `Trusted` event for any
-        // worktree under any project is cheap to handle and keeps the
-        // logic straightforward.
         if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
-            subscriptions.push(
-                cx.subscribe(&trusted_worktrees, move |this, _, _event, _cx| {
-                    if let Some(state) = this.projects.get_mut(&project_id) {
-                        state.project_context_needs_refresh.send(()).ok();
-                    }
-                }),
-            );
+            subscriptions.push(cx.subscribe(&trusted_worktrees, move |this, _, event, cx| {
+                use project::trusted_worktrees::TrustedWorktreesEvent;
+                let (TrustedWorktreesEvent::Trusted(store, _)
+                | TrustedWorktreesEvent::Restricted(store, _)) = event;
+                if let Some(state) = this.projects.get_mut(&project_id)
+                    && *store == state.project.read(cx).worktree_store().downgrade()
+                {
+                    state.refresh_rules(cx);
+                    state.project_context_needs_refresh.send(()).ok();
+                }
+            }));
         }
 
         let (project_context_needs_refresh_tx, project_context_needs_refresh_rx) =
@@ -1096,6 +1516,7 @@ impl NativeAgent {
             ProjectState {
                 project,
                 project_context,
+                rule_contexts: HashMap::default(),
                 skills: Arc::new(Vec::new()),
                 skill_loading_issues: Vec::new(),
                 project_context_needs_refresh: project_context_needs_refresh_tx,
@@ -1138,7 +1559,7 @@ impl NativeAgent {
                     cx,
                 ))
             })??;
-            let (project_context, skills, skill_issue_data) = task.await;
+            let (catalog, skills, skill_issue_data) = task.await;
             let skills = Arc::new(skills);
             let skill_loading_issues: Vec<SkillLoadingIssue> = skill_issue_data
                 .into_iter()
@@ -1167,23 +1588,22 @@ impl NativeAgent {
                 if let Some(state) = this.projects.get_mut(&project_id) {
                     state.skills = skills;
                     state.skill_loading_issues = skill_loading_issues.clone();
-                    // Only push the new `ProjectContext` through if it
-                    // differs from the current one. The system prompt is
-                    // re-rendered from this on every turn, so an unchanged
-                    // `ProjectContext` means a byte-identical system prompt
-                    // and a continued hit on the model API's prompt cache.
-                    // Refreshes fire on many events that don't actually
-                    // change what the model sees (e.g. a SKILL.md body edit
-                    // that leaves the catalog — name, description, location
-                    // — untouched), so this check matters in practice.
-                    state
-                        .project_context
-                        .update(cx, |current_project_context, cx| {
-                            if *current_project_context != project_context {
-                                *current_project_context = project_context;
+                    // Updating skills must not overwrite rules loaded for a newer active path.
+                    let contexts = std::iter::once(state.project_context.clone()).chain(
+                        state
+                            .rule_contexts
+                            .values()
+                            .filter_map(|rules| rules.context.upgrade())
+                            .filter(|context| context != &state.project_context),
+                    );
+                    for context in contexts {
+                        if context.read(cx).skills() != catalog {
+                            context.update(cx, |context, cx| {
+                                context.set_skills(catalog.clone());
                                 cx.notify();
-                            }
-                        });
+                            });
+                        }
+                    }
                 }
                 if issues_changed {
                     cx.emit(SkillLoadingIssuesUpdated {
@@ -1208,15 +1628,8 @@ impl NativeAgent {
         project: &Entity<Project>,
         fs: Arc<dyn Fs>,
         cx: &mut App,
-    ) -> Task<(ProjectContext, Vec<Skill>, Vec<SkillLoadingIssueData>)> {
+    ) -> Task<(Vec<SkillSummary>, Vec<Skill>, Vec<SkillLoadingIssueData>)> {
         let worktrees = project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
-        let worktree_tasks = worktrees
-            .iter()
-            .map(|worktree| {
-                Self::load_worktree_info_for_system_prompt(worktree.clone(), project.clone(), cx)
-            })
-            .collect::<Vec<_>>();
-
         // Load global skills
         let global_skills_task = if global_skills_are_remote(project.read(cx)) {
             load_remote_global_skills(project, cx)
@@ -1348,19 +1761,6 @@ impl NativeAgent {
             })
         };
         cx.spawn(async move |_cx| {
-            let worktrees = future::join_all(worktree_tasks).await;
-
-            let worktrees = worktrees
-                .into_iter()
-                .map(|(worktree, _rules_error)| {
-                    // TODO: show error message
-                    // if let Some(rules_error) = rules_error {
-                    //     this.update(cx, |_, cx| cx.emit(rules_error)).ok();
-                    // }
-                    worktree
-                })
-                .collect::<Vec<_>>();
-
             // Load and combine skills. `combine_skills` deliberately
             // does NOT deduplicate — the autocomplete popup needs to
             // see every entry so users can disambiguate same-named
@@ -1396,94 +1796,7 @@ impl NativeAgent {
             let (catalog_skills, budget_issues) = select_catalog_skills(&overridden);
             skill_issues.extend(budget_issues);
 
-            let project_context = ProjectContext::new(worktrees).with_skills(catalog_skills);
-            (project_context, skills, skill_issues)
-        })
-    }
-
-    fn load_worktree_info_for_system_prompt(
-        worktree: Entity<Worktree>,
-        project: Entity<Project>,
-        cx: &mut App,
-    ) -> Task<(WorktreeContext, Option<RulesLoadingError>)> {
-        let tree = worktree.read(cx);
-        let root_name = tree.root_name_str().into();
-        let abs_path = tree.abs_path();
-        let scan_complete = tree.as_local().map(|local| local.scan_complete());
-
-        let mut context = WorktreeContext {
-            root_name,
-            abs_path,
-            rules_file: None,
-        };
-
-        cx.spawn(async move |cx| {
-            if let Some(scan_complete) = scan_complete {
-                scan_complete.await;
-            }
-
-            let rules_task = cx.update(|cx| Self::load_worktree_rules_file(worktree, project, cx));
-
-            let (rules_file, rules_file_error) = match rules_task {
-                Some(rules_task) => match rules_task.await {
-                    Ok(rules_file) => (Some(rules_file), None),
-                    Err(err) => (
-                        None,
-                        Some(RulesLoadingError {
-                            message: format!("{err}").into(),
-                        }),
-                    ),
-                },
-                None => (None, None),
-            };
-            context.rules_file = rules_file;
-            (context, rules_file_error)
-        })
-    }
-
-    fn load_worktree_rules_file(
-        worktree: Entity<Worktree>,
-        project: Entity<Project>,
-        cx: &mut App,
-    ) -> Option<Task<Result<RulesFileContext>>> {
-        let worktree = worktree.read(cx);
-        let worktree_id = worktree.id();
-        let selected_rules_file = RULES_FILE_REL_PATHS
-            .iter()
-            .filter_map(|name| {
-                worktree
-                    .entry_for_path(name)
-                    .filter(|entry| entry.is_file() && !entry.is_fifo)
-                    .map(|entry| entry.path.clone())
-            })
-            .next();
-
-        // Note that Cline supports `.clinerules` being a directory, but that is not currently
-        // supported. This doesn't seem to occur often in GitHub repositories.
-        selected_rules_file.map(|path_in_worktree| {
-            let project_path = ProjectPath {
-                worktree_id,
-                path: path_in_worktree.clone(),
-            };
-            let buffer_task =
-                project.update(cx, |project, cx| project.open_buffer(project_path, cx));
-            let rope_task = cx.spawn(async move |cx| {
-                let buffer = buffer_task.await?;
-                let (project_entry_id, rope) = buffer.read_with(cx, |buffer, cx| {
-                    let project_entry_id = buffer.entry_id(cx).context("buffer has no file")?;
-                    anyhow::Ok((project_entry_id, buffer.as_rope().clone()))
-                })?;
-                anyhow::Ok((project_entry_id, rope))
-            });
-            // Build a string from the rope on a background thread.
-            cx.background_spawn(async move {
-                let (project_entry_id, rope) = rope_task.await?;
-                anyhow::Ok(RulesFileContext {
-                    path_in_worktree,
-                    text: rope.to_string().trim().to_string(),
-                    project_entry_id: project_entry_id.to_usize(),
-                })
-            })
+            (catalog_skills, skills, skill_issues)
         })
     }
 
@@ -1533,28 +1846,33 @@ impl NativeAgent {
         &mut self,
         project: Entity<Project>,
         event: &project::Event,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        let project_id = project.entity_id();
-        let Some(state) = self.projects.get_mut(&project_id) else {
+        let Some(state) = self.projects.get_mut(&project.entity_id()) else {
             return;
         };
         match event {
-            // Only visible worktrees change these paths. Opening a file outside
-            // the project adds and removes an invisible worktree, which the
-            // context doesn't include.
             project::Event::WorktreePathsChanged { .. } => {
+                state.refresh_rules(cx);
                 state.project_context_needs_refresh.send(()).ok();
             }
-            project::Event::WorktreeUpdatedEntries(_, items) => {
-                if items.iter().any(|(path, _, _)| {
-                    let path_ref = path.as_ref();
-                    RULES_FILE_REL_PATHS
+            project::Event::ActiveEntryChanged(_) => {
+                state.rule_contexts.retain(|work_dirs, rules| {
+                    rules.directory == rules_directory(project.read(cx), work_dirs, cx)
+                        || rules.refresh(&project, work_dirs, cx)
+                });
+            }
+            project::Event::WorktreeUpdatedEntries(worktree_id, items) => {
+                state.rule_contexts.retain(|work_dirs, rules| {
+                    !items
                         .iter()
-                        .any(|rules_path| path_ref == rules_path.as_ref())
-                        || AGENTS_PREFIX
-                            .as_ref()
-                            .is_some_and(|prefix| path_ref.starts_with(prefix))
+                        .any(|(path, _, _)| rules.affected_by_path(*worktree_id, path))
+                        || rules.refresh(&project, work_dirs, cx)
+                });
+                if items.iter().any(|(path, _, _)| {
+                    AGENTS_PREFIX
+                        .as_ref()
+                        .is_some_and(|prefix| path.starts_with(prefix))
                 }) {
                     state.project_context_needs_refresh.send(()).ok();
                 }
@@ -1784,6 +2102,17 @@ impl NativeAgent {
         project: Entity<Project>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Thread>>> {
+        let work_dirs = project.read(cx).default_path_list(cx);
+        self.load_thread_with_dirs(id, project, work_dirs, cx)
+    }
+
+    fn load_thread_with_dirs(
+        &mut self,
+        id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Thread>>> {
         let database_future = ThreadsDatabase::connect(cx);
         cx.spawn(async move |this, cx| {
             let database = database_future.await.map_err(|err| anyhow!(err))?;
@@ -1796,8 +2125,9 @@ impl NativeAgent {
                 let project_id = this.get_or_create_project_state(&project, cx);
                 let project_state = this
                     .projects
-                    .get(&project_id)
+                    .get_mut(&project_id)
                     .context("project state not found")?;
+                let project_context = project_state.context_for_session(work_dirs, cx);
                 let summarization_model =
                     LanguageModelRegistry::read_global(cx).thread_summary_model(cx);
 
@@ -1806,7 +2136,7 @@ impl NativeAgent {
                         id.clone(),
                         db_thread,
                         project_state.project.clone(),
-                        project_state.project_context.clone(),
+                        project_context,
                         project_state.context_server_registry.clone(),
                         this.templates.clone(),
                         cx,
@@ -1824,8 +2154,33 @@ impl NativeAgent {
         project: Entity<Project>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<AcpThread>>> {
+        let work_dirs = project.read(cx).default_path_list(cx);
+        self.open_thread_with_dirs(id, project, work_dirs, cx)
+    }
+
+    fn open_thread_with_dirs(
+        &mut self,
+        id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        let project_id = project.entity_id();
+        // The same project may gain, lose or move folders while a thread is
+        // open. Its entity, unlike the folder list, identifies the live owner.
+        let wrong_project = || {
+            Task::ready(Err(anyhow!(
+                "{}",
+                ui::t(
+                    "This thread is open in another project. Close it there before reopening it here."
+                )
+            )))
+        };
         if let Some(session) = self.sessions.get(&id) {
             if let Some(acp_thread) = session.acp_thread.upgrade() {
+                if session.project_id != project_id {
+                    return wrong_project();
+                }
                 return Task::ready(Ok(acp_thread));
             }
             let acp_thread_id = session.acp_thread.entity_id();
@@ -1834,11 +2189,14 @@ impl NativeAgent {
         }
 
         if let Some(pending) = self.pending_sessions.get(&id) {
+            if pending.project_id != project_id {
+                return wrong_project();
+            }
             let task = pending.task.clone();
             return cx.background_spawn(async move { task.await.map_err(|err| anyhow!(err)) });
         }
 
-        let task = self.load_thread(id.clone(), project.clone(), cx);
+        let task = self.load_thread_with_dirs(id.clone(), project.clone(), work_dirs, cx);
         let shared_task = cx
             .spawn({
                 let id = id.clone();
@@ -1900,6 +2258,7 @@ impl NativeAgent {
         self.pending_sessions.insert(
             id,
             PendingSession {
+                project_id,
                 task: shared_task.clone(),
             },
         );
@@ -1999,10 +2358,16 @@ impl NativeAgent {
         };
         session.last_streaming_save_key = Some(session.thread.read(cx).streaming_save_key());
         session.last_draft_prompt_revision = session.draft_prompt_revision(cx);
-        *session.pending_save.lock() = Some(PendingThreadSave {
+        let mut pending = session.pending_save.lock();
+        // Coalescing may replace the snapshot before its write begins. The caller
+        // rechecks the batch identity after the newer snapshot reaches disk.
+        let plan_checkpoint = pending.take().and_then(|save| save.plan_checkpoint);
+        *pending = Some(PendingThreadSave {
             folder_paths,
             db_thread,
+            plan_checkpoint,
         });
+        drop(pending);
         session.save_wake.send(()).log_err();
     }
 
@@ -2020,6 +2385,7 @@ impl NativeAgent {
             if let Some(PendingThreadSave {
                 folder_paths,
                 db_thread,
+                plan_checkpoint,
             }) = payload
                 && let Some(database) = database_future
                     .clone()
@@ -2028,10 +2394,16 @@ impl NativeAgent {
                     .log_err()
             {
                 let db_thread = db_thread.await;
-                database
+                let saved = database
                     .save_thread(id.clone(), db_thread, folder_paths)
                     .await
-                    .log_err();
+                    .log_err()
+                    .is_some();
+                if let Some(checkpoint) = plan_checkpoint
+                    && checkpoint.send(saved).is_err()
+                {
+                    log::debug!("Plan checkpoint no longer awaited");
+                }
                 thread_store.update(cx, |store, cx| store.reload(cx));
             }
             if closed {
@@ -2140,6 +2512,16 @@ impl NativeAgent {
         original_content: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Task<Result<acp_v2::StopReason>> {
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|session| session.thread.read(cx).plan_read_only())
+        {
+            return Task::ready(Err(anyhow!(
+                "{}",
+                ui::t("MCP prompts are unavailable during read-only planning.")
+            )));
+        }
         if let Err(error) = self.set_execution_retry_action(
             &session_id,
             NativeRetryAction::Mcp {
@@ -2593,8 +2975,17 @@ impl NativeAgentConnection {
                                 cx,
                             )
                         })?;
+                        let sent_at = match thread.read(cx).last_message() {
+                            Some(Message::User(user)) if user.id == message_id => user.sent_at,
+                            _ => None,
+                        };
                         acp_thread.update(cx, |thread, cx| {
-                            thread.upsert_local_user_message(message_id.clone(), source, cx)
+                            thread.upsert_local_user_message_at(
+                                message_id.clone(),
+                                source,
+                                sent_at,
+                                cx,
+                            )
                         })?;
                         (message_id, Some(retry_action))
                     } else {
@@ -2816,12 +3207,12 @@ impl NativeAgentConnection {
                                     .map(acp_v2::ContentBlock::from)
                                     .collect::<Vec<_>>();
                                 acp_thread.update(cx, |thread, cx| {
-                                    thread.upsert_local_user_message(message.id, content, cx)
+                                    thread.upsert_local_user_message_at(message.id, content, message.sent_at, cx)
                                 })??;
                             }
-                            ThreadEvent::AgentText(text) => {
+                            ThreadEvent::AgentText(text, sent_at) => {
                                 acp_thread.update(cx, |thread, cx| {
-                                    thread.push_assistant_content_block(text.into(), false, cx)
+                                    thread.push_assistant_text_at(text, sent_at, cx)
                                 })?;
                             }
                             ThreadEvent::AgentThinking(text) => {
@@ -3311,9 +3702,10 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
         cx: &mut App,
     ) -> Task<Result<Entity<acp_thread::AcpThread>>> {
         log::debug!("Creating new thread for project at: {work_dirs:?}");
-        Task::ready(Ok(self
-            .0
-            .update(cx, |agent, cx| agent.new_session(project, cx))))
+        Task::ready(
+            self.0
+                .update(cx, |agent, cx| agent.new_session(project, work_dirs, cx)),
+        )
     }
 
     fn supports_load_session(&self) -> bool {
@@ -3324,13 +3716,13 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
         self: Rc<Self>,
         session_id: acp_v2::SessionId,
         project: Entity<Project>,
-        _work_dirs: PathList,
+        work_dirs: PathList,
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<acp_thread::AcpThread>>> {
-        let load = self
-            .0
-            .update(cx, |agent, cx| agent.open_thread(session_id, project, cx));
+        let load = self.0.update(cx, |agent, cx| {
+            agent.open_thread_with_dirs(session_id, project, work_dirs, cx)
+        });
         cx.spawn(async move |cx| {
             let thread = load.await?;
             if let Some(title) = title {
@@ -3783,6 +4175,27 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         sandbox_wrap: Option<acp_thread::SandboxWrap>,
         cx: &mut AsyncApp,
     ) -> Task<Result<Rc<dyn TerminalHandle>>> {
+        self.create_terminal_with_options(
+            command,
+            extra_env,
+            cwd,
+            output_byte_limit,
+            sandbox_wrap,
+            acp_thread::TerminalLaunchOptions::default(),
+            cx,
+        )
+    }
+
+    fn create_terminal_with_options(
+        &self,
+        command: String,
+        extra_env: Vec<(String, String)>,
+        cwd: Option<PathBuf>,
+        output_byte_limit: Option<u64>,
+        sandbox_wrap: Option<acp_thread::SandboxWrap>,
+        options: acp_thread::TerminalLaunchOptions,
+        cx: &mut AsyncApp,
+    ) -> Task<Result<Rc<dyn TerminalHandle>>> {
         // On Seatbelt-style sandboxes (macOS) there's no tmpfs overlay, so to
         // give the command a writable temp area we point `$TMPDIR`/`$TMP`/
         // `$TEMP` at a per-thread directory inside the sandbox's writable
@@ -3848,7 +4261,7 @@ impl ThreadEnvironment for NativeThreadEnvironment {
             Err(error) => return Task::ready(Err(error)),
         };
         let task = self.acp_thread.update(cx, |thread, cx| {
-            thread.create_terminal(
+            thread.create_terminal_with_options(
                 command,
                 vec![],
                 extra_env,
@@ -3856,6 +4269,7 @@ impl ThreadEnvironment for NativeThreadEnvironment {
                 output_byte_limit,
                 sandbox_wrap,
                 shell,
+                options,
                 cx,
             )
         });
@@ -4143,6 +4557,13 @@ pub struct AcpTerminalHandle {
 impl TerminalHandle for AcpTerminalHandle {
     fn id(&self, cx: &AsyncApp) -> Result<acp_v2::TerminalId> {
         Ok(self.terminal.read_with(cx, |term, _cx| term.id().clone()))
+    }
+
+    fn write_input(&self, input: Vec<u8>, cx: &AsyncApp) -> Result<()> {
+        cx.update(|cx| {
+            self.terminal
+                .update(cx, |terminal, cx| terminal.write_input(input, cx))
+        })
     }
 
     fn wait_for_exit(&self, cx: &AsyncApp) -> Result<Shared<Task<acp_v2::TerminalExitStatus>>> {
@@ -6341,6 +6762,74 @@ mod internal_tests {
     }
 
     #[gpui::test]
+    async fn test_native_message_times_survive_reload(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (connection, agent, project, session) = setup_native_agent_session(cx).await;
+        let session_id = session.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let model = fake.model("fake");
+        thread.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+        let completion = cx.update(|cx| {
+            connection.send_and_wait_for_completion(session.clone(), vec!["hello".into()], cx)
+        });
+        cx.run_until_parked();
+        let request = fake.pending_completions_for(&model).pop().expect("prompt");
+        fake.send_text(&model, &request, "first");
+        cx.run_until_parked();
+        let times = |thread: &AcpThread, _: &App| {
+            thread
+                .entries()
+                .iter()
+                .filter_map(acp_thread::AgentThreadEntry::sent_at)
+                .collect::<Vec<_>>()
+        };
+        let first = session.read_with(cx, times);
+        assert_eq!(first.len(), 2);
+        fake.send_text(&model, &request, " second");
+        fake.end_stream(&model, &request);
+        completion.await.expect("completed");
+        assert_eq!(session.read_with(cx, times), first);
+
+        let database = cx
+            .update(|cx| ThreadsDatabase::connect(cx))
+            .await
+            .expect("database");
+        for legacy in [false, true] {
+            let id = acp_v2::SessionId::new(format!("message-time-{legacy}"));
+            let mut saved = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+            if legacy {
+                let mut messages = serde_json::to_value(&saved.messages).expect("serialize");
+                for message in messages.as_array_mut().expect("messages") {
+                    for fields in message.as_object_mut().expect("message").values_mut() {
+                        fields.as_object_mut().expect("fields").remove("sent_at");
+                    }
+                }
+                saved.messages = serde_json::from_value(messages).expect("legacy messages");
+            }
+            let paths = PathList::new(&[Path::new("/a")]);
+            database
+                .save_thread(id.clone(), saved, paths.clone())
+                .await
+                .expect("save");
+            let restored = cx
+                .update(|cx| {
+                    connection
+                        .clone()
+                        .load_session(id, project.clone(), paths, None, cx)
+                })
+                .await
+                .expect("load");
+            cx.run_until_parked();
+            let actual = restored.read_with(cx, times);
+            if legacy {
+                assert!(actual.is_empty(), "replay must not invent timestamps");
+            } else {
+                assert_eq!(actual, first);
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn test_load_session_replays_provider_native_compaction(cx: &mut TestAppContext) {
         init_test(cx);
         let (connection, agent, project, acp_thread) = setup_native_agent_session(cx).await;
@@ -7318,6 +7807,364 @@ mod internal_tests {
         assert!(issues.is_empty(), "expected no issues, got: {issues:?}");
         let kept_names: Vec<&str> = kept.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(kept_names, vec!["visible"]);
+    }
+
+    #[gpui::test]
+    async fn test_rules_do_not_cross_projects_on_session_reuse(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/",
+            json!({ "a": { "AGENTS.md": "A" }, "b": { "AGENTS.md": "B" } }),
+        )
+        .await;
+        let first = Project::test(fs.clone(), [Path::new("/a")], cx).await;
+        let second = Project::test(fs.clone(), [Path::new("/b")], cx).await;
+        let (agent, session) = agent_with_project_session(fs, &first, cx).await;
+        let id = session.read_with(cx, |session, _| session.session_id().clone());
+        let same = agent
+            .update(cx, |agent, cx| {
+                agent.open_thread_with_dirs(
+                    id.clone(),
+                    first.clone(),
+                    PathList::new(&["/a", "/b"]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(same, session);
+        let other = agent
+            .update(cx, |agent, cx| {
+                agent.open_thread(id.clone(), second.clone(), cx)
+            })
+            .await;
+        assert!(other.is_err(), "a live thread must keep its owning project");
+        let loading_id = acp_v2::SessionId::new("loading-rules-only");
+        let (load, other) = agent.update(cx, |agent, cx| {
+            let load = agent.open_thread(loading_id.clone(), first.clone(), cx);
+            let other = agent.open_thread(loading_id, second.clone(), cx);
+            (load, other)
+        });
+        assert!(
+            matches!(other.now_or_never(), Some(Err(_))),
+            "a pending load must not be shared across projects"
+        );
+        assert!(
+            load.await.is_err(),
+            "there is no saved thread for the loading id"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_project_rules_require_trust(cx: &mut TestAppContext) {
+        use project::trusted_worktrees::{self, PathTrust};
+
+        init_test(cx);
+        cx.update(|cx| trusted_worktrees::init(HashMap::default(), cx));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/a",
+            json!({
+                "AGENTS.md": "restricted rule",
+                ".luma": { "memory.md": "restricted memory" }
+            }),
+        )
+        .await;
+        let project = Project::test_with_worktree_trust(fs.clone(), [Path::new("/a")], cx).await;
+        let (agent, _acp_thread) = agent_with_project_session(fs, &project, cx).await;
+        let context = agent.read_with(cx, |agent, cx| {
+            agent
+                .sessions
+                .values()
+                .next()
+                .unwrap()
+                .thread
+                .read(cx)
+                .project_context()
+                .clone()
+        });
+        assert!(!context.read_with(cx, |context, _| context.has_rules));
+        assert!(context.read_with(cx, |context, _| context.memory_file.is_none()));
+        assert!(cx.update(|cx| project_memory_path(&project, cx)).is_none());
+        let (store, worktree_id) = project.read_with(cx, |project, cx| {
+            (
+                project.worktree_store(),
+                project.visible_worktrees(cx).next().unwrap().read(cx).id(),
+            )
+        });
+        let trusted = cx.update(|cx| TrustedWorktrees::try_get_global(cx).unwrap());
+        let paths = HashSet::from_iter([PathTrust::Worktree(worktree_id)]);
+        trusted.update(cx, |trusted, cx| trusted.trust(&store, paths.clone(), cx));
+        cx.run_until_parked();
+        assert!(context.read_with(cx, |context, _| context.has_rules));
+        assert!(context.read_with(cx, |context, _| context.memory_file.is_some()));
+        assert!(cx.update(|cx| project_memory_path(&project, cx)).is_some());
+        let refresh = agent.update(cx, |agent, cx| {
+            agent
+                .projects
+                .get_mut(&project.entity_id())
+                .unwrap()
+                .refresh_rules(cx);
+            agent
+                .projects
+                .get(&project.entity_id())
+                .unwrap()
+                .rule_contexts
+                .values()
+                .any(|rules| rules.pending.is_some())
+        });
+        assert!(refresh);
+        trusted.update(cx, |trusted, cx| {
+            trusted.restrict(store.downgrade(), paths, cx)
+        });
+        assert!(context.read_with(cx, |context, _| context.rules_root.is_none()));
+        cx.run_until_parked();
+        assert!(!context.read_with(cx, |context, _| context.has_rules));
+        assert!(context.read_with(cx, |context, _| context.memory_file.is_none()));
+    }
+
+    fn rules_thread(
+        agent: &Entity<NativeAgent>,
+        session: &Entity<AcpThread>,
+        cx: &mut TestAppContext,
+    ) -> Entity<Thread> {
+        agent.read_with(cx, |agent, cx| {
+            agent.sessions[session.read(cx).session_id()].thread.clone()
+        })
+    }
+
+    fn active_rules_path(project: &Entity<Project>, path: &str, cx: &mut TestAppContext) {
+        project.update(cx, |project, cx| {
+            let (worktree, path) = project.find_worktree(Path::new(path), cx).unwrap();
+            project.set_active_path(
+                Some(ProjectPath {
+                    worktree_id: worktree.read(cx).id(),
+                    path,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_rules_follow_active_directory_and_session_roots(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/",
+            json!({
+                "a": {
+                    ".rules": "root A",
+                    "AGENTS.md": "lower priority",
+                    ".luma": { "memory.md": "notes A" },
+                    "src": {
+                        "AGENTS.md": "source A",
+                        "lib": { "AGENTS.md": "library A", "file.rs": "" }
+                    },
+                    "docs": { "AGENTS.md": "docs A", "file.md": "" }
+                },
+                "b": { "AGENTS.md": "root B", ".luma": { "memory.md": "notes B" }, "file.rs": "" }
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [Path::new("/a"), Path::new("/b")], cx).await;
+        let (agent, first) = agent_with_project_session(fs.clone(), &project, cx).await;
+        let second = cx
+            .update(|cx| {
+                Rc::new(NativeAgentConnection(agent.clone())).new_session(
+                    project.clone(),
+                    PathList::new(&["/a", "/b"]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let first = rules_thread(&agent, &first, cx);
+        let second = rules_thread(&agent, &second, cx);
+        let instructions = |thread: &Entity<Thread>, cx: &mut TestAppContext| {
+            thread.read_with(cx, |thread, cx| thread.project_context().read(cx).clone())
+        };
+        assert!(!instructions(&second, cx).has_rules);
+        assert!(cx.update(|cx| session_memory_path(&second, cx)).is_none());
+        active_rules_path(&project, "/a/src/lib/file.rs", cx);
+        let context = instructions(&first, cx);
+        assert_eq!(
+            context
+                .rules_files()
+                .map(|file| file.text.as_str())
+                .collect::<Vec<_>>(),
+            ["root A", "source A", "library A"]
+        );
+        let prompt = SystemPromptTemplate {
+            project: &context,
+            available_tools: Vec::new(),
+            model_name: None,
+            date: String::new(),
+            user_agents_md: Some("personal".into()),
+            sandboxing: false,
+            is_linux: false,
+            is_windows: false,
+            shell: String::new(),
+        }
+        .render(&Templates::new())
+        .unwrap();
+        assert!(prompt.contains("/a/src/lib/AGENTS.md"));
+        assert!(prompt.contains("/a/.luma/memory.md"));
+        assert!(prompt.contains("notes A"));
+        for excluded in ["notes B", "root B", "docs A", "lower priority"] {
+            assert!(!prompt.contains(excluded));
+        }
+        fs.write(Path::new("/a/src/lib/AGENTS.md"), b"updated A")
+            .await
+            .unwrap();
+        fs.write(Path::new("/a/.luma/memory.md"), b"new notes")
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let updated = instructions(&first, cx);
+        assert_eq!(updated.rules_files().last().unwrap().text, "updated A");
+        assert_eq!(updated.memory_file.unwrap().text, "new notes");
+        active_rules_path(&project, "/a/docs/file.md", cx);
+        assert_eq!(
+            instructions(&first, cx)
+                .rules_files()
+                .map(|file| file.text.as_str())
+                .collect::<Vec<_>>(),
+            ["root A", "docs A"]
+        );
+        active_rules_path(&project, "/b/file.rs", cx);
+        assert_eq!(
+            instructions(&first, cx)
+                .rules_files()
+                .map(|file| file.text.as_str())
+                .collect::<Vec<_>>(),
+            ["root A"]
+        );
+        assert_eq!(
+            instructions(&second, cx).memory_file.unwrap().text,
+            "notes B"
+        );
+        assert_ne!(
+            cx.update(|cx| session_memory_path(&first, cx).unwrap().worktree_id),
+            cx.update(|cx| session_memory_path(&second, cx).unwrap().worktree_id)
+        );
+        fs.write(Path::new("/a/.luma/memory.md"), b" \n")
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(instructions(&first, cx).memory_file.is_none());
+        assert_eq!(
+            instructions(&second, cx).memory_file.unwrap().text,
+            "notes B"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_rules_include_only_saved_nonempty_memory(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/a", json!({ "src": { "file.rs": "" } }))
+            .await;
+        let project = Project::test(fs.clone(), [Path::new("/a")], cx).await;
+        let (agent, session) = agent_with_project_session(fs.clone(), &project, cx).await;
+        let thread = rules_thread(&agent, &session, cx);
+        let context = thread.read_with(cx, |thread, _| thread.project_context().clone());
+        let path = cx.update(|cx| session_memory_path(&thread, cx)).unwrap();
+        assert_eq!(path.path.as_ref(), rel_path(".luma/memory.md"));
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.set_text("draft", cx));
+        active_rules_path(&project, "/a/src/file.rs", cx);
+        assert!(!fs.is_file(Path::new("/a/.luma/memory.md")).await);
+        assert!(context.read_with(cx, |context, _| context.memory_file.is_none()));
+        for (content, expected) in [
+            ("saved".to_owned(), Some("saved")),
+            ("x".repeat(MAX_MEMORY_BYTES + 1), None),
+            ("revised".to_owned(), Some("revised")),
+            (String::new(), None),
+        ] {
+            buffer.update(cx, |buffer, cx| buffer.set_text(content, cx));
+            project
+                .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            context.read_with(cx, |context, _| {
+                assert_eq!(
+                    context
+                        .memory_file
+                        .as_ref()
+                        .map(|memory| memory.text.as_str()),
+                    expected
+                );
+                assert!(!context.has_rules);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_rules_reject_links_and_enforce_budgets(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/",
+            json!({
+                "outside": { "memory.md": "outside notes", "rules": "outside rule" },
+                "a": {
+                    "AGENTS.md": "root",
+                    "src": {
+                        "AGENTS.md": "x".repeat(MAX_RULE_BYTES),
+                        "lib": {
+                            "AGENTS.md": "y".repeat(MAX_RULE_BYTES),
+                            "deeper": { "AGENTS.md": "z".repeat(MAX_RULE_BYTES + 1), "code.rs": "" }
+                        }
+                    },
+                    "docs": { "file.md": "" }
+                }
+            }),
+        )
+        .await;
+        fs.insert_symlink("/a/.luma", "/outside".into()).await;
+        fs.insert_symlink("/a/docs/AGENTS.md", "/outside/rules".into())
+            .await;
+        let project = Project::test(fs.clone(), [Path::new("/a")], cx).await;
+        let (agent, session) = agent_with_project_session(fs, &project, cx).await;
+        let thread = rules_thread(&agent, &session, cx);
+        let context = thread.read_with(cx, |thread, _| thread.project_context().clone());
+        assert!(cx.update(|cx| session_memory_path(&thread, cx)).is_none());
+        active_rules_path(&project, "/a/docs/file.md", cx);
+        context.read_with(cx, |context, _| {
+            assert!(context.memory_file.is_none());
+            assert_eq!(
+                context
+                    .rules_files()
+                    .map(|file| file.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["root"]
+            );
+        });
+        active_rules_path(&project, "/a/src/lib/deeper/code.rs", cx);
+        context.read_with(cx, |context, _| {
+            assert_eq!(
+                context
+                    .rules_files()
+                    .map(|file| file.path_in_worktree.as_unix_str())
+                    .collect::<Vec<_>>(),
+                ["src/AGENTS.md", "src/lib/AGENTS.md"]
+            );
+            assert_eq!(
+                context
+                    .rules_files()
+                    .map(|file| file.text.len())
+                    .sum::<usize>(),
+                MAX_TOTAL_RULE_BYTES
+            );
+        });
     }
 
     #[gpui::test]
