@@ -1,3 +1,4 @@
+mod attachments;
 mod enhancement;
 
 pub(crate) use enhancement::EnhancementDraft;
@@ -171,6 +172,7 @@ pub(crate) struct QualityContext {
 
 pub struct MessageEditor {
     pub(crate) in_transcript: bool,
+    attachments: attachments::AttachmentStrip,
     mention_set: Entity<MentionSet>,
     editor: Entity<Editor>,
     workspace: WeakEntity<Workspace>,
@@ -647,6 +649,7 @@ impl MessageEditor {
         let mut has_hint = false;
         let mut subscriptions = Vec::new();
 
+        subscriptions.push(cx.observe(&mention_set, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe_in(&editor, window, {
             move |this, editor, event, window, cx| {
                 let input_attempted_text = match event {
@@ -717,6 +720,7 @@ impl MessageEditor {
 
         Self {
             in_transcript: false,
+            attachments: Default::default(),
             editor,
             mention_set,
             workspace,
@@ -1392,22 +1396,6 @@ impl MessageEditor {
                     let http_client = workspace.read(cx).client().http_client();
 
                     for (anchor, content_len, mention_uri) in all_mentions {
-                        let Some((crease_id, tx, crease_entity)) = insert_crease_for_mention(
-                            snapshot.anchor_to_buffer_anchor(anchor).unwrap().0,
-                            content_len,
-                            mention_uri.name().into(),
-                            mention_uri.icon_path(cx),
-                            mention_uri.tooltip_text(),
-                            Some(mention_uri.clone()),
-                            Some(self.workspace.clone()),
-                            None,
-                            self.editor.clone(),
-                            window,
-                            cx,
-                        ) else {
-                            continue;
-                        };
-
                         // Create the confirmation task based on the mention URI type.
                         // This properly loads file content, fetches URLs, etc.
                         let task = self.mention_set.update(cx, |mention_set, cx| {
@@ -1421,6 +1409,39 @@ impl MessageEditor {
                         let task = cx
                             .spawn(async move |_, _| task.await.map_err(|e| e.to_string()))
                             .shared();
+
+                        let preview = match &mention_uri {
+                            MentionUri::File { abs_path }
+                                if supports_images
+                                    && crate::mention_set::is_raster_image_path(abs_path) =>
+                            {
+                                let task = task.clone();
+                                Some(
+                                    cx.spawn(async move |_, _| {
+                                        image_preview_task_for_mention(&task.await?)
+                                            .ok_or_else(|| "Image preview unavailable".to_owned())?
+                                            .await
+                                    })
+                                    .shared(),
+                                )
+                            }
+                            _ => None,
+                        };
+                        let Some((crease_id, tx, crease_entity)) = insert_crease_for_mention(
+                            snapshot.anchor_to_buffer_anchor(anchor).unwrap().0,
+                            content_len,
+                            mention_uri.name().into(),
+                            mention_uri.icon_path(cx),
+                            mention_uri.tooltip_text(),
+                            Some(mention_uri.clone()),
+                            Some(self.workspace.clone()),
+                            preview,
+                            self.editor.clone(),
+                            window,
+                            cx,
+                        ) else {
+                            continue;
+                        };
 
                         self.mention_set.update(cx, |mention_set, cx| {
                             mention_set.insert_mention(
@@ -1768,55 +1789,45 @@ impl MessageEditor {
         }
     }
 
-    pub fn add_images_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.session_capabilities.read().supports_images() {
+    pub fn add_attachments_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let local = workspace.read(cx).project().read(cx).is_local();
+        if self.editor.read(cx).read_only(cx)
+            || (!local && !self.session_capabilities.read().supports_images())
+        {
             return;
         }
-
-        let editor = self.editor.clone();
-        let mention_set = self.mention_set.clone();
-        let workspace = self.workspace.clone();
-
-        let paths_receiver = cx.prompt_for_paths(gpui::PathPromptOptions {
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(ui::t("Select Images").into()),
+            prompt: Some(
+                if local {
+                    ui::t("Attach files")
+                } else {
+                    ui::t("Select Images")
+                }
+                .into(),
+            ),
         });
-
-        window
-            .spawn(cx, async move |cx| {
-                let paths = match paths_receiver.await {
-                    Ok(Ok(Some(paths))) => paths,
-                    _ => return Ok::<(), anyhow::Error>(()),
-                };
-
-                let default_image_name: SharedString = "Image".into();
-                let images = cx
-                    .background_spawn(async move {
-                        paths
-                            .into_iter()
-                            .filter_map(|path| {
-                                crate::mention_set::load_external_image_from_path(
-                                    &path,
-                                    &default_image_name,
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .await;
-
-                crate::mention_set::insert_images_as_context(
-                    images,
-                    editor,
-                    mention_set,
-                    workspace,
-                    cx,
-                )
-                .await;
-                Ok(())
-            })
-            .detach_and_log_err(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(paths) = paths.await?? {
+                this.update_in(cx, |this, window, cx| {
+                    if !this.editor.read(cx).read_only(cx) {
+                        let selected = ClipboardItem {
+                            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                                paths.into(),
+                            ))],
+                        };
+                        this.handle_pasted_context(&selected, window, cx);
+                    }
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
@@ -2270,7 +2281,12 @@ impl MessageEditor {
 
 impl Render for MessageEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let attachments = if self.in_transcript {
+            None
+        } else {
+            self.attachment_strip(cx.weak_entity(), true, cx)
+        };
+        let editor = div()
             .key_context("MessageEditor")
             .on_action(cx.listener(Self::chat))
             .on_action(cx.listener(Self::send_immediately))
@@ -2297,7 +2313,19 @@ impl Render for MessageEditor {
                         ..Default::default()
                     },
                 )
-            })
+            });
+        if let Some(strip) = attachments {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .flex_1()
+                .gap_1()
+                .child(div().w_full().min_w_0().flex_none().pr_3().child(strip))
+                .child(editor)
+                .into_any_element()
+        } else {
+            editor.into_any_element()
+        }
     }
 }
 
@@ -5788,6 +5816,139 @@ mod tests {
                 } if content == "content"
             )
         }));
+    }
+
+    #[gpui::test]
+    async fn attachment_picker_preserves_mixed_order_and_cancellation(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"table.csv": "value"}), cx).await;
+        let file = write_test_png_file(Some("png"));
+        message.update_in(&mut cx, |message, window, cx| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new().image(acp_v2::PromptImageCapabilities::new()),
+                );
+            message.add_attachments_from_picker(window, cx);
+        });
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files && options.multiple && !options.directories);
+            Some(vec![file.clone(), path!("/project/table.csv").into()])
+        });
+        cx.run_until_parked();
+        std::fs::remove_file(file).expect("remove test image");
+        let before =
+            message.read_with(&cx, |message, cx| message.draft_content_blocks_snapshot(cx));
+        assert!(matches!(
+            before.as_slice(),
+            [
+                acp_v2::ContentBlock::Image(_),
+                acp_v2::ContentBlock::Text(_),
+                acp_v2::ContentBlock::ResourceLink(_)
+            ]
+        ));
+        message.update_in(&mut cx, |message, window, cx| {
+            message.add_attachments_from_picker(window, cx)
+        });
+        cx.simulate_path_prompt_response(|_| None);
+        cx.run_until_parked();
+        assert_eq!(
+            message.read_with(&cx, |message, cx| message.draft_content_blocks_snapshot(cx)),
+            before
+        );
+    }
+
+    #[gpui::test]
+    async fn attachment_strip_scrolls_without_wrapping_or_shrinking(cx: &mut TestAppContext) {
+        use gpui::px;
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"table.csv": "value"}), cx).await;
+        cx.simulate_resize(gpui::size(px(480.), px(540.)));
+        insert_dragged_project_paths(&message, vec!["table.csv"; 12], &mut cx);
+        let strip = cx.debug_bounds("draft-attachments").expect("strip");
+        let first = cx.debug_bounds("attachment-0").expect("first");
+        let last = cx.debug_bounds("attachment-11").expect("last");
+        assert_eq!(first.size, last.size);
+        assert_eq!(first.top(), last.top());
+        assert!(
+            first.left() < strip.left() && last.right() <= strip.right() + px(1.),
+            "{strip:?} {first:?} {last:?}"
+        );
+        cx.simulate_event(gpui::ScrollEvent {
+            position: strip.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(5000.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("attachment-0").expect("scrolled to first");
+        assert!(strip.contains(&first.center()), "{strip:?} {first:?}");
+        message.update_in(&mut cx, |editor, window, cx| editor.clear(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("draft-attachments").is_none());
+    }
+
+    #[gpui::test]
+    async fn attachment_strip_removes_only_the_selected_item(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"table.csv": "value"}), cx).await;
+        let (_, image) = paste_test_image();
+        paste_image_context(
+            &message,
+            vec![ClipboardEntry::Image(image.clone())],
+            &mut cx,
+        );
+        insert_dragged_project_paths(&message, vec!["table.csv"], &mut cx);
+        paste_image_context(&message, vec![ClipboardEntry::Image(image)], &mut cx);
+        message.update_in(&mut cx, |editor, window, cx| {
+            editor.insert_text("分析图片和文件", window, cx);
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("attachment-0").expect("first image");
+        let file = cx.debug_bounds("attachment-1").expect("file");
+        let last = cx.debug_bounds("attachment-2").expect("second image");
+        assert!(first.right() < file.left() && file.right() < last.left());
+        assert_eq!(first.size.height, file.size.height);
+        assert_eq!(first.size, last.size);
+        assert!(file.size.width > first.size.width);
+        for index in [0, 1] {
+            let card = if index == 0 {
+                "attachment-0"
+            } else {
+                "attachment-1"
+            };
+            let remove = if index == 0 {
+                "remove-attachment-0"
+            } else {
+                "remove-attachment-1"
+            };
+            let bounds = cx.debug_bounds(card).expect("card");
+            cx.simulate_mouse_move(bounds.center(), None, Default::default());
+            cx.run_until_parked();
+            let remove = cx.debug_bounds(remove).expect("remove");
+            cx.simulate_mouse_move(remove.center(), None, Default::default());
+            cx.run_until_parked();
+            cx.simulate_click(remove.center(), Default::default());
+            cx.run_until_parked();
+            let current = message.read_with(&cx, |m, cx| m.text(cx));
+            assert_eq!(current.matches("[@Image]").count(), 1 - index);
+        }
+        let draft = message.read_with(&cx, |message, cx| message.draft_content_blocks_snapshot(cx));
+        let sent = message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect("contents")
+            .0;
+        assert_eq!(draft, sent);
+        assert!(
+            matches!(sent.as_slice(), [acp_v2::ContentBlock::ResourceLink(file), acp_v2::ContentBlock::Text(text)] if file.name == "table.csv" && text.text.trim() == "分析图片和文件")
+        );
+        assert!(cx.debug_bounds("attachment-1").is_none());
     }
 
     #[gpui::test]

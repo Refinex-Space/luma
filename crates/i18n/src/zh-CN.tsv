@@ -251,6 +251,7 @@ Ask Agent to Fix	让智能体修复
 Asks the agent to stop this process. Its output stays here.	请求智能体停止此进程。已生成的输出将保留。
 Assign Keybinding	指定快捷键
 Attach	附加
+Attach files	添加附件
 Attach the debugger to a running process	将调试器附加到运行中的进程
 Attach the necessary Bedrock permissions to	将所需的 Bedrock 权限授予
 Audible Bell	响铃
@@ -2738,6 +2739,7 @@ Remote status unknown	远程状态未知
 Remote up to date	已与远程同步
 Remotes	远程仓库
 Remove	移除
+Remove attachment	移除附件
 Remove Bookmark	移除书签
 Remove Breakpoint	移除断点
 Remove Contact	移除联系人

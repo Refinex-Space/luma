@@ -1684,7 +1684,11 @@ impl ThreadView {
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::SlashAutocompleteOpened) => {
             }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::LocalCommandInvoked(_)) => {}
-            ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Edited) => {}
+            ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Edited) => {
+                if self.editing_message == Some(event.entry_index) {
+                    cx.notify();
+                }
+            }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::InputAttempted { .. }) => {}
             ViewEvent::OpenDiffLocation {
                 path,
@@ -7110,6 +7114,7 @@ impl ThreadView {
         let message_editor = self.message_editor.clone();
         let workspace = self.workspace.clone();
         let session_capabilities = self.session_capabilities.read();
+        let local_files = self.thread.read(cx).project().read(cx).is_local();
         let supports_images = session_capabilities.supports_images();
         let supports_embedded_context = session_capabilities.supports_embedded_context();
         let available_skills = session_capabilities.completion_skills();
@@ -7203,20 +7208,24 @@ impl ThreadView {
                     )
                 })
                 .item(
-                    ContextMenuEntry::new(ui::t("Image"))
-                        .icon(IconName::Image)
-                        .icon_color(Color::Muted)
-                        .icon_size(IconSize::XSmall)
-                        .disabled(!supports_images)
-                        .handler({
-                            let message_editor = message_editor.clone();
-                            move |window, cx| {
-                                message_editor.focus_handle(cx).focus(window, cx);
-                                message_editor.update(cx, |editor, cx| {
-                                    editor.add_images_from_picker(window, cx);
-                                });
-                            }
-                        }),
+                    ContextMenuEntry::new(if local_files {
+                        ui::t("Attach files")
+                    } else {
+                        ui::t("Image")
+                    })
+                    .icon(IconName::Image)
+                    .icon_color(Color::Muted)
+                    .icon_size(IconSize::XSmall)
+                    .disabled(!local_files && !supports_images)
+                    .handler({
+                        let message_editor = message_editor.clone();
+                        move |window, cx| {
+                            message_editor.focus_handle(cx).focus(window, cx);
+                            message_editor.update(cx, |editor, cx| {
+                                editor.add_attachments_from_picker(window, cx);
+                            });
+                        }
+                    }),
                 )
                 .item(
                     ContextMenuEntry::new(ui::t("Selection"))
@@ -7801,11 +7810,19 @@ impl ThreadView {
                 let editing = editable && self.editing_message == Some(entry_ix);
                 let focused = editor.focus_handle(cx).is_focused(window);
                 let colors = cx.theme().colors();
+                let strip = editor
+                    .read(cx)
+                    .attachment_strip(editor.downgrade(), editing, cx);
+                let body =
+                    (strip.is_some() && !editing).then(|| editor.read(cx).transcript_body(cx));
+                let attachments_only = body.as_deref().is_some_and(|text| text.trim().is_empty());
                 let width = match message.content.source_blocks() {
                     [acp_v2::ContentBlock::Text(text)] if !editing => {
                         MessageEditor::transcript_text_width(&text.text, window, cx)
                     }
-                    _ => None,
+                    _ => body
+                        .as_deref()
+                        .and_then(|text| MessageEditor::transcript_text_width(text, window, cx)),
                 };
                 let bubble = div()
                     .debug_selector(move || format!("user-message-bubble-{entry_ix}"))
@@ -7829,6 +7846,12 @@ impl ThreadView {
                         })
                     })
                     .child(editor.clone());
+                // Keep the editor mounted so an attachment-only message can still be edited.
+                let bubble = if attachments_only {
+                    div().h_0().w_full().overflow_hidden().child(editor.clone())
+                } else {
+                    bubble
+                };
                 let actions = h_flex().h_6().gap_0p5().pr_1();
                 let actions = if editing {
                     actions
@@ -7934,6 +7957,7 @@ impl ThreadView {
                             .items_end()
                             .group("user-message")
                             .gap_0p5()
+                            .children(strip)
                             .child(bubble)
                             .child(actions),
                     )

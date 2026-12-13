@@ -16692,6 +16692,40 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn attachment_strip_sent_above_text_or_alone(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let active = active_thread(&view, cx);
+        let thread = active.read_with(cx, |view, _| view.thread.clone());
+        let id = ClientUserMessageId::new();
+        let image = acp_thread::content::from_v1(png_image()).expect("PNG");
+        for with_text in [true, false] {
+            let mut content = vec![image.clone()];
+            if with_text {
+                content.push("分析图片".into());
+            }
+            thread
+                .update(cx, |thread, cx| {
+                    thread.upsert_local_user_message(id.clone(), content, cx)
+                })
+                .expect("insert");
+            cx.run_until_parked();
+            let strip = cx.debug_bounds("sent-attachments").expect("sent strip");
+            let image = cx.debug_bounds("attachment-0").expect("thumbnail");
+            assert!(image.left() > strip.center().x);
+            assert!(cx.debug_bounds("remove-attachment-0").is_none());
+            let bubble = cx.debug_bounds("user-message-bubble-0");
+            if with_text {
+                let bubble = bubble.expect("caption");
+                assert!(bubble.top() >= image.bottom() && bubble.left() > strip.center().x);
+            } else {
+                assert!(bubble.is_none(), "unexpected empty bubble");
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn message_hover_actions_and_times_follow_their_speaker(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new();
