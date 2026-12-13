@@ -240,6 +240,7 @@ Application menu	应用菜单
 Apply	应用
 Apply Quick Fix	应用快速修复
 Apply once	仅执行本次
+Apply viewport size	应用视口尺寸
 Archive Thread	归档会话
 Are you sure you want to quit?	确定要退出吗？
 Are you sure you want to restart?	确定要重启吗？
@@ -946,6 +947,7 @@ Deny all pending requests	拒绝所有待处理请求
 Describe object	查看对象结构
 Describe the change	描述修改要求
 Description	描述
+Desktop	桌面显示器
 Detach	分离
 Details	详情
 Detect	自动检测
@@ -959,6 +961,7 @@ Dev Containers	开发容器
 Dev-only: Rendering Mode	仅限开发环境的渲染模式
 Developer	开发者
 Development · This change may be irreversible.	开发环境 · 此变更可能无法撤销。
+Device toolbar	设备工具栏
 Diagnostic Badges	诊断徽标
 Diagnostics	诊断
 Diagnostics Button	诊断按钮
@@ -1888,6 +1891,7 @@ Language Servers can't run until you trust this project.	在你信任此项目�
 Language servers from running	运行语言服务器
 Languages	语言
 Languages & Tools	语言与工具
+Laptop	笔记本电脑
 Last Keystroke	上次按键
 Last Session	上次的会话
 Last Workspace	上次的工作区
@@ -2186,6 +2190,7 @@ No active repository	没有活动仓库
 No active thread	暂无活动会话
 No agents available.	暂无可用智能体。
 No agents match your search.	没有匹配的智能体。
+No annotations yet	暂无批注
 No available filename for the image	没有可用的图片文件名
 No call diagnostics available	暂无通话诊断信息
 No callable symbol under the cursor	光标处没有可调用的符号
@@ -2206,6 +2211,7 @@ No data to display	没有可显示的数据
 No default branch found. Pick a base branch.	未找到默认分支，请选择基准分支。
 No dev extensions are installed.	尚未安装开发中的扩展。
 No dev extensions found	未找到开发中的扩展
+No diagnostics recorded	暂无诊断记录
 No edits produced.	未生成编辑。
 No eligible files	没有符合条件的文件
 No errors in	未发现错误
@@ -2236,6 +2242,7 @@ No matching data sources	没有匹配的数据源
 No matching headings	没有匹配的标题
 No matching issues	没有匹配的问题
 No matching objects	没有匹配的对象
+No matching pages	没有匹配的页面
 No matching references	没有找到匹配的引用
 No matching refs	没有匹配的引用
 No matching remote projects.	没有匹配的远程项目。
@@ -2771,6 +2778,7 @@ Rename Title	重命名标题
 Rename key…	重命名键…
 Rendering diagram…	正在绘制图表…
 Reopen Closed Tab	重新打开关闭的标签页
+Reopen annotation	重新打开批注
 Reopen with encoding...	使用指定编码重新打开…
 Replace	替换
 Replace All Matches	全部替换
@@ -2816,6 +2824,7 @@ Reset style	重置样式
 Reset to Default	重置为默认值
 Reset to Defaults	恢复默认设置
 Reset zoom	重置缩放
+Resolve annotation	标记为已解决
 Resolve with Agent	用智能体解决
 Response Speed: Fast	响应速度：快速
 Response Speed: Standard	响应速度：标准
@@ -2846,6 +2855,7 @@ Restore Unsaved Buffers	恢复未保存的缓冲区
 Restore document pane	还原文档窗格
 Restore previous file state when reopening.	重新打开文件时恢复上次的状态。
 Restore the default prompt?	恢复默认提示词？
+Restore window size	恢复窗口大小
 Restoring terminals…	正在恢复终端…
 Restricted Mode	受限模式
 Restricted Mode prevents:	受限模式会阻止以下操作：
@@ -2888,6 +2898,7 @@ Right-Click to Copy Path	右键点击复制路径
 Right-click for more options	右键点击查看更多选项
 Roll back	回滚
 Room ID copied to clipboard	房间 ID 已复制到剪贴板
+Rotate viewport	切换横竖屏
 Rounded Selection	圆角选区
 Routine definition is unavailable or incomplete	存储过程或函数定义不可用或不完整
 Routine source is available only in the local editor	存储过程和函数源码仅可在本地编辑器中查看
@@ -3017,6 +3028,7 @@ Search models…	搜索模型…
 Search on Type	输入时搜索
 Search or enter a URL	搜索或输入网址
 Search outgoing calls...	搜索传出调用…
+Search page titles or URLs	搜索标题或网址
 Search profiles…	搜索配置…
 Search project files...	搜索项目文件…
 Search project symbols...	搜索项目符号…
@@ -3490,6 +3502,7 @@ Stop This Command	停止此命令
 Stop Tool Call	停止工具调用
 Stop loading	停止加载
 Stop on Entry	在入口处暂停
+Stop selecting	取消选取
 Stop waiting for the server	停止等待服务端
 Stopped	已停止
 Stopped waiting. The server may still finish this operation.	已停止等待，服务端仍可能完成此操作。
@@ -3926,6 +3939,7 @@ Upper	大写
 Usage	用量
 Usage-based billing	按用量计费
 Usage-based billing beyond $5	超过 5 美元的部分按用量计费
+Use 100–4096 px per side and at most 16 million physical pixels.	宽高须为 100–4096 像素，物理像素总数不能超过 1600 万。
 Use Auto Surround	自动包裹选区
 Use Autoclose	启用自动闭合
 Use Both	保留双方
@@ -4020,6 +4034,8 @@ View conflicts	查看冲突
 View docs	查看文档
 View, add, and remove agents connected through the Agent Client Protocol.	查看、添加和移除通过智能体客户端协议（ACP）连接的智能体。
 View, add, configure, and remove Model Context Protocol servers.	查看、添加、配置和移除模型上下文协议（MCP）服务器。
+Viewport height	视口高度
+Viewport width	视口宽度
 Vim	Vim
 Vim Mode	Vim 模式
 Vim support is built-in to Luma!	Luma 已内置 Vim 支持！
@@ -4531,6 +4547,7 @@ Restore original	恢复原稿
 Enhancement model	强化模型
 Clear enhancement model	清除独立强化模型
 Current model	当前模型
+Current page	当前页面
 Choose a model	选择模型
 Choose an available model for prompt enhancement.	请选择可用于强化的模型。
 AI features are disabled.	AI 功能已停用。

@@ -62,6 +62,8 @@ async function integration() {
     await run({ action: 'highlight' });
     const area = await run({ action: 'pick', x: 220, y: 250, width: 100, height: 40 });
     assert.equal(area.tag, 'region');
+    const [outline] = await run({ action: 'markers', ref: area.ref });
+    assert.deepEqual(outline.rect, area.rect);
     const png = await run({ action: 'screenshot', ref: area.ref });
     assert.equal(Buffer.from(png.data, 'base64').readUInt32BE(1) >>> 8, 0x504e47);
     const note = await run({ action: 'annotate', ref, text: 'Increase spacing' });
@@ -99,6 +101,7 @@ async function integration() {
     assert.equal(await contents.executeJavaScript('document.querySelector("#name").value'), text);
     assert.ok(!JSON.stringify(await run({ action: 'snapshot' })).includes('你好'));
     await assert.rejects(run({ action: 'screenshot' }), /sensitive/);
+    await assert.rejects(run({ action: 'screenshot', copyVisible: true }), /sensitive/);
     await run({ action: 'type', selector: '#name', text: '' });
     assert.equal(await contents.executeJavaScript('document.querySelector("#name").value'), '');
     await run({ action: 'key', ref, key: 'Tab' });

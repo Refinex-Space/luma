@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, session, dialog, clipboard } = require('electron');
+const { app, BrowserWindow, session, dialog, clipboard, ClipboardItem } = require('electron');
 const { createInterface } = require('node:readline');
 const path = require('node:path');
 const createInspector = require('./inspect.cjs');
@@ -51,6 +51,12 @@ function createTab(id, scale) {
   let dirty = false;
   let statePending = false;
   let tools;
+  let surface = win.getContentSize();
+  let viewport;
+  function resize() {
+    const [width, height] = viewport ? [viewport.width, viewport.height] : surface;
+    win.setContentSize(width, height);
+  }
   function state() {
     if (statePending) return;
     statePending = true;
@@ -81,6 +87,14 @@ function createTab(id, scale) {
         if (!owner && url.origin !== grant?.origin) revoke();
         await contents.loadURL(url.href);
         return { loaded: true };
+      }
+      case 'emulate': {
+        if (request.width * request.height * scale * scale > 16777216) throw new Error('Viewport too large');
+        const result = await inspect(request, owner ? () => owner === grant && current()?.origin === owner.origin : undefined);
+        viewport = request.width ? { width: request.width, height: request.height, mobile: Boolean(request.mobile) } : null;
+        resize();
+        emit('viewport', { viewport });
+        return result;
       }
       case 'reload': if (!owner) inspect.beforeReload?.(); contents.reload(); return { reloading: true };
       default: return inspect(request, owner ? () => owner === grant && current()?.origin === owner.origin : undefined);
@@ -211,7 +225,10 @@ function createTab(id, scale) {
         framePending = false;
         if (dirty && active) { dirty = false; contents.invalidate(); }
         break;
-      case 'resize': win.setContentSize(message.width, message.height); break;
+      case 'resize':
+        surface = [message.width, message.height];
+        if (!viewport) resize();
+        break;
       case 'hide': active = false; contents.stopPainting(); break;
       case 'show': active = true; contents.startPainting(); contents.invalidate(); break;
       case 'focus': contents.focus(); break;
@@ -255,14 +272,31 @@ function createTab(id, scale) {
         try { return await agent(request, grant); } finally { activeSerial = undefined; }
       case 'run': return run(request);
       case 'capture': {
-        const result = await inspect({ action: 'screenshot', ref: message.ref });
-        const { nativeImage } = require('electron');
-        clipboard.writeImage(nativeImage.createFromBuffer(Buffer.from(result.data, 'base64')));
+        const result = await inspect({ action: 'screenshot', ref: message.ref, copyVisible: !message.ref });
+        const png = new Blob([Buffer.from(result.data, 'base64')], { type: 'image/png' });
+        await clipboard.write([new ClipboardItem({ 'image/png': png })]);
         emit('copied');
         break;
       }
-      case 'history': emit('history', { entries: contents.navigationHistory.getAllEntries()
-        .slice(-40).map(entry => web(entry.url)?.href).filter(Boolean) }); break;
+      case 'history': {
+        const history = contents.navigationHistory;
+        const current = history.getActiveIndex();
+        const entries = history.getAllEntries().map(({ title, url }, index) => ({
+          title: title?.slice(0, 150), url: web(url)?.href, index, current: index === current,
+        })).filter(entry => entry.url);
+        emit('history', { entries: entries.slice(-40) });
+        break;
+      }
+      case 'visit': {
+        const history = contents.navigationHistory;
+        const entry = history.getEntryAtIndex(message.index);
+        if (!entry || !web(entry.url) || entry.url !== message.url) throw new Error('History changed');
+        if (message.index !== history.getActiveIndex()) {
+          revoke();
+          history.goToIndex(message.index);
+        }
+        break;
+      }
       default: throw new Error('Unknown command');
     }
   };

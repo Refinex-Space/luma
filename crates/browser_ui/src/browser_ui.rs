@@ -1,6 +1,7 @@
 mod controls;
 mod engine;
 mod input;
+mod inspector;
 
 use agent::browser::{BrowserShare, trusted_project};
 use anyhow::{Context as _, Result, ensure};
@@ -17,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use ui::{Tooltip, prelude::*, t};
 use url::Url;
@@ -234,9 +235,11 @@ enum Reply {
     Markers,
     Notes,
     Changed,
+    Deleted(Value),
     Diagnostics,
     Authorize,
-    Mobile,
+    Hover(Point<Pixels>),
+    Viewport,
 }
 
 struct Browser {
@@ -263,19 +266,28 @@ struct Browser {
     matches: String,
     inspecting: bool,
     picking: bool,
-    mobile: bool,
+    show_diagnostics: bool,
+    show_styles: bool,
+    device_bar: bool,
+    device: Option<(u32, u32)>,
+    device_width: Entity<Editor>,
+    device_height: Entity<Editor>,
+    offset: Point<Pixels>,
+    hover_rect: Value,
+    hover_point: Option<Point<Pixels>>,
+    copied: Option<Task<()>>,
     cursor: String,
     marked: String,
     anchor: Option<Point<Pixels>>,
     pointer: Point<Pixels>,
-    last_hover: Option<Instant>,
     markers_scheduled: bool,
     target: Value,
     notes: Vec<Value>,
     diagnostics: Option<Value>,
     context: Option<String>,
     popup: Option<String>,
-    history: Vec<String>,
+    history: Option<Vec<Value>>,
+    history_query: Entity<Editor>,
     serial: u64,
     pending: HashMap<u64, Reply>,
     generation: u64,
@@ -319,17 +331,26 @@ impl Browser {
             matches: String::new(),
             inspecting: false,
             picking: false,
-            mobile: false,
+            show_diagnostics: false,
+            show_styles: false,
+            device_bar: false,
+            device: None,
+            device_width: field(t("Viewport width"), window, cx),
+            device_height: field(t("Viewport height"), window, cx),
+            offset: Point::default(),
+            hover_rect: Value::Null,
+            hover_point: None,
+            copied: None,
             cursor: String::new(),
             marked: String::new(),
             anchor: None,
             pointer: Point::default(),
-            last_hover: None,
             markers_scheduled: false,
             target: Value::Null,
             notes: Vec::new(),
             diagnostics: None,
-            history: Vec::new(),
+            history: None,
+            history_query: field(t("Search page titles or URLs"), window, cx),
             context: None,
             popup: None,
             serial: 0,
@@ -356,6 +377,14 @@ impl Browser {
             }
         })
         .detach();
+        for editor in [&this.comment, &this.history_query] {
+            cx.subscribe(editor, |_, _, event, cx| {
+                if matches!(event, editor::EditorEvent::Edited { .. }) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         this.start(window, cx);
         this
     }
@@ -400,7 +429,7 @@ impl Browser {
     }
     fn navigate(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.status.clear();
-        self.history.clear();
+        self.history = None;
         self.address
             .update(cx, |editor, cx| editor.set_text(url.clone(), window, cx));
         self.send(json!({"op":"run","request":{"action":"navigate","url":url}}));
@@ -423,6 +452,10 @@ impl Browser {
         self.notes.clear();
         self.diagnostics = None;
         self.pending.clear();
+        self.device = None;
+        self.device_bar = false;
+        self.history = None;
+        self.highlight(None);
         self.reset_share();
         self.status = self.engine.failure_message();
         cx.notify();
@@ -441,26 +474,33 @@ impl Browser {
                     window.drop_image(previous).log_err();
                 }
                 self.ack = true;
+                if self.picking && self.hover_point.is_some() {
+                    self.highlight(self.hover_point);
+                }
                 if self.inspecting
                     && !self.markers_scheduled
-                    && self.notes.iter().any(|note| note["stale"] != true)
+                    && (!self.target.is_null()
+                        || self.notes.iter().any(|note| note["stale"] != true))
                 {
                     self.markers_scheduled = true;
                     cx.spawn(async move |tab, cx| {
                         cx.background_executor()
-                            .timer(Duration::from_millis(180))
+                            .timer(Duration::from_millis(60))
                             .await;
                         tab.update(cx, |tab, _| {
                             tab.markers_scheduled = false;
                             if tab.inspecting
                                 && !tab.hidden
-                                && !tab.notes.is_empty()
+                                && (!tab.target.is_null() || !tab.notes.is_empty())
                                 && !tab
                                     .pending
                                     .values()
                                     .any(|reply| matches!(reply, Reply::Markers))
                             {
-                                tab.run(json!({"action":"markers"}), Reply::Markers);
+                                tab.run(
+                                    json!({"action":"markers","ref":tab.target["ref"]}),
+                                    Reply::Markers,
+                                );
                             }
                         })
                         .log_err();
@@ -480,6 +520,17 @@ impl Browser {
                         editor.set_text(self.url.clone(), window, cx)
                     });
                 }
+                if data["zoom"] != self.state["zoom"] {
+                    self.highlight(None);
+                    self.anchor = None;
+                }
+                if self.inspecting
+                    && self.show_diagnostics
+                    && data["loading"] == false
+                    && (self.state["loading"] == true || self.diagnostics.is_none())
+                {
+                    self.open_diagnostics(cx);
+                }
                 self.state = data;
                 cx.emit(ItemEvent::UpdateTab);
             }
@@ -489,6 +540,9 @@ impl Browser {
                 self.diagnostics = None;
                 self.status.clear();
                 self.picking = false;
+                self.anchor = None;
+                self.highlight(None);
+                self.history = None;
                 if self.inspecting {
                     self.run(json!({"action":"annotations"}), Reply::Notes);
                 }
@@ -510,6 +564,15 @@ impl Browser {
                 } else {
                     Ok(data["result"].take())
                 };
+                if let Some(Reply::Hover(point)) = reply {
+                    if self.hover_point != Some(point) {
+                        self.highlight(self.hover_point);
+                    } else if self.picking && self.anchor.is_none() {
+                        self.hover_rect = result.unwrap_or(Value::Null);
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Some(Reply::Tool(sender)) = reply {
                     if sender.send(result).is_err() {
                         log::debug!("Browser call cancelled");
@@ -531,6 +594,9 @@ impl Browser {
                     match reply {
                         Some(Reply::Markers) => {
                             for marker in result.as_array().into_iter().flatten() {
+                                if marker["ref"] == self.target["ref"] && !self.target.is_null() {
+                                    self.target["rect"] = marker["rect"].clone();
+                                }
                                 if let Some(note) = self
                                     .notes
                                     .iter_mut()
@@ -550,6 +616,14 @@ impl Browser {
                             let property = self.property.read(cx).text(cx);
                             self.set_property(&property, window, cx);
                         }
+                        Some(Reply::Deleted(reference)) => {
+                            if self.target["ref"] == reference {
+                                self.target = Value::Null;
+                                self.comment
+                                    .update(cx, |editor, cx| editor.set_text("", window, cx));
+                            }
+                            self.run(json!({"action":"annotations"}), Reply::Notes);
+                        }
                         Some(Reply::Changed) => {
                             if !self.target.is_null() {
                                 self.run(
@@ -560,7 +634,6 @@ impl Browser {
                             self.run(json!({"action":"annotations"}), Reply::Notes)
                         }
                         Some(Reply::Diagnostics) => self.diagnostics = Some(result),
-                        Some(Reply::Mobile) => self.mobile = !self.mobile,
                         _ => {}
                     }
                 }
@@ -569,16 +642,42 @@ impl Browser {
             "cursor" => self.cursor = data["cursor"].as_str().unwrap_or_default().into(),
             "context" => self.context = Some(data["url"].as_str().unwrap_or_default().into()),
             "popup" => self.popup = data["url"].as_str().map(String::from),
-            "history" => {
-                self.history = data["entries"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .rev()
-                    .filter_map(|entry| entry.as_str().map(String::from))
-                    .collect()
+            "viewport" => {
+                let viewport = &data["viewport"];
+                self.device = viewport["width"]
+                    .as_u64()
+                    .zip(viewport["height"].as_u64())
+                    .map(|(width, height)| (width as u32, height as u32));
+                self.device_bar |= self.device.is_some();
+                self.sync_dimensions(window, cx);
+                self.anchor = None;
+                self.highlight(None);
             }
-            "copied" => self.status = t("Screenshot copied").into(),
+            "history" => {
+                self.history = Some(
+                    data["entries"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .rev()
+                        .cloned()
+                        .collect(),
+                );
+                self.history_query
+                    .update(cx, |editor, cx| editor.set_text("", window, cx));
+                window.focus(&self.history_query.focus_handle(cx), cx);
+            }
+            "copied" => {
+                self.status.clear();
+                self.copied = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    this.update(cx, |this, cx| {
+                        this.copied = None;
+                        cx.notify();
+                    })
+                    .log_err();
+                }));
+            }
             "activity" => {
                 self.activity = data["action"].as_str().unwrap_or_default().into();
                 if self.activity.is_empty() && self.inspecting {
@@ -611,6 +710,7 @@ impl Browser {
         self.set_property("color", window, cx);
         self.picking = false;
         self.inspecting = true;
+        self.show_diagnostics = false;
         self.highlight(None);
         window.focus(&self.comment.focus_handle(cx), cx);
     }
@@ -799,8 +899,17 @@ impl Browser {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
+        let comment = self.comment.read(cx).text(cx);
         let context = if diagnostics {
             json!({"untrusted_browser_diagnostics":self.diagnostics})
+        } else if !self.target.is_null()
+            && !comment.trim().is_empty()
+            && !self
+                .notes
+                .iter()
+                .any(|note| note["ref"] == self.target["ref"] && note["text"] == comment)
+        {
+            json!({"untrusted_browser_feedback":self.notes,"untrusted_browser_target":self.target,"comment":comment})
         } else if self.notes.is_empty() {
             json!({"untrusted_browser_target":self.target})
         } else {

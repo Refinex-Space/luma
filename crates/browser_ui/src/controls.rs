@@ -2,14 +2,14 @@ use super::*;
 use editor::actions::SelectAll;
 use gpui::KeyDownEvent;
 
-fn icon(id: &'static str, name: IconName, title: &'static str) -> IconButton {
+pub(super) fn icon(id: &'static str, name: IconName, title: &'static str) -> IconButton {
     IconButton::new(id, name)
         .icon_size(IconSize::Small)
         .aria_label(title)
         .tooltip(Tooltip::text(title))
 }
 
-fn input(editor: &Entity<Editor>, cx: &App) -> Div {
+pub(super) fn input(editor: &Entity<Editor>, cx: &App) -> Div {
     h_flex()
         .flex_1()
         .min_w_0()
@@ -42,22 +42,26 @@ impl Browser {
     fn search(&mut self, previous: bool, cx: &mut Context<Self>) {
         self.send(json!({"op":"find","text":self.find.read(cx).text(cx),"previous":previous}));
     }
-    fn annotate(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn annotate(&mut self, cx: &mut Context<Self>) {
+        if self.comment.read(cx).text(cx).trim().is_empty() {
+            return;
+        }
         self.run(json!({"action":"annotate","ref":self.target["ref"],"text":self.comment.read(cx).text(cx)}), Reply::Changed);
     }
-    fn style(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn style(&mut self, cx: &mut Context<Self>) {
         self.run(
             json!({"action":"style","ref":self.target["ref"],"property":self.property.read(cx).text(cx).trim(),"value":self.value.read(cx).text(cx).trim()}),
             Reply::Changed,
         );
     }
-    fn toggle_picker(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_picker(&mut self, cx: &mut Context<Self>) {
         self.picking = !self.picking;
         self.anchor = None;
         if !self.picking {
             self.highlight(None);
         }
         self.inspecting = true;
+        self.show_diagnostics = false;
         self.run(json!({"action":"annotations"}), Reply::Notes);
         cx.notify();
     }
@@ -196,17 +200,11 @@ impl Browser {
                 ),
             )
             .child(
-                icon("mobile", IconName::Screen, t("Toggle mobile viewport"))
-                    .toggle_state(self.mobile)
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.run(
-                            if this.mobile {
-                                json!({"action":"emulate"})
-                            } else {
-                                json!({"action":"emulate","mobile":true,"width":390,"height":844})
-                            },
-                            Reply::Mobile,
-                        );
+                icon("mobile", IconName::Screen, t("Device toolbar"))
+                    .toggle_state(self.device_bar)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.device_bar = !this.device_bar;
+                        this.change_viewport(this.device_bar.then_some((390, 844)), cx);
                     })),
             )
             .child(self.command("capture", IconName::Image, t("Copy page screenshot"), cx))
@@ -216,9 +214,8 @@ impl Browser {
                     IconName::ToolDiagnostics,
                     t("Page diagnostics"),
                 )
-                .on_click(cx.listener(|this, _, _, _| {
-                    this.inspecting = true;
-                    this.run(json!({"action":"diagnostics"}), Reply::Diagnostics);
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_diagnostics(cx);
                 })),
             )
             .child(
@@ -236,12 +233,12 @@ impl Browser {
                     format!("{} · {}", t("Annotations"), self.notes.len()),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.inspecting = !this.inspecting;
+                    this.inspecting = !this.inspecting || this.show_diagnostics;
+                    this.show_diagnostics = false;
                     if this.inspecting {
                         this.run(json!({"action":"annotations"}), Reply::Notes);
                     } else {
-                        this.picking = false;
-                        this.highlight(None);
+                        this.stop_picking();
                     }
                     cx.notify();
                 })),
@@ -259,323 +256,26 @@ impl Browser {
                 .on_click(cx.listener(|this, _, window, cx| this.confirm(true, window, cx))),
             )
     }
-    fn inspector(&self, cx: &Context<Self>) -> impl IntoElement {
-        let target = &self.target;
-        let section = v_flex().gap_2().p_2().w_full();
-        let mut content = section
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(Label::new(t("Annotations")).size(LabelSize::Small))
-                    .child(
-                        h_flex()
-                            .child(
-                                icon("undo", IconName::Undo, t("Undo style change")).on_click(
-                                    cx.listener(|this, _, _, _| {
-                                        this.run(json!({"action":"undo"}), Reply::Changed)
-                                    }),
-                                ),
-                            )
-                            .child(
-                                icon("redo", IconName::RotateCw, t("Redo style change")).on_click(
-                                    cx.listener(|this, _, _, _| {
-                                        this.run(json!({"action":"redo"}), Reply::Changed)
-                                    }),
-                                ),
-                            )
-                            .child(
-                                icon("close-inspector", IconName::Close, t("Close")).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.inspecting = false;
-                                        this.picking = false;
-                                        this.highlight(None);
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    ),
-            )
-            .when(self.picking, |panel| {
-                panel.child(
-                    Label::new(t("Select an element or drag a region"))
-                        .size(LabelSize::Small)
-                        .color(Color::Accent),
-                )
-            })
-            .when(!self.picking && target.is_null(), |panel| {
-                panel.child(
-                    Button::new("pick-target", t("Select an element or drag a region"))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(cx))),
-                )
-            });
-        if !target.is_null() {
-            let selector = target["selector"]
-                .as_str()
-                .filter(|selector| !selector.is_empty())
-                .unwrap_or(t("Region"));
-            let components = target["components"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .take(4)
-                .collect::<Vec<_>>()
-                .join(" ‹ ");
-            content = content
-                .when(!components.is_empty(), |panel| {
-                    panel.child(
-                        Label::new(components)
-                            .truncate()
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            div().flex_1().min_w_0().overflow_hidden().child(
-                                Label::new(
-                                    selector
-                                        .rsplit(" > ")
-                                        .next()
-                                        .unwrap_or(selector)
-                                        .to_string(),
-                                )
-                                .truncate()
-                                .color(Color::Accent),
-                            ),
-                        )
-                        .child(
-                            icon(
-                                "element-shot",
-                                IconName::Image,
-                                t("Copy selection screenshot"),
-                            )
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.send(json!({"op":"capture","ref":this.target["ref"]}))
-                            })),
-                        ),
-                )
-                .child(
-                    Label::new(format!(
-                        "{} × {}",
-                        target["rect"]["width"].as_f64().unwrap_or_default().round(),
-                        target["rect"]["height"]
-                            .as_f64()
-                            .unwrap_or_default()
-                            .round()
-                    ))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-                )
-                .when_some(
-                    target["selectedText"].as_str().filter(|s| !s.is_empty()),
-                    |panel, text| panel.child(Label::new(text.to_string()).truncate()),
-                )
-                .when_some(target["source"]["file"].as_str(), |panel, file| {
-                    panel.child(
-                        Button::new(
-                            "source",
-                            format!(
-                                "{}{} ↗",
-                                file.rsplit(['/', '\\']).next().unwrap_or(file),
-                                target["source"]["line"]
-                                    .as_u64()
-                                    .map(|line| format!(":{line}"))
-                                    .unwrap_or_default()
-                            ),
-                        )
-                        .truncate(true)
-                        .tooltip(Tooltip::text(file.to_string()))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.source(this.target["source"].clone(), window, cx)
-                        })),
-                    )
-                })
-                .child(
-                    h_flex().gap_1().child(input(&self.comment, cx)).child(
-                        icon("save-note", IconName::Check, t("Save annotation"))
-                            .on_click(cx.listener(|this, _, _, cx| this.annotate(cx))),
-                    ),
-                );
-            if target["tag"] != "region" {
-                content = content
-                    .child(
-                        Label::new(t("Live CSS"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        h_flex().flex_wrap().gap_0p5().children(
-                            [
-                                "color",
-                                "background-color",
-                                "font-size",
-                                "padding",
-                                "margin",
-                                "width",
-                                "height",
-                                "border-radius",
-                                "display",
-                                "gap",
-                                "align-items",
-                                "order",
-                            ]
-                            .into_iter()
-                            .map(|name| {
-                                Button::new(name, name)
-                                    .size(ButtonSize::Compact)
-                                    .label_size(LabelSize::Small)
-                                    .toggle_state(self.property.read(cx).text(cx) == name)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_property(name, window, cx)
-                                    }))
-                            }),
-                        ),
-                    )
-                    .child(h_flex().child(input(&self.property, cx)))
-                    .child(
-                        h_flex().gap_1().child(input(&self.value, cx)).child(
-                            Button::new("apply-css", t("Apply"))
-                                .on_click(cx.listener(|this, _, _, cx| this.style(cx))),
-                        ),
-                    );
-            }
-        }
-        for (index, note) in self.notes.iter().enumerate() {
-            let id = note["id"].clone();
-            let remove = id.clone();
-            let resolved = note["status"] == "resolved";
-            let reference = note["ref"].clone();
-            let stale = note["stale"] == true;
-            let title = note["text"]
-                .as_str()
-                .filter(|text| !text.is_empty())
-                .or_else(|| note["target"]["selector"].as_str())
-                .unwrap_or_default();
-            let number = note["id"].as_str().unwrap_or_default();
-            let title = if stale {
-                format!("{number}  {} {title}", t("Stale ·"))
-            } else {
-                format!("{number}  {title}")
-            };
-            let toggle =
-                icon_for_note(index, resolved).on_click(cx.listener(move |this, _, _, _| {
-                    let status = if resolved { "open" } else { "resolved" };
-                    this.run(
-                        json!({"action":"resolve","id":id,"status":status}),
-                        Reply::Changed,
-                    );
-                }));
-            let edit = Button::new(("note", index), title)
-                .disabled(stale)
-                .truncate(true)
-                .on_click(cx.listener(move |this, _, _, _| {
-                    this.run(json!({"action":"inspect","ref":reference}), Reply::Pick);
-                }));
-            let delete = IconButton::new(("delete", index), IconName::Trash)
-                .aria_label(t("Delete annotation"))
-                .icon_size(IconSize::Small)
-                .on_click(cx.listener(move |this, _, _, _| {
-                    this.run(json!({"action":"delete","id":remove}), Reply::Changed);
-                }));
-            content = content.child(
-                h_flex()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .pt_1()
-                    .child(toggle)
-                    .child(div().flex_1().min_w_0().overflow_hidden().child(edit))
-                    .child(delete),
-            );
-            for change in note["changes"].as_array().into_iter().flatten() {
-                let text = format!(
-                    "{}  {} → {}",
-                    change["property"].as_str().unwrap_or_default(),
-                    change["before"].as_str().unwrap_or_default(),
-                    change["after"].as_str().unwrap_or_default()
-                );
-                content = content.child(
-                    Label::new(text)
-                        .truncate()
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                );
-            }
-        }
-        if !self.notes.is_empty() || !self.target.is_null() {
-            content = content.child(
-                Button::new("draft", t("Add to Agent draft"))
-                    .style(ButtonStyle::Filled)
-                    .on_click(cx.listener(|this, _, window, cx| this.draft(false, window, cx))),
-            );
-        }
-        if let Some(data) = &self.diagnostics {
-            content = content.child(Label::new(t("Page diagnostics")).color(Color::Accent));
-            for (index, item) in ["console", "network"]
-                .into_iter()
-                .flat_map(|key| data[key].as_array().into_iter().flatten())
-                .take(24)
-                .enumerate()
-            {
-                let url = item["url"].as_str().unwrap_or_default();
-                let level = item["level"]
-                    .as_str()
-                    .or_else(|| item["method"].as_str())
-                    .unwrap_or_default();
-                let detail = item["message"]
-                    .as_str()
-                    .or_else(|| item["error"].as_str())
-                    .unwrap_or(url);
-                let code = item["status"].as_u64().unwrap_or_default();
-                let label = if code == 0 {
-                    level.to_string()
-                } else {
-                    format!("{level} {code}")
-                };
-                let color = if code >= 400 || level == "error" || item.get("error").is_some() {
-                    Color::Error
-                } else {
-                    Color::Muted
-                };
-                content = content
-                    .child(Label::new(label).size(LabelSize::Small).color(color))
-                    .child(Label::new(detail.to_owned()).size(LabelSize::Small));
-                if let Some(line) = item["line"].as_u64()
-                    && let (Ok(source), Ok(current)) = (Url::parse(url), Url::parse(&self.url))
-                    && source.origin() == current.origin()
-                    && matches!(source.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-                    && source.path().contains('.')
-                {
-                    let file = source.path().trim_start_matches('/').to_string();
-                    content = content.child(
-                        Button::new(("source", index), format!("{file}:{line} ↗"))
-                            .truncate(true)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.source(json!({"file":file,"line":line}), window, cx)
-                            })),
-                    );
-                }
-            }
-            content = content.child(
-                Button::new("debug-draft", t("Add diagnostics to Agent draft"))
-                    .on_click(cx.listener(|this, _, window, cx| this.draft(true, window, cx))),
-            );
-        }
-        div()
-            .id("inspect-scroll")
-            .w(px(278.))
-            .max_w(relative(0.48))
-            .h_full()
-            .overflow_y_scroll()
-            .border_l_1()
-            .border_color(cx.theme().colors().border_variant)
-            .child(content)
-    }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
+            "escape" if self.history.is_some() => self.close_history(window, cx),
+            "enter" if self.history.is_some() => {
+                if let Some(entry) = self.history_results(cx).first() {
+                    self.visit(entry.clone(), window, cx);
+                }
+            }
+            "enter"
+                if self
+                    .device_width
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+                    || self
+                        .device_height
+                        .focus_handle(cx)
+                        .contains_focused(window, cx) =>
+            {
+                self.apply_dimensions(cx)
+            }
             "enter" => {
                 if self.address.focus_handle(cx).contains_focused(window, cx) {
                     self.submit(window, cx);
@@ -589,25 +289,16 @@ impl Browser {
                     return;
                 }
             }
+            "escape" if self.picking => {
+                self.stop_picking();
+                cx.notify();
+            }
             "escape" if self.finding => self.find(window, cx),
             _ => return,
         }
         window.prevent_default();
         cx.stop_propagation();
     }
-}
-
-fn icon_for_note(index: usize, resolved: bool) -> IconButton {
-    IconButton::new(
-        ("resolve", index),
-        if resolved {
-            IconName::Check
-        } else {
-            IconName::Circle
-        },
-    )
-    .aria_label(t("Toggle resolved"))
-    .icon_size(IconSize::Small)
 }
 
 impl Render for Browser {
@@ -617,6 +308,7 @@ impl Render for Browser {
             self.op("show");
         }
         v_flex()
+            .relative()
             .size_full()
             .overflow_hidden()
             .key_context("Browser")
@@ -632,6 +324,7 @@ impl Render for Browser {
             }))
             .child(self.toolbar(cx))
             .when(self.more, |view| view.child(self.controls(cx)))
+            .when(self.device_bar, |view| view.child(self.devices(cx)))
             .when(self.finding, |view| {
                 view.child(
                     h_flex()
@@ -685,62 +378,6 @@ impl Render for Browser {
                                     cx.notify();
                                 },
                             )),
-                        ),
-                )
-            })
-            .when(!self.status.is_empty(), |view| {
-                view.child(
-                    h_flex()
-                        .px_2()
-                        .gap_1()
-                        .child(
-                            div().flex_1().min_w_0().overflow_hidden().child(
-                                Label::new(self.status.clone())
-                                    .truncate()
-                                    .size(LabelSize::Small),
-                            ),
-                        )
-                        .when(self.engine.exited.get(), |row| {
-                            row.child(Button::new("retry", t("Retry")).on_click(
-                                cx.listener(|this, _, window, cx| this.start(window, cx)),
-                            ))
-                        })
-                        .child(
-                            icon("dismiss", IconName::Close, t("Close"))
-                                .disabled(self.engine.exited.get())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.status.clear();
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .when(!self.history.is_empty(), |view| {
-                view.child(
-                    v_flex()
-                        .id("history-list")
-                        .max_h(px(180.))
-                        .overflow_y_scroll()
-                        .child(
-                            Button::new("dismiss-history", t("Close")).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.history.clear();
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .children(
-                            self.history
-                                .iter()
-                                .cloned()
-                                .enumerate()
-                                .map(|(index, url)| {
-                                    Button::new(("entry", index), url.clone())
-                                        .truncate(true)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.navigate(url.clone(), window, cx)
-                                        }))
-                                }),
                         ),
                 )
             })
@@ -804,5 +441,399 @@ impl Render for Browser {
                     .child(self.viewport(cx))
                     .when(self.inspecting, |row| row.child(self.inspector(cx))),
             )
+            .when(!self.status.is_empty(), |view| {
+                view.child(
+                    h_flex()
+                        .absolute()
+                        .bottom_2()
+                        .left_2()
+                        .max_w(relative(0.94))
+                        .occlude()
+                        .elevation_2(cx)
+                        .py_1()
+                        .px_2()
+                        .gap_1()
+                        .child(
+                            div().flex_1().min_w_0().overflow_hidden().child(
+                                Label::new(self.status.clone())
+                                    .truncate()
+                                    .size(LabelSize::Small),
+                            ),
+                        )
+                        .when(self.engine.exited.get(), |row| {
+                            row.child(Button::new("retry", t("Retry")).on_click(
+                                cx.listener(|this, _, window, cx| this.start(window, cx)),
+                            ))
+                        })
+                        .child(
+                            icon("dismiss", IconName::Close, t("Close"))
+                                .disabled(self.engine.exited.get())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.status.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(self.copied.is_some(), |view| {
+                view.child(
+                    h_flex()
+                        .absolute()
+                        .bottom_2()
+                        .left_2()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .elevation_2(cx)
+                        .child(
+                            Icon::new(IconName::Check)
+                                .color(Color::Success)
+                                .size(IconSize::Small),
+                        )
+                        .child(Label::new(t("Screenshot copied")).size(LabelSize::Small)),
+                )
+            })
+            .when(self.history.is_some(), |view| {
+                view.child(self.history_dialog(cx))
+            })
+    }
+}
+
+const PRESETS: &[(&str, (u32, u32))] = &[
+    ("iPhone SE", (375, 667)),
+    ("iPhone 14", (390, 844)),
+    ("iPhone 15 Pro Max", (430, 932)),
+    ("Pixel 7", (412, 915)),
+    ("Galaxy S20", (360, 800)),
+    ("iPad Mini", (768, 1024)),
+    ("iPad Air", (820, 1180)),
+    ("Laptop", (1366, 768)),
+    ("Desktop", (1920, 1080)),
+];
+
+fn dimensions(width: &str, height: &str, scale: f32) -> Option<(u32, u32)> {
+    let width = width.trim().parse::<u32>().ok()?;
+    let height = height.trim().parse::<u32>().ok()?;
+    ((100..=4096).contains(&width)
+        && (100..=4096).contains(&height)
+        && (width * height) as f32 * scale * scale <= 16_777_216.)
+        .then_some((width, height))
+}
+
+impl Browser {
+    fn change_viewport(&mut self, device: Option<(u32, u32)>, cx: &mut Context<Self>) {
+        let request = if let Some((width, height)) = device {
+            json!({"action":"emulate","width":width,"height":height,"mobile":width.max(height)<1280})
+        } else {
+            json!({"action":"emulate"})
+        };
+        self.run(request, Reply::Viewport);
+        cx.notify();
+    }
+
+    fn apply_dimensions(&mut self, cx: &mut Context<Self>) {
+        if let Some(size) = dimensions(
+            &self.device_width.read(cx).text(cx),
+            &self.device_height.read(cx).text(cx),
+            self.scale,
+        ) {
+            self.change_viewport(Some(size), cx);
+        } else {
+            self.status =
+                t("Use 100–4096 px per side and at most 16 million physical pixels.").into();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn sync_dimensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (width, height) = self.device.unwrap_or(self.size);
+        self.device_width.update(cx, |editor, cx| {
+            editor.set_text(width.to_string(), window, cx)
+        });
+        self.device_height.update(cx, |editor, cx| {
+            editor.set_text(height.to_string(), window, cx)
+        });
+    }
+
+    fn devices(&self, cx: &Context<Self>) -> impl IntoElement {
+        let device = self.device;
+        let name = match device {
+            None => t("Window"),
+            Some((width, height)) => PRESETS
+                .iter()
+                .find(|(_, size)| *size == (width, height) || *size == (height, width))
+                .map(|(name, _)| t(name))
+                .unwrap_or(t("Custom")),
+        };
+        let tab = cx.weak_entity();
+        let menu = ui::PopoverMenu::new("devices")
+            .trigger(
+                Button::new("preset", name)
+                    .label_size(LabelSize::Small)
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+            )
+            .anchor(gpui::Anchor::TopLeft)
+            .menu(move |window, cx| {
+                let tab = tab.clone();
+                Some(ui::ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    let change = |size| {
+                        let tab = tab.clone();
+                        move |_: &mut Window, cx: &mut App| {
+                            tab.update(cx, |this, cx| this.change_viewport(size, cx))
+                                .log_err();
+                        }
+                    };
+                    menu = menu
+                        .toggleable_entry(
+                            t("Window"),
+                            device.is_none(),
+                            IconPosition::End,
+                            None,
+                            change(None),
+                        )
+                        .separator();
+                    for &(label, (width, height)) in PRESETS {
+                        if label == "iPad Mini" || label == "Laptop" {
+                            menu = menu.separator();
+                        }
+                        menu = menu.toggleable_entry(
+                            format!("{}    {width} × {height}", t(label)),
+                            name == t(label),
+                            IconPosition::End,
+                            None,
+                            change(Some((width, height))),
+                        );
+                    }
+                    menu
+                }))
+            });
+        let (width, height) = device.unwrap_or(self.size);
+        h_flex()
+            .w_full()
+            .flex_none()
+            .justify_center()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(cx.theme().colors().surface_background)
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(menu)
+            .when(device.is_some(), |bar| {
+                bar.child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().w(px(62.)).child(input(&self.device_width, cx)))
+                        .child(Label::new("×").color(Color::Muted))
+                        .child(div().w(px(62.)).child(input(&self.device_height, cx)))
+                        .child(
+                            icon(
+                                "apply-dimensions",
+                                IconName::Check,
+                                t("Apply viewport size"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_dimensions(cx))),
+                        )
+                        .child(
+                            icon("rotate", IconName::RotateCw, t("Rotate viewport")).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.change_viewport(Some((height, width)), cx)
+                                }),
+                            ),
+                        )
+                        .child(
+                            Label::new(format!(
+                                "{:.0}%",
+                                f32::from(self.bounds.size.width) * 100. / width as f32
+                            ))
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                        ),
+                )
+            })
+            .when(device.is_none(), |bar| {
+                bar.child(
+                    Button::new(
+                        "custom-size",
+                        format!("{width} × {height}  ·  {}", t("Custom")),
+                    )
+                    .label_size(LabelSize::Small)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change_viewport(Some((width.max(100), height.max(100))), cx)
+                    })),
+                )
+            })
+            .child(
+                icon("close-device", IconName::Close, t("Restore window size")).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.device_bar = false;
+                        this.change_viewport(None, cx);
+                    }),
+                ),
+            )
+    }
+
+    fn history_results(&self, cx: &App) -> Vec<Value> {
+        let search = self.history_query.read(cx).text(cx).trim().to_lowercase();
+        self.history
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                ["title", "url"].iter().any(|key| {
+                    entry[*key]
+                        .as_str()
+                        .is_some_and(|text| text.to_lowercase().contains(&search))
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn close_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn visit(&mut self, entry: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_history(window, cx);
+        if entry["current"] != true {
+            self.revoke();
+            self.send(json!({"op":"visit","index":entry["index"],"url":entry["url"]}));
+        }
+    }
+
+    fn history_dialog(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let results = self.history_results(cx);
+        let empty = results.is_empty();
+        let header = h_flex()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .flex_none()
+            .child(
+                Icon::new(IconName::Clock)
+                    .color(Color::Muted)
+                    .size(IconSize::Small),
+            )
+            .child(Label::new(t("Page history")).weight(gpui::FontWeight::SEMIBOLD))
+            .child(div().flex_1())
+            .child(
+                icon("dismiss-history", IconName::Close, t("Close"))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_history(window, cx))),
+            );
+        let entries =
+            v_flex()
+                .id("history-list")
+                .w_full()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_1()
+                .when(empty, |list| {
+                    list.child(
+                        div()
+                            .p_3()
+                            .child(Label::new(t("No matching pages")).color(Color::Muted)),
+                    )
+                })
+                .children(results.into_iter().enumerate().map(|(index, entry)| {
+                    let title = entry["title"].as_str().unwrap_or_default();
+                    let url = entry["url"].as_str().unwrap_or_default();
+                    let current = entry["current"] == true;
+                    h_flex()
+                        .id(("history-row", index))
+                        .gap_2()
+                        .flex_none()
+                        .w_full()
+                        .rounded_md()
+                        .px_2()
+                        .py_1p5()
+                        .cursor_pointer()
+                        .when(current, |row| row.bg(colors.element_selected.opacity(0.5)))
+                        .hover(|style| style.bg(colors.element_hover))
+                        .child(
+                            Icon::new(IconName::ToolWeb)
+                                .size(IconSize::Small)
+                                .color(if current { Color::Accent } else { Color::Muted }),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .when(!title.is_empty() && title != url, |col| {
+                                    col.child(Label::new(title.to_owned()).truncate())
+                                })
+                                .child(
+                                    Label::new(url.to_owned())
+                                        .truncate()
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                ),
+                        )
+                        .when(current, |row| {
+                            row.child(
+                                Label::new(t("Current page"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Accent),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.visit(entry.clone(), window, cx)
+                        }))
+                }));
+        v_flex()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .items_center()
+            .pt_8()
+            .bg(colors.text.opacity(0.09))
+            .child(
+                v_flex()
+                    .id("history-modal")
+                    .elevation_3(cx)
+                    .occlude()
+                    .w(px(478.))
+                    .max_w(relative(0.94))
+                    .max_h(relative(0.8))
+                    .overflow_hidden()
+                    .on_mouse_down_out(
+                        cx.listener(|this, _, window, cx| this.close_history(window, cx)),
+                    )
+                    .child(header)
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .px_2()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(colors.border_variant)
+                            .child(input(&self.history_query, cx)),
+                    )
+                    .child(entries),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_dimensions_limit_the_physical_surface() {
+        assert_eq!(dimensions(" 390 ", "844", 2.), Some((390, 844)));
+        assert_eq!(dimensions("1920", "1080", 2.), Some((1920, 1080)));
+        assert_eq!(dimensions("4096", "4096", 1.), Some((4096, 4096)));
+        for (width, height) in [
+            ("99", "844"),
+            ("400", "4097"),
+            ("4096", "4096"),
+            ("abc", "844"),
+        ] {
+            assert_eq!(dimensions(width, height, 2.), None);
+        }
     }
 }

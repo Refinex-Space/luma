@@ -25,6 +25,8 @@ Click **+ → New browser tab** in a pane or run {#action browser::OpenBrowser} 
 
 Drag tabs between panes or use the pane split control. A split opens a separate copy of the URL. Use **…** for zoom, history, a mobile viewport, screenshots, diagnostics and system browser handoff. DevTools opens in a separate resizable window. Use Elements and Styles for DOM and CSS, Console for exceptions, and Network for failed requests. The diagnostics panel can add a bounded report to an editable Agent draft.
 
+**Page history** searches titles and URLs in this tab. Select a row to go back or forward, or press Escape to dismiss. The **Device toolbar** offers phone, tablet and desktop sizes. Edit the width and height and press Enter to apply, rotate the viewport, or choose **Window** to follow the workspace pane. The percentage beside the dimensions shows the preview fit, independent of page zoom. Presets test responsive layouts and touch capabilities. They do not reproduce a particular device browser or operating system.
+
 ## Give visual feedback {#feedback}
 
 1. Select the crosshair. Click a target or drag a rectangle, including over blank space. To include text, select it on the page before picking its containing element.
@@ -51,7 +53,9 @@ Use **Revoke access** or close the tab to stop sharing. Completed actions cannot
 
 点击十字准星，点选元素或拖动框选区域。输入批注后按回车，可继续添加其他目标。侧栏支持编辑、标记解决、删除，删除时会尝试恢复该批注的临时样式。在“临时样式”中选择或填写 CSS 属性，修改值后应用，使用撤销和重做对比。出现文件名时可跳至工作区源码，请核对开发元数据给出的位置。没有可靠位置时需结合 DOM 线索查找。页面刷新后重新选择目标，已失效的记录仅供参考。
 
-点击调试图标打开独立的 Chromium DevTools。展开更多选项可查看页面诊断、模拟移动视口或复制截图。打开同一工作区的可编辑智能体会话，点击“添加到智能体草稿”，检查内容后自行发送。截图需要单独粘贴到支持图片的客户端。审查代码差异，重新加载后核对结果。
+展开更多选项，在“浏览历史”中按标题或网址筛选当前标签页的记录。点击记录可后退或前进，按 Esc 关闭弹窗。“设备工具栏”支持常见手机、平板和桌面尺寸。也可直接输入宽高并回车应用，切换横竖屏，或选择“窗口”跟随工作区大小。尺寸旁的百分比表示预览画面的适配比例，页面缩放单独控制。机型预设用于测试响应式布局和触摸能力，不模拟对应的系统或浏览器。
+
+点击调试图标打开独立的 Chromium DevTools。批注和诊断通过侧栏顶部切换，底部保留各自的草稿操作。打开同一工作区的可编辑智能体会话，点击“添加到智能体草稿”，检查内容后自行发送。截图需要单独粘贴到支持图片的客户端。审查代码差异，重新加载后核对结果。
 
 共享仅限可信、未协作的本地工作区和回环地址。在内置智能体中输入“启动前端并用浏览器打开”，默认 Write 配置启用 `browser` 工具。确认开发服务器地址后，智能体可以在 Luma 内新建隔离标签并读取快照，无需提前手动共享。需要系统浏览器时请明确说明。已有标签仍需通过工具栏授权，同一会话一次控制一个标签。换到其他来源前请先撤销访问。外部 CLI 请按 [MCP 接入说明](https://github.com/Refinex-Space/luma/blob/develop/tooling/browser/MCP.md) 配置，在更多选项中选择“通过 MCP 共享”，把编号交给目标客户端，核对连接后批准。客户端名称由对方自报。同一客户端进程内的会话可能共用权限。
 

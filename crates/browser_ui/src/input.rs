@@ -36,22 +36,76 @@ fn key_name(key: &str) -> &str {
     }
 }
 
+fn fitted(pane: Bounds<Pixels>, device: Option<(u32, u32)>) -> Bounds<Pixels> {
+    let Some((width, height)) = device else {
+        return pane;
+    };
+    let ratio = ((f32::from(pane.size.width) - 20.) / width as f32)
+        .min((f32::from(pane.size.height) - 20.) / height as f32)
+        .clamp(0., 1.);
+    let visible = size(px(width as f32 * ratio), px(height as f32 * ratio));
+    Bounds::new(
+        pane.origin
+            + point(
+                (pane.size.width - visible.width) * 0.5,
+                (pane.size.height - visible.height) * 0.5,
+            ),
+        visible,
+    )
+}
+
+fn local_point(bounds: Bounds<Pixels>, size: (u32, u32), position: Point<Pixels>) -> Point<Pixels> {
+    let offset = position - bounds.origin;
+    point(
+        offset.x * (size.0 as f32 / f32::from(bounds.size.width).max(1.)),
+        offset.y * (size.1 as f32 / f32::from(bounds.size.height).max(1.)),
+    )
+}
+
+fn display_point(bounds: Bounds<Pixels>, size: (u32, u32), offset: Point<Pixels>) -> Point<Pixels> {
+    point(
+        offset.x * (f32::from(bounds.size.width) / size.0.max(1) as f32),
+        offset.y * (f32::from(bounds.size.height) / size.1.max(1) as f32),
+    )
+}
+
+fn pick_request(start: Point<Pixels>, end: Point<Pixels>, zoom: f32) -> Value {
+    let width = f32::from(end.x - start.x).abs();
+    let height = f32::from(end.y - start.y).abs();
+    if width > 4. && height > 4. {
+        json!({"action":"pick","x":f32::from(start.x.min(end.x))/zoom,
+            "y":f32::from(start.y.min(end.y))/zoom,"width":width/zoom,"height":height/zoom})
+    } else {
+        json!({"action":"pick","x":f32::from(start.x)/zoom,"y":f32::from(start.y)/zoom})
+    }
+}
+
 impl Browser {
     fn local(&self, position: Point<Pixels>) -> Point<Pixels> {
-        let offset = position - self.bounds.origin;
-        point(
-            offset.x * (self.size.0 as f32 / f32::from(self.bounds.size.width).max(1.)),
-            offset.y * (self.size.1 as f32 / f32::from(self.bounds.size.height).max(1.)),
-        )
+        local_point(self.bounds, self.device.unwrap_or(self.size), position)
+    }
+    fn displayed(&self, offset: Point<Pixels>) -> Point<Pixels> {
+        self.offset + display_point(self.bounds, self.device.unwrap_or(self.size), offset)
     }
     pub(super) fn highlight(&mut self, at: Option<Point<Pixels>>) {
-        let request = if let Some(at) = at {
-            let zoom = self.zoom();
-            json!({"action":"highlight","x":f32::from(at.x)/zoom,"y":f32::from(at.y)/zoom})
-        } else {
-            json!({"action":"highlight"})
+        self.hover_point = at;
+        let Some(at) = at else {
+            self.hover_rect = Value::Null;
+            return;
         };
-        self.send(json!({"op":"run","request":request}));
+        // Keep just the latest pointer while a renderer hit test is in flight.
+        if self
+            .pending
+            .values()
+            .any(|reply| matches!(reply, Reply::Hover(_)))
+        {
+            return;
+        }
+        let zoom = self.zoom();
+        self.run(
+            json!({"action":"highlight","x":f32::from(at.x)/zoom,"y":f32::from(at.y)/zoom}),
+            Reply::Hover(at),
+        );
     }
     pub(super) fn zoom(&self) -> f32 {
         self.state["zoom"].as_f64().unwrap_or(1.) as f32
@@ -156,6 +210,13 @@ impl Browser {
             .min_w_0()
             .overflow_hidden()
             .cursor(cursor)
+            .when(self.device.is_some(), |page| page.bg(cx.theme().colors().background))
+            .on_hover(cx.listener(|this,hovered:&bool,_,cx| {
+                if !hovered && this.picking {
+                    this.highlight(None);
+                    cx.notify();
+                }
+            }))
             .track_focus(&self.focus)
             .key_context("BrowserPage")
             .on_key_down(cx.listener(Self::press))
@@ -164,6 +225,12 @@ impl Browser {
                 this.send(json!({"op":"input","event":{"type":"keyUp","keyCode":key_name(&key.key),"modifiers":modifiers(key.modifiers)}}));
             }))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                if !this.bounds.contains(&event.position) { return; }
+                if this.picking {
+                    this.hover_rect = Value::Null;
+                    this.hover_point = Some(this.local(event.position));
+                    cx.notify();
+                }
                 let local = this.local(event.position);
                 let delta = event.delta.pixel_delta(px(32.));
                 this.send(
@@ -173,13 +240,19 @@ impl Browser {
                 cx.stop_propagation();
             }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if !this.bounds.contains(&event.position) {
+                    if this.hover_point.is_some() {
+                        this.highlight(None);
+                        cx.notify();
+                    }
+                    return;
+                }
                 if this.picking {
                     this.pointer = this.local(event.position);
                     if this.anchor.is_some() {
                         cx.notify();
-                    } else if this.last_hover.is_none_or(|last| last.elapsed() > Duration::from_millis(35)) {
+                    } else if this.hover_point != Some(this.pointer) {
                         this.highlight(Some(this.pointer));
-                        this.last_hover = Some(Instant::now());
                     }
                 } else {
                     let local = this.local(event.position);
@@ -195,8 +268,15 @@ impl Browser {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.bounds = bounds;
+                        let bounds = entity.update(cx, |this, cx| {
+                            let page = fitted(bounds, this.device);
+                            if page != this.bounds || this.offset != page.origin - bounds.origin {
+                                this.bounds = page;
+                                this.offset = page.origin - bounds.origin;
+                                this.highlight(None);
+                                this.anchor = None;
+                                cx.notify();
+                            }
                             let scale = this.scale;
                             if this.ack {
                                 this.op("ack");
@@ -209,9 +289,13 @@ impl Browser {
                                 this.size = (width, height);
                                 this.send(json!({"op":"resize","width":width,"height":height}));
                             }
-                            window.handle_input(&this.focus, ElementInputHandler::new(bounds, cx.entity()), cx);
+                            window.handle_input(&this.focus, ElementInputHandler::new(page, cx.entity()), cx);
+                            page
                         });
                         if let Some(image) = frame {
+                            if entity.read(cx).device.is_some() {
+                                window.paint_quad(gpui::fill(bounds.dilate(px(1.)), cx.theme().colors().border));
+                            }
                             window.paint_image(bounds, bounds, Default::default(), image, 0, false).log_err();
                         }
                     },
@@ -223,14 +307,27 @@ impl Browser {
                 .on_mouse_down(
                     button,
                     cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        if !this.bounds.contains(&event.position) {
+                            return;
+                        }
                         window.focus(&this.focus, cx);
                         this.op("focus");
                         this.context = None;
                         if this.picking {
+                            if event.button != MouseButton::Left {
+                                return;
+                            }
+                            this.highlight(None);
                             this.pointer = this.local(event.position);
                             this.anchor = Some(this.pointer);
                         } else {
-                            this.mouse("mouseDown", event.position, event.button, event.click_count, event.modifiers);
+                            this.mouse(
+                                "mouseDown",
+                                event.position,
+                                event.button,
+                                event.click_count,
+                                event.modifiers,
+                            );
                         }
                         cx.notify();
                     }),
@@ -239,19 +336,19 @@ impl Browser {
                     button,
                     cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
                         if let Some(start) = this.anchor.take() {
-                            let end = this.local(event.position);
-                            let zoom = this.zoom();
-                            let width = f32::from(end.x - start.x).abs() / zoom;
-                            let height = f32::from(end.y - start.y).abs() / zoom;
-                            let mut request = json!({"action":"pick","x":f32::from(start.x.min(end.x))/zoom,"y":f32::from(start.y.min(end.y))/zoom});
-                            if width > 4. && height > 4. {
-                                request["width"] = width.into();
-                                request["height"] = height.into();
+                            if this.bounds.contains(&event.position) {
+                                let end = this.local(event.position);
+                                this.run(pick_request(start, end, this.zoom()), Reply::Pick);
                             }
-                            this.run(request, Reply::Pick);
                             cx.notify();
-                        } else if !this.picking {
-                            this.mouse("mouseUp", event.position, event.button, event.click_count, event.modifiers);
+                        } else if !this.picking && this.bounds.contains(&event.position) {
+                            this.mouse(
+                                "mouseUp",
+                                event.position,
+                                event.button,
+                                event.click_count,
+                                event.modifiers,
+                            );
                         }
                     }),
                 )
@@ -264,7 +361,41 @@ impl Browser {
                     }),
                 );
         }
-        if self.inspecting {
+        let outline = if self.picking {
+            &self.hover_rect
+        } else {
+            &self.target["rect"]
+        };
+        if self.inspecting && !self.show_diagnostics && self.anchor.is_none() && outline.is_object()
+        {
+            let value =
+                |key: &str| px(outline[key].as_f64().unwrap_or_default() as f32 * self.zoom());
+            let start = self.displayed(point(value("x"), value("y")));
+            let end = self.displayed(point(
+                value("x") + value("width"),
+                value("y") + value("height"),
+            ));
+            let visible = Bounds::from_corners(start, end)
+                .intersect(&Bounds::new(self.offset, self.bounds.size));
+            if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                page = page.child(
+                    div()
+                        .absolute()
+                        .left(visible.origin.x)
+                        .top(visible.origin.y)
+                        .w(visible.size.width)
+                        .h(visible.size.height)
+                        .border_1()
+                        .border_color(cx.theme().colors().border_focused)
+                        .bg(cx.theme().colors().text_accent.opacity(if self.picking {
+                            0.14
+                        } else {
+                            0.06
+                        })),
+                );
+            }
+        }
+        if self.inspecting && !self.show_diagnostics {
             for note in &self.notes {
                 if note["stale"] == true || note["status"] == "resolved" {
                     continue;
@@ -275,15 +406,21 @@ impl Browser {
                 else {
                     continue;
                 };
-                let left =
-                    self.bounds.size.width * (x as f32 * self.zoom() / self.size.0.max(1) as f32);
-                let top =
-                    self.bounds.size.height * (y as f32 * self.zoom() / self.size.1.max(1) as f32);
+                let origin = self.displayed(point(
+                    px(x as f32 * self.zoom()),
+                    px(y as f32 * self.zoom()),
+                ));
+                if !self
+                    .bounds
+                    .contains(&(self.bounds.origin + origin - self.offset))
+                {
+                    continue;
+                }
                 page = page.child(
                     div()
                         .absolute()
-                        .left(left - px(8.))
-                        .top(top - px(8.))
+                        .left(origin.x - px(8.))
+                        .top(origin.y - px(8.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -297,14 +434,8 @@ impl Browser {
             }
         }
         page.when_some(self.anchor, |page, start| {
-            let displayed = |offset: Point<Pixels>| {
-                point(
-                    offset.x * (f32::from(self.bounds.size.width) / self.size.0.max(1) as f32),
-                    offset.y * (f32::from(self.bounds.size.height) / self.size.1.max(1) as f32),
-                )
-            };
-            let start = displayed(start);
-            let end = displayed(self.pointer);
+            let start = self.displayed(start);
+            let end = self.displayed(self.pointer);
             page.child(
                 div()
                     .absolute()
@@ -412,7 +543,8 @@ impl EntityInputHandler for Browser {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         Some(Bounds::new(
-            bounds.origin + point(self.pointer.x, self.pointer.y),
+            bounds.origin
+                + display_point(self.bounds, self.device.unwrap_or(self.size), self.pointer),
             size(px(1.), px(18.)),
         ))
     }
@@ -423,5 +555,41 @@ impl EntityInputHandler for Browser {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitted_page_maps_zoomed_pointer_and_ignores_gutters() {
+        let pane = Bounds::new(point(px(100.), px(50.)), size(px(800.), px(420.)));
+        let device = (400, 800);
+        let page = fitted(pane, Some(device));
+        assert_eq!(page.size, size(px(200.), px(400.)));
+        assert_eq!(page.origin, point(px(400.), px(60.)));
+        assert!(!page.contains(&point(px(399.), px(80.))));
+        let cursor = point(px(475.), px(185.));
+        let local = local_point(page, device, cursor);
+        assert_eq!(local, point(px(150.), px(250.)));
+        assert_eq!(display_point(page, device, local), cursor - page.origin);
+        let pick = pick_request(local, local, 1.25);
+        assert_eq!(pick, json!({"action":"pick","x":120.,"y":200.}));
+        assert_eq!(fitted(pane, None), pane);
+    }
+
+    #[test]
+    fn picking_tolerates_pointer_jitter_and_normalizes_reverse_drags() {
+        let start = point(px(110.), px(220.));
+        let click = pick_request(start, point(px(109.), px(218.)), 1.);
+        assert_eq!(click["x"], 110.);
+        assert_eq!(click["y"], 220.);
+        assert!(click.get("width").is_none());
+        let region = pick_request(start, point(px(60.), px(120.)), 1.25);
+        assert_eq!(
+            region,
+            json!({"action":"pick","x":48.,"y":96.,"width":40.,"height":80.})
+        );
     }
 }

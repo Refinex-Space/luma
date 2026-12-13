@@ -303,3 +303,64 @@ test('native previews start on a blank tab and restrict the initial navigation',
   await assert.rejects(snapshot(3), /Not shared/);
   await shutdown();
 });
+
+test('viewport, history and pointer feedback match the visible offscreen page', {
+  skip: runtime ? false : 'Set LUMA_BROWSER_RUNTIME to the Electron runtime directory',
+  timeout: 30000,
+}, async context => {
+  const origin = await serve(context, (request, response) => {
+    response.setHeader('Content-Type', 'text/html');
+    response.end(`<!doctype html><title>Page ${request.url}</title>
+      <meta name="viewport" content="width=device-width">
+      <style>body{height:2000px}button{position:absolute;left:100px;top:400px;width:100px;height:40px}</style>
+      <button id="target" onclick="document.title='Hit'">Pick</button>
+      <script>onresize = () => { if (innerWidth !== 1200 && location.hash === '#stable') document.title = 'Resized'; };</script>`);
+  });
+  const { command, packets, wait, send, shutdown } = startHost(context);
+  const run = request => command(1, 'run', { request });
+  send({ id: 1, op: 'create', scale: 2 });
+  await command(1, 'resize', { width: 540, height: 450 });
+  await run({ action: 'navigate', url: origin });
+  await run({ action: 'navigate', url: origin + '/next' });
+  await run({ action: 'scroll', y: 200 });
+  const point = { x: 150, y: 220 };
+  const hover = await run({ action: 'highlight', ...point });
+  const picked = await run({ action: 'pick', ...point });
+  assert.equal(picked.selector, '#target');
+  assert.deepEqual(hover, picked.rect);
+  assert.equal(hover.y, 200);
+  const visible = await run({ action: 'screenshot', copyVisible: true });
+  const png = Buffer.from(visible.data, 'base64');
+  assert.equal(png.readUInt32BE(16), 1080);
+  assert.equal(png.readUInt32BE(20), 900);
+  const start = packets.length;
+  await run({ action: 'emulate', width: 320, height: 640, mobile: true });
+  await wait(start, 'portrait surface', item => item.event === 'frame' && item.width === 640 && item.height === 1280);
+  assert.equal((await run({ action: 'snapshot' })).viewport.height, 640);
+  const rect = (await run({ action: 'inspect', selector: '#target' })).rect;
+  const location = { x: rect.x + 50, y: rect.y + 20 };
+  assert.equal((await run({ action: 'pick', ...location })).selector, '#target');
+  for (const type of ['mouseDown', 'mouseUp']) {
+    await command(1, 'input', { event: { type, button: 'left', ...location, clickCount: 1, modifiers: [] } });
+  }
+  await wait(start, 'mobile hit', item => item.event === 'state' && item.title === 'Hit');
+  await run({ action: 'emulate', width: 640, height: 320, mobile: true });
+  await wait(start, 'landscape surface', item => item.event === 'frame' && item.width === 1280 && item.height === 640);
+  const restored = packets.length;
+  await run({ action: 'emulate' });
+  await wait(restored, 'restored window', item => item.event === 'frame' && item.width === 1080 && item.height === 900);
+  await command(1, 'history');
+  const history = await wait(start, 'history', item => item.event === 'history');
+  assert.equal(history.entries.at(-1).title, 'Hit');
+  assert.equal(history.entries.at(-1).current, true);
+  await command(1, 'visit', { index: history.entries[0].index, url: origin + '/' });
+  await wait(start, 'back to first entry', item => item.event === 'state' && item.url === origin + '/' && item.forward);
+  await command(1, 'resize', { width: 1200, height: 300 });
+  await run({ action: 'navigate', url: origin + '/#stable' });
+  const beforeCopy = packets.length;
+  const large = await run({ action: 'screenshot', copyVisible: true });
+  assert.equal(Buffer.from(large.data, 'base64').readUInt32BE(16), 2048);
+  assert.equal((await run({ action: 'snapshot' })).viewport.width, 1200);
+  assert.ok(!packets.slice(beforeCopy).some(item => item.title === 'Resized'));
+  await shutdown();
+});

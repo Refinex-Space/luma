@@ -102,7 +102,7 @@ function inspectDocument(redact, safeUrl, prefix) {
     }
     if (!element) throw new Error('No matching element.');
     if (sensitive(element)) throw new Error('Protected form control.');
-    return { element, ref: remember(element) };
+    return { element, ref: request.action === 'highlight' ? undefined : remember(element) };
   }
 
   function bounds({ element, region }) {
@@ -384,10 +384,17 @@ function inspectDocument(redact, safeUrl, prefix) {
       case 'focus':
         if (resolve(request.ref).element !== document.activeElement) throw new Error('Focus changed.');
         return true;
-      case 'markers': return Array.from(annotations.values(), note => {
-        const { id, stale, target } = summary(note);
-        return { id, stale, rect: stale ? undefined : target.rect };
-      });
+      case 'markers': {
+        const markers = Array.from(annotations.values(), note => {
+          const { id, ref, stale, target } = summary(note);
+          return { id, ref, stale, rect: stale ? undefined : target.rect };
+        });
+        if (request.ref && !annotations.has(request.ref)) {
+          const { ref, stale, target } = summary({ ref: request.ref, target: {} });
+          markers.push({ ref, stale, rect: stale ? undefined : target.rect });
+        }
+        return markers;
+      }
       case 'annotations': return Array.from(annotations.values(), summary);
       case 'annotate': {
         const item = resolve(request.ref);
@@ -910,22 +917,25 @@ module.exports = function createInspector(contents) {
         annotationNumber = Math.max(annotationNumber, Number(note.id));
         return note;
       }
-      case 'highlight': {
-        await send('DOM.enable');
-        await send('Overlay.enable');
-        if (!ref && !selector && request.x === undefined) {
-          await send('Overlay.hideHighlight');
-        } else {
-          const rect = await dispatch(request);
-          await send('Overlay.highlightRect', {
-            x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height),
-            color: { r: 30, g: 145, b: 245, a: 0.18 }, outlineColor: { r: 30, g: 145, b: 245, a: 1 },
-          });
-        }
-        return true;
-      }
+      case 'highlight':
+        return ref || selector || request.x !== undefined ? dispatch(request) : null;
       case 'screenshot': {
         const clip = await captureClip();
+        // Capturing a scaled CDP clip can temporarily resize the surface. For
+        // the user's visible page copy the validated compositor frame instead.
+        if (request.copyVisible && ref == null && !selector && request.width === undefined) {
+          check();
+          const image = await contents.capturePage();
+          if (image.isEmpty()) throw new Error('Empty screenshot.');
+          const factor = image.getScaleFactors().at(-1) || 1;
+          const { width, height } = image.getSize(factor);
+          const scaled = Math.max(width, height) > 2048
+            ? image.resize(width > height ? { width: 2048 } : { height: 2048 })
+            : image;
+          const data = scaled.toPNG().toString('base64');
+          if (data.length > 6 * 1024 * 1024) throw new Error('Capture too large. Choose a smaller region.');
+          return { data };
+        }
         const { data } = await send('Page.captureScreenshot', { format: 'png', clip, captureBeyondViewport: true });
         if (data.length > 6 * 1024 * 1024) throw new Error('Capture too large. Choose a smaller region.');
         return { data };
