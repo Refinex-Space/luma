@@ -1,3 +1,4 @@
+pub mod browser;
 mod db;
 mod global_skills;
 mod legacy_thread;

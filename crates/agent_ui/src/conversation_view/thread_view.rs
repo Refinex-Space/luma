@@ -7797,162 +7797,140 @@ impl ThreadView {
                     return Empty.into_any_element();
                 };
 
-                let editing = self.editing_message == Some(entry_ix);
-                let editor_focus = editor.focus_handle(cx).is_focused(window);
-                let focus_border = cx.theme().colors().border_focused;
-                // Drop shadows render as a dark halo on transparent windows.
-                let opaque_window = cx.theme().window_background_appearance()
-                    == gpui::WindowBackgroundAppearance::Opaque;
-
-                let is_subagent = self.is_subagent();
-                let can_rewind = self
-                    .thread
-                    .read(cx)
-                    .can_rewind_to(message.client_id.as_ref(), cx);
-                let source_is_representable = message
-                    .content
-                    .source_blocks()
-                    .iter()
-                    .all(acp_thread::content::can_convert_to_v1);
-                let is_editable = can_rewind && source_is_representable;
-                let agent_name = if is_subagent {
-                    "subagents".into()
-                } else {
-                    self.agent_id.clone()
+                let editable = self.can_edit_user_message(entry_ix, cx);
+                let editing = editable && self.editing_message == Some(entry_ix);
+                let focused = editor.focus_handle(cx).is_focused(window);
+                let colors = cx.theme().colors();
+                let width = match message.content.source_blocks() {
+                    [acp_v2::ContentBlock::Text(text)] if !editing => {
+                        MessageEditor::transcript_text_width(&text.text, window, cx)
+                    }
+                    _ => None,
                 };
-
+                let bubble = div()
+                    .debug_selector(move || format!("user-message-bubble-{entry_ix}"))
+                    .w_full()
+                    .when_some(width, |bubble, width| bubble.w(width + window.rem_size()))
+                    .max_w(relative(if editing { 1. } else { 0.86 }))
+                    .rounded(rems(1.25))
+                    .pl_3()
+                    .pr_1()
+                    .py_2()
+                    .bg(colors.text.opacity(if cx.theme().appearance().is_light() {
+                        0.055
+                    } else {
+                        0.09
+                    }))
+                    .when(editing, |bubble| {
+                        bubble.border_1().border_color(if focused {
+                            colors.border_focused
+                        } else {
+                            colors.border
+                        })
+                    })
+                    .child(editor.clone());
+                let actions = h_flex().h_6().gap_0p5().pr_1();
+                let actions = if editing {
+                    actions
+                        .child(
+                            IconButton::new("cancel", IconName::Close)
+                                .tooltip(Tooltip::text(ui::t("Cancel")))
+                                .aria_label(ui::t("Cancel"))
+                                .icon_color(Color::Muted)
+                                .icon_size(IconSize::Small)
+                                .disabled(self.is_loading_contents)
+                                .on_click(cx.listener(Self::cancel_editing)),
+                        )
+                        .map(|actions| {
+                            if self.is_loading_contents {
+                                actions.child(
+                                    div()
+                                        .id("loading-edited-message-content")
+                                        .tooltip(Tooltip::text(ui::t("Loading Added Context…")))
+                                        .child(loading_contents_spinner(IconSize::Small)),
+                                )
+                            } else {
+                                actions.child(
+                                    IconButton::new("regenerate", IconName::Return)
+                                        .icon_color(Color::Accent)
+                                        .icon_size(IconSize::Small)
+                                        .aria_label(ui::t("Send Message"))
+                                        .tooltip(Tooltip::text(ui::t(
+                                            "Editing will restart the thread from this point.",
+                                        )))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.regenerate(entry_ix, editor.clone(), window, cx);
+                                        })),
+                                )
+                            }
+                        })
+                } else {
+                    let thread = self.thread.clone();
+                    let copy = CopyButton::new(("copy-user-message", entry_ix), "")
+                        .icon_size(IconSize::Small)
+                        .tooltip_label(ui::t("Copy Message"))
+                        .custom_on_click(move |_, cx| {
+                            if let Some(message) = thread
+                                .read(cx)
+                                .entries()
+                                .get(entry_ix)
+                                .and_then(AgentThreadEntry::user_message)
+                            {
+                                let text = Self::submission_text_parts(
+                                    message.content.source_blocks(),
+                                    "\n",
+                                )
+                                .collect::<String>();
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        });
+                    actions
+                        .when(!focused, |actions| actions.visible_on_hover("user-message"))
+                        .child(div().debug_selector(move || format!("copy-user-message-{entry_ix}")).child(copy))
+                        .when(editable, |actions| {
+                            let focus = editor.focus_handle(cx);
+                            actions.child(
+                                div().debug_selector(move || format!("edit-user-message-{entry_ix}")).child(
+                                    IconButton::new("edit", IconName::Pencil)
+                                        .icon_size(IconSize::Small)
+                                        .icon_color(Color::Muted)
+                                        .aria_label(ui::t("Edit Message"))
+                                        .tooltip(Tooltip::text(ui::t("Edit Message")))
+                                        .on_click(move |_, window, cx| focus.focus(window, cx)),
+                                ),
+                            )
+                        })
+                        .when(!editable && focused, |actions| {
+                            let supported = message.content.source_blocks().iter().all(acp_thread::content::can_convert_to_v1);
+                            actions.child(
+                                IconButton::new("non_editable", IconName::PencilUnavailable)
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted)
+                                    .tooltip(Tooltip::text(if supported {
+                                        ui::t("Unavailable Editing")
+                                    } else {
+                                        ui::t("This message contains unsupported content and cannot be edited or resent.")
+                                    })),
+                            )
+                        })
+                };
                 v_flex()
                     .id(("user_message", entry_ix))
-                    .map(|this| {
-                        if is_first_indented {
-                            this.pt_0p5()
-                        } else {
-                            this.pt_2()
-                        }
-                    })
-                    .pb_3()
-                    .px_2()
-                    .gap_1p5()
+                    .debug_selector(move || format!("user-message-row-{entry_ix}"))
                     .w_full()
+                    .items_end()
+                    .px_4()
+                    .pt_2()
+                    .when(is_first_indented, |this| this.pt_0p5())
+                    .pb_1()
                     .child(
-                        div()
-                            .relative()
-                            .child(
-                                div()
-                                    .py_3()
-                                    .px_2()
-                                    .rounded_md()
-                                    .bg(cx.theme().colors().editor_background)
-                                    .border_1()
-                                    .when(is_indented, |this| {
-                                        this.py_2().px_2().when(opaque_window, |this| {
-                                            this.shadow_sm()
-                                        })
-                                    })
-                                    .border_color(cx.theme().colors().border)
-                                    .map(|this| {
-                                        if !is_editable {
-                                            if is_subagent {
-                                                return this.border_dashed();
-                                            }
-                                            return this;
-                                        }
-                                        if editing && editor_focus {
-                                            return this.border_color(focus_border);
-                                        }
-                                        if editing && !editor_focus {
-                                            return this.border_dashed()
-                                        }
-                                        this.when(opaque_window, |this| this.shadow_md())
-                                            .hover(|s| {
-                                                s.border_color(focus_border.opacity(0.8))
-                                            })
-                                    })
-                                    .text_xs()
-                                    .child(editor.clone().into_any_element())
-                            )
-                            .when(editor_focus, |this| {
-                                let base_container = h_flex()
-                                    .absolute()
-                                    .top_neg_3p5()
-                                    .right_3()
-                                    .gap_1()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(cx.theme().colors().border)
-                                    .bg(cx.theme().colors().editor_background)
-                                    .overflow_hidden();
-
-                                let is_loading_contents = self.is_loading_contents;
-                                if is_editable {
-                                    this.child(
-                                        base_container
-                                            .child(
-                                                IconButton::new("cancel", IconName::Close)
-                                                    .disabled(is_loading_contents)
-                                                    .icon_color(Color::Error)
-                                                    .icon_size(IconSize::XSmall)
-                                                    .on_click(cx.listener(Self::cancel_editing))
-                                            )
-                                            .child(
-                                                if is_loading_contents {
-                                                    div()
-                                                        .id("loading-edited-message-content")
-                                                        .tooltip(Tooltip::text(ui::t("Loading Added Context…")))
-                                                        .child(loading_contents_spinner(IconSize::XSmall))
-                                                        .into_any_element()
-                                                } else {
-                                                    IconButton::new("regenerate", IconName::Return)
-                                                        .icon_color(Color::Muted)
-                                                        .icon_size(IconSize::XSmall)
-                                                        .tooltip(Tooltip::text(
-                                                            ui::t("Editing will restart the thread from this point.")
-                                                        ))
-                                                        .on_click(cx.listener({
-                                                            let editor = editor.clone();
-                                                            move |this, _, window, cx| {
-                                                                this.regenerate(
-                                                                    entry_ix, editor.clone(), window, cx,
-                                                                );
-                                                            }
-                                                        })).into_any_element()
-                                                }
-                                            )
-                                    )
-                                } else {
-                                    this.child(
-                                        base_container
-                                            .border_dashed()
-                                            .child(IconButton::new("non_editable", IconName::PencilUnavailable)
-                                                .icon_size(IconSize::Small)
-                                                .icon_color(Color::Muted)
-                                                .style(ButtonStyle::Transparent)
-                                                .tooltip(Tooltip::element({
-                                                    let agent_name = agent_name.clone();
-                                                    move |_, _| {
-                                                        v_flex()
-                                                            .gap_1()
-                                                            .child(Label::new(ui::t("Unavailable Editing")))
-                                                            .child(
-                                                                div().max_w_64().child(
-                                                                    Label::new(if source_is_representable {
-                                                                        format!(
-                                                                            "Editing previous messages is not available for {} yet.",
-                                                                            agent_name
-                                                                        )
-                                                                    } else {
-                                                                        ui::t("This message contains unsupported content and cannot be edited or resent.").to_string()
-                                                                    })
-                                                                    .size(LabelSize::Small)
-                                                                    .color(Color::Muted),
-                                                                ),
-                                                            )
-                                                            .into_any_element()
-                                                    }
-                                                }))),
-                                    )
-                                }
-                            }),
+                        v_flex()
+                            .w_full()
+                            .items_end()
+                            .group("user-message")
+                            .gap_0p5()
+                            .child(bubble)
+                            .child(actions),
                     )
                     .into_any()
             }
@@ -11312,6 +11290,15 @@ impl ThreadView {
         }
     }
 
+    fn permission_choice_label(choice: &PermissionOptionChoice) -> SharedString {
+        let label = choice.label();
+        if label == "Only this time" {
+            ui::t("Only this time").into()
+        } else {
+            label
+        }
+    }
+
     fn render_permission_buttons_with_dropdown(
         &self,
         is_first: bool,
@@ -11342,7 +11329,7 @@ impl ThreadView {
                 choices
                     .get(selected_index)
                     .or(choices.last())
-                    .map(|choice| choice.label())
+                    .map(Self::permission_choice_label)
                     .unwrap_or_else(|| ui::t("Only this time").into())
             };
         let permission_buttons_selector = {
@@ -11469,7 +11456,7 @@ impl ThreadView {
         let menu_options: Vec<(usize, SharedString)> = choices
             .iter()
             .enumerate()
-            .map(|(i, choice)| (i, choice.label()))
+            .map(|(i, choice)| (i, Self::permission_choice_label(choice)))
             .collect();
 
         let permission_dropdown_handle = self.permission_dropdown_handle.clone();
@@ -11549,7 +11536,7 @@ impl ThreadView {
         let menu_options: Vec<(usize, SharedString)> = choices
             .iter()
             .enumerate()
-            .map(|(i, choice)| (i, choice.label()))
+            .map(|(i, choice)| (i, Self::permission_choice_label(choice)))
             .collect();
 
         let pattern_options: Vec<(usize, SharedString)> = patterns

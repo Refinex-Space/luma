@@ -358,6 +358,7 @@ impl EntryViewState {
                             window,
                             cx,
                         );
+                        editor.in_transcript = true;
                         if !is_editable {
                             editor.set_read_only(true, cx);
                         }

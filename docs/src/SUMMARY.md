@@ -27,6 +27,7 @@
   - [Tasks](./tasks.md)
   - [Debugger](./debugger.md)
   - [REPL](./repl.md)
+- [Browser](./browser.md)
 - [Database](./database.md)
 - [Git](./git.md)
 - [Modelines](./modelines.md)
@@ -227,6 +228,7 @@
 # Developing Luma
 
 - [Developing Luma](./development.md)
+  - [Browser internals](./development/browser.md)
   - [Database internals](./development/database.md)
   - [Code Quality internals](./development/code-quality.md)
   - [Build the Code Quality bundle](./development/code-quality-bundle.md)

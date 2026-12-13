@@ -278,6 +278,8 @@ impl Default for ActivateNextItem {
     }
 }
 
+actions!(browser, [OpenBrowser]);
+
 actions!(
     pane,
     [
@@ -4437,6 +4439,7 @@ fn default_render_tab_bar_buttons(
                             )
                             .action(ui::t("Search Symbols"), ToggleProjectSymbols.boxed_clone())
                             .separator()
+                            .action(ui::t("New browser tab"), OpenBrowser.boxed_clone())
                             .action(ui::t("New Terminal"), NewTerminal::default().boxed_clone())
                             .action(
                                 ui::t("New Center Terminal"),

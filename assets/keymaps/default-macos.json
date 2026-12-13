@@ -1,4 +1,15 @@
 [
+  {
+    "context": "Browser",
+    "bindings": {
+      "cmd-l": "browser::FocusAddress",
+      "cmd-r": "browser::ReloadPage",
+      "cmd-f": "browser::FindInPage",
+      "cmd-t": "browser::OpenBrowser",
+      "cmd-shift-t": "browser::ReopenClosedTab",
+      "f12": "browser::ToggleDevTools"
+    }
+  },
   // Standard macOS bindings
   {
     "use_key_equivalents": true,

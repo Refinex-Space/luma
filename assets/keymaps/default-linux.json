@@ -1,4 +1,15 @@
 [
+  {
+    "context": "Browser",
+    "bindings": {
+      "ctrl-l": "browser::FocusAddress",
+      "ctrl-r": "browser::ReloadPage",
+      "ctrl-f": "browser::FindInPage",
+      "ctrl-t": "browser::OpenBrowser",
+      "ctrl-shift-t": "browser::ReopenClosedTab",
+      "f12": "browser::ToggleDevTools"
+    }
+  },
   // Standard Linux bindings
   {
     "bindings": {

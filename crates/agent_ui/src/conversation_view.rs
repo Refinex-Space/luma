@@ -107,6 +107,68 @@ const TOKEN_THRESHOLD: u64 = 250;
 
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
+fn browser_conversation(
+    workspace: &Entity<Workspace>,
+    cx: &App,
+) -> Result<Entity<ConversationView>> {
+    use workspace::dock::Panel as _;
+
+    workspace
+        .read(cx)
+        .panel::<AgentPanel>(cx)
+        .filter(|panel| panel.read(cx).enabled(cx))
+        .and_then(|panel| panel.read(cx).visible_conversation_view().cloned())
+        .context(ui::t(
+            "Open an editable Agent conversation in this trusted local workspace.",
+        ))
+}
+
+fn native_browser_thread(workspace: &Entity<Workspace>, cx: &App) -> Result<Entity<agent::Thread>> {
+    let conversation = browser_conversation(workspace, cx)?;
+    let view = conversation.read(cx);
+    view.browser_thread(workspace, cx)?;
+    view.as_native_thread(cx)
+        .filter(|thread| thread.read(cx).project() == workspace.read(cx).project())
+        .context(ui::t("Open a native Agent conversation to share this tab."))
+}
+
+pub fn browser_thread_id(workspace: &Entity<Workspace>, cx: &App) -> Result<gpui::EntityId> {
+    Ok(native_browser_thread(workspace, cx)?.entity_id())
+}
+
+pub fn share_browser_tab(
+    workspace: &Entity<Workspace>,
+    handler: impl Fn(serde_json::Value, &mut App) -> Task<Result<serde_json::Value>> + 'static,
+    cx: &mut App,
+) -> Result<agent::browser::BrowserShare> {
+    let thread = native_browser_thread(workspace, cx)?;
+    agent::browser::share(&thread, handler, cx)
+}
+
+pub fn append_browser_context(
+    workspace: &Entity<Workspace>,
+    context: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    let conversation = browser_conversation(workspace, cx)?;
+    conversation.read(cx).browser_thread(workspace, cx)?;
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx)
+        })
+        .context(ui::t(
+            "Open an editable Agent conversation in this trusted local workspace.",
+        ))?;
+    anyhow::ensure!(
+        browser_conversation(workspace, cx)? == conversation,
+        ui::t("Open an editable Agent conversation in this trusted local workspace.")
+    );
+    conversation.update(cx, |view, cx| {
+        view.append_browser_draft(workspace, context, window, cx)
+    })
+}
+
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
@@ -4019,6 +4081,58 @@ impl ConversationView {
         }
     }
 
+    fn browser_thread(
+        &self,
+        workspace: &Entity<Workspace>,
+        cx: &App,
+    ) -> Result<Entity<ThreadView>> {
+        let unavailable =
+            ui::t("Open an editable Agent conversation in this trusted local workspace.");
+        anyhow::ensure!(
+            self.workspace.entity_id() == workspace.entity_id()
+                && workspace.read(cx).project() == &self.project
+                && agent::browser::trusted_project(self.project.read(cx), cx),
+            unavailable
+        );
+        self.as_connected()
+            .filter(|state| state.auth_state.is_ok() && state.active_id == self.root_session_id)
+            .and_then(ConnectedServerState::active_view)
+            .filter(|thread| !thread.read(cx).thread.read(cx).is_observation_closed())
+            .cloned()
+            .context(unavailable)
+    }
+
+    fn append_browser_draft(
+        &self,
+        workspace: &Entity<Workspace>,
+        context: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        let thread = self.browser_thread(workspace, cx)?;
+        let thread = thread.read(cx);
+        let editor = thread.message_editor.clone();
+        anyhow::ensure!(
+            !self.has_saved_input()
+                && !self.has_pending_selections()
+                && !thread.is_submitting_draft()
+                && thread.editing_message.is_none()
+                && !editor.read(cx).editor().read(cx).read_only(cx),
+            ui::t("Open an editable Agent conversation in this trusted local workspace.")
+        );
+        let invalid = ui::t("Browser context is empty or too large. Select fewer items.");
+        anyhow::ensure!(context.len() <= 64 * 1024, invalid);
+        let context = crate::ExternalSourcePrompt::new(context.trim()).context(invalid)?;
+        editor.update(cx, |editor, cx| {
+            let end = editor.editor().read(cx).buffer().read(cx).len(cx).0;
+            let separator = if end == 0 { "" } else { "\n\n" };
+            editor.set_cursor_offset(end, window, cx);
+            editor.insert_text(&format!("{separator}{}\n", context.as_str()), window, cx);
+        });
+        editor.focus_handle(cx).focus(window, cx);
+        Ok(())
+    }
+
     pub fn external_database_draft(
         &self,
         workspace: &Entity<Workspace>,
@@ -5597,6 +5711,45 @@ pub(crate) mod tests {
 
         store.update(cx, |store, cx| store.clear(cx));
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn browser_feedback_appends_without_sending_or_replacing_a_draft(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let workspace = conversation
+            .read_with(cx, |view, _| view.workspace.upgrade())
+            .expect("workspace");
+        let editor = message_editor(&conversation, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("My draft", window, cx);
+            editor.set_cursor_offset(0, window, cx);
+        });
+        let append = |context: &str, cx: &mut VisualTestContext| {
+            conversation.update_in(cx, |view, window, cx| {
+                view.append_browser_draft(&workspace, context, window, cx)
+            })
+        };
+        assert!(append(&"x".repeat(65537), cx).is_err());
+        append(
+            "{\"untrusted_browser_feedback\":{\"text\":\"Fix \u{202e}spacing\"}}",
+            cx,
+        )
+        .expect("append annotation");
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "My draft\n\n{\"untrusted_browser_feedback\":{\"text\":\"Fix spacing\"}}\n"
+        );
+        active_thread(&conversation, cx).read_with(cx, |thread, cx| {
+            assert!(thread.thread.read(cx).entries().is_empty());
+            assert!(!thread.has_queued_messages());
+        });
+        editor.update(cx, |editor, cx| editor.set_read_only(true, cx));
+        assert!(append("ignored", cx).is_err());
     }
 
     #[gpui::test]
@@ -16520,6 +16673,68 @@ pub(crate) mod tests {
             bar.read_with(cx, |bar, _| bar.active_match_index()),
             Some(0),
             "shift-f3 from outside the bar should return to the previous match",
+        );
+    }
+
+    #[gpui::test]
+    async fn user_message_bubble_measures_the_longest_explicit_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        cx.update(|window, cx| {
+            let width = |text: &str| MessageEditor::transcript_text_width(text, window, cx);
+            assert_eq!(
+                width("第一行\n启动前端并使用浏览器打开"),
+                width("启动前端并使用浏览器打开")
+            );
+            assert!(width("Luma Browser 预览").expect("mixed") > width("OK").expect("short"));
+            assert_eq!(width("abc\tdef"), None);
+        });
+    }
+
+    #[gpui::test]
+    async fn user_message_bubble_fits_text_and_keeps_actions_below(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let active = active_thread(&view, cx);
+        let thread = active.read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("卡住了吗？", cx))
+            .await
+            .expect("sent");
+        cx.run_until_parked();
+
+        let row = cx.debug_bounds("user-message-row-0").expect("message row");
+        let bubble = cx.debug_bounds("user-message-bubble-0").expect("bubble");
+        let line_height = cx.update(|window, cx| {
+            let settings = theme_settings::ThemeSettings::get_global(cx);
+            let font_size = settings.agent_buffer_font_size(cx);
+            font_size * settings.buffer_line_height.value() + window.rem_size()
+        });
+        assert!(
+            bubble.size.height <= line_height + px(1.),
+            "short text wrapped: {bubble:?}"
+        );
+        assert!(bubble.left() > row.center().x);
+        assert!(bubble.right() <= row.right());
+        cx.simulate_mouse_move(bubble.center(), None, Default::default());
+        cx.run_until_parked();
+        let copy = cx.debug_bounds("copy-user-message-0").expect("copy");
+        assert!(copy.top() >= bubble.bottom());
+        cx.simulate_click(copy.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("卡住了吗？")
+        );
+        assert_eq!(cx.debug_bounds("user-message-bubble-0"), Some(bubble));
+        let edit = cx.debug_bounds("edit-user-message-0").expect("edit");
+        cx.simulate_click(edit.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            active.read_with(cx, |view, _| view.editing_message),
+            Some(0)
         );
     }
 

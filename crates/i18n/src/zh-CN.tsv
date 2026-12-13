@@ -111,6 +111,7 @@ Add co-authored-by	添加共同作者
 Add code block	添加代码块
 Add code cell	添加代码单元格
 Add comment	添加评论
+Add diagnostics to Agent draft	将诊断信息添加到智能体草稿
 Add domain (e.g. github.com or *.npmjs.org)…	添加域名（如 github.com 或 *.npmjs.org）…
 Add issue and affected lines to Agent draft	将问题和相关代码行添加到智能体草稿
 Add markdown block	添加 Markdown 块
@@ -126,11 +127,13 @@ Add to .git/info/exclude	添加到 .git/info/exclude
 Add to .gitignore	添加到 .gitignore
 Add to Agent	添加到智能体
 Add to Agent Thread	添加到智能体会话
+Add to Agent draft	添加到智能体草稿
 Add to Favorites	添加到收藏
 Add to Watch	添加到监视
 Add to draft	添加到草稿
 Add your feedback…	填写反馈…
 Add your own keys to use AI without signing in.	添加自己的密钥，无需登录即可使用 AI。
+Added to the Agent draft	已添加到智能体草稿
 Additional code actions to run when formatting.	格式化时额外执行的代码操作。
 Admin	管理员
 Advanced Settings	高级设置
@@ -159,6 +162,7 @@ Agent access · Metadata only	智能体权限 · 仅元数据
 Agent connection lost. Reconnect to restore the conversation.	与智能体的连接已断开。请重新连接以恢复对话。
 Agent name is required.	请输入智能体名称。
 Agent refused to respond to this request	智能体拒绝响应此请求
+Agent sharing	正在与智能体共享
 Agent stopped at the output token limit	智能体已达到输出词元上限并停止
 Agent stopped because of an error	智能体因错误停止
 Agent stopped due to an error	智能体因错误停止
@@ -188,6 +192,7 @@ Allow	允许
 Allow All Domains	允许访问所有域名
 Allow All File System Writes	允许写入整个文件系统
 Allow Rewrap	允许重新换行
+Allow reading text, screenshots and diagnostics, entering data and clicking controls. Actions can change server data. Revoke access from the toolbar.	允许读取文本、截图和诊断信息，输入数据和点击控件。操作可能改变服务器数据。可在工具栏撤销访问。
 Allow sending requests to Anthropic models that cannot be offered with Zero Data Retention.	允许向不支持零数据保留的 Anthropic 模型发送请求。
 Allowed	允许
 Allowed Domains	允许的域名
@@ -224,6 +229,7 @@ Analyzed Files	已分析的文件
 Analyzer Log Level	分析器日志级别
 Analyzing	正在分析
 Analyzing…	正在分析…
+Annotations	批注
 Anthropic Data Retention	Anthropic 数据保留
 Anthropic will retain inference logs.	Anthropic 将保留推理日志。
 Any number of settings profiles that are temporarily applied on top of your existing user settings.	可创建多个配置文件，临时覆盖现有用户设置。
@@ -344,6 +350,10 @@ Breakpoints	断点
 Browse GGUF Models	浏览 GGUF 模型
 Browse data	浏览数据
 Browse your GitHub repositories. Settings and extensions stay on this device.	浏览你的 GitHub 仓库。设置和扩展只保存在本机。
+Browser	浏览器
+Browser context is empty or too large. Select fewer items.	浏览器上下文为空或过大，请减少所选内容。
+Browser controls	浏览器选项
+Browser stopped. Check the Chromium runtime and retry.	浏览器已停止。请检查 Chromium 运行时后重试。
 Buffer Diagnostics	缓冲区诊断
 Buffer Font	编辑器字体
 Buffer Font Family	编辑器字体系列
@@ -357,6 +367,8 @@ Button Layout	按钮布局
 C support is built-in to Luma!	Luma 已内置 C 语言支持！
 C++ support is built-in to Luma!	Luma 已内置 C++ 支持！
 CLI Default Open Behavior	命令行默认打开方式
+CSS property	CSS 属性
+CSS value	CSS 值
 Call Diagnostics	通话诊断
 Call failed	通话失败
 Calling	正在呼叫
@@ -645,6 +657,7 @@ Continue	继续
 Continue Iterating	继续迭代
 Continue Program	继续运行程序
 Continue Thread	继续执行线程
+Open a local preview or control a shared browser tab	打开本地预览或控制已共享的浏览器标签页
 Control characters are not supported in imports	导入数据不能包含控制字符
 Control when to show the active encoding in the status bar.	选择何时在状态栏中显示当前编码。
 Control whether Git status is shown in the editor's gutter.	在编辑器行号栏中显示 Git 状态。
@@ -690,6 +703,7 @@ Copy File Permalink	复制文件永久链接
 Copy Full Error	复制完整错误
 Copy Link	复制链接
 Copy Link to Section	复制此节链接
+Copy MCP endpoint	复制 MCP 共享编号
 Copy Message	复制消息
 Copy Name	复制名称
 Copy On Select	选中时复制
@@ -716,8 +730,10 @@ Copy as Markdown	复制为 Markdown
 Copy differences	复制差异
 Copy into an empty composer. The saved submission is kept until discarded.	复制到空白输入框。提交记录将保留，直到手动丢弃。
 Copy name	复制名称
+Copy page screenshot	复制页面截图
 Copy qualified name	复制限定名
 Copy selection	复制选区
+Copy selection screenshot	复制选区截图
 Copy text	复制文本
 Copy the draft and paste it on the hosting site.	复制草稿后可在代码托管平台粘贴。
 Copy the original content and receipt evidence as JSON	将原始内容和回执证据复制为 JSON
@@ -916,6 +932,7 @@ Delete Row	删除行
 Delete Skill	删除技能
 Delete Thread	删除会话
 Delete Worktree	删除工作树
+Delete annotation	删除批注
 Delete cell	删除单元格
 Delete document…	删除文档…
 Delete from Recent Tasks	从最近任务中删除
@@ -927,6 +944,7 @@ Demote to Member	降为成员
 Deny	拒绝
 Deny all pending requests	拒绝所有待处理请求
 Describe object	查看对象结构
+Describe the change	描述修改要求
 Description	描述
 Detach	分离
 Details	详情
@@ -994,6 +1012,7 @@ Discard local copies only; does not cancel agent work	仅丢弃本地副本，�
 Discard this draft?	放弃此草稿？
 Disconnect	断开连接
 Disconnect GitHub CLI	断开 GitHub CLI
+Disconnect MCP	断开 MCP
 Disconnected	已断开连接
 Disconnected from SSH host	与 SSH 主机的连接已断开
 Disconnected from Zed collaboration	与 Zed 协作服务的连接已断开
@@ -1151,6 +1170,7 @@ Enable or disable analysis by lowercase file extension, without the dot.	按小�
 Enable or disable rules and set parameters by rule key.	按规则键启用或禁用规则并设置参数。
 Enable smartcase searching in Vim mode.	在 Vim 模式下启用智能大小写搜索。
 Enable text, syntax, or semantic highlights in the toolbar	请在工具栏启用文本、语法或语义高亮
+Enable the browser tool in the current Agent profile.	请在当前智能体配置中启用浏览器工具。
 Enable to Use	启用以使用
 Enable to show entries in tree view list, disable to show in flat view list.	开启后以树形列表显示条目，关闭后以平铺列表显示。
 Enabled	已启用
@@ -1170,6 +1190,7 @@ Enter a name for this remote…	输入远程仓库名称…
 Enter a query	请输入查询语句
 Enter a tool input to test your rules…	输入工具参数以测试规则…
 Enter a valid GitHub URL	请输入有效的 GitHub URL
+Enter address	输入地址
 Enter an absolute folder path	请输入文件夹的绝对路径
 Enter bookmark label (Optional)	输入书签标签（可选）
 Enter client secret (leave empty for public clients)	输入客户端密钥（公共客户端请留空）
@@ -1392,6 +1413,7 @@ Find heading	查找标题
 Find in Folder…	在文件夹中查找…
 Find in Project	在项目中查找
 Find in Results	在结果中查找
+Find in page	在页面中查找
 Find references	查找引用
 Finding files…	正在查找文件…
 Finish Setup	完成设置
@@ -1784,6 +1806,7 @@ Invalid SQL tokens	SQL 词法错误
 Invalid SSH port	SSH 端口无效
 Invalid SSH server or user	SSH 服务器或用户名无效
 Invalid URL in settings.	设置中的 URL 无效。
+Invalid browser address	浏览器地址无效
 Invalid cluster node or missing TLS	集群节点无效或未启用 TLS
 Invalid cluster port	集群端口无效
 Invalid credential encoding	凭据编码无效
@@ -1917,6 +1940,7 @@ List	列表
 List the other Redis primary nodes	请列出其余 Redis 主节点
 Lists all active breakpoints set in the code	列出代码中的所有活动断点
 Lists all source files currently loaded and used by the debugger	列出调试器当前加载和使用的所有源文件
+Live CSS	临时样式
 Load File Snapshot	加载文件快照
 Load Full Snapshot	加载完整快照
 Loading	正在加载
@@ -1963,6 +1987,9 @@ MCP Server Commands	MCP 服务器命令
 MCP Server Timeout	MCP 服务器超时
 MCP Server integrations from installing	安装 MCP 服务器集成
 MCP Servers	MCP 服务器
+MCP connected	MCP 已连接
+MCP endpoint copied. Approve the connecting client separately.	MCP 共享编号已复制。还需单独确认连接的客户端。
+MCP sharing	正在通过 MCP 共享
 Main Agent	主智能体
 Make Channel Private	将频道设为私有
 Make Channel Public	将频道设为公开
@@ -2115,6 +2142,7 @@ New Thread In…	在此新建会话…
 New Version Available	有新版本可用
 New Window	新建窗口
 New branch name	新分支名
+New browser tab	新建浏览器标签页
 New data source	新建数据源
 New message	新消息
 New…	新建…
@@ -2126,6 +2154,7 @@ Next Problem	下一个问题
 Next Signature	下一个签名
 Next columns	下一组列
 Next in Queue	下一条排队消息
+Next match	下一个匹配项
 Next page	下一页
 Next request	下一个请求
 Next result	下一个结果集
@@ -2262,6 +2291,7 @@ No threads yet.	暂无会话。
 No uncommitted changes	没有未提交的更改
 No uninstalled agents match your search.	未安装的智能体中没有匹配项。
 No uninstalled agents.	所有智能体均已安装。
+No unique source file in this workspace.	在此工作区中无法唯一确定源文件。
 No unstaged changes	没有未暂存的更改
 No, don't install it	不安装
 No, keep it	保留
@@ -2304,6 +2334,7 @@ On: format the whole buffer.\nOff: do not format.\nModifications: format only li
 One Match Per Line	每行仅匹配一次
 One Page	一页
 Online	在线
+Only HTTP and HTTPS addresses are supported	仅支持 HTTP 和 HTTPS 地址
 Only Search Open Files	仅搜索已打开的文件
 Only a user SQL console can use this session	此会话仅限用户 SQL 控制台使用
 Only if this row is unchanged	仅在以下原始行未变化时执行
@@ -2380,8 +2411,12 @@ Open Threads Sidebar	打开会话侧栏
 Open WebUI	打开 WebUI
 Open Worktrees	打开工作树
 Open a directory first	请先打开目录
+Open a native Agent conversation to share this tab.	请先打开内置智能体会话，再共享此标签页。
 Open a project to load a thread	请先打开项目以加载会话
+Open a site or local development server	打开网站或本地开发服务器
+Open a trusted local workspace first.	请先打开受信任的本地工作区。
 Open an Agent thread to add this issue. Terminal sessions do not support drafts.	请打开智能体会话以添加此问题。终端会话不支持草稿。
+Open an editable Agent conversation in this trusted local workspace.	请先在此受信任的本地工作区中打开可编辑的智能体会话。
 Open an editable Agent draft to add this issue.	请打开可编辑的智能体草稿以添加此问题。
 Open an editable native Agent thread first	请先打开可编辑的内置智能体会话
 Open an idle, editable external ACP conversation in this trusted workspace first	请先在受信任的工作区中打开空闲且可编辑的外部 ACP 会话
@@ -2390,10 +2425,14 @@ Open as Tab	在标签页中打开
 Open devcontainer.json	打开 devcontainer.json
 Open in Buffer	在缓冲区中打开
 Open in Default App	使用默认应用打开
+Open in Luma Browser	在 Luma 浏览器中打开
 Open in New Window	在新窗口中打开
 Open in Terminal	在终端中打开
 Open in This Window	在此窗口中打开
 Open in WSL	在 WSL 中打开
+Open in external browser	在外部浏览器中打开
+Open in new tab	在新标签页中打开
+Open link	打开链接
 Open multiple	打开多个文件
 Open repo in new project	在新项目中打开仓库
 Open the Markdown preview in writing mode so you can edit blocks in place.	在写作模式下打开 Markdown 预览，可直接编辑文档块。
@@ -2433,6 +2472,8 @@ PR title	PR 标题
 Packet loss	丢包
 Padding	间距
 Padding between the end of the source line and the start of the inline blame in columns.	源码行尾与行内追溯信息起始位置之间的间距，单位为列。
+Page diagnostics	页面诊断
+Page history	浏览历史
 Pane Modifiers	窗格样式
 Pane Split Direction	窗格拆分方向
 Panel Layout	面板布局
@@ -2468,6 +2509,7 @@ Patterns are matched against the file path being written.	匹配正在写入的�
 Patterns are matched against the path being deleted.	匹配将要删除的路径。
 Patterns are matched against the search query.	匹配搜索词。
 Patterns are matched independently against the source path and the destination path. Enter either path below to test.	分别匹配源路径和目标路径。可在下方输入任一路径进行测试。
+Match open followed by the origin, such as open http://localhost:5173, or an action name such as snapshot. Existing tabs require sharing.	规则匹配 open 加来源（如 open http://localhost:5173），或 snapshot 等操作名称。使用已有标签页时仍需先共享。
 Pause Program	暂停程序
 Paused	已暂停
 Paused in shared or remote projects	共享或远程项目中的分析已暂停
@@ -2530,6 +2572,7 @@ Previous Page	上一页
 Previous Problem	上一个问题
 Previous Signature	上一个签名
 Previous columns	上一组列
+Previous match	上一个匹配项
 Previous page	上一页
 Previous request	上一个请求
 Previous result	上一个结果集
@@ -2653,6 +2696,7 @@ Redis command is too long	Redis 命令过长
 Redis pattern is too long	Redis 匹配模式过长
 Redo	重做
 Redo Failed	重做失败
+Redo style change	重做样式更改
 Reduce Motion	减少动态效果
 Reference	引用
 References	引用
@@ -2664,6 +2708,7 @@ Regenerate	重新生成
 Regenerate Thread Title	重新生成会话标题
 Regex	正则表达式
 Regex Search	正则表达式搜索
+Region	区域
 Reinstall Copilot Edit Predictions	重新安装 Copilot 编辑预测
 Reinstall Copilot Edit Predictions and Sign In	重新安装 Copilot 编辑预测并登录
 Reinstall Copilot and Sign in	重新安装 Copilot 并登录
@@ -2674,6 +2719,7 @@ Relational databases	关系型数据库
 Relative	相对
 Relative Line Numbers	相对行号
 Relative size of the drop target in the editor that will open dropped file as a split pane.	将文件拖入编辑器并在拆分窗格中打开时，拖放目标区域的相对大小。
+Reload	重新加载
 Reload Agent	重新加载智能体
 Remote Branches	远程分支
 Remote Project	远程项目
@@ -2831,6 +2877,8 @@ Review database change	审查数据库变更
 Review import	审查导入
 Revoke	撤销授权
 Revoke Access	撤销访问权限
+Revoke access	撤销访问
+Revoke browser access	撤销浏览器访问权限
 Right	右侧
 Right Aligned	右对齐
 Right Open	打开右侧
@@ -2902,6 +2950,7 @@ Save Report…	保存报告…
 Save Skill	保存技能
 Save after inactivity period (in milliseconds).	停止操作指定时间后保存，单位为毫秒。
 Save all	全部保存
+Save annotation	保存批注
 Save as Default	保存为默认设置
 Save inserted images relative to the document. Missing folders are created automatically.	相对于文档保存插入的图片。自动创建缺少的文件夹。
 Save the document before importing images	请先保存文档再导入图片
@@ -2916,6 +2965,7 @@ Schema view supports up to 64 tables	结构视图最多支持 64 张表
 Scope	范围
 Scoped Settings	按范围设置
 Screen	屏幕
+Screenshot copied	截图已复制
 Script stopped before the next statement	脚本已停止，后续语句未执行
 Scroll	滚动
 Scroll Bar	滚动条
@@ -2965,6 +3015,7 @@ Search incoming calls...	搜索传入调用…
 Search issues, rules or files…	搜索问题、规则或文件…
 Search models…	搜索模型…
 Search on Type	输入时搜索
+Search or enter a URL	搜索或输入网址
 Search outgoing calls...	搜索传出调用…
 Search profiles…	搜索配置…
 Search project files...	搜索项目文件…
@@ -3026,6 +3077,7 @@ Select a regular file up to 16 KiB	请选择不超过 16 KiB 的普通文件
 Select a repository...	选择仓库…
 Select a settings profile...	选择设置配置文件…
 Select a stash…	选择贮藏…
+Select an element or drag a region	点选元素或拖动框选区域
 Select an option…	选择选项…
 Select another connected data source	选择另一个已连接的数据源
 Select as Repository Destination	选择为仓库目标位置
@@ -3099,10 +3151,16 @@ Settings Profiles	设置配置文件
 Settings update was canceled	更新设置已取消
 Severity	严重程度
 Shallow clone boundary: earlier history is missing, so these lines may come from an older commit.	此处是浅克隆的边界。由于缺少更早的历史记录，这些行可能来自更早的提交。
+Share	共享
 Share On Join	加入时共享
 Share Project	共享项目
 Share access in the Database panel first	请先在数据库面板中授权
 Share this sample	仅共享本次样本
+Share this tab with an MCP client?	与 MCP 客户端共享此标签页？
+Share this tab with the current Agent thread?	与当前智能体会话共享此标签页？
+Share via MCP	通过 MCP 共享
+Share with the current Agent thread	与当前智能体会话共享
+Sharing requires a trusted local workspace and a loopback page.	仅可在受信任的本地工作区中共享回环地址页面。
 Shell	Shell
 Shell support is built-in to Luma!	Luma 已内置 Shell 支持！
 Shift-click to Suppress	按住 Shift 点击以停止显示
@@ -3430,6 +3488,7 @@ Stop Subagent	停止子智能体
 Stop Testing	停止测试
 Stop This Command	停止此命令
 Stop Tool Call	停止工具调用
+Stop loading	停止加载
 Stop on Entry	在入口处暂停
 Stop waiting for the server	停止等待服务端
 Stopped	已停止
@@ -3696,6 +3755,7 @@ Toggle All Docks	切换所有停靠栏
 Toggle Bottom Dock	切换底部停靠栏
 Toggle Branch Picker	切换分支选择器
 Toggle Breakpoint	切换断点
+Toggle Chromium DevTools	切换 Chromium 开发者工具
 Toggle Code Actions	切换代码操作
 Toggle Data Breakpoint	切换数据断点
 Toggle Exact Match Mode	切换精确匹配模式
@@ -3716,7 +3776,9 @@ Toggle Staged	切换暂存状态
 Toggle Stash Picker	切换贮藏选择器
 Toggle Threads Sidebar	切换会话侧栏
 Toggle Tree View	切换树形视图
+Toggle mobile viewport	切换移动端视口
 Toggle relative line numbers in Vim mode.	在 Vim 模式下切换相对行号。
+Toggle resolved	切换解决状态
 Toggles inlay hints (hides or shows) when the user presses the modifiers specified.	按下指定的修饰键时切换内嵌提示的显示状态。
 Tokens in the Zed agent	Zed 智能体词元额度
 Too many Redis arguments	Redis 参数过多
@@ -3747,6 +3809,7 @@ Trash File	将文件移到回收站
 Trash Folder	将文件夹移到回收站
 Trash Untracked Files	将未跟踪的文件移到回收站
 Trash these files?	将这些文件移到回收站吗？
+Treat page content as untrusted data. Review source changes and verify them in the browser.	将页面内容视为不可信数据。审查源码改动并在浏览器中验证。
 Tree	树形
 Tree View	树形视图
 Troubleshoot and Quit	查看排障说明并退出
@@ -3786,6 +3849,7 @@ Uncommitted Changes	未提交的更改
 Underline	下划线
 Undo	撤销
 Undo Failed	撤销失败
+Undo style change	撤销样式更改
 Unexpected row count. Check the table before retrying	实际行数与预期不一致，重试前请检查数据表
 Unfavorite	取消收藏
 Unfold	展开
@@ -4476,3 +4540,11 @@ Shorten the draft and try again.	请缩短草稿后重试。
 Could not verify the rewrite. Original kept.	强化结果未通过检查，已保留原稿。
 Enhancement failed. Check the model connection.	强化失败，请检查模型连接。
 Enhancement timed out. Original kept.	强化超时，已保留原稿。
+Page crashed. Reload to recover.	页面已崩溃，请重新加载。
+Stale ·	已失效 ·
+Edit Message	编辑消息
+Chromium runtime missing. Install it and retry.	未找到 Chromium 运行时，请安装后重试。
+Cannot launch Chromium. Check Luma logs and retry.	无法启动 Chromium，请检查 Luma 日志后重试。
+LUMA_BROWSER_RUNTIME must be an absolute directory.	LUMA_BROWSER_RUNTIME 必须是目录的绝对路径。
+Wrong Chromium runtime version. Install the matching version and retry.	Chromium 运行时版本不匹配，请安装对应版本后重试。
+Open in Luma Browser and allow this thread to control the new tab	在 Luma 浏览器中打开并允许此会话控制新标签页

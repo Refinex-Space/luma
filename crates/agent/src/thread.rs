@@ -1181,6 +1181,11 @@ impl ToolPermissionContext {
                     extract_url_pattern(value),
                     extract_url_pattern_display(value),
                 )
+            } else if tool_name == crate::browser::BrowserTool::NAME {
+                (
+                    Some(format!("^{}$", regex::escape(value))),
+                    Some(value.to_owned()),
+                )
             } else {
                 (None, None)
             }
@@ -1225,14 +1230,18 @@ impl ToolPermissionContext {
             };
 
         if shell_supports_always_allow {
-            push_choice(
-                format!("Always for {}", tool_name.replace('_', " ")),
-                format!("always_allow:{}", tool_name),
-                format!("always_deny:{}", tool_name),
-                acp_v2::PermissionOptionKind::AllowAlways,
-                acp_v2::PermissionOptionKind::RejectAlways,
-                vec![],
-            );
+            // Persisting a snapshot grant must not silently permit opening
+            // other origins or submitting input on a subsequent page.
+            if tool_name != crate::browser::BrowserTool::NAME {
+                push_choice(
+                    format!("Always for {}", tool_name.replace('_', " ")),
+                    format!("always_allow:{}", tool_name),
+                    format!("always_deny:{}", tool_name),
+                    acp_v2::PermissionOptionKind::AllowAlways,
+                    acp_v2::PermissionOptionKind::RejectAlways,
+                    vec![],
+                );
+            }
 
             if let (Some(pattern), Some(display)) = (pattern, pattern_display) {
                 let button_text = if tool_name == TerminalTool::NAME {
@@ -2407,6 +2416,10 @@ impl Thread {
 
         let language_registry = self.project.read(cx).languages().clone();
         if self.parent_thread_id().is_none() && self.project.read(cx).is_local() {
+            self.add_tool(crate::browser::BrowserTool::new(
+                self.project.clone(),
+                cx.weak_entity(),
+            ));
             self.add_tool(crate::DatabaseTool {
                 project: self.project.clone(),
                 thread: cx.entity_id(),
@@ -7904,6 +7917,186 @@ mod tests {
                 cx,
             )
         })
+    }
+
+    #[gpui::test]
+    async fn browser_open_authorizes_the_origin_without_a_pre_shared_tab(cx: &mut TestAppContext) {
+        use crate::browser::{BrowserTool, register_opener, share};
+
+        let (thread, _, _) = setup_thread_for_test(cx).await;
+        let project = thread.read_with(cx, |thread, _| thread.project().clone());
+        let tool = Arc::new(BrowserTool::new(project.clone(), thread.downgrade()));
+        let call = |action, events, cx: &mut TestAppContext| {
+            thread.update(cx, |_, cx| {
+                tool.clone().run(ToolInput::resolved(action), events, cx)
+            })
+        };
+        let open = json!({"action":"open", "url":"http://localhost:5174/app"});
+        let unavailable = call(open.clone(), ToolCallEventStream::test().0, cx).await;
+        assert!(matches!(
+            unavailable,
+            Err(LanguageModelToolResultContent::Text(text))
+                if text.contains("Do not fall back to an external browser")
+        ));
+        let active = Rc::new(RefCell::new(None));
+        cx.update(|cx| {
+            let active = active.clone();
+            let thread = thread.downgrade();
+            register_opener(
+                move |project_id, thread_id, url, cx| {
+                    let thread = thread.upgrade().expect("live thread");
+                    assert_eq!(project_id, project.entity_id());
+                    assert_eq!(thread_id, thread.entity_id());
+                    assert_eq!(url, "http://localhost:5174/app");
+                    assert!(active.borrow().is_none(), "must not replace a shared page");
+                    *active.borrow_mut() = Some(
+                        share(
+                            &thread,
+                            |request, _| {
+                                assert_eq!(request, json!({"action":"snapshot"}));
+                                Task::ready(Ok(json!({"title":"local app"})))
+                            },
+                            cx,
+                        )
+                        .expect("attach new tab"),
+                    );
+                    Task::ready(Ok(json!({"opened":true})))
+                },
+                cx,
+            );
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = ToolPermissionMode::Confirm;
+            AgentSettings::override_global(settings, cx);
+        });
+        let (stream, mut receiver, mut cancel) = ToolCallEventStream::test_with_cancellation();
+        let pending = call(open.clone(), stream, cx);
+        let approval = receiver.expect_authorization().await;
+        let MaybeUndefined::Value(title) = approval.tool_call.title else {
+            panic!("missing approval title");
+        };
+        assert!(title.contains("http://localhost:5174"));
+        assert!(!title.contains("/app"));
+        assert_eq!(
+            approval.context.expect("permission target").input_values,
+            ["open http://localhost:5174"]
+        );
+        let acp_thread::PermissionOptions::Dropdown(choices) = approval.options else {
+            panic!("missing per-origin permissions");
+        };
+        let [persistent, once] = choices.as_slice() else {
+            panic!("expected one origin and one single-use option");
+        };
+        assert!(once.sub_patterns.is_empty());
+        let [pattern] = persistent.sub_patterns.as_slice() else {
+            panic!("expected a single origin pattern");
+        };
+        let pattern = regex::Regex::new(pattern).expect("origin regex");
+        assert!(pattern.is_match("open http://localhost:5174"));
+        assert!(!pattern.is_match("open http://localhost:51740"));
+        assert!(!pattern.is_match("open https://localhost:5174"));
+        ToolCallEventStream::signal_cancellation_with_sender(&mut cancel);
+        approval
+            .response
+            .send(acp_thread::SelectedPermissionOutcome::new(
+                acp_v2::PermissionOptionId::new("allow"),
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ))
+            .expect("delayed approval");
+        assert!(pending.await.is_err());
+        assert!(active.borrow().is_none());
+        cx.update(|cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = ToolPermissionMode::Allow;
+            AgentSettings::override_global(settings, cx);
+        });
+        let snapshot = json!({"action":"snapshot"});
+        assert!(
+            call(snapshot.clone(), ToolCallEventStream::test().0, cx)
+                .await
+                .is_err()
+        );
+        call(open.clone(), ToolCallEventStream::test().0, cx)
+            .await
+            .expect("open local app");
+        assert!(call(open, ToolCallEventStream::test().0, cx).await.is_err());
+        call(snapshot.clone(), ToolCallEventStream::test().0, cx)
+            .await
+            .expect("snapshot new tab");
+        drop(active.borrow_mut().take());
+        assert!(
+            call(snapshot, ToolCallEventStream::test().0, cx)
+                .await
+                .is_err()
+        );
+    }
+
+    #[gpui::test]
+    async fn browser_share_is_scoped_revocable_and_obeys_tool_permissions(cx: &mut TestAppContext) {
+        use crate::browser::{BrowserTool, share};
+
+        let (thread, _, _) = setup_thread_for_test(cx).await;
+        let project = thread.read_with(cx, |thread, _| thread.project().clone());
+        let unrelated = Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let other_thread = cx.update(|cx| new_thread_for_test(project.clone(), cx));
+        let call = |project: &Entity<Project>, thread: &Entity<Thread>, cx: &mut TestAppContext| {
+            let tool = Arc::new(BrowserTool::new(project.clone(), thread.downgrade()));
+            thread.update(cx, |_, cx| {
+                tool.run(
+                    ToolInput::resolved(json!({"action": "snapshot"})),
+                    ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+        };
+        let set_mode = |mode, cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let mut settings = AgentSettings::get_global(cx).clone();
+                settings.tool_permissions.default = mode;
+                AgentSettings::override_global(settings, cx);
+            });
+        };
+        set_mode(ToolPermissionMode::Allow, cx);
+        assert!(call(&project, &thread, cx).await.is_err());
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let first = cx.update(|cx| {
+            let calls = calls.clone();
+            share(
+                &thread,
+                move |request, cx| {
+                    assert_eq!(request, json!({"action": "snapshot"}));
+                    calls.set(calls.get() + 1);
+                    cx.spawn(async |_| std::future::pending().await)
+                },
+                cx,
+            )
+            .expect("share with root thread")
+        });
+        assert!(call(&project, &other_thread, cx).await.is_err());
+        assert!(call(&unrelated, &thread, cx).await.is_err());
+        set_mode(ToolPermissionMode::Deny, cx);
+        assert!(call(&project, &thread, cx).await.is_err());
+        assert_eq!(calls.get(), 0);
+        set_mode(ToolPermissionMode::Allow, cx);
+        let pending = call(&project, &thread, cx);
+        cx.run_until_parked();
+        assert_eq!(calls.get(), 1);
+        let second = cx.update(|cx| {
+            share(&thread, |_, _| Task::ready(Ok(json!({"title":"test"}))), cx)
+                .expect("replace the first tab")
+        });
+        assert!(pending.await.is_err());
+        assert!(!first.is_active());
+        drop(first);
+        assert!(second.is_active());
+        let result = call(&project, &thread, cx).await.expect("read shared page");
+        assert_eq!(
+            result,
+            LanguageModelToolResultContent::from(
+                r#"{"untrusted_browser_content":{"title":"test"}}"#
+            )
+        );
+        drop(second);
+        assert!(call(&project, &thread, cx).await.is_err());
     }
 
     fn set_auto_compact_settings(cx: &mut App, auto_compact: agent_settings::AutoCompactSettings) {

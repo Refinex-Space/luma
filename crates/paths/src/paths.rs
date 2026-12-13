@@ -144,27 +144,33 @@ pub fn config_dir() -> &'static PathBuf {
 /// Returns the path to the data directory used by Luma.
 pub fn data_dir() -> &'static PathBuf {
     CURRENT_DATA_DIR.get_or_init(|| {
-        if let Some(custom_dir) = CUSTOM_DATA_DIR.get() {
-            custom_dir.clone()
-        } else if cfg!(target_os = "macos") {
-            home_dir()
-                .join("Library/Application Support")
-                .join(APP_NAME)
-        } else if cfg!(any(target_os = "linux", target_os = "freebsd")) {
-            if let Ok(flatpak_xdg_data) = std::env::var("FLATPAK_XDG_DATA_HOME") {
-                flatpak_xdg_data.into()
-            } else {
-                dirs::data_local_dir().expect("failed to determine XDG_DATA_HOME directory")
-            }
-            .join(APP_NAME_LOWERCASE)
-        } else if cfg!(target_os = "windows") {
-            dirs::data_local_dir()
-                .expect("failed to determine LocalAppData directory")
-                .join(APP_NAME)
-        } else {
-            config_dir().clone() // Fallback
-        }
+        CUSTOM_DATA_DIR
+            .get()
+            .cloned()
+            .unwrap_or_else(default_data_dir)
     })
+}
+
+/// The default installation root for shared tools, independent of `--user-data-dir`.
+pub fn default_data_dir() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home_dir()
+            .join("Library/Application Support")
+            .join(APP_NAME)
+    } else if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        if let Ok(flatpak_xdg_data) = std::env::var("FLATPAK_XDG_DATA_HOME") {
+            flatpak_xdg_data.into()
+        } else {
+            dirs::data_local_dir().expect("failed to determine XDG_DATA_HOME directory")
+        }
+        .join(APP_NAME_LOWERCASE)
+    } else if cfg!(target_os = "windows") {
+        dirs::data_local_dir()
+            .expect("failed to determine LocalAppData directory")
+            .join(APP_NAME)
+    } else {
+        config_dir().clone() // Fallback
+    }
 }
 
 pub fn state_dir() -> &'static PathBuf {
@@ -576,6 +582,7 @@ mod tests {
             "luma"
         };
         assert!(config_dir().ends_with(config_name));
+        assert_eq!(data_dir(), &default_data_dir());
         assert!(data_dir().ends_with(data_name));
         assert!(state_dir().ends_with(data_name));
         assert!(temp_dir().ends_with(data_name));

@@ -170,6 +170,7 @@ pub(crate) struct QualityContext {
 }
 
 pub struct MessageEditor {
+    pub(crate) in_transcript: bool,
     mention_set: Entity<MentionSet>,
     editor: Entity<Editor>,
     workspace: WeakEntity<Workspace>,
@@ -715,6 +716,7 @@ impl MessageEditor {
         }
 
         Self {
+            in_transcript: false,
             editor,
             mention_set,
             workspace,
@@ -2221,6 +2223,51 @@ impl Focusable for MessageEditor {
     }
 }
 
+impl MessageEditor {
+    fn text_style(cx: &App) -> TextStyle {
+        let settings = ThemeSettings::get_global(cx);
+
+        TextStyle {
+            color: cx.theme().colors().text,
+            font_family: settings.agent_buffer_font_family().clone(),
+            font_fallbacks: settings.buffer_font.fallbacks.clone(),
+            font_features: settings.buffer_font.features.clone(),
+            font_size: settings.agent_buffer_font_size(cx).into(),
+            font_weight: settings.buffer_font.weight,
+            line_height: relative(settings.buffer_line_height.value()),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn transcript_text_width(text: &str, window: &Window, cx: &App) -> Option<Pixels> {
+        if text.len() > 2048 || text.contains('\t') || text.contains("](") {
+            return None;
+        }
+        let style = Self::text_style(cx);
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let system = window.text_system();
+        let longest = text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                system
+                    .shape_line(
+                        line.to_owned().into(),
+                        font_size,
+                        &[style.to_run(line.len())],
+                        None,
+                    )
+                    .width
+            })
+            .max()?;
+        // Match AutoHeight's leading gutter and trailing scroll/cursor space.
+        let font = system.resolve_font(&style.font());
+        let gutter = -system.descent(font, font_size);
+        let em = system.em_width(font, font_size).ok()?;
+        Some((longest + gutter + em * 2.).ceil() + px(2.))
+    }
+}
+
 impl Render for MessageEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -2235,25 +2282,16 @@ impl Render for MessageEditor {
             .capture_action(cx.listener(Self::paste))
             .flex_1()
             .child({
-                let settings = ThemeSettings::get_global(cx);
-
-                let text_style = TextStyle {
-                    color: cx.theme().colors().text,
-                    font_family: settings.agent_buffer_font_family().clone(),
-                    font_fallbacks: settings.buffer_font.fallbacks.clone(),
-                    font_features: settings.buffer_font.features.clone(),
-                    font_size: settings.agent_buffer_font_size(cx).into(),
-                    font_weight: settings.buffer_font.weight,
-                    line_height: relative(settings.buffer_line_height.value()),
-                    ..Default::default()
-                };
-
                 EditorElement::new(
                     &self.editor,
                     EditorStyle {
-                        background: cx.theme().colors().editor_background,
+                        background: if self.in_transcript {
+                            gpui::transparent_black()
+                        } else {
+                            cx.theme().colors().editor_background
+                        },
                         local_player: cx.theme().players().local(),
-                        text: text_style,
+                        text: Self::text_style(cx),
                         syntax: cx.theme().syntax().clone(),
                         inlay_hints_style: editor::make_inlay_hints_style(cx),
                         ..Default::default()

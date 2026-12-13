@@ -732,6 +732,7 @@ fn main() {
         prewarm_fonts(cx);
 
         editor::init(cx);
+        browser_ui::init(cx);
         image_viewer::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);

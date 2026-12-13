@@ -31,6 +31,7 @@ mod web_search_tool;
 mod write_file_tool;
 
 use crate::AgentTool;
+use crate::browser::BrowserTool;
 use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 use gpui::App;
 use language_model::LanguageModelRequestTool;
@@ -199,6 +200,7 @@ macro_rules! tools {
 tools! {
     ApplyCodeActionTool,
     AskUserTool,
+    BrowserTool,
     CopyPathTool,
     CreateDirectoryTool,
     CreateThreadTool,
@@ -272,6 +274,7 @@ mod tests {
     #[test]
     fn semantic_tools_database_fetch_and_terminal_are_forbidden_in_restricted_mode() {
         let forbidden = [
+            BrowserTool::NAME,
             DatabaseTool::NAME,
             FetchTool::NAME,
             TerminalTool::NAME,

@@ -15315,6 +15315,84 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn browser_native_tool_round_trip_from_agent_panel(cx: &mut TestAppContext) {
+        use language_model::{
+            LanguageModelCompletionEvent, LanguageModelToolUse, LanguageModelToolUseInput,
+            MessageContent,
+        };
+
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let (workspace, view, thread) = panel.read_with(&cx, |panel, cx| {
+            (
+                panel.workspace.upgrade().expect("workspace"),
+                panel.active_thread_view(cx).expect("draft"),
+                panel.active_native_agent_thread(cx).expect("native thread"),
+            )
+        });
+        let model = provider.model("fake");
+        thread.update(&mut cx, |thread, cx| {
+            thread.set_model(model.clone(), cx);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
+            AgentSettings::override_global(settings, cx);
+        });
+        let share = cx.update(|window, cx| {
+            assert_eq!(
+                crate::browser_thread_id(&workspace, cx).expect("recipient"),
+                thread.entity_id()
+            );
+            crate::append_browser_context(&workspace, "Check the header", window, cx)
+                .expect("append feedback");
+            crate::share_browser_tab(
+                &workspace,
+                |request, _| {
+                    assert_eq!(request, json!({"action":"snapshot"}));
+                    Task::ready(Ok(json!({"title":"test page"})))
+                },
+                cx,
+            )
+            .expect("share with current native thread")
+        });
+        cx.run_until_parked();
+        assert!(share.is_active());
+        assert!(provider.pending_completions().is_empty());
+        view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let request = provider
+            .pending_completions_for(&model)
+            .into_iter()
+            .find(|request| request.tools.iter().any(|tool| tool.name == "browser"))
+            .expect("browser tool available in the default Write profile");
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|message| message.string_contents().contains("Check the header"))
+        );
+        let input = json!({"action":"snapshot"});
+        provider.send_event(
+            &model,
+            &request,
+            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                id: "browser-test".into(),
+                name: "browser".into(),
+                raw_input: input.to_string(),
+                input: LanguageModelToolUseInput::Json(input),
+                is_input_complete: true,
+                thought_signature: None,
+            }),
+        );
+        provider.end_stream(&model, &request);
+        cx.run_until_parked();
+        assert!(provider.pending_completions_for(&model).iter().any(|request| {
+            request.messages.iter().flat_map(|message| &message.content).any(|part| {
+                matches!(part, MessageContent::ToolResult(result) if !result.is_error
+                    && result.text_contents() == r#"{"untrusted_browser_content":{"title":"test page"}}"#)
+            })
+        }));
+    }
+
+    #[gpui::test]
     async fn test_prompt_enhancer_isolated_apply_and_restore(cx: &mut TestAppContext) {
         use language_model::{LanguageModelCompletionEvent, StopReason};
 
