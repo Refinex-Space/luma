@@ -13,10 +13,27 @@ use gpui::{
 };
 pub use panel_settings::CollaborationPanelSettings;
 use release_channel::ReleaseChannel;
+use settings::Settings;
 use ui::px;
-use workspace::AppState;
+use workspace::{AppState, Workspace};
 
-// Another comment, nice.
+fn register_collaboration_action<A: gpui::Action>(
+    workspace: &mut Workspace,
+    handler: fn(&mut Workspace, &A, &mut gpui::Window, &mut gpui::Context<Workspace>),
+) {
+    use gpui::InteractiveElement as _;
+    workspace.register_action_renderer(move |div, _, _, cx| {
+        if !client::CollaborationSettings::get_global(cx).enabled {
+            return div;
+        }
+        div.on_action(cx.listener(move |workspace, action: &A, window, cx| {
+            if client::CollaborationSettings::get_global(cx).enabled {
+                handler(workspace, action, window, cx);
+            }
+        }))
+    });
+}
+
 pub fn init(app_state: &Arc<AppState>, cx: &mut App) {
     call_stats_modal::init(cx);
     channel_view::init(cx);

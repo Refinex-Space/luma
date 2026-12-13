@@ -102,25 +102,42 @@ struct ContactContextMenu {
 }
 
 pub fn init(cx: &mut App) {
-    cx.observe_new(|workspace: &mut Workspace, _, _| {
-        workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
-            workspace.toggle_panel_focus::<CollabPanel>(window, cx);
-            if let Some(collab_panel) = workspace.panel::<CollabPanel>(cx) {
-                collab_panel.update(cx, |panel, cx| {
-                    panel.filter_editor.update(cx, |editor, cx| {
-                        if editor.snapshot(window, cx).is_focused() {
-                            editor.select_all(&Default::default(), window, cx);
-                        }
-                    });
-                })
-            }
-        });
-        workspace.register_action(|workspace, _: &Toggle, window, cx| {
+    cx.observe_new(|workspace: &mut Workspace, window, cx| {
+        if let Some(window) = window {
+            cx.observe_global_in::<settings::SettingsStore>(window, |workspace, window, cx| {
+                if !client::CollaborationSettings::get_global(cx).enabled
+                    && (workspace.active_modal::<ChannelModal>(cx).is_some()
+                        || workspace.active_modal::<ContactFinder>(cx).is_some()
+                        || workspace
+                            .active_modal::<crate::call_stats_modal::CallStatsModal>(cx)
+                            .is_some())
+                {
+                    workspace.hide_modal(window, cx);
+                }
+            })
+            .detach();
+        }
+        crate::register_collaboration_action(
+            workspace,
+            |workspace, _: &ToggleFocus, window, cx| {
+                workspace.toggle_panel_focus::<CollabPanel>(window, cx);
+                if let Some(collab_panel) = workspace.panel::<CollabPanel>(cx) {
+                    collab_panel.update(cx, |panel, cx| {
+                        panel.filter_editor.update(cx, |editor, cx| {
+                            if editor.snapshot(window, cx).is_focused() {
+                                editor.select_all(&Default::default(), window, cx);
+                            }
+                        });
+                    })
+                }
+            },
+        );
+        crate::register_collaboration_action(workspace, |workspace, _: &Toggle, window, cx| {
             if !workspace.toggle_panel_focus::<CollabPanel>(window, cx) {
                 workspace.close_panel::<CollabPanel>(window, cx);
             }
         });
-        workspace.register_action(|_, _: &OpenChannelNotes, window, cx| {
+        crate::register_collaboration_action(workspace, |_, _: &OpenChannelNotes, window, cx| {
             let channel_id = ActiveCall::global(cx)
                 .read(cx)
                 .room()
@@ -134,21 +151,29 @@ pub fn init(cx: &mut App) {
                 });
             }
         });
-        workspace.register_action(|_, action: &OpenChannelNotesById, window, cx| {
-            let channel_id = client::ChannelId(action.channel_id);
-            let workspace = cx.entity();
-            window.defer(cx, move |window, cx| {
-                ChannelView::open(channel_id, None, workspace, window, cx).detach_and_log_err(cx)
-            });
-        });
+        crate::register_collaboration_action(
+            workspace,
+            |_, action: &OpenChannelNotesById, window, cx| {
+                let channel_id = client::ChannelId(action.channel_id);
+                let workspace = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    ChannelView::open(channel_id, None, workspace, window, cx)
+                        .detach_and_log_err(cx)
+                });
+            },
+        );
         // TODO: make it possible to bind this one to a held key for push to talk?
         // how to make "toggle_on_modifiers_press" contextual?
-        workspace.register_action(|_, _: &Mute, _, cx| title_bar::collab::toggle_mute(cx));
-        workspace.register_action(|_, _: &Deafen, _, cx| title_bar::collab::toggle_deafen(cx));
-        workspace.register_action(|_, _: &LeaveCall, window, cx| {
+        crate::register_collaboration_action(workspace, |_, _: &Mute, _, cx| {
+            title_bar::collab::toggle_mute(cx)
+        });
+        crate::register_collaboration_action(workspace, |_, _: &Deafen, _, cx| {
+            title_bar::collab::toggle_deafen(cx)
+        });
+        crate::register_collaboration_action(workspace, |_, _: &LeaveCall, window, cx| {
             CollabPanel::leave_call(window, cx);
         });
-        workspace.register_action(|workspace, _: &CopyRoomId, window, cx| {
+        crate::register_collaboration_action(workspace, |workspace, _: &CopyRoomId, window, cx| {
             use workspace::notifications::{NotificationId, NotifyTaskExt as _};
 
             struct RoomIdCopiedToast;
@@ -175,24 +200,25 @@ pub fn init(cx: &mut App) {
                 workspace.show_error(ui::t("There’s no active call; join one first."), cx);
             }
         });
-        workspace.register_action(|workspace, _: &ShareProject, window, cx| {
-            let project = workspace.project().clone();
-            println!("{project:?}");
-            window.defer(cx, move |_window, cx| {
-                ActiveCall::global(cx).update(cx, move |call, cx| {
-                    if let Some(room) = call.room() {
-                        println!("{room:?}");
-                        if room.read(cx).is_sharing_project() {
-                            call.unshare_project(project, cx).ok();
-                        } else {
-                            call.share_project(project, cx).detach_and_log_err(cx);
+        crate::register_collaboration_action(
+            workspace,
+            |workspace, _: &ShareProject, window, cx| {
+                let project = workspace.project().clone();
+                window.defer(cx, move |_window, cx| {
+                    ActiveCall::global(cx).update(cx, move |call, cx| {
+                        if let Some(room) = call.room() {
+                            if room.read(cx).is_sharing_project() {
+                                call.unshare_project(project, cx).ok();
+                            } else {
+                                call.share_project(project, cx).detach_and_log_err(cx);
+                            }
                         }
-                    }
+                    });
                 });
-            });
-        });
+            },
+        );
         // TODO(jk): Is this action ever triggered?
-        workspace.register_action(|_, _: &ScreenShare, window, cx| {
+        crate::register_collaboration_action(workspace, |_, _: &ScreenShare, window, cx| {
             let room = ActiveCall::global(cx).read(cx).room().cloned();
             if let Some(room) = room {
                 window.defer(cx, move |_window, cx| {
@@ -3961,6 +3987,10 @@ impl Render for CollabPanel {
 impl EventEmitter<PanelEvent> for CollabPanel {}
 
 impl Panel for CollabPanel {
+    fn enabled(&self, cx: &App) -> bool {
+        client::CollaborationSettings::get_global(cx).enabled
+    }
+
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         let status = *self.client.status().borrow();
         let is_collaboration_disabled = self.is_collaboration_disabled_by_organization(cx);
@@ -4011,8 +4041,7 @@ impl Panel for CollabPanel {
     }
 
     fn icon(&self, _window: &Window, cx: &App) -> Option<ui::IconName> {
-        CollaborationPanelSettings::get_global(cx)
-            .button
+        (self.enabled(cx) && CollaborationPanelSettings::get_global(cx).button)
             .then_some(ui::IconName::UserGroup)
     }
 

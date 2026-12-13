@@ -3,12 +3,15 @@ mod channel_index;
 use crate::channel_buffer::ChannelBuffer;
 use anyhow::{Context as _, Result, anyhow};
 use channel_index::ChannelIndex;
-use client::{ChannelId, Client, ClientSettings, LegacyUserId, Subscription, User, UserStore};
+use client::{
+    ChannelId, Client, ClientSettings, CollaborationSettings, LegacyUserId, Subscription, User,
+    UserStore,
+};
 use collections::{HashMap, HashSet};
 use futures::{Future, FutureExt, StreamExt, channel::mpsc, future::Shared};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, SharedString, Task,
-    WeakEntity,
+    TaskExt, WeakEntity,
 };
 use language::Capability;
 use postage::{sink::Sink, watch};
@@ -16,7 +19,7 @@ use rpc::{
     TypedEnvelope,
     proto::{self, ChannelRole, ChannelVisibility},
 };
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use std::{mem, sync::Arc, time::Duration};
 use util::{ResultExt, maybe};
 
@@ -40,7 +43,7 @@ pub struct ChannelStore {
     channel_states: HashMap<ChannelId, ChannelState>,
     favorite_channel_ids: Vec<ChannelId>,
     outgoing_invites: HashSet<(ChannelId, LegacyUserId)>,
-    update_channels_tx: mpsc::UnboundedSender<proto::UpdateChannels>,
+    update_channels_tx: mpsc::UnboundedSender<(u64, proto::UpdateChannels)>,
     opened_buffers: HashMap<ChannelId, OpenEntityHandle<ChannelBuffer>>,
     client: Arc<Client>,
     did_subscribe: bool,
@@ -188,6 +191,31 @@ impl ChannelStore {
     }
 
     pub fn new(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut Context<Self>) -> Self {
+        let mut enabled = CollaborationSettings::get_global(cx).enabled;
+        cx.observe_global::<SettingsStore>(move |this, cx| {
+            let was_enabled =
+                mem::replace(&mut enabled, CollaborationSettings::get_global(cx).enabled);
+            if was_enabled && !enabled {
+                this.disconnect_channel_buffers_task.take();
+                for (_, buffer) in this.opened_buffers.drain() {
+                    if let OpenEntityHandle::Open(buffer) = buffer
+                        && let Some(buffer) = buffer.upgrade()
+                    {
+                        buffer.update(cx, ChannelBuffer::disconnect);
+                    }
+                }
+                this.did_subscribe = false;
+                this.channels_loaded = watch::channel_with(false);
+                this.channel_index.clear();
+                this.channel_invitations.clear();
+                this.channel_participants.clear();
+                this.channel_states.clear();
+                this.outgoing_invites.clear();
+                cx.notify();
+            }
+        })
+        .detach();
+
         let rpc_subscriptions = [
             client.add_message_handler(cx.weak_entity(), Self::handle_update_channels),
             client.add_message_handler(cx.weak_entity(), Self::handle_update_user_channels),
@@ -198,11 +226,14 @@ impl ChannelStore {
         let watch_connection_status = cx.spawn(async move |this, cx| {
             while let Some(status) = connection_status.next().await {
                 let this = this.upgrade()?;
+                if !this.read_with(cx, |this, _| this.client.collaboration_enabled()) {
+                    continue;
+                }
                 match status {
                     client::Status::Connected { .. } => {
                         this.update(cx, |this, cx| this.handle_connect(cx))
                             .await
-                            .log_err()?;
+                            .log_err();
                     }
                     client::Status::SignedOut | client::Status::UpgradeRequired => {
                         this.update(cx, |this, cx| this.handle_disconnect(false, cx));
@@ -229,10 +260,17 @@ impl ChannelStore {
             disconnect_channel_buffers_task: None,
             _update_channels: cx.spawn(async move |this, cx| {
                 maybe!(async move {
-                    while let Some(update_channels) = update_channels_rx.next().await {
+                    while let Some((generation, update_channels)) = update_channels_rx.next().await
+                    {
                         if let Some(this) = this.upgrade() {
-                            let update_task = this
-                                .update(cx, |this, cx| this.update_channels(update_channels, cx));
+                            let update_task = this.update(cx, |this, cx| {
+                                if this.client.collaboration_generation() != generation
+                                    || !this.client.collaboration_enabled()
+                                {
+                                    return None;
+                                }
+                                this.update_channels(update_channels, cx)
+                            });
                             if let Some(update_task) = update_task {
                                 update_task.await.log_err();
                             }
@@ -251,7 +289,8 @@ impl ChannelStore {
     }
 
     pub fn initialize(&mut self) {
-        if !self.did_subscribe
+        if self.client.collaboration_enabled()
+            && !self.did_subscribe
             && self
                 .client
                 .send(proto::SubscribeToChannels {})
@@ -267,6 +306,9 @@ impl ChannelStore {
         timeout: Duration,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if !self.client.collaboration_enabled() {
+            return Task::ready(Err(anyhow!("collaboration is disabled")));
+        }
         let mut channels_loaded_rx = self.channels_loaded.1.clone();
         if *channels_loaded_rx.borrow() {
             return Task::ready(Ok(()));
@@ -282,7 +324,7 @@ impl ChannelStore {
             loop {
                 futures::select_biased! {
                     channels_loaded = channels_loaded_rx.next().fuse() => {
-                        if let Some(true) = channels_loaded {
+                        if channels_loaded.context("channel subscription canceled")? {
                             return Ok(());
                         }
                     }
@@ -355,6 +397,9 @@ impl ChannelStore {
         channel_id: ChannelId,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<ChannelBuffer>>> {
+        if !self.client.collaboration_enabled() {
+            return Task::ready(Err(anyhow!("collaboration is disabled")));
+        }
         let client = self.client.clone();
         let user_store = self.user_store.clone();
         let channel_store = cx.entity();
@@ -420,6 +465,7 @@ impl ChannelStore {
         F: AsyncFnOnce(Arc<Channel>, &mut AsyncApp) -> Result<Entity<T>> + 'static,
         T: 'static,
     {
+        let generation = self.client.collaboration_generation();
         let task = loop {
             match get_map(self).get(&channel_id) {
                 Some(OpenEntityHandle::Open(entity)) => {
@@ -437,34 +483,43 @@ impl ChannelStore {
             let channels_ready = self.wait_for_channels(Duration::from_secs(10), cx);
             let task = cx
                 .spawn(async move |this, cx| {
-                    channels_ready.await?;
-                    let channel = this.read_with(cx, |this, _| {
-                        this.channel_for_id(channel_id)
-                            .cloned()
-                            .ok_or_else(|| Arc::new(anyhow!("no channel for id: {channel_id}")))
-                    })??;
+                    let result = async {
+                        channels_ready.await?;
+                        let channel = this.read_with(cx, |this, _| {
+                            anyhow::ensure!(
+                                this.client.collaboration_generation() == generation,
+                                "channel subscription canceled"
+                            );
+                            this.channel_for_id(channel_id)
+                                .cloned()
+                                .with_context(|| format!("no channel for id: {channel_id}"))
+                        })??;
+                        load(channel, cx).await
+                    }
+                    .await;
 
-                    load(channel, cx).await.map_err(Arc::new)
+                    this.update(cx, |this, _| {
+                        anyhow::ensure!(
+                            this.client.collaboration_generation() == generation,
+                            "channel subscription canceled"
+                        );
+                        match &result {
+                            Ok(model) => {
+                                get_map(this)
+                                    .insert(channel_id, OpenEntityHandle::Open(model.downgrade()));
+                            }
+                            Err(_) => {
+                                get_map(this).remove(&channel_id);
+                            }
+                        }
+                        anyhow::Ok(())
+                    })??;
+                    result.map_err(Arc::new)
                 })
                 .shared();
 
             get_map(self).insert(channel_id, OpenEntityHandle::Loading(task.clone()));
-            let task = cx.spawn({
-                async move |this, cx| {
-                    let result = task.await;
-                    this.update(cx, |this, _| match &result {
-                        Ok(model) => {
-                            get_map(this)
-                                .insert(channel_id, OpenEntityHandle::Open(model.downgrade()));
-                        }
-                        Err(_) => {
-                            get_map(this).remove(&channel_id);
-                        }
-                    })?;
-                    result
-                }
-            });
-            break task.shared();
+            break task;
         };
         cx.background_spawn(async move {
             task.await.map_err(|error| {
@@ -823,10 +878,9 @@ impl ChannelStore {
     ) -> Result<()> {
         this.read_with(&cx, |this, _| {
             this.update_channels_tx
-                .unbounded_send(message.payload)
-                .unwrap();
-        });
-        Ok(())
+                .unbounded_send((this.client.collaboration_generation(), message.payload))
+                .context("channel store dropped")
+        })
     }
 
     async fn handle_update_user_channels(
@@ -835,6 +889,9 @@ impl ChannelStore {
         mut cx: AsyncApp,
     ) -> Result<()> {
         this.update(&mut cx, |this, cx| {
+            if !this.client.collaboration_enabled() {
+                return;
+            }
             for buffer_version in message.payload.observed_channel_buffer_version {
                 let version = language::proto::deserialize_version(&buffer_version.version);
                 this.acknowledge_notes_version(
@@ -889,6 +946,7 @@ impl ChannelStore {
             return Task::ready(Ok(()));
         }
 
+        let generation = self.client.collaboration_generation();
         let response = self.client.request(proto::RejoinChannelBuffers {
             buffers: buffer_versions,
         });
@@ -899,6 +957,9 @@ impl ChannelStore {
                 Err(err) => {
                     // Clear rejoining flag on all buffers since the rejoin failed
                     this.update(cx, |this, cx| {
+                        if this.client.collaboration_generation() != generation {
+                            return;
+                        }
                         for buffer in this.opened_buffers.values() {
                             if let OpenEntityHandle::Open(buffer) = buffer {
                                 if let Some(buffer) = buffer.upgrade() {
@@ -916,6 +977,9 @@ impl ChannelStore {
             let mut response = response;
 
             this.update(cx, |this, cx| {
+                if this.client.collaboration_generation() != generation {
+                    return;
+                }
                 this.opened_buffers.retain(|_, buffer| match buffer {
                     OpenEntityHandle::Open(channel_buffer) => {
                         let Some(channel_buffer) = channel_buffer.upgrade() else {
@@ -956,18 +1020,24 @@ impl ChannelStore {
                                 if let Some(operations) = operations {
                                     channel_buffer.connected(cx);
                                     let client = this.client.clone();
-                                    cx.background_spawn(async move {
+                                    // Serialize off-thread, then check and send on the same
+                                    // executor as the settings change to avoid a stale upload.
+                                    cx.spawn(async move |_, _| {
                                         let operations = operations.await;
-                                        for chunk in language::proto::split_operations(operations) {
-                                            client
-                                                .send(proto::UpdateChannelBuffer {
-                                                    channel_id: channel_id.0,
-                                                    operations: chunk,
-                                                })
-                                                .ok();
+                                        if client.collaboration_generation() != generation
+                                            || !client.collaboration_enabled()
+                                        {
+                                            return Ok(());
                                         }
+                                        for chunk in language::proto::split_operations(operations) {
+                                            client.send(proto::UpdateChannelBuffer {
+                                                channel_id: channel_id.0,
+                                                operations: chunk,
+                                            })?;
+                                        }
+                                        anyhow::Ok(())
                                     })
-                                    .detach();
+                                    .detach_and_log_err(cx);
                                     return true;
                                 }
                             }
@@ -1139,10 +1209,14 @@ impl ChannelStore {
         let users = self
             .user_store
             .update(cx, |user_store, cx| user_store.get_users(all_user_ids, cx));
+        let generation = self.client.collaboration_generation();
         Some(cx.spawn(async move |this, cx| {
             let users = users.await?;
 
             this.update(cx, |this, cx| {
+                if this.client.collaboration_generation() != generation {
+                    return;
+                }
                 for entry in &channel_participants {
                     let mut participants: Vec<_> = entry
                         .participant_user_ids

@@ -7341,7 +7341,7 @@ fn panels_page() -> SettingsPage {
             SettingsPageItem::SectionHeader("Collaboration Panel"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Collaboration Panel Button",
-                description: "Show the collaboration panel button in the status bar.",
+                description: "Show the collaboration panel button when team collaboration is enabled.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("collaboration_panel.button"),
@@ -7386,7 +7386,7 @@ fn panels_page() -> SettingsPage {
                 description: "Default width of the collaboration panel in pixels.",
                 field: Box::new(SettingField {
                     organization_override: None,
-                    json_path: Some("collaboration_panel.dock"),
+                    json_path: Some("collaboration_panel.default_width"),
                     pick: |settings_content| {
                         settings_content
                             .collaboration_panel
@@ -9434,7 +9434,25 @@ fn collaboration_page() -> SettingsPage {
 
     SettingsPage {
         title: "Collaboration",
-        items: concat_sections![calls_section(), audio_settings()],
+        items: concat_sections![
+            [
+                SettingsPageItem::SectionHeader("General"),
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: "Enable Team Collaboration",
+                    description: "Use your Zed account for shared editing and calls. Turning this off ends calls and stops sharing.",
+                    field: Box::new(SettingField {
+                        organization_override: None,
+                        json_path: Some("enable_collaboration"),
+                        pick: |settings| settings.enable_collaboration.as_ref(),
+                        write: |settings, value, _| settings.enable_collaboration = value,
+                    }),
+                    metadata: None,
+                    files: USER,
+                }),
+            ],
+            calls_section(),
+            audio_settings()
+        ],
     }
 }
 

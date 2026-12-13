@@ -29,6 +29,7 @@ pub struct ChannelBuffer {
     buffer: Entity<language::Buffer>,
     buffer_epoch: u64,
     client: Arc<Client>,
+    collaboration_generation: u64,
     subscription: Option<client::Subscription>,
     acknowledge_task: Option<Task<Result<()>>>,
 }
@@ -51,11 +52,17 @@ impl ChannelBuffer {
         channel_store: Entity<ChannelStore>,
         cx: &mut AsyncApp,
     ) -> Result<Entity<Self>> {
+        let collaboration_generation = client.collaboration_generation();
         let response = client
             .request(proto::JoinChannelBuffer {
                 channel_id: channel.id.0,
             })
             .await?;
+        anyhow::ensure!(
+            client.collaboration_enabled()
+                && client.collaboration_generation() == collaboration_generation,
+            "channel subscription canceled"
+        );
         let buffer_id = BufferId::new(response.buffer_id)?;
         let base_text = response.base_text;
         let operations = response
@@ -85,6 +92,7 @@ impl ChannelBuffer {
                 buffer,
                 buffer_epoch: response.epoch,
                 client,
+                collaboration_generation,
                 connected: true,
                 rejoining: false,
                 collaborators: Default::default(),
@@ -100,7 +108,7 @@ impl ChannelBuffer {
     }
 
     fn release(&mut self, _: &mut App) {
-        if self.connected {
+        if self.is_connected() {
             if let Some(task) = self.acknowledge_task.take() {
                 task.detach();
             }
@@ -173,6 +181,9 @@ impl ChannelBuffer {
             .collect::<Result<Vec<_>, _>>()?;
 
         this.update(&mut cx, |this, cx| {
+            if !this.is_connected() {
+                return;
+            }
             cx.notify();
             this.buffer
                 .update(cx, |buffer, cx| buffer.apply_ops(ops, cx))
@@ -187,7 +198,9 @@ impl ChannelBuffer {
         mut cx: AsyncApp,
     ) -> Result<()> {
         this.update(&mut cx, |this, cx| {
-            this.replace_collaborators(message.payload.collaborators, cx);
+            if this.is_connected() {
+                this.replace_collaborators(message.payload.collaborators, cx);
+            }
         });
         Ok(())
     }
@@ -209,10 +222,10 @@ impl ChannelBuffer {
                 {
                     return;
                 }
-                let operation = language::proto::serialize_operation(operation);
-                if self.rejoining {
+                if self.rejoining || !self.is_connected() {
                     return;
                 }
+                let operation = language::proto::serialize_operation(operation);
                 self.client
                     .send(proto::UpdateChannelBuffer {
                         channel_id: self.channel_id.0,
@@ -228,16 +241,23 @@ impl ChannelBuffer {
     }
 
     pub fn acknowledge_buffer_version(&mut self, cx: &mut Context<ChannelBuffer>) {
+        if !self.is_connected() {
+            return;
+        }
         let buffer = self.buffer.read(cx);
         let version = buffer.version();
         let buffer_id = buffer.remote_id().into();
         let client = self.client.clone();
         let epoch = self.epoch();
+        let generation = self.collaboration_generation;
 
         self.acknowledge_task = Some(cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .timer(ACKNOWLEDGE_DEBOUNCE_INTERVAL)
                 .await;
+            if client.collaboration_generation() != generation {
+                return Ok(());
+            }
             client
                 .send(proto::AckBufferOperation {
                     buffer_id,
@@ -274,6 +294,7 @@ impl ChannelBuffer {
             self.connected = false;
             self.rejoining = false;
             self.subscription.take();
+            self.acknowledge_task.take();
             cx.emit(ChannelBufferEvent::Disconnected);
             cx.notify()
         }
@@ -286,6 +307,8 @@ impl ChannelBuffer {
 
     pub fn is_connected(&self) -> bool {
         self.connected
+            && self.client.collaboration_enabled()
+            && self.client.collaboration_generation() == self.collaboration_generation
     }
 
     pub fn replica_id(&self, cx: &App) -> ReplicaId {

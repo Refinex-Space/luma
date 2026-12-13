@@ -1096,6 +1096,8 @@
     // Does not affect single-file views.
     "multi_buffer_hide_symbols": false,
   },
+  // Enable real-time collaboration through Zed. Turning this off ends calls and sharing.
+  "enable_collaboration": false,
   "collaboration_panel": {
     // Whether to show the collaboration panel button in the status bar.
     "button": true,

@@ -5,9 +5,11 @@ description: "Real-time collaboration in Zed: share projects, edit code together
 
 # Collaboration {#collaboration}
 
-Zed supports real-time multiplayer editing. Multiple people can work in the same project simultaneously, seeing each other's cursors and edits as they happen.
+Luma supports real-time multiplayer editing through Zed. Multiple people can work in the same project simultaneously, seeing each other's cursors and edits as they happen.
 
-Open the Collaboration Panel with {#kb collab_panel::ToggleFocus}. You'll need to [sign in](../authentication.md#signing-in) to access collaboration features.
+Team collaboration starts off. In **Settings → Collaboration → General**, turn on **Enable Team Collaboration**, then open the Collaboration Panel with {#kb collab_panel::ToggleFocus}. [Sign in to Zed](../authentication.md#signing-in) and choose Connect to join a call or share a project. Your GitHub repository login is separate.
+
+Turning off team collaboration ends calls and sharing across windows, hides the panel and disables collaboration commands, shortcuts and channel links. It leaves your Zed account signed in for hosted AI. To hide just the panel button, use **Settings → Panels → Collaboration Panel**.
 
 ## Collaboration Panel {#collaboration-panel}
 

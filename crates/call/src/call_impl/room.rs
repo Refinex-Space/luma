@@ -5,13 +5,13 @@ use crate::{
 use anyhow::{Context as _, Result, anyhow};
 use audio::{Audio, Sound};
 use client::{
-    ChannelId, Client, ParticipantIndex, TypedEnvelope, User, UserStore,
+    ChannelId, Client, CollaborationSettings, ParticipantIndex, TypedEnvelope, User, UserStore,
     proto::{self, PeerId},
 };
 use collections::{BTreeMap, HashMap, HashSet};
 use feature_flags::FeatureFlagAppExt;
 use fs::Fs;
-use futures::StreamExt;
+use futures::{FutureExt as _, StreamExt};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FutureExt as _,
     ScreenCaptureSource, ScreenCaptureStream, Task, TaskExt, Timeout, WeakEntity,
@@ -20,9 +20,9 @@ use gpui_tokio::Tokio;
 use language::LanguageRegistry;
 use livekit::{LocalTrackPublication, ParticipantIdentity, RoomEvent};
 use livekit_client::{self as livekit, AudioStream, TrackSid};
-use postage::{sink::Sink, stream::Stream, watch};
+use postage::{barrier, sink::Sink, stream::Stream, watch};
 use project::{CURRENT_PROJECT_FEATURES, Project};
-use settings::Settings as _;
+use settings::{Settings as _, SettingsStore};
 use std::sync::atomic::AtomicU64;
 use std::{future::Future, mem, rc::Rc, sync::Arc, time::Duration, time::Instant};
 
@@ -74,6 +74,7 @@ pub struct Room {
     id: u64,
     channel_id: Option<ChannelId>,
     live_kit: Option<LiveKitRoom>,
+    live_kit_connection: Option<Task<Option<()>>>,
     diagnostics: Option<Entity<CallDiagnostics>>,
     status: RoomStatus,
     shared_projects: HashSet<WeakEntity<Project>>,
@@ -123,7 +124,16 @@ impl Room {
         user_store: Entity<UserStore>,
         cx: &mut Context<Self>,
     ) -> Self {
-        spawn_room_connection(livekit_connection_info, cx);
+        let live_kit_connection = spawn_room_connection(livekit_connection_info, cx);
+        // An outgoing call can already be publishing media before ActiveCall owns the room.
+        if CollaborationSettings::get_global(cx).enabled {
+            cx.observe_global::<SettingsStore>(|this, cx| {
+                if !CollaborationSettings::get_global(cx).enabled {
+                    this.stop_collaboration(cx);
+                }
+            })
+            .detach();
+        }
 
         let maintain_connection = cx.spawn({
             let client = client.clone();
@@ -142,6 +152,7 @@ impl Room {
             id,
             channel_id,
             live_kit: None,
+            live_kit_connection,
             diagnostics: None,
             status: RoomStatus::Online,
             shared_projects: Default::default(),
@@ -177,8 +188,14 @@ impl Room {
         user_store: Entity<UserStore>,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
+        let generation = client.collaboration_generation();
+        let request = client.request(proto::CreateRoom {});
         cx.spawn(async move |cx| {
-            let response = client.request(proto::CreateRoom {}).await?;
+            let response = request.await?;
+            anyhow::ensure!(
+                client.collaboration_enabled() && client.collaboration_generation() == generation,
+                "room creation canceled"
+            );
             let room_proto = response.room.context("invalid room")?;
             let room = cx.new(|cx| {
                 let mut room = Self::new(
@@ -325,7 +342,7 @@ impl Room {
         log::info!("leaving room");
         Audio::play_sound(Sound::Leave, cx);
 
-        self.clear_state(cx);
+        self.clear_state(true, cx);
 
         let leave_room = self.client.request(proto::LeaveRoom {});
         cx.background_spawn(async move {
@@ -334,7 +351,16 @@ impl Room {
         })
     }
 
-    pub(crate) fn clear_state(&mut self, cx: &mut App) {
+    pub(crate) fn stop_collaboration(&mut self, cx: &mut Context<Self>) {
+        if self.status.is_offline() {
+            return;
+        }
+        self.emit_video_track_unsubscribed_events(cx);
+        self.clear_state(false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_state(&mut self, close_projects: bool, cx: &mut App) {
         for project in self.shared_projects.drain() {
             if let Some(project) = project.upgrade() {
                 project.update(cx, |project, cx| {
@@ -346,7 +372,9 @@ impl Room {
             if let Some(project) = project.upgrade() {
                 project.update(cx, |project, cx| {
                     project.disconnected_from_host(cx);
-                    project.close(cx);
+                    if close_projects {
+                        project.close(cx);
+                    }
                 });
             }
         }
@@ -356,9 +384,11 @@ impl Room {
         self.pending_participants.clear();
         self.participant_user_ids.clear();
         self.client_subscriptions.clear();
+        self.live_kit_connection.take();
         self.live_kit.take();
         self.diagnostics.take();
         self.pending_room_update.take();
+        self.room_update_completed_tx.try_send(Some(())).log_err();
         self.maintain_connection.take();
     }
 
@@ -511,6 +541,7 @@ impl Room {
             let response = response.payload;
             let room_proto = response.room.context("invalid room")?;
             this.update(cx, |this, cx| {
+                anyhow::ensure!(!this.status.is_offline(), "room is offline");
                 this.status = RoomStatus::Online;
                 this.apply_room_update(room_proto, cx)?;
 
@@ -695,6 +726,9 @@ impl Room {
     }
 
     fn apply_room_update(&mut self, room: proto::Room, cx: &mut Context<Self>) -> Result<()> {
+        if self.status.is_offline() {
+            return Ok(());
+        }
         log::trace!(
             "client {:?}. room update: {:?}",
             self.client.user_id(),
@@ -1169,20 +1203,17 @@ impl Room {
         }
 
         cx.notify();
-        let client = self.client.clone();
-        let room_id = self.id;
+        let request = self.client.request(proto::Call {
+            room_id: self.id,
+            called_user_id,
+            initial_project_id,
+        });
         self.pending_call_count += 1;
         cx.spawn(async move |this, cx| {
-            let result = client
-                .request(proto::Call {
-                    room_id,
-                    called_user_id,
-                    initial_project_id,
-                })
-                .await;
+            let result = request.await;
             this.update(cx, |this, cx| {
                 this.pending_call_count -= 1;
-                if this.should_leave() {
+                if !this.status.is_offline() && this.should_leave() {
                     this.leave(cx).detach_and_log_err(cx);
                 }
             })?;
@@ -1198,14 +1229,22 @@ impl Room {
         fs: Arc<dyn Fs>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Project>>> {
+        if self.status.is_offline() {
+            return Task::ready(Err(anyhow!("room is offline")));
+        }
         let client = self.client.clone();
         let user_store = self.user_store.clone();
         cx.emit(Event::RemoteProjectJoined { project_id: id });
         cx.spawn(async move |this, cx| {
+            anyhow::ensure!(
+                this.read_with(cx, |this, _| !this.status.is_offline())?,
+                "room is offline"
+            );
             let project =
                 Project::in_room(id, client, user_store, language_registry, fs, cx.clone()).await?;
 
             this.update(cx, |this, cx| {
+                anyhow::ensure!(!this.status.is_offline(), "room is offline");
                 this.joined_projects.retain(|project| {
                     if let Some(project) = project.upgrade() {
                         !project.read(cx).is_disconnected(cx)
@@ -1214,7 +1253,8 @@ impl Room {
                     }
                 });
                 this.joined_projects.insert(project.downgrade());
-            })?;
+                anyhow::Ok(())
+            })??;
             Ok(project)
         })
     }
@@ -1224,6 +1264,9 @@ impl Room {
         project: Entity<Project>,
         cx: &mut Context<Self>,
     ) -> Task<Result<u64>> {
+        if self.status.is_offline() {
+            return Task::ready(Err(anyhow!("room is offline")));
+        }
         if let Some(project_id) = project.read(cx).remote_id() {
             return Task::ready(Ok(project_id));
         }
@@ -1242,6 +1285,10 @@ impl Room {
         cx.spawn(async move |this, cx| {
             let response = request.await?;
 
+            anyhow::ensure!(
+                this.read_with(cx, |this, _| !this.status.is_offline())?,
+                "room is offline"
+            );
             project.update(cx, |project, cx| project.shared(response.project_id, cx))?;
 
             // If the user's location is in this project, it changes from UnsharedProject to SharedProject.
@@ -1288,8 +1335,6 @@ impl Room {
             return Task::ready(Err(anyhow!("room is offline")));
         }
 
-        let client = self.client.clone();
-        let room_id = self.id;
         let location = if let Some(project) = project {
             self.local_participant.active_project = Some(project.downgrade());
             if let Some(project_id) = project.read(cx).remote_id() {
@@ -1307,15 +1352,14 @@ impl Room {
         };
 
         cx.notify();
+        let request = self.client.request(proto::UpdateParticipantLocation {
+            room_id: self.id,
+            location: Some(proto::ParticipantLocation {
+                variant: Some(location),
+            }),
+        });
         cx.background_spawn(async move {
-            client
-                .request(proto::UpdateParticipantLocation {
-                    room_id,
-                    location: Some(proto::ParticipantLocation {
-                        variant: Some(location),
-                    }),
-                })
-                .await?;
+            request.await?;
             Ok(())
         })
     }
@@ -1382,11 +1426,15 @@ impl Room {
             return Task::ready(Err(anyhow!("room is offline")));
         }
 
-        let (room, publish_id) = if let Some(live_kit) = self.live_kit.as_mut() {
+        let (room, publish_id, mut disconnected) = if let Some(live_kit) = self.live_kit.as_mut() {
             let publish_id = post_inc(&mut live_kit.next_publish_id);
             live_kit.microphone_track = LocalTrack::Pending { publish_id };
             cx.notify();
-            (live_kit.room.clone(), publish_id)
+            (
+                live_kit.room.clone(),
+                publish_id,
+                live_kit.disconnected.1.clone(),
+            )
         } else {
             return Task::ready(Err(anyhow!("live-kit was not initialized")));
         };
@@ -1400,9 +1448,10 @@ impl Room {
             .unwrap_or_else(|| "unknown".to_string());
 
         cx.spawn(async move |this, cx| {
-            let publication = room
-                .publish_local_microphone_track(user_name, is_staff, cx)
-                .await;
+            let publication = futures::select_biased! {
+                _ = disconnected.next().fuse() => return Ok(()),
+                publication = room.publish_local_microphone_track(user_name, is_staff, cx).fuse() => publication,
+            };
             this.update(cx, |this, cx| {
                 let live_kit = this
                     .live_kit
@@ -1464,17 +1513,25 @@ impl Room {
             return Task::ready(Err(anyhow!("screen was already shared")));
         }
 
-        let (participant, publish_id) = if let Some(live_kit) = self.live_kit.as_mut() {
-            let publish_id = post_inc(&mut live_kit.next_publish_id);
-            live_kit.screen_track = LocalTrack::Pending { publish_id };
-            cx.notify();
-            (live_kit.room.local_participant(), publish_id)
-        } else {
-            return Task::ready(Err(anyhow!("live-kit was not initialized")));
-        };
+        let (participant, publish_id, mut disconnected) =
+            if let Some(live_kit) = self.live_kit.as_mut() {
+                let publish_id = post_inc(&mut live_kit.next_publish_id);
+                live_kit.screen_track = LocalTrack::Pending { publish_id };
+                cx.notify();
+                (
+                    live_kit.room.local_participant(),
+                    publish_id,
+                    live_kit.disconnected.1.clone(),
+                )
+            } else {
+                return Task::ready(Err(anyhow!("live-kit was not initialized")));
+            };
 
         cx.spawn(async move |this, cx| {
-            let publication = participant.publish_screenshare_track(&*source, cx).await;
+            let publication = futures::select_biased! {
+                _ = disconnected.next().fuse() => return Ok(()),
+                publication = participant.publish_screenshare_track(&*source, cx).fuse() => publication,
+            };
 
             this.update(cx, |this, cx| {
                 let live_kit = this
@@ -1534,17 +1591,25 @@ impl Room {
             return Task::ready(Err(anyhow!("screen was already shared")));
         }
 
-        let (participant, publish_id) = if let Some(live_kit) = self.live_kit.as_mut() {
-            let publish_id = post_inc(&mut live_kit.next_publish_id);
-            live_kit.screen_track = LocalTrack::Pending { publish_id };
-            cx.notify();
-            (live_kit.room.local_participant(), publish_id)
-        } else {
-            return Task::ready(Err(anyhow!("live-kit was not initialized")));
-        };
+        let (participant, publish_id, mut disconnected) =
+            if let Some(live_kit) = self.live_kit.as_mut() {
+                let publish_id = post_inc(&mut live_kit.next_publish_id);
+                live_kit.screen_track = LocalTrack::Pending { publish_id };
+                cx.notify();
+                (
+                    live_kit.room.local_participant(),
+                    publish_id,
+                    live_kit.disconnected.1.clone(),
+                )
+            } else {
+                return Task::ready(Err(anyhow!("live-kit was not initialized")));
+            };
 
         cx.spawn(async move |this, cx| {
-            let publication = participant.publish_screenshare_track_wayland(cx).await;
+            let publication = futures::select_biased! {
+                _ = disconnected.next().fuse() => return Ok(()),
+                publication = participant.publish_screenshare_track_wayland(cx).fuse() => publication,
+            };
 
             this.update(cx, |this, cx| {
                 let live_kit = this
@@ -1733,15 +1798,19 @@ impl Room {
 fn spawn_room_connection(
     livekit_connection_info: Option<proto::LiveKitConnectionInfo>,
     cx: &mut Context<Room>,
-) {
-    if let Some(connection_info) = livekit_connection_info {
-        cx.spawn(async move |this, cx| {
+) -> Option<Task<Option<()>>> {
+    let connection_info = livekit_connection_info?;
+    Some(cx.spawn(async move |this, cx| {
+        async move {
             let (room, mut events) =
                 livekit::Room::connect(connection_info.server_url, connection_info.token, cx)
                     .await?;
 
             let weak_room = this.clone();
             this.update(cx, |this, cx| {
+                if this.status.is_offline() || !this.client.collaboration_enabled() {
+                    return Task::ready(Ok(()));
+                }
                 let _handle_updates = cx.spawn(async move |this, cx| {
                     while let Some(event) = events.next().await {
                         if this
@@ -1757,6 +1826,7 @@ fn spawn_room_connection(
 
                 let muted_by_user = Room::mute_on_join(cx);
                 this.live_kit = Some(LiveKitRoom {
+                    disconnected: barrier::channel(),
                     room: Rc::new(room),
                     screen_track: LocalTrack::None,
                     microphone_track: LocalTrack::None,
@@ -1784,12 +1854,14 @@ fn spawn_room_connection(
                 }
             })?
             .await
-        })
-        .detach_and_log_err(cx);
-    }
+        }
+        .log_err()
+        .await
+    }))
 }
 
 struct LiveKitRoom {
+    disconnected: (barrier::Sender, barrier::Receiver),
     room: Rc<livekit::Room>,
     screen_track: LocalTrack<dyn ScreenCaptureStream>,
     microphone_track: LocalTrack<AudioStream>,
@@ -1861,5 +1933,46 @@ impl RoomStatus {
 
     pub fn is_online(&self) -> bool {
         matches!(self, RoomStatus::Online)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ActiveCall;
+
+    #[gpui::test]
+    async fn test_disabling_collaboration_ends_rejoining_room(cx: &mut gpui::TestAppContext) {
+        let (call, room) = cx.update(|cx| {
+            let state = workspace::AppState::test(cx);
+            CollaborationSettings::override_global(CollaborationSettings { enabled: true }, cx);
+            let call =
+                cx.new(|cx| ActiveCall::new(state.client.clone(), state.user_store.clone(), cx));
+            let room = cx.new(|cx| {
+                Room::new(
+                    1,
+                    Some(ChannelId(1)),
+                    None,
+                    state.client.clone(),
+                    state.user_store.clone(),
+                    cx,
+                )
+            });
+            call.update(cx, |call, _| call.room = Some((room.clone(), Vec::new())));
+            (call, room)
+        });
+        room.update(cx, |room, _| room.status = RoomStatus::Rejoining);
+        cx.update(|cx| {
+            CollaborationSettings::override_global(CollaborationSettings { enabled: false }, cx);
+        });
+        cx.update(|cx| {
+            CollaborationSettings::override_global(CollaborationSettings { enabled: true }, cx);
+        });
+        cx.run_until_parked();
+        call.read_with(cx, |call, _| assert!(call.room().is_none()));
+        room.read_with(cx, |room, _| {
+            assert!(room.status().is_offline());
+            assert!(room.maintain_connection.is_none());
+        });
     }
 }

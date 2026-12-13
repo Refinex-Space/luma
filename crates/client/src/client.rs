@@ -31,7 +31,7 @@ use futures::{
 use gpui::{App, AsyncApp, Entity, Global, Task, TaskExt, WeakEntity, actions};
 use http_client::{HttpClient, HttpClientWithUrl, http};
 use parking_lot::{Mutex, RwLock};
-use postage::watch;
+use postage::{barrier, watch};
 use proxy::{connect_proxy_stream, excluded_from_proxy};
 use rand::prelude::*;
 use release_channel::{AppVersion, ReleaseChannel};
@@ -121,6 +121,19 @@ impl Settings for ClientSettings {
     }
 }
 
+#[derive(RegisterSetting)]
+pub struct CollaborationSettings {
+    pub enabled: bool,
+}
+
+impl Settings for CollaborationSettings {
+    fn from_settings(content: &SettingsContent) -> Self {
+        Self {
+            enabled: content.enable_collaboration.unwrap_or(false),
+        }
+    }
+}
+
 #[derive(Deserialize, Default, RegisterSetting)]
 pub struct ProxySettings {
     pub proxy: Option<String>,
@@ -156,10 +169,7 @@ pub fn init(client: &Arc<Client>, cx: &mut App) {
         let client = client;
         move |_: &Reconnect, cx| {
             if let Some(client) = client.upgrade() {
-                cx.spawn(async move |cx| {
-                    client.reconnect(cx);
-                })
-                .detach();
+                client.reconnect(&cx.to_async());
             }
         }
     });
@@ -299,6 +309,9 @@ impl Status {
 
 struct ClientState {
     credentials: Option<Credentials>,
+    // Dropping the sender cancels all attempts, even if collaboration is immediately re-enabled.
+    collaboration: Option<(barrier::Sender, barrier::Receiver)>,
+    collaboration_generation: u64,
     status: (watch::Sender<Status>, watch::Receiver<Status>),
     /// Bumped each time the cloud websocket finishes its handshake. Starts at `0` so
     /// subscribers can distinguish "no connection yet" from a real reconnect.
@@ -443,6 +456,8 @@ impl Default for ClientState {
     fn default() -> Self {
         Self {
             credentials: None,
+            collaboration: None,
+            collaboration_generation: 0,
             status: watch::channel_with(Status::SignedOut),
             cloud_connection_id: watch::channel_with(0),
             _reconnect_task: None,
@@ -575,7 +590,9 @@ impl Client {
         zed_session: Option<ClientCredentialsProvider>,
         cx: &mut App,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let desktop = zed_session.is_some();
+        let collaboration_enabled = !desktop || CollaborationSettings::get_global(cx).enabled;
+        let client = Arc::new(Self {
             id: AtomicU64::new(0),
             peer: Peer::new(0),
             telemetry: Telemetry::new(clock, http.clone(), cx),
@@ -584,7 +601,10 @@ impl Client {
             credentials_provider: zed_credentials_provider::global(cx),
             zed_session,
             session_generation: AtomicU64::new(0),
-            state: Default::default(),
+            state: RwLock::new(ClientState {
+                collaboration: collaboration_enabled.then(barrier::channel),
+                ..ClientState::default()
+            }),
             handler_set: Default::default(),
             message_to_client_handlers: Mutex::new(Vec::new()),
             sign_out_tx: Mutex::new(None),
@@ -595,7 +615,63 @@ impl Client {
             establish_connection: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             rpc_url: RwLock::default(),
-        })
+        });
+        if desktop {
+            let client = Arc::downgrade(&client);
+            cx.observe_global::<settings::SettingsStore>(move |cx| {
+                if let Some(client) = client.upgrade() {
+                    client.set_collaboration_enabled(CollaborationSettings::get_global(cx).enabled);
+                }
+            })
+            .detach();
+        }
+        client
+    }
+
+    pub fn collaboration_enabled(&self) -> bool {
+        self.state.read().collaboration.is_some()
+    }
+
+    pub fn collaboration_generation(&self) -> u64 {
+        self.state.read().collaboration_generation
+    }
+
+    fn collaboration_cancellation(&self) -> Option<barrier::Receiver> {
+        self.state
+            .read()
+            .collaboration
+            .as_ref()
+            .map(|(_, receiver)| receiver.clone())
+    }
+
+    fn set_collaboration_enabled(&self, enabled: bool) {
+        let mut state = self.state.write();
+        if enabled == state.collaboration.is_some() {
+            return;
+        }
+        state.collaboration = enabled.then(barrier::channel);
+        if enabled {
+            return;
+        }
+
+        state.collaboration_generation += 1;
+        state._reconnect_task.take();
+        self.peer.teardown();
+        if matches!(
+            *state.status.1.borrow(),
+            Status::Connected { .. }
+                | Status::Connecting
+                | Status::ConnectionLost
+                | Status::ConnectionError
+                | Status::Reconnecting
+                | Status::ReconnectionError { .. }
+        ) {
+            *state.status.0.borrow_mut() = if state.credentials.is_some() {
+                Status::Authenticated
+            } else {
+                Status::SignedOut
+            };
+        }
     }
 
     pub fn production(cx: &mut App) -> Arc<Self> {
@@ -917,9 +993,10 @@ impl Client {
         if self.user_id().is_some() || !self.status().borrow().is_signed_out() {
             return Ok(());
         }
+        let cancellation = self.collaboration_cancellation();
         if let Some(credentials) = self.existing_credentials(cx).await? {
             self.activate_session(&credentials, false, cx);
-            self.start_cloud_session(credentials, cx);
+            self.start_cloud_session(credentials, cancellation, cx);
         }
         Ok(())
     }
@@ -1105,41 +1182,54 @@ impl Client {
             return Ok(());
         }
 
+        let cancellation = self.collaboration_cancellation();
         let credentials = self.sign_in(try_provider, cx).await?;
-        self.start_cloud_session(credentials, cx);
+        self.start_cloud_session(credentials, cancellation, cx);
         Ok(())
     }
 
-    fn start_cloud_session(self: &Arc<Self>, credentials: Credentials, cx: &AsyncApp) {
+    fn start_cloud_session(
+        self: &Arc<Self>,
+        credentials: Credentials,
+        cancellation: Option<barrier::Receiver>,
+        cx: &AsyncApp,
+    ) {
+        self.connect_to_cloud(cx);
+        let Some(mut cancellation) = cancellation else {
+            return;
+        };
         let generation = self.session_generation.load(Ordering::SeqCst);
         let (is_staff_tx, is_staff_rx) = oneshot::channel::<bool>();
         let mut is_staff_tx = Some(is_staff_tx);
         cx.update(|cx| {
-            cx.on_flags_ready(move |state, _cx| {
+            let subscription = cx.on_flags_ready(move |state, _cx| {
                 if let Some(is_staff_tx) = is_staff_tx.take() {
                     is_staff_tx.send(state.is_staff).log_err();
                 }
-            })
-            .detach();
-        });
-
-        self.connect_to_cloud(cx);
-
-        cx.update(move |cx| {
+            });
             cx.spawn({
                 let client = self.clone();
                 async move |cx| {
-                    let is_staff = is_staff_rx.await?;
-                    if is_staff && client.check_session(generation).is_ok() {
-                        match client.connect_with_credentials(credentials, cx).await {
-                            ConnectionResult::Timeout => Err(anyhow!("connection timed out")),
-                            ConnectionResult::ConnectionReset => Err(anyhow!("connection reset")),
-                            ConnectionResult::Result(result) => {
-                                result.context("client auth and connect")
-                            }
-                        }
-                    } else {
-                        Ok(())
+                    let is_staff = futures::select_biased! {
+                        _ = cancellation.next().fuse() => return Ok(()),
+                        staff = is_staff_rx.fuse() => staff?,
+                    };
+                    drop(subscription);
+                    if !is_staff
+                        || client.check_session(generation).is_err()
+                        || !matches!(
+                            *client.status().borrow(),
+                            Status::Authenticated | Status::Reauthenticated
+                        )
+                    {
+                        return Ok(());
+                    }
+                    client.set_status(Status::Connecting, cx);
+                    futures::select_biased! {
+                        _ = cancellation.next().fuse() => Ok(()),
+                        result = client.connect_with_credentials(credentials, cx).fuse() => {
+                            result.into_response().context("client auth and connect")
+                        },
                     }
                 }
             })
@@ -1152,6 +1242,9 @@ impl Client {
         try_provider: bool,
         cx: &AsyncApp,
     ) -> ConnectionResult<()> {
+        let Some(mut cancellation) = self.collaboration_cancellation() else {
+            return ConnectionResult::Result(Err(anyhow!("Team collaboration is disabled")));
+        };
         let was_disconnected = match *self.status().borrow() {
             Status::SignedOut | Status::Authenticated => true,
             Status::ConnectionError
@@ -1175,8 +1268,18 @@ impl Client {
             if self.status().borrow().is_signing_in() {
                 return ConnectionResult::Result(Err(anyhow!("Zed sign-in already in progress")));
             }
-            match self.existing_credentials(cx).await {
+            let existing = futures::select_biased! {
+                _ = cancellation.next().fuse() => return ConnectionResult::ConnectionReset,
+                credentials = self.existing_credentials(cx).fuse() => credentials,
+            };
+            match existing {
                 Ok(Some(credentials)) => {
+                    if matches!(
+                        *self.status().borrow(),
+                        Status::Connected { .. } | Status::Connecting | Status::Reconnecting
+                    ) {
+                        return ConnectionResult::Result(Ok(()));
+                    }
                     if self.user_id().is_none() {
                         self.activate_session(&credentials, false, cx);
                         self.connect_to_cloud(cx);
@@ -1197,13 +1300,17 @@ impl Client {
             }
         };
 
-        if was_disconnected {
-            self.set_status(Status::Connecting, cx);
-        } else {
-            self.set_status(Status::Reconnecting, cx);
+        futures::select_biased! {
+            _ = cancellation.next().fuse() => ConnectionResult::ConnectionReset,
+            result = async {
+                if was_disconnected {
+                    self.set_status(Status::Connecting, cx);
+                } else {
+                    self.set_status(Status::Reconnecting, cx);
+                }
+                self.connect_with_credentials(credentials, cx).await
+            }.fuse() => result,
         }
-
-        self.connect_with_credentials(credentials, cx).await
     }
 
     async fn connect_with_credentials(
@@ -1820,12 +1927,20 @@ impl Client {
     }
 
     pub fn reconnect(self: &Arc<Self>, cx: &AsyncApp) {
+        if !self.collaboration_enabled() {
+            return;
+        }
         self.peer.teardown();
         self.set_status(Status::ConnectionLost, cx);
     }
 
     fn connection_id(&self) -> Result<ConnectionId> {
-        if let Status::Connected { connection_id, .. } = *self.status().borrow() {
+        let state = self.state.read();
+        anyhow::ensure!(
+            state.collaboration.is_some(),
+            "Team collaboration is disabled"
+        );
+        if let Status::Connected { connection_id, .. } = *state.status.1.borrow() {
             Ok(connection_id)
         } else {
             anyhow::bail!("not connected");
@@ -1920,6 +2035,9 @@ impl Client {
 
     fn handle_message(self: &Arc<Client>, message: Box<dyn AnyTypedEnvelope>, cx: &AsyncApp) {
         let sender_id = message.sender_id();
+        if self.zed_session.is_some() && self.connection_id().ok() != Some(sender_id.into()) {
+            return;
+        }
         let request_id = message.message_id();
         let type_name = message.payload_type_name();
         let original_sender_id = message.original_sender_id();
@@ -2213,6 +2331,131 @@ mod tests {
                 access_token: "test".to_owned(),
             }))
         });
+    }
+
+    fn set_collaboration(cx: &mut TestAppContext, enabled: bool) {
+        use gpui::UpdateGlobal as _;
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.enable_collaboration = Some(enabled);
+                });
+            });
+        });
+    }
+
+    fn mock_cloud_connection(client: &Client, cx: &AsyncApp) {
+        // The real Cloud websocket uses Tokio even when the HTTP client is a fake.
+        client.state.write()._cloud_connection_task =
+            Some(cx.spawn(async |_| future::pending().await));
+    }
+
+    #[gpui::test]
+    async fn desktop_collaboration_is_opt_in_even_for_staff(cx: &mut TestAppContext) {
+        init_test(cx);
+        let client = session_client(&Arc::default(), cx);
+        let context = cx.to_async();
+        client.override_establish_connection(|_, _| panic!("unexpected collaboration attempt"));
+        assert!(
+            client
+                .connect(false, &context)
+                .await
+                .into_response()
+                .is_err()
+        );
+        client.reconnect(&context);
+        assert_eq!(*client.status().borrow(), Status::SignedOut);
+        allow_test_login(&client);
+        client
+            .sign_in_with_optional_connect(false, &context)
+            .await
+            .expect("Cloud login");
+        mock_cloud_connection(&client, &context);
+        cx.update(|cx| cx.update_flags(true, vec![]));
+        cx.run_until_parked();
+        assert_eq!(*client.status().borrow(), Status::Authenticated);
+        assert!(client.state.read()._cloud_connection_task.is_some());
+        client.teardown();
+    }
+
+    #[gpui::test]
+    async fn desktop_collaboration_disconnect_preserves_login(cx: &mut TestAppContext) {
+        init_test(cx);
+        let keychain = Arc::new(RecordingKeychain::default());
+        let client = session_client(&keychain, cx);
+        let context = cx.to_async();
+        set_collaboration(cx, true);
+        let server = FakeServer::for_client(42, &client, cx).await;
+        assert!(client.status().borrow().is_connected());
+        mock_cloud_connection(&client, &context);
+        let generation = client.collaboration_generation();
+        set_collaboration(cx, false);
+        cx.run_until_parked();
+        assert_ne!(client.collaboration_generation(), generation);
+        assert_eq!(*client.status().borrow(), Status::Authenticated);
+        assert!(client.connection_id().is_err());
+        assert!(
+            client
+                .connect(true, &context)
+                .await
+                .into_response()
+                .is_err()
+        );
+        assert_eq!(client.user_id(), Some(42));
+        assert!(client.cloud_client().has_credentials());
+        assert!(client.state.read()._cloud_connection_task.is_some());
+        assert!(client.has_credentials(&context).await);
+        set_collaboration(cx, true);
+        client
+            .connect(true, &context)
+            .await
+            .into_response()
+            .expect("connect again");
+        assert!(client.status().borrow().is_connected());
+        let mut status = client.status();
+        server.forbid_connections();
+        server.disconnect();
+        while !matches!(status.next().await, Some(Status::ReconnectionError { .. })) {}
+        set_collaboration(cx, false);
+        set_collaboration(cx, true);
+        server.allow_connections();
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(*client.status().borrow(), Status::Authenticated);
+        assert!(client.state.read()._reconnect_task.is_none());
+        client.teardown();
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn desktop_collaboration_does_not_resume_old_attempts(cx: &mut TestAppContext) {
+        init_test(cx);
+        let client = session_client(&Arc::default(), cx);
+        allow_test_login(&client);
+        set_collaboration(cx, true);
+        let context = cx.to_async();
+        client
+            .sign_in_with_optional_connect(false, &context)
+            .await
+            .expect("Cloud login");
+        mock_cloud_connection(&client, &context);
+        let (started, waiting) = async_channel::bounded(1);
+        client.override_establish_connection(move |_, cx| {
+            started.try_send(()).expect("only one attempt");
+            cx.spawn(async |_| future::pending().await)
+        });
+        let connecting = cx.spawn({
+            let client = client.clone();
+            move |cx| async move { client.connect(true, &cx).await }
+        });
+        waiting.recv().await.expect("attempt started");
+        set_collaboration(cx, false);
+        set_collaboration(cx, true);
+        cx.update(|cx| cx.update_flags(true, vec![]));
+        cx.run_until_parked();
+        assert_eq!(*client.status().borrow(), Status::Authenticated);
+        assert!(connecting.await.into_response().is_err());
+        assert!(waiting.try_recv().is_err(), "stale staff auto-connect");
+        client.teardown();
     }
 
     #[test]

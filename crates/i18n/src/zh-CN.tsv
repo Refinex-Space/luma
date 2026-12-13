@@ -1121,6 +1121,7 @@ Enable Preview From Project Panel	从项目面板打开预览
 Enable Preview Multibuffer From Code Navigation	通过代码导航预览多缓冲区
 Enable Rule for User	为当前用户启用规则
 Enable Sandbox	启用沙箱
+Enable Team Collaboration	启用团队协作
 Enable Thinking Mode	启用思考模式
 Enable Vim mode	启用 Vim 模式
 Enable Vim mode and key bindings.	启用 Vim 模式和快捷键。
@@ -3198,6 +3199,7 @@ Show the active line endings button in the status bar.	在状态栏中显示当�
 Show the avatar of the author of the commit.	显示提交作者的头像。
 Show the branch name button in the titlebar.	在标题栏中显示分支名称按钮。
 Show the collaboration panel button in the status bar.	在状态栏中显示协作面板按钮。
+Show the collaboration panel button when team collaboration is enabled.	启用团队协作后显示协作面板按钮。
 Show the cursor position button in the status bar.	在状态栏中显示光标位置按钮。
 Show the debugger button in the status bar.	在状态栏中显示调试器按钮。
 Show the edit prediction button in the status bar.	在状态栏中显示编辑预测按钮。
@@ -3836,6 +3838,7 @@ Use regex search by default.	默认使用正则表达式搜索。
 Use separate connection fields without URLs	请分别填写连接信息，不要粘贴完整 URL
 Use simple table and column names for imports	导入仅支持简单表名和列名
 Use the active github.com account from gh auth login for this session.	先用 gh auth login 登录。本次会话将使用当前的 github.com 账户。
+Use your Zed account for shared editing and calls. Turning this off ends calls and stops sharing.	使用 Zed 账户共同编辑和通话。关闭后将结束通话并停止共享。
 User	用户
 User menu	用户菜单
 Username	用户名

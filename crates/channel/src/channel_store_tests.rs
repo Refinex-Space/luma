@@ -1,10 +1,100 @@
 use super::*;
-use client::{Client, UserStore};
+use client::{ChannelId, Client, CollaborationSettings, UserStore, test::FakeServer};
 use clock::FakeSystemClock;
 use gpui::{App, AppContext as _, Entity};
 use http_client::FakeHttpClient;
 use rpc::proto::{self};
-use settings::SettingsStore;
+use settings::{Settings, SettingsStore};
+
+#[gpui::test]
+async fn test_disabling_collaboration_cancels_pending_notes(cx: &mut gpui::TestAppContext) {
+    let store = cx.update(init_test);
+    cx.update(|cx| {
+        CollaborationSettings::override_global(CollaborationSettings { enabled: true }, cx);
+    });
+    let pending = store.update(cx, |store, cx| store.open_channel_buffer(ChannelId(1), cx));
+    cx.update(|cx| {
+        update_channels(
+            &store,
+            proto::UpdateChannels {
+                channels: vec![proto::Channel {
+                    id: 1,
+                    name: "team".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    cx.update(|cx| {
+        CollaborationSettings::override_global(CollaborationSettings { enabled: false }, cx);
+    });
+    cx.update(|cx| {
+        CollaborationSettings::override_global(CollaborationSettings { enabled: true }, cx);
+        assert_eq!(store.read(cx).channel_count(), 0);
+    });
+    assert!(pending.await.is_err());
+}
+
+#[gpui::test]
+async fn test_disabling_collaboration_keeps_offline_edits_local(cx: &mut gpui::TestAppContext) {
+    let store = cx.update(init_test);
+    let client = store.read_with(cx, |store, _| store.client());
+    let server = FakeServer::for_client(42, &client, cx).await;
+    cx.run_until_parked();
+    let pending = cx.update(|cx| {
+        CollaborationSettings::override_global(CollaborationSettings { enabled: true }, cx);
+        update_channels(
+            &store,
+            proto::UpdateChannels {
+                channels: vec![proto::Channel {
+                    id: 1,
+                    name: "team".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            cx,
+        );
+        store.update(cx, |store, cx| store.open_channel_buffer(ChannelId(1), cx))
+    });
+    let second_open = store.update(cx, |store, cx| store.open_channel_buffer(ChannelId(1), cx));
+    let request = server
+        .receive::<proto::JoinChannelBuffer>()
+        .await
+        .expect("join notes");
+    server.respond(
+        request.receipt(),
+        proto::JoinChannelBufferResponse {
+            buffer_id: 1,
+            replica_id: 1,
+            ..Default::default()
+        },
+    );
+    let notes = pending.await.expect("open notes");
+    assert_eq!(
+        second_open.await.expect("open the same notes").entity_id(),
+        notes.entity_id()
+    );
+    let buffer = notes.update(cx, |notes, _| {
+        notes.set_rejoining(true);
+        notes.buffer()
+    });
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_capability(language::Capability::ReadWrite, cx);
+        buffer.edit([(0..0, "local draft")], None, cx);
+    });
+    cx.update(|cx| {
+        CollaborationSettings::override_global(CollaborationSettings { enabled: false }, cx);
+    });
+    cx.update(|cx| {
+        CollaborationSettings::override_global(CollaborationSettings { enabled: true }, cx);
+        assert!(!notes.read(cx).is_connected());
+        assert!(!store.read(cx).has_open_channel_buffer(ChannelId(1), cx));
+        assert_eq!(buffer.read(cx).text(), "local draft");
+    });
+}
 
 #[gpui::test]
 fn test_update_channels(cx: &mut App) {

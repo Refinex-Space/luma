@@ -117,13 +117,23 @@ impl CommandPalette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let collaboration = client::CollaborationSettings::get_global(cx).enabled;
+        // Commands are captured once when the picker opens.
+        cx.observe_global::<settings::SettingsStore>(move |_, cx| {
+            if collaboration != client::CollaborationSettings::get_global(cx).enabled {
+                cx.emit(DismissEvent);
+            }
+        })
+        .detach();
         let filter = CommandPaletteFilter::try_global(cx);
 
         let commands = window
             .available_actions(cx)
             .into_iter()
             .filter_map(|action| {
-                if filter.is_some_and(|filter| filter.is_hidden(&*action)) {
+                if (!collaboration && workspace::is_collaboration_action(&*action))
+                    || filter.is_some_and(|filter| filter.is_hidden(&*action))
+                {
                     return None;
                 }
 
@@ -369,7 +379,7 @@ impl CommandPaletteDelegate {
         mut commands: Vec<Command>,
         mut matches: Vec<StringMatch>,
         intercept_result: CommandInterceptResult,
-        _: &mut Context<Picker<Self>>,
+        cx: &mut Context<Picker<Self>>,
     ) {
         self.updating_matches.take();
         self.latest_query = query;
@@ -382,6 +392,11 @@ impl CommandPaletteDelegate {
             positions,
         } in intercept_result.results
         {
+            if !client::CollaborationSettings::get_global(cx).enabled
+                && workspace::is_collaboration_action(&*action)
+            {
+                continue;
+            }
             if let Some(idx) = matches
                 .iter()
                 .position(|m| commands[m.candidate_id].action.partial_eq(&*action))
@@ -622,7 +637,8 @@ impl PickerDelegate for CommandPaletteDelegate {
         let (mut tx, mut rx) = postage::dispatch::channel(1);
 
         let query_str = query.as_str();
-        let is_zed_link = parse_zed_link(query_str, cx).is_some();
+        let is_zed_link = client::CollaborationSettings::get_global(cx).enabled
+            && parse_zed_link(query_str, cx).is_some();
 
         let task = cx.background_spawn({
             let mut commands = self.all_commands.clone();

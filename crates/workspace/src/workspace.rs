@@ -8565,7 +8565,10 @@ impl Workspace {
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::send_keystrokes))
             .on_action(cx.listener(Self::add_folder_to_project))
-            .on_action(cx.listener(Self::follow_next_collaborator))
+            .when(
+                client::CollaborationSettings::get_global(cx).enabled,
+                |div| div.on_action(cx.listener(Self::follow_next_collaborator)),
+            )
             .on_action(cx.listener(Self::activate_pane_at_index))
             .on_action(cx.listener(Self::move_item_to_pane_at_index))
             .on_action(cx.listener(Self::move_focused_panel_to_next_position))
@@ -11215,6 +11218,18 @@ pub fn restore_native_window_state(
         .log_err();
 }
 
+// Unfollow also stops following the local agent, so Escape must stay available.
+pub fn is_collaboration_action(action: &dyn gpui::Action) -> bool {
+    let name = action.name();
+    name.starts_with("collab::")
+        || name.starts_with("collab_panel::")
+        || name.starts_with("channel_modal::")
+        || matches!(
+            name,
+            "workspace::FollowNextCollaborator" | "client::Reconnect"
+        )
+}
+
 actions!(
     collab,
     [
@@ -11268,6 +11283,13 @@ async fn join_channel_internal(
     active_call: &dyn AnyActiveCall,
     cx: &mut AsyncApp,
 ) -> Result<bool> {
+    let client = cx.update(|cx| active_call.client(cx));
+    let generation = client.collaboration_generation();
+    let current =
+        || client.collaboration_enabled() && client.collaboration_generation() == generation;
+    if !current() {
+        return Ok(true);
+    }
     let (should_prompt, already_in_channel) = cx.update(|cx| {
         if !active_call.is_in_room(cx) {
             return (false, false);
@@ -11321,8 +11343,9 @@ async fn join_channel_internal(
         }
     }
 
-    let client = cx.update(|cx| active_call.client(cx));
-
+    if !current() {
+        return Ok(true);
+    }
     let mut client_status = client.status();
 
     // this loop will terminate within client::CONNECTION_TIMEOUT seconds.
@@ -11331,6 +11354,9 @@ async fn join_channel_internal(
             anyhow::bail!("error connecting");
         };
 
+        if !current() {
+            return Ok(true);
+        }
         match status {
             Status::Connecting
             | Status::Authenticating
@@ -11353,11 +11379,14 @@ async fn join_channel_internal(
         .update(|cx| active_call.join_channel(channel_id, cx))
         .await?;
 
-    if !joined {
+    if !joined || !current() {
         return anyhow::Ok(true);
     }
 
     cx.update(|cx| active_call.room_update_completed(cx)).await;
+    if !current() {
+        return Ok(true);
+    }
 
     let task = cx.update(|cx| {
         if let Some((project, host)) = active_call.most_active_project(cx) {
@@ -12510,8 +12539,16 @@ pub fn join_in_room_project(
     app_state: Arc<AppState>,
     cx: &mut App,
 ) -> Task<Result<()>> {
+    let client = app_state.client.clone();
+    let generation = client.collaboration_generation();
+    if !client.collaboration_enabled() {
+        return Task::ready(Ok(()));
+    }
     let windows = cx.windows();
     cx.spawn(async move |cx| {
+        if generation != client.collaboration_generation() {
+            return Ok(());
+        }
         let existing_window_and_workspace: Option<(
             WindowHandle<MultiWorkspace>,
             Entity<Workspace>,
@@ -12554,6 +12591,9 @@ pub fn join_in_room_project(
                     })
                     .await?;
 
+                if generation != client.collaboration_generation() {
+                    return Ok(());
+                }
                 let window_bounds_override = window_bounds_env_override();
                 let app_state_for_window = app_state.clone();
                 cx.update(|cx| {
@@ -12575,6 +12615,9 @@ pub fn join_in_room_project(
                 .await?
             };
 
+        if generation != client.collaboration_generation() {
+            return Ok(());
+        }
         multi_workspace_window.update(cx, |multi_workspace, window, cx| {
             cx.activate(true);
             window.activate_window();

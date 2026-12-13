@@ -1781,17 +1781,38 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
         }));
     }
 
-    if !request.open_channel_notes.is_empty() || request.join_channel.is_some() {
+    if (!request.open_channel_notes.is_empty() || request.join_channel.is_some())
+        && client::CollaborationSettings::get_global(cx).enabled
+    {
+        let generation = app_state.client.collaboration_generation();
         cx.spawn(async move |cx| {
             let result = maybe!(async {
                 if let Some(task) = task {
                     task.await?;
                 }
                 let client = app_state.client.clone();
-                // we continue even if connection fails as join_channel/ open channel notes will
-                // show a visible error message.
-                client.connect(true, cx).await.into_response().log_err();
-
+                let current = || {
+                    client.collaboration_enabled()
+                        && generation == client.collaboration_generation()
+                };
+                if !current() {
+                    return Ok(());
+                }
+                if let Err(error) = client.connect(true, cx).await.into_response() {
+                    if current() {
+                        let window = workspace::get_any_active_multi_workspace(
+                            app_state.clone(),
+                            cx.clone(),
+                        )
+                        .await?;
+                        let workspace = window.read_with(cx, |mw, _| mw.workspace().clone())?;
+                        workspace.update(cx, |workspace, cx| workspace.show_error(error, cx));
+                    }
+                    return Ok(());
+                }
+                if !current() {
+                    return Ok(());
+                }
                 if let Some(channel_id) = request.join_channel {
                     cx.update(|cx| {
                         workspace::join_channel(
@@ -1811,6 +1832,9 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 let workspace = workspace_window.read_with(cx, |mw, _| mw.workspace().clone())?;
                 let weak_workspace = workspace.downgrade();
 
+                if !current() {
+                    return Ok(());
+                }
                 let mut promises = Vec::new();
                 for (channel_id, heading) in request.open_channel_notes {
                     promises.push(cx.update_window(workspace_window.into(), |_, window, cx| {

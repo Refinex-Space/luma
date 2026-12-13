@@ -7189,7 +7189,16 @@ Both types also accept:
 - `default_config_options`: Default values for the agent's session options, keyed by option ID.
 - `favorite_config_option_values`: Favorited values for the agent's session options, keyed by option ID.
 
+## Enable Team Collaboration
+
+- Setting: `enable_collaboration`
+- Default: `false`
+
+Enable [team collaboration](../collaboration/overview.md) in your user settings to use Zed channels, calls, and shared editing. Disabling it ends calls and sharing in all windows. GitHub, SSH and Zed-hosted AI remain available.
+
 ## Collaboration Panel
+
+The `button` option controls visibility only while team collaboration is enabled.
 
 - Description: Customizations for the collaboration panel.
 - Setting: `collaboration_panel`

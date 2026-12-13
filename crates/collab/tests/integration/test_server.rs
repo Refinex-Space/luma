@@ -179,7 +179,10 @@ impl TestServer {
             if cx.has_global::<SettingsStore>() {
                 panic!("Same cx used to create two test clients")
             }
-            let settings = SettingsStore::test(cx);
+            let mut settings = SettingsStore::test(cx);
+            settings.update_user_settings(cx, |settings| {
+                settings.enable_collaboration = Some(true);
+            });
             cx.set_global(settings);
             release_channel::init(semver::Version::new(0, 0, 0), cx);
         });
