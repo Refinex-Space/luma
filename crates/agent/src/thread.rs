@@ -354,6 +354,8 @@ impl Message {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sent_at: Option<DateTime<Utc>>,
     pub id: ClientUserMessageId,
     pub content: Arc<[UserMessageContent]>,
 }
@@ -810,6 +812,8 @@ impl AgentMessage {
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMessage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sent_at: Option<DateTime<Utc>>,
     pub(crate) content: Vec<AgentMessageContent>,
     pub(crate) tool_results: IndexMap<LanguageModelToolUseId, LanguageModelToolResult>,
     pub(crate) reasoning_details: Option<Arc<serde_json::Value>>,
@@ -989,7 +993,7 @@ pub struct AvailableModel {
 #[derive(Debug)]
 pub enum ThreadEvent {
     UserMessage(UserMessage),
-    AgentText(String),
+    AgentText(String, Option<DateTime<Utc>>),
     AgentThinking(String),
     ToolCallUpdate(acp_thread::ToolCallUpdate),
     ToolCallAuthorization(ToolCallAuthorization),
@@ -1705,7 +1709,9 @@ impl Thread {
                 Message::Agent(assistant_message) => {
                     for content in &assistant_message.content {
                         match content {
-                            AgentMessageContent::Text(text) => stream.send_text(text),
+                            AgentMessageContent::Text(text) => {
+                                stream.send_text(text, assistant_message.sent_at)
+                            }
                             AgentMessageContent::Thinking { text, .. } => {
                                 stream.send_thinking(text)
                             }
@@ -2929,19 +2935,26 @@ impl Thread {
         content: Arc<[UserMessageContent]>,
         cx: &mut Context<Self>,
     ) {
-        let message = Arc::new(Message::User(UserMessage {
-            id: id.clone(),
-            content,
-        }));
         if let Some(existing) = self
             .messages
             .iter_mut()
             .find(|message| matches!(message.as_ref(), Message::User(user) if user.id == id))
         {
-            *existing = message;
+            // Preparing a prompt may replace the same submission's content later.
+            if let Message::User(user) = existing.as_ref() {
+                *existing = Arc::new(Message::User(UserMessage {
+                    id,
+                    content,
+                    sent_at: user.sent_at,
+                }));
+            }
             self.retained_history_revision += 1;
         } else {
-            self.messages.push(message);
+            self.messages.push(Arc::new(Message::User(UserMessage {
+                id,
+                content,
+                sent_at: Some(Utc::now()),
+            })));
         }
         cx.notify();
     }
@@ -3124,6 +3137,7 @@ impl Thread {
         };
 
         self.messages.push(Arc::new(Message::Agent(AgentMessage {
+            sent_at: Some(Utc::now()),
             content: vec![AgentMessageContent::Text(text)],
             ..Default::default()
         })));
@@ -4035,9 +4049,9 @@ impl Thread {
     }
 
     fn handle_text_event(&mut self, new_text: String, event_stream: &ThreadEventStream) {
-        event_stream.send_text(&new_text);
-
         let last_message = self.pending_message();
+        let sent_at = *last_message.sent_at.get_or_insert_with(Utc::now);
+        event_stream.send_text(&new_text, Some(sent_at));
         if let Some(AgentMessageContent::Text(text)) = last_message.content.last_mut() {
             text.push_str(&new_text);
         } else {
@@ -6129,9 +6143,9 @@ impl ThreadEventStream {
             .ok();
     }
 
-    fn send_text(&self, text: &str) {
+    fn send_text(&self, text: &str, sent_at: Option<DateTime<Utc>>) {
         self.sender
-            .unbounded_send(Ok(ThreadEvent::AgentText(text.to_string())))
+            .unbounded_send(Ok(ThreadEvent::AgentText(text.to_string(), sent_at)))
             .ok();
     }
 
@@ -8261,6 +8275,7 @@ mod tests {
 
     fn user_text_message(id: ClientUserMessageId, text: &str) -> Arc<Message> {
         Arc::new(Message::User(UserMessage {
+            sent_at: None,
             id,
             content: vec![UserMessageContent::Text(text.to_string())].into(),
         }))
@@ -8939,7 +8954,7 @@ mod tests {
                 assert!(matches!(&*thread.messages[1], Message::Agent(_)));
                 assert!(matches!(
                     &*thread.messages[2],
-                    Message::User(UserMessage { id, content }) if id == &compact_message_id && content.is_empty()
+                    Message::User(UserMessage { id, content, .. }) if id == &compact_message_id && content.is_empty()
                 ));
                 assert!(matches!(
                     &*thread.messages[3],
@@ -9087,6 +9102,7 @@ mod tests {
                     .push(user_text_message(ClientUserMessageId::new(), "before"));
                 thread.messages.push(agent_text_message("answer"));
                 thread.messages.push(Arc::new(Message::User(UserMessage {
+                    sent_at: None,
                     id: marker_id.clone(),
                     content: Arc::from([]),
                 })));
@@ -9882,7 +9898,7 @@ mod tests {
 
         let event = replay_events.next().await;
         assert!(
-            matches!(&event, Some(Ok(ThreadEvent::AgentText(text))) if text == "after"),
+            matches!(&event, Some(Ok(ThreadEvent::AgentText(text, _))) if text == "after"),
             "expected replayed agent text, got {event:?}"
         );
     }
@@ -10562,6 +10578,7 @@ mod tests {
                         AgentMessageContent::ToolUse(missing_tool_use),
                     ],
                     tool_results,
+                    sent_at: None,
                     reasoning_details: None,
                 })));
 

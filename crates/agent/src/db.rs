@@ -259,6 +259,7 @@ impl DbThread {
                     last_user_message_id = Some(id.clone());
 
                     crate::Message::User(UserMessage {
+                        sent_at: None,
                         // MessageId from old format can't be meaningfully converted, so generate a new one
                         id,
                         content: Arc::from(content),
@@ -332,6 +333,7 @@ impl DbThread {
                     }
 
                     crate::Message::Agent(AgentMessage {
+                        sent_at: None,
                         content,
                         tool_results,
                         reasoning_details: None,

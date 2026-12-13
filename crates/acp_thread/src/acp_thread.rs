@@ -18,6 +18,7 @@ use action_log::{ActionLog, ActionLogTelemetry};
 use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
+use chrono::{DateTime, Utc};
 use collections::{HashSet, IndexMap};
 pub use connection::*;
 pub use diff::*;
@@ -1124,6 +1125,19 @@ impl AgentThreadEntry {
         }
     }
 
+    pub fn sent_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::UserMessage(message) => message.content.sent_at,
+            Self::AssistantMessage(message) => {
+                message.chunks.iter().rev().find_map(|chunk| match chunk {
+                    AssistantMessageChunk::Message { block, .. } => block.sent_at,
+                    AssistantMessageChunk::Thought { .. } => None,
+                })
+            }
+            _ => None,
+        }
+    }
+
     pub fn user_message(&self) -> Option<&UserMessage> {
         if let AgentThreadEntry::UserMessage(message) = self {
             Some(message)
@@ -2223,6 +2237,7 @@ fn elicitation_status_for_response(
 
 #[derive(Debug)]
 pub struct MessageContent {
+    sent_at: Option<DateTime<Utc>>,
     source_blocks: Vec<acp_v2::ContentBlock>,
     source_version: MessageContentVersion,
     blocks: Vec<RenderedMessageBlock>,
@@ -2242,6 +2257,7 @@ impl MessageContentVersion {
 impl Default for MessageContent {
     fn default() -> Self {
         Self {
+            sent_at: None,
             source_blocks: Vec::new(),
             source_version: MessageContentVersion::next(),
             blocks: Vec::new(),
@@ -5272,6 +5288,7 @@ impl AcpThread {
                     content::from_v1(content).map_err(acp_v1::Error::from)?,
                     false,
                     false,
+                    self.live_message_time(),
                     cx,
                 );
             }
@@ -5285,6 +5302,7 @@ impl AcpThread {
                     content::from_v1(content).map_err(acp_v1::Error::from)?,
                     true,
                     false,
+                    self.live_message_time(),
                     cx,
                 );
             }
@@ -5732,6 +5750,13 @@ impl AcpThread {
         Ok(())
     }
 
+    // Loaded ACP history can arrive through the same callbacks as live output.
+    // Only timestamp a new local exchange when no persisted time is available.
+    fn live_message_time(&self) -> Option<DateTime<Utc>> {
+        (self.submissions.has_unsettled() || self.status() == ThreadStatus::Generating)
+            .then(Utc::now)
+    }
+
     fn keyed_message_location(
         &mut self,
         kind: MessageKind,
@@ -5772,6 +5797,7 @@ impl AcpThread {
 
         self.flush_streaming_text(cx);
         let entry_index = self.entries.len();
+        let sent_at = self.live_message_time();
         match kind {
             MessageKind::User => {
                 self.entries
@@ -5780,7 +5806,10 @@ impl AcpThread {
                         meta: None,
                         client_id: None,
                         is_optimistic: false,
-                        content: MessageContent::default(),
+                        content: MessageContent {
+                            sent_at,
+                            ..Default::default()
+                        },
                         indented: false,
                     }));
                 Ok(MessageLocation::User { entry_index })
@@ -5809,7 +5838,10 @@ impl AcpThread {
                     AssistantMessageChunk::Message {
                         identity,
                         meta: None,
-                        block: MessageContent::default(),
+                        block: MessageContent {
+                            sent_at,
+                            ..Default::default()
+                        },
                     }
                 };
                 if let Some(AgentThreadEntry::AssistantMessage(message)) = self.entries.last_mut()
@@ -5935,7 +5967,10 @@ impl AcpThread {
             let idx = entries_len - 1;
             cx.emit(AcpThreadEvent::EntryUpdated(idx));
         } else {
-            let mut content = MessageContent::default();
+            let mut content = MessageContent {
+                sent_at: self.live_message_time(),
+                ..Default::default()
+            };
             content.append_prompt(chunk, &language_registry, path_style, cx);
             self.push_entry(
                 AgentThreadEntry::UserMessage(UserMessage {
@@ -5949,6 +5984,22 @@ impl AcpThread {
                 cx,
             );
         }
+    }
+
+    pub fn push_assistant_text_at(
+        &mut self,
+        text: String,
+        sent_at: Option<DateTime<Utc>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_assistant_content_block_with_message_id(
+            None,
+            text.into(),
+            false,
+            false,
+            sent_at,
+            cx,
+        )
     }
 
     pub fn push_assistant_content_block(
@@ -5967,7 +6018,14 @@ impl AcpThread {
         indented: bool,
         cx: &mut Context<Self>,
     ) {
-        self.push_assistant_content_block_with_message_id(None, chunk, is_thought, indented, cx)
+        self.push_assistant_content_block_with_message_id(
+            None,
+            chunk,
+            is_thought,
+            indented,
+            self.live_message_time(),
+            cx,
+        )
     }
 
     fn push_assistant_content_block_with_message_id(
@@ -5976,6 +6034,7 @@ impl AcpThread {
         chunk: acp_v2::ContentBlock,
         is_thought: bool,
         indented: bool,
+        sent_at: Option<DateTime<Utc>>,
         cx: &mut Context<Self>,
     ) {
         let path_style = self.project.read(cx).path_style(cx);
@@ -6034,7 +6093,8 @@ impl AcpThread {
                     block.append(chunk, &language_registry, path_style, cx)
                 }
                 _ => {
-                    let block = MessageContent::new(chunk, &language_registry, path_style, cx);
+                    let mut block = MessageContent::new(chunk, &language_registry, path_style, cx);
+                    block.sent_at = sent_at;
                     if is_thought {
                         chunks.push(AssistantMessageChunk::Thought {
                             identity: MessageIdentity::Legacy(message_id),
@@ -6051,7 +6111,8 @@ impl AcpThread {
                 }
             }
         } else {
-            let block = MessageContent::new(chunk, &language_registry, path_style, cx);
+            let mut block = MessageContent::new(chunk, &language_registry, path_style, cx);
+            block.sent_at = sent_at;
             let chunk = if is_thought {
                 AssistantMessageChunk::Thought {
                     identity: MessageIdentity::Legacy(message_id),
@@ -7716,6 +7777,16 @@ impl AcpThread {
         content: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.upsert_local_user_message_at(id, content, Some(Utc::now()), cx)
+    }
+
+    pub fn upsert_local_user_message_at(
+        &mut self,
+        id: ClientUserMessageId,
+        content: Vec<acp_v2::ContentBlock>,
+        sent_at: Option<DateTime<Utc>>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         let previous_entry_count = self.entries.len();
         let location = self.keyed_message_location(MessageKind::User, id.message_id(), cx)?;
         let language_registry = self.project.read(cx).languages().clone();
@@ -7725,6 +7796,9 @@ impl AcpThread {
         else {
             return Err(anyhow!("user message disappeared during preparation"));
         };
+        if message.client_id.is_none() {
+            message.content.sent_at = sent_at;
+        }
         message.client_id = Some(id);
         message.is_optimistic = false;
         message
@@ -7757,7 +7831,10 @@ impl AcpThread {
         }
         let language_registry = self.project.read(cx).languages().clone();
         let path_style = self.project.read(cx).path_style(cx);
-        let mut block = MessageContent::default();
+        let mut block = MessageContent {
+            sent_at: Some(Utc::now()),
+            ..Default::default()
+        };
         for chunk in &request.prompt {
             block.append_prompt(chunk.clone(), &language_registry, path_style, cx);
         }

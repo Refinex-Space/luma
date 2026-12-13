@@ -2975,8 +2975,17 @@ impl NativeAgentConnection {
                                 cx,
                             )
                         })?;
+                        let sent_at = match thread.read(cx).last_message() {
+                            Some(Message::User(user)) if user.id == message_id => user.sent_at,
+                            _ => None,
+                        };
                         acp_thread.update(cx, |thread, cx| {
-                            thread.upsert_local_user_message(message_id.clone(), source, cx)
+                            thread.upsert_local_user_message_at(
+                                message_id.clone(),
+                                source,
+                                sent_at,
+                                cx,
+                            )
                         })?;
                         (message_id, Some(retry_action))
                     } else {
@@ -3198,12 +3207,12 @@ impl NativeAgentConnection {
                                     .map(acp_v2::ContentBlock::from)
                                     .collect::<Vec<_>>();
                                 acp_thread.update(cx, |thread, cx| {
-                                    thread.upsert_local_user_message(message.id, content, cx)
+                                    thread.upsert_local_user_message_at(message.id, content, message.sent_at, cx)
                                 })??;
                             }
-                            ThreadEvent::AgentText(text) => {
+                            ThreadEvent::AgentText(text, sent_at) => {
                                 acp_thread.update(cx, |thread, cx| {
-                                    thread.push_assistant_content_block(text.into(), false, cx)
+                                    thread.push_assistant_text_at(text, sent_at, cx)
                                 })?;
                             }
                             ThreadEvent::AgentThinking(text) => {
@@ -6750,6 +6759,74 @@ mod internal_tests {
             assert_eq!(thread.title(), Some("Saved title".into()));
             assert!(!thread.has_provisional_title());
         });
+    }
+
+    #[gpui::test]
+    async fn test_native_message_times_survive_reload(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (connection, agent, project, session) = setup_native_agent_session(cx).await;
+        let session_id = session.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let model = fake.model("fake");
+        thread.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+        let completion = cx.update(|cx| {
+            connection.send_and_wait_for_completion(session.clone(), vec!["hello".into()], cx)
+        });
+        cx.run_until_parked();
+        let request = fake.pending_completions_for(&model).pop().expect("prompt");
+        fake.send_text(&model, &request, "first");
+        cx.run_until_parked();
+        let times = |thread: &AcpThread, _: &App| {
+            thread
+                .entries()
+                .iter()
+                .filter_map(acp_thread::AgentThreadEntry::sent_at)
+                .collect::<Vec<_>>()
+        };
+        let first = session.read_with(cx, times);
+        assert_eq!(first.len(), 2);
+        fake.send_text(&model, &request, " second");
+        fake.end_stream(&model, &request);
+        completion.await.expect("completed");
+        assert_eq!(session.read_with(cx, times), first);
+
+        let database = cx
+            .update(|cx| ThreadsDatabase::connect(cx))
+            .await
+            .expect("database");
+        for legacy in [false, true] {
+            let id = acp_v2::SessionId::new(format!("message-time-{legacy}"));
+            let mut saved = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+            if legacy {
+                let mut messages = serde_json::to_value(&saved.messages).expect("serialize");
+                for message in messages.as_array_mut().expect("messages") {
+                    for fields in message.as_object_mut().expect("message").values_mut() {
+                        fields.as_object_mut().expect("fields").remove("sent_at");
+                    }
+                }
+                saved.messages = serde_json::from_value(messages).expect("legacy messages");
+            }
+            let paths = PathList::new(&[Path::new("/a")]);
+            database
+                .save_thread(id.clone(), saved, paths.clone())
+                .await
+                .expect("save");
+            let restored = cx
+                .update(|cx| {
+                    connection
+                        .clone()
+                        .load_session(id, project.clone(), paths, None, cx)
+                })
+                .await
+                .expect("load");
+            cx.run_until_parked();
+            let actual = restored.read_with(cx, times);
+            if legacy {
+                assert!(actual.is_empty(), "replay must not invent timestamps");
+            } else {
+                assert_eq!(actual, first);
+            }
+        }
     }
 
     #[gpui::test]

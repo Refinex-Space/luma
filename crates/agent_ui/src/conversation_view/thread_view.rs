@@ -7885,7 +7885,12 @@ impl ThreadView {
                             }
                         });
                     actions
-                        .when(!focused, |actions| actions.visible_on_hover("user-message"))
+                        .when(!focused, |actions| {
+                            actions.opacity(0.).group_hover("user-message", |style| style.opacity(1.))
+                        })
+                        .when_some(entry.sent_at(), |actions, sent_at| {
+                            actions.child(Self::message_time(entry_ix, sent_at).mr_1())
+                        })
                         .child(div().debug_selector(move || format!("copy-user-message-{entry_ix}")).child(copy))
                         .when(editable, |actions| {
                             let focus = editor.focus_handle(cx);
@@ -7980,7 +7985,6 @@ impl ThreadView {
                     v_flex()
                         .px_5()
                         .py_1p5()
-                        .when(is_thread_bottom, |this| this.pb_4())
                         .w_full()
                         .text_ui(cx)
                         .child(message_body)
@@ -8169,6 +8173,8 @@ impl ThreadView {
             };
 
             v_flex()
+                .group("agent-reply")
+                .debug_selector(move || format!("agent-reply-{entry_ix}"))
                 .w_full()
                 .child(primary)
                 .child(self.render_thread_controls(
@@ -8196,6 +8202,7 @@ impl ThreadView {
         let primary = if is_thread_bottom {
             v_flex()
                 .w_full()
+                .when(!is_assistant, |this| this.group("agent-reply"))
                 .child(primary)
                 .when(!is_assistant, |this| {
                     this.child(self.render_thread_controls(
@@ -8398,6 +8405,41 @@ impl ThreadView {
         None
     }
 
+    fn message_time(entry_ix: usize, sent_at: chrono::DateTime<chrono::Utc>) -> Stateful<Div> {
+        let local = sent_at.with_timezone(&chrono::Local);
+        div()
+            .id(("message-time", entry_ix))
+            .debug_selector(move || format!("message-time-{entry_ix}"))
+            .flex_none()
+            .child(
+                Label::new(local.format("%H:%M").to_string())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .tooltip(move |window, cx| {
+                let timestamp = if ui::is_chinese() {
+                    use chrono::{Datelike, Weekday};
+                    let weekday = match local.weekday() {
+                        Weekday::Mon => "一",
+                        Weekday::Tue => "二",
+                        Weekday::Wed => "三",
+                        Weekday::Thu => "四",
+                        Weekday::Fri => "五",
+                        Weekday::Sat => "六",
+                        Weekday::Sun => "日",
+                    };
+                    format!(
+                        "{}星期{weekday} {}",
+                        local.format("%Y年%-m月%-d日"),
+                        local.format("%H:%M:%S GMT%:z"),
+                    )
+                } else {
+                    local.format("%A, %Y-%m-%d %H:%M:%S GMT%:z").to_string()
+                };
+                Tooltip::text(timestamp)(window, cx)
+            })
+    }
+
     fn render_thread_controls(
         &self,
         thread: &Entity<AcpThread>,
@@ -8423,23 +8465,22 @@ impl ThreadView {
 
         // Not `Some(entry_ix)` for turn ends: a turn that only has thoughts would copy nothing
         // but still show the copied state. The search stops at `entry_ix` when it has text.
-        let copy_response_button =
-            Self::agent_message_copy_index(thread.read(cx).entries(), entry_ix, cx).map(
-                |response_index| {
-                    let thread = thread.clone();
-                    CopyButton::new(("copy_agent_response", entry_ix), "")
-                        .icon_size(IconSize::Small)
-                        .tooltip_label(ui::t("Copy This Agent Response"))
-                        .custom_on_click(move |_, cx| {
-                            let entries = thread.read(cx).entries();
-                            if let Some(text) =
-                                Self::get_agent_message_content(entries, response_index, cx)
-                            {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            }
-                        })
-                },
-            );
+        let entries = thread.read(cx).entries();
+        let response_index = Self::agent_message_copy_index(entries, entry_ix, cx);
+        let sent_at = response_index.and_then(|index| entries.get(index)?.sent_at());
+        let copy_response_button = response_index.map(|response_index| {
+            let thread = thread.clone();
+            CopyButton::new(("copy_agent_response", entry_ix), "")
+                .icon_size(IconSize::Small)
+                .tooltip_label(ui::t("Copy This Agent Response"))
+                .custom_on_click(move |_, cx| {
+                    let entries = thread.read(cx).entries();
+                    if let Some(text) = Self::get_agent_message_content(entries, response_index, cx)
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                })
+        });
 
         let scroll_to_recent_user_prompt = IconButton::new(
             ("scroll_to_recent_user_prompt", entry_ix),
@@ -8565,11 +8606,25 @@ impl ThreadView {
 
         h_flex()
             .w_full()
-            .py_1p5()
+            .h_6()
+            .mb_1p5()
             .px_4()
-            .justify_end()
-            .opacity(0.4)
-            .hover(|s| s.opacity(1.))
+            .gap_0p5()
+            .opacity(0.)
+            .group_hover("agent-reply", |style| style.opacity(1.))
+            .when_some(copy_response_button, |this, button| {
+                this.child(
+                    div()
+                        .debug_selector(move || format!("copy-agent-message-{entry_ix}"))
+                        .child(button),
+                )
+            })
+            .when_some(feedback_buttons, |this, buttons| this.child(buttons))
+            .child(scroll_to_recent_user_prompt)
+            .when_some(scroll_to_top, |this, button| this.child(button))
+            .when_some(sent_at, |this, time| {
+                this.child(Self::message_time(entry_ix, time).ml_1())
+            })
             .when(
                 last_turn_tokens_label.is_some() || last_turn_clock.is_some(),
                 |this| {
@@ -8578,18 +8633,14 @@ impl ThreadView {
                             .px_1()
                             .gap_1()
                             .when_some(last_turn_tokens_label, |this, label| {
-                                this.child(label).child(separator_dots())
+                                this.child(separator_dots()).child(label)
                             })
                             .when_some(last_turn_clock, |this, label| {
-                                this.child(label).child(separator_dots())
+                                this.child(separator_dots()).child(label)
                             }),
                     )
                 },
             )
-            .when_some(feedback_buttons, |this, buttons| this.child(buttons))
-            .when_some(copy_response_button, |this, button| this.child(button))
-            .child(scroll_to_recent_user_prompt)
-            .when_some(scroll_to_top, |this, button| this.child(button))
             .into_any_element()
     }
 

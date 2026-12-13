@@ -16692,6 +16692,62 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn message_hover_actions_and_times_follow_their_speaker(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Response".into()),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let active = active_thread(&view, cx);
+        let thread = active.read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Hello", cx))
+            .await
+            .expect("sent");
+        cx.run_until_parked();
+
+        let row = cx.debug_bounds("user-message-row-0").expect("message row");
+        let bubble = cx.debug_bounds("user-message-bubble-0").expect("bubble");
+        cx.simulate_mouse_move(bubble.center(), None, Default::default());
+        cx.run_until_parked();
+        let user_time = cx.debug_bounds("message-time-0").expect("user time");
+        let copy = cx.debug_bounds("copy-user-message-0").expect("copy");
+        assert!(user_time.left() > row.center().x && user_time.right() <= copy.left());
+        let reply = cx.debug_bounds("agent-reply-1").expect("reply");
+        cx.simulate_mouse_move(reply.center(), None, Default::default());
+        cx.run_until_parked();
+        let copy = cx.debug_bounds("copy-agent-message-1").expect("agent copy");
+        let time = cx.debug_bounds("message-time-1").expect("agent time");
+        assert!(copy.right() <= time.left() && time.right() < reply.center().x);
+        let tooltip_shown = std::rc::Rc::new(std::cell::Cell::new(false));
+        let _observer = cx.update(|_, cx| {
+            let shown = tooltip_shown.clone();
+            cx.observe_new::<ui::Tooltip>(move |_, _, _| shown.set(true))
+        });
+        for bounds in [user_time, time] {
+            tooltip_shown.set(false);
+            cx.simulate_mouse_move(bounds.center(), None, Default::default());
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert!(
+                tooltip_shown.get(),
+                "missing timestamp tooltip at {bounds:?}"
+            );
+        }
+        cx.simulate_click(copy.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("Response")
+        );
+        assert_eq!(cx.debug_bounds("agent-reply-1"), Some(reply));
+    }
+
+    #[gpui::test]
     async fn user_message_bubble_fits_text_and_keeps_actions_below(cx: &mut TestAppContext) {
         init_test(cx);
         let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
