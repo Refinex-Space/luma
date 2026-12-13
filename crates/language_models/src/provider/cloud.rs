@@ -191,20 +191,6 @@ impl State {
         self.status.is_signed_out() || self.user_store.read(cx).current_user().is_none()
     }
 
-    fn sign_in(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        let client = self.client.clone();
-        let mut current_user = self.user_store.read(cx).watch_current_user();
-        cx.spawn(async move |state, cx| {
-            client.sign_in_with_optional_connect(true, cx).await?;
-            while current_user.borrow().is_none() {
-                current_user.next().await;
-            }
-            state.update(cx, |_, cx| {
-                cx.notify();
-            })
-        })
-    }
-
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
         // Listing models requires an LLM token, which the Free plan doesn't include.
         if self.user_store.read(cx).is_on_free_plan() {
@@ -403,8 +389,11 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
                 create_view: Arc::new({
                     let state = self.state.clone();
                     move |_window, cx| {
-                        cx.new(|_| ConfigurationView::new(state.clone(), true))
-                            .into()
+                        cx.new(|_| ConfigurationView {
+                            state: state.clone(),
+                            compact: true,
+                        })
+                        .into()
                     }
                 }),
             },
@@ -488,7 +477,6 @@ struct ZedAiConfiguration {
     eligible_for_trial: bool,
     account_too_young: bool,
     compact: bool,
-    sign_in_callback: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -519,7 +507,6 @@ pub mod test_support {
             eligible_for_trial: false,
             account_too_young: true,
             compact: true,
-            sign_in_callback: Arc::new(|_, _| {}),
         }
         .into_any_element()
     }
@@ -621,16 +608,15 @@ impl RenderOnce for ZedAiConfiguration {
                 .gap_2()
                 .when(!self.compact, |this| this.child(Label::new(description)))
                 .child(
-                    Button::new("sign_in", ui::t("Sign In to use Zed AI"))
+                    Button::new("sign_in", ui::t("Sign In via AI Settings"))
                         .start_icon(
-                            Icon::new(IconName::Github)
+                            Icon::new(IconName::Settings)
                                 .size(IconSize::Small)
                                 .color(Color::Muted),
                         )
                         .when(!self.compact, |this| this.full_width())
-                        .on_click({
-                            let callback = self.sign_in_callback.clone();
-                            move |_, window, cx| (callback)(window, cx)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(client::SignIn), cx);
                         }),
                 );
         }
@@ -662,26 +648,6 @@ impl RenderOnce for ZedAiConfiguration {
 struct ConfigurationView {
     state: Entity<State>,
     compact: bool,
-    sign_in_callback: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
-}
-
-impl ConfigurationView {
-    fn new(state: Entity<State>, compact: bool) -> Self {
-        let sign_in_callback = Arc::new({
-            let state = state.clone();
-            move |_window: &mut Window, cx: &mut App| {
-                state.update(cx, |state, cx| {
-                    state.sign_in(cx).detach_and_log_err(cx);
-                });
-            }
-        });
-
-        Self {
-            state,
-            compact,
-            sign_in_callback,
-        }
-    }
 }
 
 impl Render for ConfigurationView {
@@ -700,7 +666,6 @@ impl Render for ConfigurationView {
             eligible_for_trial: user_store.trial_started_at().is_none(),
             account_too_young: user_store.account_too_young(),
             compact: self.compact,
-            sign_in_callback: self.sign_in_callback.clone(),
         }
     }
 }
@@ -1120,7 +1085,6 @@ impl Component for ZedAiConfiguration {
                 eligible_for_trial: config.eligible_for_trial,
                 account_too_young: false,
                 compact: false,
-                sign_in_callback: Arc::new(|_, _| {}),
             }
             .into_any_element()
         };

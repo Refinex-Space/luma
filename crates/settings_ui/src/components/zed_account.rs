@@ -153,7 +153,15 @@ pub(crate) fn render(window: &mut Window, cx: &mut App) -> Stateful<Div> {
                     Button::new("zed-sign-out", ui::t("Sign Out of Zed"))
                         .tab_index(0isize)
                         .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(client::SignOut), cx)
+                            let client = AppState::global(cx).client.clone();
+                            window.spawn(cx, async move |mut cx| {
+                                if client.sign_out_checked(&cx).await.is_err() {
+                                    show_error(
+                                        ui::t("Signed out of Zed, but the saved login could not be removed."),
+                                        &mut cx,
+                                    );
+                                }
+                            }).detach();
                         }),
                 ),
         );
@@ -179,7 +187,7 @@ pub(crate) fn render(window: &mut Window, cx: &mut App) -> Stateful<Div> {
             .on_click(|_, window, cx| {
                 let client = AppState::global(cx).client.clone();
                 window.spawn(cx, async move |mut cx| {
-                    if client.sign_in_with_optional_connect(true, &cx).await.is_err() {
+                    if client.sign_in_with_optional_connect(false, &cx).await.is_err() {
                         show_error(ui::t("Could not sign in to Zed. Please try again."), &mut cx);
                     }
                 }).detach();

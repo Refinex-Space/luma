@@ -16,7 +16,7 @@ pub use young_account_banner::YoungAccountBanner;
 use std::sync::Arc;
 
 use client::{Client, UserStore, zed_urls};
-use gpui::{AnyElement, Entity, IntoElement, ParentElement, TaskExt};
+use gpui::{AnyElement, Entity, IntoElement, ParentElement};
 use ui::{Divider, RegisterComponent, Tooltip, Vector, VectorName, prelude::*};
 
 #[derive(PartialEq)]
@@ -63,12 +63,8 @@ impl ZedAiOnboarding {
             plan: store.plan(),
             account_too_young: store.account_too_young(),
             continue_with_zed_ai,
-            sign_in: Arc::new(move |_window, cx| {
-                cx.spawn({
-                    let client = client.clone();
-                    async move |cx| client.sign_in_with_optional_connect(true, cx).await
-                })
-                .detach_and_log_err(cx);
+            sign_in: Arc::new(|window, cx| {
+                window.dispatch_action(Box::new(client::SignIn), cx);
             }),
             dismiss_onboarding: None,
         }
@@ -175,7 +171,7 @@ impl ZedAiOnboarding {
             )
             .child(PlanDefinitions.sign_in_upsell())
             .child(
-                Button::new("sign_in", ui::t("Sign In to Try GPT Luna"))
+                Button::new("sign_in", ui::t("Sign In via AI Settings"))
                     .disabled(signing_in)
                     .full_width()
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))

@@ -3237,9 +3237,8 @@ Shutting Down	正在关闭
 Sign In	登录
 Sign In Or Configure a Provider	登录或配置服务商
 Sign In to Copilot Edit Predictions	登录以使用 Copilot 编辑预测
-Sign In to Try GPT Luna	登录试用 GPT Luna
 Sign In to Zed	登录 Zed
-Sign In to use Zed AI	登录以使用 Zed AI
+Sign In via AI Settings	前往 AI 设置登录
 Sign In with GitHub	通过 GitHub 登录
 Sign Out	退出登录
 Sign Out of GitHub	退出 GitHub 登录
@@ -3252,6 +3251,7 @@ Signature Help	签名帮助
 Signed in	已登录
 Signed in to Zed	已登录 Zed
 Signed out of Copilot Edit Predictions	已退出 Copilot 编辑预测
+Signed out of Zed, but the saved login could not be removed.	已退出 Zed，但无法移除已保存的登录信息。
 Signing In…	正在登录…
 Signing in to Zed…	正在登录 Zed…
 Signing in…	正在登录…
@@ -3488,7 +3488,7 @@ The GitHub CLI account changed. Connect again to continue.	GitHub CLI 账户已�
 The Ollama model to use for edit predictions.	用于编辑预测的 Ollama 模型。
 The OpenType features to enable for rendering in UI elements.	渲染界面元素时启用的 OpenType 特性。
 The OpenType features to enable for rendering in text buffers.	渲染文本缓冲区时启用的 OpenType 特性。
-The URL of the Zed server to connect to.	要连接的 Zed 服务器的 URL。
+The URL of the Zed server to connect to. Restart Luma to apply changes.	要连接的 Zed 服务器地址。更改后需重启 Luma 才能生效。
 The URL of your OpenAI-compatible server's completions API.	兼容 OpenAI 的服务器上补全 API 的 URL。
 The agent accepted this message but hasn't shown it yet.	智能体已接收此消息，但尚未显示。
 The agent accepted this message, then the connection was lost.	智能体接收此消息后连接已断开。

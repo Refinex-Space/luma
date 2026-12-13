@@ -2746,7 +2746,7 @@ impl CollabPanel {
             (true, true) => ("connect", ui::t("Connecting…")),
             (true, false) => ("connect", ui::t("Connect")),
             (false, true) => ("sign_in", ui::t("Signing in to Zed…")),
-            (false, false) => ("sign_in", ui::t("Sign In to Zed")),
+            (false, false) => ("sign_in", ui::t("Sign In via AI Settings")),
         };
 
         v_flex()
@@ -2764,6 +2764,10 @@ impl CollabPanel {
                     .style(ButtonStyle::Outlined)
                     .disabled(is_busy)
                     .on_click(cx.listener(|this, _, window, cx| {
+                        if this.client.user_id().is_none() {
+                            window.dispatch_action(Box::new(client::SignIn), cx);
+                            return;
+                        }
                         let client = this.client.clone();
                         let workspace = this.workspace.clone();
                         cx.spawn_in(window, async move |_, mut cx| {

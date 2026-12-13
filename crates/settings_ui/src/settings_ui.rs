@@ -455,6 +455,22 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &OpenSettings, cx| {
         open_settings_editor(None, None, None, cx);
     });
+    cx.on_action(|_: &client::SignIn, cx| {
+        let origin = cx.active_window();
+        // The cloud provider can dispatch this action from the settings window itself.
+        cx.defer(move |cx| {
+            let workspace = origin.and_then(|window| {
+                window.downcast::<MultiWorkspace>().or_else(|| {
+                    window
+                        .downcast::<SettingsWindow>()?
+                        .read(cx)
+                        .ok()?
+                        .original_window
+                })
+            });
+            open_settings_editor_to_page("AI", Some(SettingsFileTarget::User), workspace, cx);
+        });
+    });
     cx.on_action(|_: &zed_actions::assistant::OpenSkillCreator, cx| {
         open_skill_creator(pages::SkillCreatorOpenMode::Form, None, cx);
     });
@@ -779,6 +795,9 @@ fn open_settings_editor_to_page(
             window,
             cx,
         );
+        settings_window
+            .list_state
+            .scroll_to(gpui::ListOffset::default());
     });
 }
 
@@ -5882,6 +5901,72 @@ pub mod test {
                 }
             }
         });
+    }
+
+    #[gpui::test]
+    fn sign_in_opens_user_ai_settings_without_authenticating(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            register_settings(cx);
+            release_channel::init("0.0.0".parse().expect("version"), cx);
+            cx.set_global(zed_credentials_provider::ZedCredentialsProvider(Arc::new(
+                FakeCredentialsProvider::default(),
+            )));
+            let app_state = AppState::test(cx);
+            app_state.client.override_authenticate(|_| {
+                panic!("opening account settings must not start browser sign-in")
+            });
+            AppState::set_global(app_state, cx);
+            crate::init(cx);
+        });
+        let cx = cx.add_empty_window();
+        cx.dispatch_action(client::SignIn);
+        cx.run_until_parked();
+        let settings = cx
+            .windows()
+            .into_iter()
+            .find_map(|window| window.downcast::<SettingsWindow>())
+            .expect("sign-in should open settings");
+        settings
+            .update(cx, |settings, window, cx| {
+                assert!(
+                    settings
+                        .visible_page_items()
+                        .any(|(_, item)| matches!(item, SettingsPageItem::ZedAccount))
+                );
+                settings.current_file = SettingsUiFile::Project((
+                    WorktreeId::from_usize(1),
+                    RelPath::empty().to_owned().into_arc(),
+                ));
+                settings.search_bar.update(cx, |editor, cx| {
+                    editor.set_text("font", window, cx);
+                });
+                window.dispatch_action(Box::new(client::SignIn), cx);
+            })
+            .expect("dispatch from the settings window");
+        cx.run_until_parked();
+        settings
+            .read_with(cx, |settings, cx| {
+                assert_eq!(settings.current_file, SettingsUiFile::User);
+                assert!(settings.search_bar.read(cx).is_empty(cx));
+                assert!(settings.sub_page_stack.is_empty());
+                assert!(
+                    settings
+                        .visible_page_items()
+                        .any(|(_, item)| matches!(item, SettingsPageItem::ZedAccount))
+                );
+                assert_eq!(
+                    settings.list_state.logical_scroll_top(),
+                    gpui::ListOffset::default()
+                );
+                assert!(
+                    AppState::global(cx)
+                        .client
+                        .status()
+                        .borrow()
+                        .is_signed_out()
+                );
+            })
+            .expect("reuse the existing settings window");
     }
 
     #[gpui::test]

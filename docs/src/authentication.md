@@ -22,11 +22,15 @@ For a custom build, register a [GitHub App with device flow enabled](https://doc
 
 Use **Settings → AI → General → Zed Account** for sign-in, organization selection, subscription management and sign-out. This account provides access to real-time [collaboration](./collaboration/overview.md) and Zed-hosted models. You can also [configure your own model provider](./ai/use-api-access.md) without a Zed account.
 
+Luma stores the Zed session separately in the system keychain. It checks for a saved session at startup only after a successful sign-in for this Luma data directory and server. The local marker contains no credentials. If the session is missing or expired, Luma stays signed out without opening a browser.
+
+When upgrading from a version that shared the Zed keychain entry, sign in again if you use Zed services. Luma leaves the original entry untouched. Signing out in Luma clears its own saved session and stops automatic restoration.
+
 ## Signing In
 
 Zed uses GitHub's OAuth flow to authenticate users, requiring only the `read:user` GitHub scope, which grants read-only access to your GitHub profile information.
 
-1. Open **Settings → AI → General** and click **Sign In to Zed**, or run the {#action client::SignIn} command from the command palette (`cmd-shift-p` on macOS or `ctrl-shift-p` on Windows/Linux).
+1. Open **Settings → AI → General** or run {#action client::SignIn} from the command palette to open this page. Click **Sign In to Zed** to start authorization.
 2. Your default web browser will open to the Zed sign-in page.
 3. Authenticate with your GitHub account when prompted.
 4. After successful authentication, your browser will display a confirmation, and you'll be automatically signed in to Zed.

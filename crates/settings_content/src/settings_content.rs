@@ -489,14 +489,11 @@ pub struct SettingsContent {
     /// Default: off
     pub reduce_motion: Option<ReduceMotionMode>,
 
-    /// The URL of the Zed server to connect to.
+    /// The URL of the Zed server to connect to. Changes apply after restarting Luma.
     pub server_url: Option<String>,
 
-    /// The URL used as the key for credential storage.
-    ///
-    /// When set, credentials are stored under this URL instead of `server_url`.
-    /// This allows running multiple Zed instances side by side without them
-    /// overwriting each other's keychain entries.
+    /// Optional partition for Luma's Zed account credentials on this server.
+    /// Changing the partition takes effect after restart and requires signing in again.
     pub credentials_url: Option<String>,
 
     /// Configuration for session-related features

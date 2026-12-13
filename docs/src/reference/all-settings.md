@@ -4384,7 +4384,7 @@ If you wish to exclude certain hosts from using the proxy, set the `NO_PROXY` en
 - Setting: `server_url`
 - Default: `"https://zed.dev"`
 
-The `ZED_SERVER_URL` environment variable takes precedence over this setting.
+The `ZED_SERVER_URL` environment variable takes precedence over this setting. Restart Luma after changing the server. Each server uses a separate [Zed account session](../authentication.md#zed-services) in the current Luma data directory. The optional `credentials_url` setting further separates sessions on the same server. Changing it also requires a restart.
 
 ## Default Open Behavior {#default-open-behavior}
 

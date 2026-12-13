@@ -10167,7 +10167,7 @@ fn network_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Server URL",
-                description: "The URL of the Zed server to connect to.",
+                description: "The URL of the Zed server to connect to. Restart Luma to apply changes.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("server_url"),
