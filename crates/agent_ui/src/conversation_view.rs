@@ -839,6 +839,7 @@ pub struct ConversationView {
     thread_store: Option<Entity<ThreadStore>>,
     pub(crate) thread_id: ThreadId,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
+    created_here: bool,
     server_state: ServerState,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
@@ -912,7 +913,10 @@ impl ConversationView {
     }
 
     pub(crate) fn has_saved_input(&self) -> bool {
-        self.recovery.is_some() || !self.saved_submissions.is_empty()
+        self.recovery
+            .as_ref()
+            .is_some_and(ThreadRecovery::has_input)
+            || !self.saved_submissions.is_empty()
     }
 
     pub fn pending_tool_call<'a>(
@@ -1190,6 +1194,7 @@ impl ConversationView {
             thread_store,
             thread_id,
             root_session_id: resume_session_id.clone(),
+            created_here: resume_session_id.is_none(),
             server_state: Self::initial_state(
                 agent.clone(),
                 connection_store,
@@ -1222,9 +1227,14 @@ impl ConversationView {
     }
 
     fn set_server_state(&mut self, state: ServerState, cx: &mut Context<Self>) {
+        if matches!(&state, ServerState::LoadError { .. }) {
+            self.auth_task.take();
+        }
         if matches!(&state, ServerState::LoadError { .. })
             && let Some(view) = self.root_thread_view()
-            && let Some(recovery) = view.read(cx).snapshot_recovery(cx)
+            && let Some(recovery) = view
+                .read(cx)
+                .snapshot_recovery(self.created_here && self.saved_submissions.is_empty(), cx)
         {
             self.draft_prompt_persist_task.take();
             self.recovery = Some(recovery);
@@ -1325,7 +1335,7 @@ impl ConversationView {
             .or_else(|| {
                 self.recovery.as_ref().map(|recovery| {
                     (
-                        Some(recovery.session_id.clone()),
+                        (!recovery.recreate_draft).then(|| recovery.session_id.clone()),
                         recovery.work_dirs.clone(),
                         recovery.title.clone(),
                     )
@@ -1619,11 +1629,8 @@ impl ConversationView {
                         }
                     }
                     Err(err) => {
-                        this.handle_load_error(
-                            LoadError::Other(err.to_string().into()),
-                            window,
-                            cx,
-                        );
+                        let error = Self::session_load_error(&err, resume_session_id.as_ref());
+                        this.handle_load_error(error, window, cx);
                     }
                 };
             })
@@ -1639,6 +1646,27 @@ impl ConversationView {
             connection: None,
             _request_elicitation_subscription: None,
         }
+    }
+
+    fn session_load_error(
+        error: &anyhow::Error,
+        session_id: Option<&acp_v2::SessionId>,
+    ) -> LoadError {
+        if let Some(session_id) = session_id
+            && let Some(info) = ProtocolErrorInfo::from_error(error)
+            && info.code == i32::from(acp_v2::ErrorCode::ResourceNotFound)
+            && info
+                .data
+                .and_then(|data| data.get("sessionId"))
+                .and_then(|id| id.as_str())
+                == Some(session_id.0.as_ref())
+        {
+            return LoadError::Other(
+                ui::t("The agent could not restore this session. Retry or start a new thread.")
+                    .into(),
+            );
+        }
+        LoadError::Other(error.to_string().into())
     }
 
     async fn preflight_auth(
@@ -2571,6 +2599,9 @@ impl ConversationView {
         else {
             return;
         };
+        if pending_auth_method.is_some() {
+            return;
+        }
 
         let agent_telemetry_id = connection.telemetry_id();
 
@@ -2628,6 +2659,7 @@ impl ConversationView {
 
         pending_auth_method.replace(method.clone());
 
+        self.focus_handle.focus(window, cx);
         let authenticate = connection.authenticate(method, cx);
         cx.emit(StateChange);
         cx.notify();
@@ -2656,6 +2688,45 @@ impl ConversationView {
                 .ok();
             }
         }));
+    }
+
+    fn can_cancel_login(&self) -> bool {
+        self.as_connected().is_some_and(|connected| {
+            let AuthState::Unauthenticated {
+                pending_auth_method: Some(method_id),
+                ..
+            } = &connected.auth_state
+            else {
+                return false;
+            };
+            // A terminal login is owned by its terminal and must be stopped there.
+            connected.connection.auth_methods().iter().any(|method| {
+                matches!(method, acp_v2::AuthMethod::Agent(_)) && method.method_id() == method_id
+            })
+        })
+    }
+
+    fn cancel_pending_login(&mut self, cx: &mut Context<Self>) {
+        if !self.can_cancel_login() {
+            return;
+        }
+        let Some(ConnectedServerState {
+            auth_state:
+                AuthState::Unauthenticated {
+                    pending_auth_method,
+                    ..
+                },
+            ..
+        }) = self.as_connected_mut()
+        else {
+            return;
+        };
+        pending_auth_method.take();
+        // Dropping the login future cancels its scoped ACP request. Keep any deferred
+        // startup so the same draft can continue after a subsequent sign-in.
+        self.auth_task.take();
+        cx.emit(StateChange);
+        cx.notify();
     }
 
     fn authentication_failed(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
@@ -2977,6 +3048,7 @@ impl ConversationView {
 
                     Button::new(method_id.0.clone(), name)
                         .label_size(LabelSize::Small)
+                        .tab_index(0_isize)
                         .map(|this| {
                             if ix == 0 {
                                 this.style(ButtonStyle::Tinted(TintColor::Accent))
@@ -3008,12 +3080,29 @@ impl ConversationView {
         if pending_auth_method.is_some() {
             return Callout::new()
                 .icon(IconName::Info)
-                .title(format!("Authenticating to {}…", agent_display_name))
+                .title(format!("{} · {}", agent_display_name, ui::t("Signing in…")))
                 .actions_slot(
-                    Icon::new(IconName::ArrowCircle)
-                        .size(IconSize::Small)
-                        .color(Color::Muted)
-                        .with_rotate_animation(2)
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::ArrowCircle)
+                                .size(IconSize::Small)
+                                .color(Color::Muted)
+                                .with_rotate_animation(2),
+                        )
+                        .when(self.can_cancel_login(), |this| {
+                            this.child(
+                                div().debug_selector(|| "cancel-agent-login".into()).child(
+                                    Button::new("cancel-agent-login", ui::t("Cancel"))
+                                        .label_size(LabelSize::Small)
+                                        .tab_index(0_isize)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.focus_handle.focus(window, cx);
+                                            this.cancel_pending_login(cx);
+                                        })),
+                                ),
+                            )
+                        })
                         .into_any_element(),
                 )
                 .into_any_element();
@@ -3021,7 +3110,11 @@ impl ConversationView {
 
         Callout::new()
             .icon(IconName::Info)
-            .title(format!("Authenticate to {}", agent_display_name))
+            .title(format!(
+                "{} · {}",
+                agent_display_name,
+                ui::t("Authentication Required")
+            ))
             .when(auth_methods.len() == 1, |this| {
                 this.actions_slot(auth_buttons())
             })
@@ -3352,6 +3445,7 @@ impl ConversationView {
                 store.cancel_elicitation(&elicitation_id, cx);
             });
         }
+        self.cancel_pending_login(cx);
         self.notify_request_elicitation_renderers(cx);
     }
 
@@ -4325,6 +4419,17 @@ impl Render for ConversationView {
 
         v_flex()
             .track_focus(&self.focus_handle)
+            .when(self.as_connected().is_some_and(|state| !state.auth_state.is_ok()), |this| {
+                this.tab_group()
+                    .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
+                    .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
+            })
+            .when(self.can_cancel_login(), |this| {
+                this.on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.cancel_pending_login(cx);
+                }))
+            })
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .child(v_flex().flex_1().min_h_0().child(content))
@@ -6803,6 +6908,149 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_expired_empty_draft_restarts_without_replaying_input(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new()
+            .with_receipt_submissions(true)
+            .with_supports_load_session(true);
+        let (view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let old = view.read_with(cx, |view, cx| view.root_thread(cx).expect("draft"));
+        let id = old.read_with(cx, |thread, _| thread.session_id().clone());
+        old.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+        cx.run_until_parked();
+        connection.set_next_load_error(anyhow!(acp_v2::Error::session_not_found(id.clone())));
+        view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let next = view
+                .root_thread(cx)
+                .expect("the ephemeral draft should be recreated");
+            assert_ne!(next.read(cx).session_id(), &id);
+            assert!(!view.has_saved_input());
+        });
+        assert!(connection.take_receipt_prompt().is_none());
+    }
+
+    #[gpui::test]
+    async fn test_draft_reconnect_preserves_unsent_input_and_does_not_replace_history(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        for history in [false, true] {
+            let connection = StubAgentConnection::new()
+                .with_receipt_submissions(true)
+                .with_supports_load_session(true);
+            let (view, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            add_to_workspace_with_size(view.clone(), true, cx);
+            let old = view.read_with(cx, |view, cx| view.root_thread(cx).expect("thread"));
+            let id = old.read_with(cx, |thread, _| thread.session_id().clone());
+            if history {
+                old.update(cx, |thread, cx| {
+                    thread
+                        .upsert_local_user_message(
+                            acp_thread::ClientUserMessageId::new(),
+                            vec!["earlier prompt".into()],
+                            cx,
+                        )
+                        .expect("previous message");
+                });
+            }
+            message_editor(&view, cx).update_in(cx, |editor, window, cx| {
+                editor.set_text("private draft", window, cx)
+            });
+            old.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+            cx.run_until_parked();
+            connection.set_next_load_error(anyhow!(acp_v2::Error::session_not_found(id.clone())));
+            view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
+            cx.run_until_parked();
+            if history {
+                view.read_with(cx, |view, _| {
+                    assert!(matches!(&view.server_state, ServerState::LoadError {
+                        error: LoadError::Other(message)
+                    } if message.as_ref() == ui::t("The agent could not restore this session. Retry or start a new thread.")));
+                    assert_eq!(view.root_session_id.as_ref(), Some(&id));
+                    assert!(view.has_saved_input());
+                });
+                view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
+                cx.run_until_parked();
+                assert_eq!(
+                    view.read_with(cx, |view, _| view.root_session_id.clone()),
+                    Some(id)
+                );
+            }
+            assert_eq!(
+                message_editor(&view, cx).read_with(cx, |editor, cx| editor.text(cx)),
+                "private draft"
+            );
+            assert!(connection.take_receipt_prompt().is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_pending_agent_login_can_be_cancelled_and_retried(cx: &mut TestAppContext) {
+        init_test(cx);
+        let method = acp_v2::AuthMethodId::new("login");
+        let connection = StubAgentConnection::new()
+            .with_receipt_submissions(true)
+            .with_auth_methods(vec![acp_v2::AuthMethod::Agent(
+                acp_v2::AuthMethodAgent::new(method.clone(), "Sign in"),
+            )]);
+        let (view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let editor = message_editor(&view, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("unsent draft", window, cx)
+        });
+        view.update_in(cx, |view, window, cx| view.reauthenticate(window, cx));
+        cx.run_until_parked();
+        let pending = connection.defer_next_authenticate_response();
+        view.update_in(cx, |view, window, cx| {
+            view.authenticate(method.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        let cancel = cx
+            .debug_bounds("cancel-agent-login")
+            .expect("cancel before the provider replies");
+        cx.simulate_click(cancel.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(pending.send(Ok(())).is_err());
+        view.read_with(cx, |view, _| {
+            assert!(view.auth_task.is_none());
+            assert!(matches!(
+                view.as_connected().expect("connected").auth_state,
+                AuthState::Unauthenticated {
+                    pending_auth_method: None,
+                    ..
+                }
+            ));
+        });
+        let keyboard_attempt = connection.defer_next_authenticate_response();
+        view.update_in(cx, |view, window, cx| {
+            view.authenticate(method.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.dispatch_action(menu::Cancel.boxed_clone(), cx));
+        cx.run_until_parked();
+        assert!(keyboard_attempt.send(Ok(())).is_err());
+        let retry = connection.defer_next_authenticate_response();
+        view.update_in(cx, |view, window, cx| view.authenticate(method, window, cx));
+        retry.send(Ok(())).expect("login retried");
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| {
+            view.as_connected().expect("connection").auth_state.is_ok()
+        }));
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "unsent draft"
+        );
+        assert!(connection.take_receipt_prompt().is_none());
+    }
+
+    #[gpui::test]
     async fn test_authentication_preserves_receipt_session_and_input(cx: &mut TestAppContext) {
         init_test(cx);
         for inserted in [false, true] {
@@ -7157,6 +7405,51 @@ pub(crate) mod tests {
             ));
         });
         assert!(connection.take_receipt_prompt().is_none());
+    }
+
+    #[gpui::test]
+    async fn test_workspace_checks_are_local_and_preserve_history(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let editor = message_editor(&conversation, cx);
+        for command in ["/review", "/debug", "/test"] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_text(command, window, cx)
+            });
+            view.update_in(cx, |view, window, cx| view.send(window, cx));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("session-checks").is_some());
+            assert!(editor.read_with(cx, |editor, cx| editor.is_empty(cx)));
+            view.read_with(cx, |view, cx| {
+                assert!(view.thread.read(cx).entries().is_empty())
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_session_details_local_command_never_sends(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let editor = message_editor(&conversation, cx);
+        cx.run_until_parked();
+        for opened in [true, false] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_text("/status", window, cx)
+            });
+            view.update_in(cx, |view, window, cx| view.send(window, cx));
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("session-details").is_some(), opened);
+            assert!(editor.read_with(cx, |editor, cx| editor.is_empty(cx)));
+            view.read_with(cx, |view, cx| {
+                assert!(view.thread.read(cx).entries().is_empty())
+            });
+        }
     }
 
     #[gpui::test]

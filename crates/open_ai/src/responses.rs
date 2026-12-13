@@ -991,20 +991,12 @@ pub async fn stream_response(
                                 if line == "[DONE]" || line.is_empty() {
                                     None
                                 } else {
-                                    match decode_stream_event(line) {
-                                        Ok(event) => Some(Ok(event)),
-                                        Err(error) => {
-                                            log::error!(
-                                                "Failed to parse OpenAI responses stream event: `{}`\nResponse: `{}`",
-                                                error,
-                                                line,
-                                            );
-                                            Some(Err(RequestError::DeserializeResponse {
-                                                provider: provider_name,
-                                                error,
-                                            }))
+                                    Some(decode_stream_event(line).map_err(|error| {
+                                        RequestError::DeserializeResponse {
+                                            provider: provider_name,
+                                            error,
                                         }
-                                    }
+                                    }))
                                 }
                             }
                             Err(error) => Some(Err(RequestError::ReadResponse {
@@ -1138,14 +1130,7 @@ pub async fn stream_response(
 
                     Ok(futures::stream::iter(all_events.into_iter().map(Ok)).boxed())
                 }
-                Err(error) => {
-                    log::error!(
-                        "Failed to parse OpenAI non-streaming response: `{}`\nResponse: `{}`",
-                        error,
-                        body,
-                    );
-                    Err(RequestError::Other(anyhow!(error)))
-                }
+                Err(error) => Err(RequestError::Other(anyhow!(error))),
             }
         }
     } else {

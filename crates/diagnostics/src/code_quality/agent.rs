@@ -20,6 +20,95 @@ pub fn set_quality_agent(handler: DraftHandler, cx: &mut App) {
     cx.set_global(AgentDraft(handler));
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Recheck {
+    Pending,
+    Analyzing(u64),
+    Stopped,
+    Stale,
+    Failed,
+    NoCoverage,
+    Uncertain,
+    Present,
+    Absent,
+}
+
+pub(super) struct TrackedFix {
+    pub path: PathBuf,
+    pub id: String,
+    pub rule: String,
+    pub range: [u32; 4],
+    pub state: Recheck,
+    message: String,
+    anchors: Range<text::Anchor>,
+    original: ring::digest::Digest,
+    entry: Option<project::ProjectEntryId>,
+    options: Config,
+    watch: Option<Subscription>,
+}
+
+impl TrackedFix {
+    pub fn watch_buffer(&mut self, buffer: &Entity<Buffer>, cx: &mut Context<QualityService>) {
+        // A workspace scan can target a buffer retained by the Agent without an editor tab.
+        let path = self.path.clone();
+        self.watch = Some(
+            cx.subscribe(buffer, move |service, _, event: &BufferEvent, cx| {
+                if matches!(
+                    event,
+                    BufferEvent::Edited { .. }
+                        | BufferEvent::Reloaded
+                        | BufferEvent::FileHandleChanged
+                        | BufferEvent::Saved
+                ) && !service.tracked.values().any(|(open, _)| open == &path)
+                {
+                    service.invalidate(&path, cx);
+                }
+            }),
+        );
+    }
+
+    pub fn compare(&self, report: &FileResult, buffer: &Buffer, options: &Config) -> Recheck {
+        if buffer.has_conflict()
+            || self.entry.is_none()
+            || project::File::from_dyn(buffer.file()).and_then(project::File::project_entry_id)
+                != self.entry
+        {
+            return Recheck::Stale;
+        }
+        if self.options.rules != options.rules {
+            return Recheck::NoCoverage;
+        }
+        let Some(digest) = &report.digest else {
+            return Recheck::NoCoverage;
+        };
+        let snapshot = buffer.as_text_snapshot();
+        let unchanged = digest.as_ref() == self.original.as_ref();
+        let anchored = self.anchors.start.is_valid(snapshot) && self.anchors.end.is_valid(snapshot);
+        let mut uncertain = false;
+        for issue in report.issues.iter().filter(|issue| issue.rule == self.rule) {
+            let same_range = unchanged && issue.range == self.range
+                || anchored
+                    && fixes::offsets(snapshot, issue.range).is_some_and(|range| {
+                        range.start == snapshot.offset_for_anchor(&self.anchors.start)
+                            && range.end == snapshot.offset_for_anchor(&self.anchors.end)
+                    });
+            if same_range && issue.message == self.message {
+                return Recheck::Present;
+            }
+            // The analyzer has no persistent finding IDs. A moved or rewritten
+            // occurrence of the same rule cannot prove that this fix worked.
+            uncertain = true;
+        }
+        if report.degraded.is_some() {
+            Recheck::NoCoverage
+        } else if uncertain || unchanged {
+            Recheck::Uncertain
+        } else {
+            Recheck::Absent
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub(super) enum Intent {
     Add,
@@ -87,6 +176,19 @@ fn summary(intent: Intent, path: &str, issue: &Issue, degraded: Option<&str>) ->
 }
 
 impl QualityService {
+    pub(super) fn recheck_fix(&mut self, cx: &mut Context<Self>) {
+        if let Some(reason) = self.blocked(cx) {
+            self.status = reason.into();
+        } else if let Some(fix) = &mut self.tracked_fix {
+            fix.state = Recheck::Analyzing(self.sequence + 1);
+            let path = fix.path.clone();
+            self.enqueue(vec![path], 1, true, cx);
+        } else {
+            self.status = ui::t("No tracked fix").into();
+        }
+        cx.notify();
+    }
+
     pub(super) fn agent_available(&self, path: &Path, cx: &App) -> bool {
         if !cx.has_global::<AgentDraft>() || self.blocked(cx).is_some() {
             return false;
@@ -138,12 +240,14 @@ impl QualityService {
                         ring::digest::digest(&ring::digest::SHA256, snapshot.text().as_bytes())
                     })
                     .await;
-                let (workspace, range, summary, handler) =
+                let (workspace, range, summary, handler, fix) =
                     this.read_with(cx, |service, cx| {
                         let source = buffer.read(cx);
+                        let (_, _, options) = service
+                            .config(&path, cx)
+                            .context(ui::t("Agent unavailable for this file"))?;
                         ensure!(
                             service.agent_available(&path, cx)
-                                && service.config(&path, cx).is_some()
                                 && buffer_path(source, cx).as_ref() == Some(&path)
                                 && !DisableAiSettings::is_ai_disabled_for_buffer(Some(&buffer), cx),
                             ui::t("Agent unavailable for this file")
@@ -175,6 +279,21 @@ impl QualityService {
                         let snapshot = source.as_text_snapshot();
                         let exact = super::fixes::offsets(snapshot, issue.range)
                             .context(ui::t("Invalid issue location"))?;
+                        let fix = (intent == Intent::Fix).then(|| TrackedFix {
+                            path: path.clone(),
+                            id: format!("Q-{stamp}-{}", index + 1),
+                            rule: issue.rule.clone(),
+                            range: issue.range,
+                            state: Recheck::Pending,
+                            message: issue.message.clone(),
+                            anchors: snapshot.anchor_after(exact.start)
+                                ..snapshot.anchor_before(exact.end),
+                            original: digest,
+                            entry: project::File::from_dyn(source.file())
+                                .and_then(project::File::project_entry_id),
+                            options,
+                            watch: None,
+                        });
                         let start = snapshot.offset_to_point(exact.start);
                         let end = snapshot.offset_to_point(exact.end);
                         let first = snapshot.point_to_offset(text::Point::new(start.row, 0));
@@ -191,12 +310,15 @@ impl QualityService {
                         );
                         let range =
                             snapshot.anchor_before(region.start)..snapshot.anchor_after(region.end);
-                        let summary = summary(
+                        let mut summary = summary(
                             intent,
                             &service.display_path(&path, cx),
                             issue,
                             report.degraded.as_deref(),
                         );
+                        if let Some(fix) = &fix {
+                            summary.push_str(&format!("Luma Code Quality · {}\n", fix.id));
+                        }
                         let workspace = service
                             .workspace
                             .upgrade()
@@ -206,9 +328,19 @@ impl QualityService {
                             range,
                             summary,
                             cx.global::<AgentDraft>().0,
+                            fix,
                         ))
                     })??;
-                cx.update(|window, cx| handler(workspace, buffer, range, summary, window, cx))??;
+                cx.update(|window, cx| {
+                    handler(workspace, buffer.clone(), range, summary, window, cx)
+                })??;
+                if let Some(mut fix) = fix {
+                    this.update(cx, |service, cx| {
+                        fix.watch_buffer(&buffer, cx);
+                        service.tracked_fix = Some(fix);
+                        cx.notify();
+                    })?;
+                }
                 anyhow::Ok(())
             }
             .await;

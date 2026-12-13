@@ -415,7 +415,7 @@
     },
   },
   {
-    "context": "Elicitation || (Elicitation > Editor)",
+    "context": "Elicitation || (Elicitation > Editor) || AgentChecks || (AgentChecks > Editor)",
     "use_key_equivalents": true,
     "bindings": {
       "enter": "menu::Confirm",

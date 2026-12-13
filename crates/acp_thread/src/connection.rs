@@ -244,6 +244,12 @@ pub trait AgentConnection {
 
     fn refresh_auth_status(&self, _cx: &App) {}
 
+    /// Requests a connection-scoped snapshot. None means unsupported and an empty list
+    /// means the agent has no quota data. Render returned lines as plain text.
+    fn quota_status(&self, _cx: &App) -> Option<Task<Result<Vec<String>>>> {
+        None
+    }
+
     fn terminal_auth_task(
         &self,
         _method: &acp_v2::AuthMethodId,

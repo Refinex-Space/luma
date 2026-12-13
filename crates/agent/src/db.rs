@@ -93,6 +93,8 @@ pub struct DbThread {
     /// [`crate::sandboxing::ThreadSandboxGrants`].
     #[serde(default)]
     pub sandbox_grants: DbSandboxGrants,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_plan: Option<crate::WorkPlan>,
 }
 
 /// Serialized form of the sandbox permissions the user granted "for the rest of
@@ -178,6 +180,7 @@ impl SharedThread {
             ui_scroll_position: None,
             sandboxed_terminal_temp_dir: None,
             sandbox_grants: DbSandboxGrants::default(),
+            work_plan: None,
         }
     }
 
@@ -367,6 +370,7 @@ impl DbThread {
             ui_scroll_position: None,
             sandboxed_terminal_temp_dir: None,
             sandbox_grants: DbSandboxGrants::default(),
+            work_plan: None,
         })
     }
 }
@@ -993,6 +997,7 @@ mod tests {
             ui_scroll_position: None,
             sandboxed_terminal_temp_dir: None,
             sandbox_grants: DbSandboxGrants::default(),
+            work_plan: None,
         }
     }
 

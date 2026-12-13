@@ -165,45 +165,132 @@ pub(crate) enum PromptContextType {
     BranchDiff,
 }
 
-/// A slash command that runs a local UI action against the conversation
-/// (sending feedback) instead of being sent to the agent as part of a prompt.
-/// Each variant maps to a method on `ThreadView`; the completion provider only
-/// surfaces them and emits an event, while `ThreadView` performs the actual
-/// work (see `handle_message_editor_event`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptLocalCommand {
+    Database,
+    Quality,
+    Review,
+    Test,
+    Debug,
+    Verify,
+
+    Plan,
+    Goal,
+    Status,
+    Model,
+    Profile,
+    Context,
+    New,
+    Search,
+    Diff,
+    Export,
+    Skills,
+    Settings,
     ThumbsUp,
     ThumbsDown,
 }
 
 impl PromptLocalCommand {
+    pub fn menu_label(&self) -> String {
+        format!("/{}  {}", self.keyword(), self.label())
+    }
+
     pub fn keyword(&self) -> &'static str {
         match self {
+            Self::Database => "database",
+            Self::Quality => "quality",
+            Self::Review => "review",
+            Self::Test => "test",
+            Self::Debug => "debug",
+            Self::Verify => "verify",
+            Self::Plan => "plan",
+            Self::Goal => "goal",
+            Self::Status => "status",
+            Self::Model => "model",
+            Self::Profile => "mode",
+            Self::Context => "context",
+            Self::New => "new",
+            Self::Search => "search",
+            Self::Diff => "diff",
+            Self::Export => "export",
+            Self::Skills => "skills",
+            Self::Settings => "settings",
             Self::ThumbsUp => "helpful",
             Self::ThumbsDown => "not-helpful",
         }
     }
-
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Database => ui::t("Database"),
+            Self::Quality => ui::t("Code Quality"),
+            Self::Review => ui::t("Review workspace"),
+            Self::Test => ui::t("Task results"),
+            Self::Debug => ui::t("Debug context"),
+            Self::Verify => ui::t("Browser check"),
+            Self::Plan => ui::t("Plan first"),
+            Self::Goal => ui::t("Set a goal"),
+            Self::Status => ui::t("Session details"),
+            Self::Model => ui::t("Select Model"),
+            Self::Profile => ui::t("Change Mode"),
+            Self::Context => ui::t("Add Context"),
+            Self::New => ui::t("New Thread"),
+            Self::Search => ui::t("Search Thread"),
+            Self::Diff => ui::t("Review Changes"),
+            Self::Export => ui::t("Open as Markdown"),
+            Self::Skills => ui::t("Skills"),
+            Self::Settings => ui::t("Agent Settings"),
             Self::ThumbsUp => ui::t("Positive Feedback"),
             Self::ThumbsDown => ui::t("Negative Feedback"),
         }
     }
-
     pub fn description(&self) -> &'static str {
         match self {
-            Self::ThumbsUp => ui::t(
-                "Rate this response as helpful. Sends the current conversation to the Zed team.",
-            ),
-            Self::ThumbsDown => ui::t(
-                "Rate this response as not helpful. Sends the current conversation to the Zed team.",
-            ),
+            Self::Database => {
+                ui::t("Open the database panel. Connections stay private until shared.")
+            }
+            Self::Quality => ui::t("Inspect local findings and recheck a fix."),
+            Self::Review => ui::t("Compare changes with the start of this session."),
+            Self::Test => ui::t("Inspect completed and running tasks before adding a summary."),
+            Self::Debug => ui::t("Inspect the paused frame without sharing variables."),
+            Self::Verify => ui::t("Test a local page in an isolated browser."),
+            Self::Plan => ui::t("Create a read-only checklist before editing."),
+            Self::Goal => {
+                ui::t("Keep an objective across turns and review the plan before starting.")
+            }
+            Self::Status => ui::t("Show the executor, model, context and available tools."),
+            Self::Model => ui::t("Choose a model for this conversation."),
+            Self::Profile => ui::t("Choose a profile or mode for this conversation."),
+            Self::Context => ui::t("Attach files, selections or diagnostics."),
+            Self::New => ui::t("Start a new conversation."),
+            Self::Search => ui::t("Find a message in this conversation."),
+            Self::Diff => ui::t("Review changes made in this conversation."),
+            Self::Export => ui::t("Open this conversation in a Markdown tab."),
+            Self::Skills => ui::t("Manage skills in Luma settings."),
+            Self::Settings => ui::t("Manage models, connections and tools."),
+            Self::ThumbsUp => ui::t("Mark this response as helpful locally. Nothing is sent."),
+            Self::ThumbsDown => ui::t("Add a private note to this response. Nothing is sent."),
         }
     }
-
     pub fn icon(&self) -> IconName {
         match self {
+            Self::Database => IconName::Database,
+            Self::Quality => IconName::ToolDiagnostics,
+            Self::Review => IconName::FileDiff,
+            Self::Test => IconName::ListTodo,
+            Self::Debug => IconName::ToolTerminal,
+            Self::Verify => IconName::Eye,
+            Self::Plan => IconName::ListTodo,
+            Self::Goal => IconName::Eye,
+            Self::Status => IconName::Info,
+            Self::Model => IconName::Sparkle,
+            Self::Profile => IconName::Settings,
+            Self::Context => IconName::AtSign,
+            Self::New => IconName::Plus,
+            Self::Search => IconName::MagnifyingGlass,
+            Self::Diff => IconName::Diff,
+            Self::Export => IconName::FileMarkdown,
+            Self::Skills => IconName::Book,
+            Self::Settings => IconName::Settings,
             Self::ThumbsUp => IconName::ThumbsUp,
             Self::ThumbsDown => IconName::ThumbsDown,
         }
@@ -906,7 +993,13 @@ impl PromptCompletionProvider {
                     replace_range: source_range,
                     new_text,
                     label,
-                    documentation: Some(command.documentation),
+                    documentation: if icon_path.is_some() {
+                        Some(CompletionDocumentation::MultiLinePlainText(
+                            ui::t("Summarize earlier messages to free up context.").into(),
+                        ))
+                    } else {
+                        Some(command.documentation)
+                    },
                     source: project::CompletionSource::Custom,
                     icon_path,
                     icon_color: None,
@@ -937,7 +1030,7 @@ impl PromptCompletionProvider {
                     // confirming one clears the typed text
                     // rather than leaving `/keyword` behind.
                     new_text: String::new(),
-                    label: CodeLabel::plain(command.label().to_string(), None),
+                    label: CodeLabel::plain(command.menu_label(), None),
                     documentation: Some(CompletionDocumentation::MultiLinePlainText(
                         command.description().into(),
                     )),
@@ -996,6 +1089,7 @@ impl PromptCompletionProvider {
                     .borrow()
                     .iter()
                     .copied()
+                    .filter(|command| !capabilities.claims_keyword(command.keyword()))
                     .map(SlashCompletionCandidate::LocalCommand),
             )
             .collect();

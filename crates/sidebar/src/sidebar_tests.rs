@@ -2879,6 +2879,14 @@ async fn test_leaving_sidebar_after_previous_focus_target_is_removed(cx: &mut Te
 #[gpui::test]
 async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            let agent = settings.agent.get_or_insert_default();
+            agent.threads_sidebar.get_or_insert_default().position =
+                Some(SidebarDockPosition::Left);
+            agent.dock = Some(settings::DockPosition::Left);
+        });
+    });
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
     setup_sidebar_closed(&multi_workspace, cx);
@@ -2981,6 +2989,14 @@ async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
 async fn test_headers_follow_title_bar_visibility(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            let agent = settings.agent.get_or_insert_default();
+            agent.threads_sidebar.get_or_insert_default().position =
+                Some(SidebarDockPosition::Left);
+            agent.dock = Some(settings::DockPosition::Left);
+        });
+    });
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
@@ -3104,7 +3120,11 @@ async fn test_header_alignment_with_title_bar_and_tabs(cx: &mut TestAppContext) 
                     .debug_bounds(search_selector)
                     .expect("search is rendered");
                 let center = if title_bar_visible {
-                    assert_eq!(header.bottom(), tab.top());
+                    assert_eq!(
+                        header.bottom(),
+                        tab.top(),
+                        "{header_selector}, {visibility:?}, {font_size}px, {scale_factor}x {decorations:?} {position:?}"
+                    );
                     match decorations {
                         Decorations::Client { .. } => header.center().y,
                         Decorations::Server => header.center().y - px(1.),
@@ -5843,6 +5863,63 @@ async fn test_closing_active_agent_panel_terminal_activates_neighbor(cx: &mut Te
 }
 
 #[gpui::test]
+async fn test_task_activity_tracks_shared_workspace_and_stops(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/activity", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let connection = StubAgentConnection::new();
+    for _ in 0..2 {
+        open_thread_with_connection(&panel, connection.clone(), cx);
+        send_message(&panel, cx);
+        let session = active_session_id(&panel, cx);
+        save_test_thread_metadata(&session, &project, cx).await;
+        cx.run_until_parked();
+    }
+    let first = sidebar.read_with(cx, |sidebar, _| {
+        let mut live = sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|item| match item {
+                ListEntry::Thread(thread) if thread.status == AgentThreadStatus::Running => {
+                    Some(thread.metadata.thread_id)
+                }
+                _ => None,
+            });
+        let first = live.next().expect("first thread");
+        let second = live.next().expect("second thread");
+        for id in [first, second] {
+            let caption = sidebar
+                .contents
+                .activity
+                .caption(id)
+                .expect("activity label");
+            assert!(
+                caption.contains(ui::t("Shared working directory")),
+                "{caption}"
+            );
+        }
+        first
+    });
+    sidebar.update(cx, |sidebar, cx| sidebar.stop_thread(&first, cx));
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        for item in &sidebar.contents.entries {
+            if let ListEntry::Thread(thread) = item {
+                assert!(
+                    !sidebar
+                        .contents
+                        .activity
+                        .caption(thread.metadata.thread_id)
+                        .is_some_and(|caption| caption.contains(ui::t("Shared working directory")))
+                );
+            }
+        }
+    });
+}
+
+#[gpui::test]
 async fn test_parallel_threads_shown_with_live_status(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
@@ -7704,6 +7781,14 @@ async fn test_rename_selected_thread_action_renames_terminal(cx: &mut TestAppCon
 #[gpui::test]
 async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
     let project_a = init_test_project_with_agent_panel("/project-a", cx).await;
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            let agent = settings.agent.get_or_insert_default();
+            agent.threads_sidebar.get_or_insert_default().position =
+                Some(SidebarDockPosition::Left);
+            agent.dock = Some(settings::DockPosition::Left);
+        });
+    });
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
     let (sidebar, panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);

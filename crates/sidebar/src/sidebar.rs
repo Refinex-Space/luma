@@ -1,3 +1,4 @@
+mod activity;
 mod thread_switcher;
 
 use acp_thread::ThreadStatus;
@@ -208,6 +209,9 @@ impl ActiveEntry {
 
 #[derive(Clone, Debug)]
 struct ActiveThreadInfo {
+    thread_id: ThreadId,
+    queued: bool,
+    phase: Option<agent::WorkPhase>,
     session_id: acp::SessionId,
     title: SharedString,
     status: AgentThreadStatus,
@@ -494,6 +498,7 @@ impl From<TerminalEntry> for ListEntry {
 
 #[derive(Default)]
 struct SidebarContents {
+    activity: activity::Activity,
     entries: Vec<ListEntry>,
     notified_threads: HashSet<agent_ui::ThreadId>,
     notified_terminals: HashSet<TerminalId>,
@@ -1613,6 +1618,7 @@ impl Sidebar {
         let mut entries = Vec::new();
         let mut notified_threads = previous.notified_threads;
         let mut notified_terminals: HashSet<TerminalId> = HashSet::new();
+        let mut activity = activity::Activity::default();
         let mut new_live_statuses: HashMap<acp::SessionId, (AgentThreadStatus, ThreadId)> =
             HashMap::new();
         let mut current_session_ids: HashSet<acp::SessionId> = HashSet::new();
@@ -1803,7 +1809,11 @@ impl Sidebar {
             // Collect live thread infos from all workspaces in this group.
             let live_infos = group_workspaces
                 .iter()
-                .flat_map(|ws| all_thread_infos_for_workspace(ws, cx));
+                .flat_map(|ws| all_thread_infos_for_workspace(ws, cx).map(move |info| (ws, info)))
+                .map(|(workspace, info)| {
+                    activity.add(workspace, &info);
+                    info
+                });
 
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
             let mut has_running_threads = false;
@@ -2215,7 +2225,9 @@ impl Sidebar {
 
         self.live_thread_statuses = new_live_statuses;
 
+        activity.finish(cx);
         self.contents = SidebarContents {
+            activity,
             entries,
             notified_threads,
             notified_terminals,
@@ -6591,11 +6603,14 @@ impl Sidebar {
         let button_hover_bg = color.element_background;
         let button_active_bg = color.element_active;
 
-        let timestamp: SharedString = if is_empty_draft {
-            SharedString::default()
-        } else {
-            format_history_entry_timestamp(Self::thread_display_time(&thread.metadata)).into()
-        };
+        let timestamp: SharedString =
+            if let Some(caption) = self.contents.activity.caption(thread.metadata.thread_id) {
+                caption
+            } else if is_empty_draft {
+                SharedString::default()
+            } else {
+                format_history_entry_timestamp(Self::thread_display_time(&thread.metadata)).into()
+            };
 
         let worktrees = apply_worktree_label_mode(
             thread.worktrees.clone(),
@@ -7700,17 +7715,17 @@ impl Sidebar {
             .h(header_height)
             .map(|header| {
                 if !title_bar_visible {
-                    return header.mt_px();
+                    return header;
                 }
                 match window.window_decorations() {
                     // Without projects there's no bottom border to match the title bar's.
                     Decorations::Client { .. } => apply_title_bar_insets(
-                        header,
+                        header.h(header_height - theme::CLIENT_SIDE_DECORATION_BORDER),
                         left_window_controls,
                         right_window_controls,
                         no_open_projects,
                     ),
-                    Decorations::Server => header.mt_px().pb_px(),
+                    Decorations::Server => header.pb_px(),
                 }
             })
             .when(left_window_controls, |this| {
@@ -8432,6 +8447,7 @@ impl Render for Sidebar {
             .map(|this| match &self.view {
                 SidebarView::ThreadList => this
                     .child(self.render_sidebar_header(no_open_projects, window, cx))
+                    .children(self.render_activity(cx))
                     .map(|this| {
                         if no_open_projects {
                             this.child(self.render_empty_state(cx))
@@ -8529,6 +8545,11 @@ fn all_thread_infos_for_workspace(
             let diff_stats = thread.action_log().read(cx).diff_stats(cx);
 
             Some(ActiveThreadInfo {
+                thread_id: conversation_thread_id,
+                queued: thread_view_ref.has_queued_messages(),
+                phase: thread_view_ref
+                    .as_native_thread(cx)
+                    .and_then(|native| native.read(cx).work_plan().map(|plan| plan.phase)),
                 session_id,
                 title,
                 status,

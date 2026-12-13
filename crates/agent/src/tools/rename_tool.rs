@@ -1,19 +1,19 @@
-use std::fmt::Write;
 use std::sync::Arc;
 
 use agent_client_protocol::v2::schema as acp;
-use collections::HashSet;
-use gpui::{App, Entity, SharedString, Task};
-use project::Project;
+use gpui::{App, Entity, SharedString, Task, WeakEntity};
+use project::{Project, project_settings::ProjectSettings};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use settings::Settings as _;
+use text::ToPointUtf16 as _;
 
-use super::symbol_locator::SymbolLocator;
-use crate::{AgentTool, ToolCallEventStream, ToolInput};
+use super::apply_code_action_tool::SemanticEdit;
+use super::symbol_locator::{DENIED, SymbolLocator};
+use crate::{AgentTool, Thread, ToolCallEventStream, ToolInput};
 
-/// Renames a symbol across the project using the language server.
-///
-/// This performs a semantic rename, updating all references to the symbol across all files in the project. The language server determines which occurrences to rename based on the symbol's type and scope.
+/// Preview a language server symbol rename across project files. Only text edits are
+/// supported. The user must approve each rename. Edited buffers are left unsaved for review.
 ///
 /// Before using this tool, use read_file or grep to find the exact symbol name and line number.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -27,11 +27,12 @@ pub struct RenameToolInput {
 
 pub struct RenameTool {
     project: Entity<Project>,
+    thread: WeakEntity<Thread>,
 }
 
 impl RenameTool {
-    pub fn new(project: Entity<Project>) -> Self {
-        Self { project }
+    pub fn new(project: Entity<Project>, thread: WeakEntity<Thread>) -> Self {
+        Self { project, thread }
     }
 }
 
@@ -41,8 +42,12 @@ impl AgentTool for RenameTool {
 
     const NAME: &'static str = "rename_symbol";
 
+    fn allow_in_restricted_mode() -> bool {
+        false
+    }
+
     fn kind() -> acp::ToolKind {
-        acp::ToolKind::Other
+        acp::ToolKind::Edit
     }
 
     fn initial_title(
@@ -52,75 +57,78 @@ impl AgentTool for RenameTool {
     ) -> SharedString {
         if let Ok(input) = input {
             format!(
-                "Rename `{}` to `{}`",
-                input.symbol.symbol_name, input.new_name
+                "{} · {} → {}",
+                ui::t("Rename Symbol"),
+                util::markdown::MarkdownInlineCode(&input.symbol.symbol_name),
+                util::markdown::MarkdownInlineCode(&input.new_name)
             )
             .into()
         } else {
-            "Rename symbol".into()
+            ui::t("Rename Symbol").into()
         }
     }
 
     fn run(
         self: Arc<Self>,
         input: ToolInput<Self::Input>,
-        _event_stream: ToolCallEventStream,
+        event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<String, String>> {
-        let project = self.project.clone();
         cx.spawn(async move |cx| {
-            let input = input
-                .recv()
-                .await
-                .map_err(|e| format!("Failed to receive tool input: {e}"))?;
-
-            let resolved = input.symbol.resolve(&project, cx).await?;
-
-            let rename_task = project.update(cx, |project, cx| {
-                project.perform_rename(
-                    resolved.buffer.clone(),
-                    resolved.position,
-                    input.new_name.clone(),
-                    None,
-                    cx,
+            let input = input.recv().await.map_err(|error| error.to_string())?;
+            if input.new_name.trim().is_empty() || input.new_name.chars().any(char::is_control) {
+                return Err("Provide a non-empty new symbol name.".into());
+            }
+            let resolved = input.symbol.resolve(&self.project, cx).await?;
+            let document = &resolved.document;
+            let server = document.server(
+                &self.project,
+                |capabilities| {
+                    !matches!(
+                        capabilities.rename_provider,
+                        None | Some(lsp::OneOf::Left(false))
+                    )
+                },
+                cx,
+            )?;
+            let request = SemanticEdit {
+                project: &self.project,
+                thread: &self.thread,
+                source: document,
+                tool: Self::NAME,
+                server_id: server.server_id(),
+                event_stream: &event_stream,
+            };
+            request.check(cx)?;
+            // Project::perform_rename applies resource operations while deserializing the
+            // response, before the user can review the target list.
+            let (absolute, timeout) = self.project.read_with(cx, |project, cx| {
+                (
+                    project.absolute_path(&document.path, cx),
+                    ProjectSettings::get_global(cx)
+                        .global_lsp_settings
+                        .get_request_timeout(),
                 )
             });
-
-            let transaction = rename_task
+            let uri = lsp::Uri::from_file_path(absolute.ok_or(DENIED)?).map_err(|_| DENIED)?;
+            let response = server
+                .request::<lsp::request::Rename>(
+                    lsp::RenameParams {
+                        text_document_position: lsp::TextDocumentPositionParams {
+                            text_document: lsp::TextDocumentIdentifier { uri },
+                            position: language::point_to_lsp(
+                                resolved.position.to_point_utf16(&document.snapshot),
+                            ),
+                        },
+                        new_name: input.new_name,
+                        work_done_progress_params: Default::default(),
+                    },
+                    timeout,
+                )
                 .await
-                .map_err(|e| format!("Rename failed: {e}"))?;
-
-            if transaction.0.is_empty() {
-                return Ok(format!(
-                    "No changes were made. The language server could not rename '{}'.",
-                    input.symbol.symbol_name
-                ));
-            }
-
-            let buffers = transaction.0.keys().cloned().collect::<HashSet<_>>();
-            project
-                .update(cx, |project, cx| project.save_buffers(buffers, cx))
-                .await
-                .map_err(|e| format!("Rename succeeded, but failed to save renamed files: {e}"))?;
-
-            let mut output = format!(
-                "Renamed `{}` to `{}` in {} file(s):\n",
-                input.symbol.symbol_name,
-                input.new_name,
-                transaction.0.len()
-            );
-
-            for (buffer, _) in &transaction.0 {
-                buffer.read_with(cx, |buffer, cx| {
-                    let path = buffer
-                        .file()
-                        .map(|f| f.full_path(cx).display().to_string())
-                        .unwrap_or_else(|| "<untitled>".to_string());
-                    writeln!(output, "- {path}").ok();
-                });
-            }
-
-            Ok(output)
+                .into_response()
+                .map_err(|_| "Language server rename request failed.")?;
+            request.review(response.unwrap_or_default(), cx).await
         })
     }
 }

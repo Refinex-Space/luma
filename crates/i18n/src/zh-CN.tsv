@@ -4295,3 +4295,166 @@ used in this project	此项目中
 when enabled, zed will prefer already-open buffers.	开启后，优先显示已打开的缓冲区。
 your base keymap	你的基础键位方案
 your keymap	你的键位方案
+Session details	会话详情
+Search Thread	搜索会话
+Open as Markdown	打开为 Markdown
+Agent Settings	智能体设置
+Show the executor, model, context and available tools.	查看执行器、模型、上下文和可用工具。
+Choose a model for this conversation.	选择当前会话使用的模型。
+Choose a profile or mode for this conversation.	切换当前会话的配置或模式。
+Attach files, selections or diagnostics.	添加文件、选区或诊断信息。
+Start a new conversation.	新建会话。
+Find a message in this conversation.	在当前会话中搜索消息。
+Review changes made in this conversation.	审查本次会话的文件变更。
+Open this conversation in a Markdown tab.	在 Markdown 标签页中打开当前会话。
+Manage skills in Luma settings.	在 Luma 设置中管理技能。
+Manage models, connections and tools.	管理模型、连接和工具。
+Mark this response as helpful locally. Nothing is sent.	在本地标为有帮助，不会发送数据。
+Add a private note to this response. Nothing is sent.	为这条回复添加本地备注，不会发送数据。
+Summarize earlier messages to free up context.	总结之前的消息，释放上下文空间。
+Failed to load quota	无法获取额度
+Not reported	未提供
+Refresh quota	刷新额度
+Commands · Skills	命令 · 技能
+Account quota	账户额度
+Available Tools	可用工具
+Private note until your next message	本地备注，发送下一条消息后清除
+Marked as helpful locally	已在本地标为有帮助
+Local to this response. Nothing is sent.	仅对本条回复生效，不发送数据。
+Edit private note	编辑本地备注
+Quota exceeded	额度已用尽
+Quota request timed out	获取额度超时
+Remaining	剩余
+Limit	上限
+Available	可用
+Resets	重置时间
+Sign in with your ChatGPT subscription to use OpenAI models in Luma.	登录 ChatGPT 订阅账号，在 Luma 中使用 OpenAI 模型。
+Signed in as {}	已登录为 {}
+Models from your ChatGPT account	模型来自你的 ChatGPT 账号
+Using built-in models while loading your account’s list…	正在加载账号模型列表，暂用内置列表…
+Using the built-in model list. Availability may vary.	正在使用内置模型列表，实际可用性取决于账号。
+Sign in to ChatGPT again.	请重新登录 ChatGPT。
+Sign in to ChatGPT in Settings > AI > LLM Providers.	请在「设置 > AI > 大语言模型服务商」中登录 ChatGPT。
+Your ChatGPT session expired. Sign out and sign in again in Settings > AI > LLM Providers.	ChatGPT 会话已过期。请在「设置 > AI > 大语言模型服务商」中退出后重新登录。
+Your ChatGPT account does not have access to this model.	你的 ChatGPT 账号无权使用此模型。
+ChatGPT usage limit reached. Try again after your allowance resets.	ChatGPT 额度已用尽，请在额度重置后重试。
+Too many ChatGPT requests. Try again later.	ChatGPT 请求过于频繁，请稍后重试。
+ChatGPT declined this request under its content policy.	ChatGPT 根据内容政策拒绝了此请求。
+ChatGPT is temporarily unavailable. Try again later.	ChatGPT 暂时不可用，请稍后重试。
+ChatGPT could not complete this request.	ChatGPT 无法完成此请求。
+ChatGPT returned an invalid response. Try again.	ChatGPT 返回了无效响应，请重试。
+ChatGPT returned no available models.	ChatGPT 未返回可用模型。
+Could not connect to ChatGPT. Check your connection and retry.	无法连接 ChatGPT，请检查网络后重试。
+ChatGPT sign-in failed. Try again.	ChatGPT 登录失败，请重试。
+Your ChatGPT account changed. Please retry.	ChatGPT 账号已变更，请重试。
+Could not remove saved ChatGPT credentials. Retry signing out.	无法移除已保存的 ChatGPT 凭据，请重试退出登录。
+ChatGPT denied access. Check your subscription.	ChatGPT 拒绝访问，请检查订阅状态。
+Retry Sign Out	重试退出登录
+MCP prompts are unavailable during read-only planning.	只读规划期间无法使用 MCP 提示词。
+Goal budget reached. Review progress before resuming.	已达到目标预算，请先检查进度再继续。
+Plan first	制定计划
+Set a goal	设定目标
+Create a read-only checklist before editing.	先用只读模式拟定清单，确认后再执行。
+Keep an objective across turns and review the plan before starting.	跨轮次保留目标，先审查计划再开始。
+Agent version	智能体版本
+Resume	恢复
+Fork	分叉
+Images	图片
+Capabilities	可用能力
+Implement this plan and verify each change.	执行以下计划，逐项验证改动。
+Check existing changes and verification results first. Continue only unfinished work.	先检查已有变更和验证结果，只继续未完成的工作。
+Goal · Read-only	目标 · 只读
+Plan · Read-only	计划 · 只读
+Executing plan	正在执行计划
+Awaiting verification	待核验
+Approve and run	批准并执行
+Describe the task below to draft a plan.	在下方输入任务，生成执行计划。
+Ask for a checklist to enable approval.	请让智能体提供分步清单，再批准执行。
+Pause	暂停
+Clear plan and leave this mode	清除计划并退出此模式
+Steps	步骤
+Instructions	指令来源
+Project memory	项目记忆
+Edit .luma/memory.md. Saved notes are included in future requests for this project.	编辑 .luma/memory.md。保存的内容将随此项目的后续请求发送。
+Project memory is unavailable for this folder.	此文件夹无法使用项目记忆。
+Needs approval	待批准
+Shared working directory	共享工作目录
+Queued	排队中
+Concurrent tasks share files. Use a separate worktree for edits.	多个任务正在使用同一目录。建议用独立工作树隔离修改。
+This thread is open in another project. Close it there before reopening it here.	此会话已在其他项目中打开。请先在原项目中关闭该会话，再到这里重新打开。
+Subagents unavailable for this plan	此计划无法使用子智能体
+Plan changed. Review it again.	计划已更改，请重新审查。
+Could not save the plan. No steps were started.	计划保存失败，未执行任何步骤。
+Review workspace	审查工作区
+Task results	任务结果
+Debug context	调试上下文
+Browser check	浏览器验证
+Open the database panel. Connections stay private until shared.	打开数据库面板。仅可使用明确共享的连接。
+Inspect local findings and recheck a fix.	查看本地质量问题，复查修复结果。
+Compare changes with the start of this session.	与会话开始时的工作区对比变更。
+Inspect completed and running tasks before adding a summary.	查看任务执行结果，将摘要添加到草稿。
+Inspect the paused frame without sharing variables.	查看暂停的栈帧位置，不包含变量值。
+Test a local page in an isolated browser.	在隔离的浏览器中验证本地页面。
+Browser check unavailable. Install Node.js and Chrome or Chromium.	浏览器验证不可用，请安装 Node.js 和 Chrome 或 Chromium。
+The local page did not load.	本地页面加载失败。
+Blocked a redirect or an unexpected request.	已拦截重定向或非预期请求。
+The target is missing or obscured.	找不到目标元素，或元素被遮挡。
+Expected text was not visible.	页面未显示预期文字。
+Browser check timed out.	浏览器验证超时。
+Use a local HTTP address with a port, a selector (optional) and expected text.	请输入带端口的本地 HTTP 地址和预期文字，选择器可留空。
+Browser check passed	浏览器验证通过
+Agent changes	智能体变更
+Pre-existing changes	原有变更
+Mixed changes	混合变更
+No baseline captured for this session.	此会话没有可用的初始变更记录。
+Passed	已通过
+Task	任务
+Files changed. Run the check again.	文件已变化，请重新验证。
+Run Task	运行任务
+Local URL | Click selector | Expected text	本地地址 ｜ 点击选择器 ｜ 预期文字
+Pause at a breakpoint to capture a frame.	在断点处暂停后可获取栈帧。
+No task results in this workspace.	当前工作区还没有任务结果。
+Run check	开始验证
+Checking…	正在验证…
+Screenshot	截图
+Recheck Fix	复查修复
+Stop Tracking Fix	停止追踪修复
+Awaiting recheck	待复查
+Issue still reported	问题仍存在
+Issue no longer reported	未再检出此问题
+Insufficient coverage	分析覆盖不足
+Issue match uncertain	无法确认是否为同一问题
+Recheck out of date	复查结果已过期
+No tracked fix	没有正在追踪的修复
+Add step	添加步骤
+Blocked	受阻
+Check the prerequisites and note length.	请检查前置步骤及备注长度。
+Depends on	前置步骤
+Edit step and dependencies	编辑步骤与依赖
+Enter a note of up to 2048 characters.	请输入不超过 2048 个字符的备注。
+Enter a step of up to 300 characters.	请输入不超过 300 个字符的步骤。
+Mark verified	确认已核验
+Open subagent	打开子智能体
+Parallel steps share this workspace. Check for overlapping changes.	并行步骤共用此工作区，请检查修改范围是否重叠。
+Plan step	计划步骤
+Remove step	移除步骤
+Renew budget and run	重置预算并执行
+Result unknown	结果未知
+Review changes before retrying	重试前请检查已有变更
+Revise	修订
+Steps cannot depend on each other in a cycle.	步骤之间不能循环依赖。
+Unfinished work only	仅填写未完成的工作
+User verification	人工核验
+Verification expired. Review the latest result.	验证结果已过期，请检查最新结果。
+Verified by you	已人工核验
+Verify	核验
+Verify step	核验步骤
+What did you check?	请填写核验内容和依据
+Visible text after the check	验证后应出现的文字
+Local URL	本地地址
+Click (optional)	点击元素（可选）
+Expected text	预期文字
+Apply these edits to the open buffers without saving the files?	将这些更改应用到编辑缓冲区，暂不保存文件？
+Not selected	未选择
+Ask	问答
+The agent could not restore this session. Retry or start a new thread.	智能体无法恢复此会话。请重试或新建会话。

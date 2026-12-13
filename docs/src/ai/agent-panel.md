@@ -1,6 +1,6 @@
 ---
-title: AI Coding Agent - Zed Agent Panel
-description: Use Zed's AI coding agent to generate, refactor, and debug code with tool calling and multi-model support.
+title: Luma Agent Panel
+description: Use Luma's AI coding agent to generate, refactor, and debug code with tool calling and multi-model support.
 ---
 
 # Agent Panel
@@ -17,6 +17,42 @@ If you're using the Agent Panel for the first time, configure either a model for
 - Use [LLM Providers](./llm-providers.md) for Zed-hosted models, API access, subscriptions, gateways, and local models.
 - Use [External Agents](./external-agents.md) for ACP-integrated agents.
 - Use [AI Quick Start](./quick-start.md) if you are not sure which path to choose.
+
+## Session details and local actions
+
+Use the **Session details** icon in the composer to check the current agent and model. The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. To work with the Codex runtime, open a Codex thread from the external agent menu or run its CLI in a terminal. Account quota is shown only when the connection reports it. Context use measures the current conversation.
+
+When an agent is waiting for web sign-in, choose **Cancel** or press Escape in the panel to stop waiting. You can choose a sign-in method again later. For a login running in a terminal, stop it in that terminal.
+
+If an ACP connection drops, choose **Retry**. For agents that report submissions, Luma can recreate a new, empty session and restore its unsent draft. Threads with history keep their original session ID. If a message was sent without a receipt, check the agent's work before deciding whether to send it again.
+
+Type `/` in either composer size to search commands and skills. An agent command or skill takes precedence over a local shortcut with the same name. The details panel keeps local actions accessible in that case.
+
+| Action | Result |
+| --- | --- |
+| `/status` | Check session details and the tools available to the current model. |
+| `/review` | Compare the session's edited files with existing changes. Files with mixed edits need manual review. |
+| `/test` | Inspect terminal task results or open the task picker. |
+| `/debug` | Preview the current paused frame's project location without variable values. |
+| `/quality` | Inspect local code quality findings. After asking the agent to fix an issue, use **Recheck Fix** to rerun analysis. |
+| `/database` | Open the database panel. Use the database icon if a skill owns the command. Only explicitly shared sources are available to Luma Agent. |
+| `/verify` | Check a local web page and inspect a screenshot. |
+
+**Add to draft** inserts a summary for you to review before sending. Use the editor's selection and diagnostics context actions to add more detail.
+
+### Plans and goals
+
+In a Luma Agent thread choose `/plan` before describing a change, or `/goal` to keep the objective in context across turns. Inspect the proposed checklist and edit dependencies before starting a batch. Planning keeps the parent thread read-only. Execution requires a trusted workspace, a model and a profile that permits subagents.
+
+Steps run in order by default. Up to four independent steps can run together in the same workspace. Use separate worktrees if changes could overlap. Review each result and enter verification notes to release dependent steps. If execution was interrupted, check the files and side effects before specifying the remaining work. Reopening the thread will not restart unfinished writes.
+
+Project memory lives in `.luma/memory.md` under the trusted project root. Saved text can go to the model with future prompts. Keep secrets out of this file. Clear the contents and save to remove the notes.
+
+### Browser checks
+
+This local check requires Node.js on the application PATH and Chrome or Chromium. Start a local test server, choose **Browser check**, enter a loopback HTTP address with a port of 1024 or higher, and specify the text you expect. Optionally enter a CSS selector for one click. When several steps await review, select the step being checked.
+
+The check uses a fresh profile and a local proxy that allows GET requests to the chosen origin. Redirects, external resources and services that require authentication or form submission can prevent verification. Use a local fixture without private data. A successful check saves a PNG under the application's temporary directory. Inspect it before attaching evidence. Repeat the check after the project or inputs change.
 
 ## Overview {#overview}
 
@@ -161,7 +197,7 @@ Copying an image and pasting it is also supported.
 
 Zed surfaces how many tokens you are consuming for your currently active thread near the profile selector in the panel's message editor.
 
-Zed automatically compacts long Zed Agent threads as they approach the configured token threshold. Compaction summarizes earlier messages and replaces them in the model context with that summary, leaving more room for the next turn. The thread shows a **Context Compacted** entry that you can expand to inspect the summary. You can compact manually by typing `/compact` in the message editor.
+Luma automatically compacts long threads near the configured token threshold. Eligible models can provide their own compacted context. Other configurations use a text summary. Changing models may require the original history. You can compact manually by typing `/compact` in the message editor.
 
 If the selected model's context window is too small for automatic compaction (less than 80000 tokens), a banner appears above the message editor as you approach the token limit. Use **Start New Thread** from that banner, or choose **New From Summary** from the New Thread menu (the `+` button on the top right), to continue in a new thread seeded with a summary. You can also @-mention a past thread in a new one.
 
@@ -213,17 +249,4 @@ You can also open threads as Markdown by clicking on the file icon button, to th
 
 ## Feedback {#feedback}
 
-You can rate agent responses to help improve Zed's system prompt and tools.
-
-> **Warning:** Rating an AI response sends the conversation thread to Zed. The
-> conversation thread includes your messages, AI responses, and thread metadata.
-> See [Feedback and Training Data](./ai-improvement.md) and
-> [AI Privacy](./privacy-and-security.md) for more information.
-> **_If you don't want data persisted on Zed's servers, don't rate_**.
-> We will not collect data for improving Zed's agent experience without you
-> explicitly rating responses.
-
-To help improve Zed's system prompt and tools, rate responses with the thumbs up/down controls at the end of each response.
-In case of a thumbs down, a new text area will show up where you can add more specifics about what happened.
-
-You can provide feedback on the thread at any point after the agent responds, and multiple times within the same thread.
+When local feedback is enabled, you can mark a response as helpful or add a private note. Luma keeps the mark and note in the current view until the next message. This action does not upload the conversation. Sending a prompt or sharing a transcript is a separate action.

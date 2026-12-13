@@ -1728,6 +1728,21 @@ impl AgentConnection for AcpConnection {
         Some(self.auth_status.as_ref()?.receiver())
     }
 
+    fn quota_status(&self, cx: &App) -> Option<Task<Result<Vec<String>>>> {
+        self.agent_capabilities.quota.as_ref()?;
+        // Both protocol versions use the same quota wire schema. Keep v1 transport
+        // and capability negotiation, and share the typed decoder with v2.
+        Some(super::quota::query(
+            self.auth_status(),
+            || {
+                self.connection
+                    .send_request(acp_v2::QuotaStatusRequest::new())
+                    .block_task()
+            },
+            cx,
+        ))
+    }
+
     fn refresh_auth_status(&self, cx: &App) {
         if let Some(status) = &self.auth_status {
             let request = self

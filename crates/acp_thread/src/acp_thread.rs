@@ -8576,6 +8576,34 @@ impl AcpThread {
         shell: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
+        self.create_terminal_with_options(
+            command,
+            args,
+            extra_env,
+            cwd,
+            output_byte_limit,
+            sandbox_wrap,
+            shell,
+            TerminalLaunchOptions::default(),
+            cx,
+        )
+    }
+
+    pub fn create_terminal_with_options(
+        &self,
+        command: String,
+        args: Vec<String>,
+        extra_env: Vec<(String, String)>,
+        cwd: Option<PathBuf>,
+        output_byte_limit: Option<u64>,
+        sandbox_wrap: Option<SandboxWrap>,
+        shell: String,
+        options: TerminalLaunchOptions,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Terminal>>> {
+        if options.interactive && HeadlessTerminal::is_enabled(cx) {
+            return Task::ready(Err(anyhow!("Interactive terminals require a PTY")));
+        }
         let env = match &cwd {
             Some(dir) => self.project.update(cx, |project, cx| {
                 project.environment().update(cx, |env, cx| {
@@ -8616,9 +8644,10 @@ impl AcpThread {
                 {
                     builder = builder.non_interactive();
                 }
-                let (task_command, task_args) = builder
-                    .redirect_stdin_to_dev_null()
-                    .build(Some(command.clone()), &args);
+                if !options.interactive {
+                    builder = builder.redirect_stdin_to_dev_null();
+                }
+                let (task_command, task_args) = builder.build(Some(command.clone()), &args);
                 // The sandbox owns the network proxy (for restricted-network
                 // policies) and injects the child's proxy env vars, returning
                 // the env to spawn with.
@@ -8631,6 +8660,9 @@ impl AcpThread {
                         env,
                     ))
                     .await?;
+                if let Some(before_spawn) = options.before_spawn {
+                    cx.update(|cx| before_spawn(cx))?;
+                }
                 let terminal = project
                     .update(cx, |project, cx| {
                         project.create_terminal_task(
@@ -8647,7 +8679,7 @@ impl AcpThread {
                     .await?;
 
                 anyhow::Ok(cx.new(|cx| {
-                    Terminal::new(
+                    let mut terminal = Terminal::new(
                         terminal_id,
                         &format!("{} {}", command, args.join(" ")),
                         cwd,
@@ -8656,7 +8688,9 @@ impl AcpThread {
                         language_registry,
                         sandbox,
                         cx,
-                    )
+                    );
+                    terminal.retain_tail = options.interactive;
+                    terminal
                 }))
             }
         });

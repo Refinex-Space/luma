@@ -1,4 +1,4 @@
-use super::{Issue, QualityService, Scope, agent::Intent};
+use super::{Issue, QualityService, Recheck, Scope, agent::Intent};
 use editor::{Editor, EditorEvent};
 use gpui::{
     Action, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ScrollStrategy,
@@ -263,6 +263,7 @@ impl QualityPanel {
                     if let Some(issue) = service
                         .results
                         .get(&path)
+                        .filter(|file| file.stamp == row.stamp)
                         .and_then(|file| file.issues.get(issue))
                     {
                         service.reveal(path, issue.range, window, cx);
@@ -1068,6 +1069,72 @@ impl QualityPanel {
         Some(details.into_any_element())
     }
 
+    fn fix_status(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let service = self.service.read(cx);
+        let fix = service.tracked_fix.as_ref()?;
+        let (status, color) = match fix.state {
+            Recheck::Pending => (ui::t("Awaiting recheck"), Color::Muted),
+            Recheck::Analyzing(_) => (ui::t("Analyzing…"), Color::Accent),
+            Recheck::Stopped => (ui::t("Stopped"), Color::Muted),
+            Recheck::Stale => (ui::t("Recheck out of date"), Color::Muted),
+            Recheck::Failed => (ui::t("Analysis failed"), Color::Error),
+            Recheck::NoCoverage => (ui::t("Insufficient coverage"), Color::Warning),
+            Recheck::Uncertain => (ui::t("Issue match uncertain"), Color::Warning),
+            Recheck::Present => (ui::t("Issue still reported"), Color::Warning),
+            Recheck::Absent => (ui::t("Issue no longer reported"), Color::Success),
+        };
+        let source = format!(
+            "{} · {} · {}:{}",
+            fix.id,
+            fix.rule,
+            service.display_path(&fix.path, cx),
+            location(fix.range),
+        );
+        Some(
+            h_flex()
+                .id("quality-fix-status")
+                .w_full()
+                .flex_shrink_0()
+                .px_2()
+                .pb_1()
+                .gap_2()
+                .child(
+                    Label::new(status)
+                        .size(LabelSize::Small)
+                        .color(color)
+                        .truncate(),
+                )
+                .child(
+                    Label::new(source.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .flex_1()
+                        .truncate(),
+                )
+                .tooltip(move |_, cx| Tooltip::simple(format!("{status} · {source}"), cx))
+                .child(
+                    Button::new("quality-recheck", ui::t("Recheck Fix"))
+                        .tab_index(0_isize)
+                        .label_size(LabelSize::Small)
+                        .disabled(matches!(fix.state, Recheck::Analyzing(_)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.service.update(cx, QualityService::recheck_fix);
+                        })),
+                )
+                .child(
+                    IconButton::new("quality-stop-tracking", IconName::Close)
+                        .tab_index(0_isize)
+                        .tooltip(Tooltip::text(ui::t("Stop Tracking Fix")))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.service.update(cx, |service, cx| {
+                                service.tracked_fix = None;
+                                cx.notify();
+                            });
+                        })),
+                ),
+        )
+    }
+
     fn content(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let service = self.service.read(cx);
         let status = service.status.clone();
@@ -1129,6 +1196,7 @@ impl QualityPanel {
             .bg(cx.theme().colors().panel_background)
             .child(self.toolbar(compact, cx))
             .when(compact, |this| this.child(self.filter_bar(true, cx)))
+            .children(self.fix_status(cx))
             .child(body.children(details))
             .child(
                 h_flex()
@@ -1490,16 +1558,13 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    async fn code_quality_agent_uses_the_issue_file_and_refuses_stale_content(
-        cx: &mut TestAppContext,
-    ) {
+    #[derive(Default)]
+    struct Drafts(Vec<(String, String)>);
+    impl gpui::Global for Drafts {}
+
+    fn init_agent(cx: &mut TestAppContext) {
         use crate::code_quality::set_quality_agent;
-        use gpui::UpdateGlobal as _;
         use settings::Settings as _;
-        #[derive(Default)]
-        struct Drafts(Vec<(String, String)>);
-        impl gpui::Global for Drafts {}
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
             cx.set_global(settings);
@@ -1523,6 +1588,14 @@ mod tests {
                 cx,
             );
         });
+    }
+
+    #[gpui::test]
+    async fn code_quality_agent_uses_the_issue_file_and_refuses_stale_content(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::UpdateGlobal as _;
+        init_agent(cx);
         let fs = FakeFs::new(cx.executor());
         let code = "const value = foo();\nif (value === value) show();\n";
         fs.insert_tree(
@@ -1572,15 +1645,53 @@ mod tests {
         };
         draft(cx, 7);
         cx.update(|_, cx| {
+            let fix = service.read(cx).tracked_fix.as_ref().expect("tracking");
+            assert_eq!(fix.state, Recheck::Pending);
+            assert_eq!(fix.path, path);
             let drafts = &cx.global::<Drafts>().0;
             let (summary, snippet) = drafts.first().expect("attached issue");
             assert!(summary.contains("javascript:S6679") && summary.contains("check.js:2:5"));
+            assert!(
+                summary.contains(&fix.id) && fix.id.starts_with("Q-"),
+                "fix draft needs a stable issue identifier"
+            );
             assert!(!summary.contains("Main.java"));
             assert_eq!(snippet, "if (value === value) show();");
         });
         draft(cx, 6);
         buffer.update(cx, |buffer, cx| {
             buffer.edit([(0..0, "// changed\n")], None, cx);
+        });
+        service.read_with(&*cx, |service, cx| {
+            let fix = service.tracked_fix.as_ref().expect("tracking");
+            assert_eq!(fix.state, Recheck::Stale);
+            let buffer = buffer.read(cx);
+            let mut moved = issue("javascript:S6679", "MINOR", "Use Number.isNaN");
+            moved.range = [2, 4, 2, 19];
+            let mut report = FileResult {
+                digest: Some(ring::digest::digest(
+                    &ring::digest::SHA256,
+                    buffer.text().as_bytes(),
+                )),
+                issues: vec![moved.clone()],
+                ..Default::default()
+            };
+            let (_, _, mut options) = service.config(&path, cx).expect("options");
+            assert_eq!(fix.compare(&report, buffer, &options), Recheck::Present);
+            moved.range = [1, 4, 1, 9];
+            report.issues = vec![moved];
+            assert_eq!(fix.compare(&report, buffer, &options), Recheck::Uncertain);
+            report.issues.clear();
+            report.degraded = Some("Incomplete type information".into());
+            assert_eq!(fix.compare(&report, buffer, &options), Recheck::NoCoverage);
+            report.degraded = None;
+            options
+                .rules
+                .get_or_insert_default()
+                .entry(fix.rule.clone())
+                .or_default()
+                .enabled = Some(false);
+            assert_eq!(fix.compare(&report, buffer, &options), Recheck::NoCoverage);
         });
         draft(cx, 7);
         cx.update(|_, cx| {
@@ -1595,6 +1706,133 @@ mod tests {
             assert!(!service.agent_available(&path, cx));
             assert_eq!(cx.global::<Drafts>().0.len(), 1);
         });
+    }
+
+    #[gpui::test]
+    #[ignore = "requires LUMA_TEST_QUALITY_BUNDLE pointing to an offline component bundle"]
+    async fn code_quality_real_engine_tracks_agent_fix_and_undo(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+        cx.executor().allow_parking();
+        init_agent(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    update_rule(settings, "python:S139".into(), true);
+                    settings
+                        .project
+                        .code_quality
+                        .get_or_insert_default()
+                        .automatic = Some(false);
+                });
+            })
+        });
+        let directory = tempfile::tempdir().expect("fixture");
+        let path = directory.path().join("check.py");
+        let code = "print('😀') # trailing comment\n";
+        std::fs::write(&path, code).expect("fixture");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(directory.path(), serde_json::json!({"check.py": code}))
+            .await;
+        let project = Project::test(fs, [directory.path()], cx).await;
+        let location = project
+            .read_with(cx, |project, cx| project.find_project_path(&path, cx))
+            .expect("file");
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(location, None, true, window, cx)
+            })
+            .await
+            .expect("open")
+            .downcast::<Editor>()
+            .expect("editor");
+        let buffer = editor
+            .read_with(&*cx, |editor, cx| editor.buffer().read(cx).as_singleton())
+            .expect("buffer");
+        cx.run_until_parked();
+        let panel = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.focus_panel::<QualityPanel>(window, cx)
+            })
+            .expect("panel");
+        let service = panel.read_with(&*cx, |panel, _| panel.service.clone());
+        service.update(cx, |service, cx| service.scan(Scope::Current, cx));
+        cx.condition(&service, |service, _| !service.running).await;
+        cx.run_until_parked();
+        let index = service.read_with(&*cx, |service, _| {
+            assert_eq!(service.last_error, None);
+            service
+                .results
+                .get(&path)
+                .expect("report")
+                .issues
+                .iter()
+                .position(|issue| issue.rule == "python:S139")
+                .expect("finding")
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            let position = panel
+                .results
+                .rows
+                .iter()
+                .position(|row| row.issue == Some(index))
+                .expect("row");
+            panel.select(position, true, window, cx);
+            let row = panel.results.rows.get(position).expect("row").clone();
+            panel.draft(&row, Intent::Fix, window, cx);
+        });
+        cx.run_until_parked();
+        editor.update(cx, |editor, cx| {
+            let range = editor
+                .selections
+                .newest::<editor::MultiBufferOffset>(&editor.display_snapshot(cx))
+                .range();
+            assert_eq!(
+                code.get(range.start.0..range.end.0),
+                Some("# trailing comment")
+            );
+        });
+        let id = service.read_with(&*cx, |service, cx| {
+            let fix = service.tracked_fix.as_ref().expect("tracked fix");
+            let (summary, snippet) = cx.global::<Drafts>().0.first().expect("draft");
+            assert!(summary.contains(&fix.id) && snippet.contains("# trailing comment"));
+            fix.id.clone()
+        });
+        let state = |cx: &gpui::VisualTestContext| {
+            service.read_with(cx, |service, _| {
+                let fix = service.tracked_fix.as_ref().expect("tracked fix");
+                assert_eq!(fix.id, id);
+                fix.state
+            })
+        };
+        service.update(cx, QualityService::recheck_fix);
+        cx.condition(&service, |service, _| !service.running).await;
+        assert_eq!(state(cx), Recheck::Present);
+        service.update_in(cx, |service, window, cx| {
+            service.apply_fix(path.clone(), index, 0, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(state(cx), Recheck::Stale);
+        service.update(cx, QualityService::recheck_fix);
+        cx.condition(&service, |service, _| !service.running).await;
+        assert_eq!(state(cx), Recheck::Absent);
+        buffer.update(cx, |buffer, cx| {
+            buffer.undo(cx).expect("undo");
+            assert_eq!(buffer.text(), code);
+        });
+        cx.run_until_parked();
+        assert_eq!(state(cx), Recheck::Stale);
+        service.update(cx, QualityService::recheck_fix);
+        cx.condition(&service, |service, _| !service.running).await;
+        assert_eq!(state(cx), Recheck::Present);
+        service.update(cx, |service, cx| {
+            service.recheck_fix(cx);
+            service.cancel(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(state(cx), Recheck::Stopped);
     }
 
     #[gpui::test]

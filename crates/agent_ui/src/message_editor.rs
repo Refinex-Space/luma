@@ -105,6 +105,16 @@ impl SessionCapabilities {
         !self.available_commands.is_empty() || !self.available_skills.is_empty()
     }
 
+    pub(crate) fn claims_keyword(&self, keyword: &str) -> bool {
+        self.available_commands
+            .iter()
+            .any(|command| command.name() == keyword)
+            || self
+                .available_skills
+                .iter()
+                .any(|skill| skill.name.as_ref() == keyword)
+    }
+
     pub fn completion_commands(&self) -> Vec<AvailableCommand> {
         self.available_commands
             .iter()
@@ -585,6 +595,7 @@ impl MessageEditor {
             editor.set_show_indent_guides(false, cx);
             editor.set_show_wrap_guides(false, cx);
             editor.set_show_completions_on_input(Some(true));
+            editor.set_markdown_slash_menu_enabled(false, cx);
             editor.set_soft_wrap();
             editor.disable_mouse_wheel_zoom();
             editor.set_use_modal_editing(true);
@@ -2510,6 +2521,9 @@ mod tests {
         );
 
         assert_eq!(session_capabilities.completion_commands().len(), 1);
+        assert!(session_capabilities.claims_keyword("help"));
+        assert!(session_capabilities.claims_keyword("deploy"));
+        assert!(!session_capabilities.claims_keyword("helpful"));
         let skills = session_capabilities.completion_skills();
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name.as_ref(), "deploy");
@@ -3322,7 +3336,7 @@ mod tests {
             assert!(editor.has_visible_completions_menu());
             assert_eq!(
                 current_completion_labels(editor),
-                &[PromptLocalCommand::ThumbsDown.label().to_string()],
+                &[PromptLocalCommand::ThumbsDown.menu_label()],
             );
         });
 
@@ -3362,6 +3376,8 @@ mod tests {
         });
 
         let project = Project::test(app_state.fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let markdown = language::markdown_lang();
+        project.read_with(cx, |project, _| project.languages().add(markdown.clone()));
         let window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = window
@@ -3370,12 +3386,20 @@ mod tests {
 
         let mut cx = VisualTestContext::from_window(window.into(), cx);
 
-        let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::from_acp_commands(
+        let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::new(
+            AgentDescriptionFormat::PlainText,
             acp_v2::PromptCapabilities::default(),
             vec![acp_v2::AvailableCommand::Command(acp_v2::Command::new(
                 "hello",
                 "Say hello",
             ))],
+            vec![AvailableSkill {
+                name: "deploy".into(),
+                description: "Deploy the app".into(),
+                source: "".into(),
+                skill_file_path: PathBuf::from("SKILL.md"),
+                warning: None,
+            }],
         )));
 
         // Track every event emitted by the message editor across the
@@ -3384,7 +3408,11 @@ mod tests {
         let received_events: Arc<parking_lot::Mutex<Vec<MessageEditorEvent>>> =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
 
-        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let collapsed = EditorMode::AutoHeight {
+            max_lines: None,
+            min_lines: 1,
+        };
+        let message_editor = workspace.update_in(&mut cx, |workspace, window, cx| {
             let workspace_handle = cx.weak_entity();
             let message_editor = cx.new(|cx| {
                 MessageEditor::new(
@@ -3394,10 +3422,7 @@ mod tests {
                     session_capabilities.clone(),
                     "Test Agent".into(),
                     "Test",
-                    EditorMode::AutoHeight {
-                        max_lines: None,
-                        min_lines: 1,
-                    },
+                    collapsed.clone(),
                     window,
                     cx,
                 )
@@ -3423,15 +3448,39 @@ mod tests {
             .detach();
 
             message_editor.read(cx).focus_handle(cx).focus(window, cx);
-            message_editor.read(cx).editor().clone()
+            message_editor
         });
 
-        cx.simulate_input("/");
-
-        editor.update_in(&mut cx, |editor, _window, cx| {
-            assert_eq!(editor.text(cx), "/");
-            assert!(editor.has_visible_completions_menu());
-        });
+        let editor =
+            message_editor.read_with(&cx, |message_editor, _| message_editor.editor().clone());
+        cx.run_until_parked();
+        for mode in [collapsed.clone(), EditorMode::full(), collapsed] {
+            message_editor.update(&mut cx, |message_editor, cx| {
+                message_editor.set_mode(mode.clone(), cx)
+            });
+            cx.simulate_input("/");
+            editor.update_in(&mut cx, |editor, window, cx| {
+                assert_eq!(editor.mode(), &mode);
+                assert!(
+                    editor
+                        .language_at(Point::default(), cx)
+                        .is_some_and(|language| Arc::ptr_eq(&language, &markdown))
+                );
+                assert_eq!(editor.text(cx), "/");
+                assert!(
+                    !editor
+                        .key_context(window, cx)
+                        .contains("markdown_slash_menu"),
+                    "{mode:?}"
+                );
+                assert!(editor.has_visible_completions_menu());
+                let mut labels = current_completion_labels(editor);
+                labels.sort();
+                assert_eq!(labels, ["deploy", "hello"]);
+                editor.cancel(&editor::actions::Cancel, window, cx);
+                editor.clear(window, cx);
+            });
+        }
 
         let events = received_events.lock();
         assert!(

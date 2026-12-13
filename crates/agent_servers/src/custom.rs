@@ -8,7 +8,7 @@ use gpui::{App, AppContext as _, Entity, Task};
 use language_model::{ApiKey, EnvVar, GOOGLE_AI_API_URL};
 use project::{
     Project,
-    agent_server_store::{AgentId, AllAgentServersSettings},
+    agent_server_store::{AgentId, AllAgentServersSettings, ExternalAgentSource},
 };
 use settings::{AgentConfigOptionValue, SettingsStore, update_settings_file};
 use std::{rc::Rc, sync::Arc};
@@ -236,14 +236,6 @@ impl AgentServer for CustomAgentServer {
                 CLAUDE_AGENT_ID => {
                     extra_env.insert("ANTHROPIC_API_KEY".into(), "".into());
                 }
-                CODEX_ID => {
-                    if let Ok(api_key) = std::env::var("CODEX_API_KEY") {
-                        extra_env.insert("CODEX_API_KEY".into(), api_key);
-                    }
-                    if let Ok(api_key) = std::env::var("OPEN_AI_API_KEY") {
-                        extra_env.insert("OPEN_AI_API_KEY".into(), api_key);
-                    }
-                }
                 GEMINI_ID => {
                     extra_env.insert("SURFACE".to_owned(), "zed".to_owned());
                 }
@@ -257,20 +249,32 @@ impl AgentServer for CustomAgentServer {
                     extra_env.insert("GEMINI_API_KEY".into(), api_key);
                 }
             }
-            let command = store
-                .update(cx, |store, cx| {
-                    let agent = store.get_external_agent(&agent_id).with_context(|| {
-                        format!("Custom agent server `{}` is not registered", agent_id)
-                    })?;
-                    if let Some(new_version_available_tx) = delegate.new_version_available {
-                        agent.set_new_version_available_tx(new_version_available_tx);
-                    }
-                    if let Some(loading_status_tx) = delegate.loading_status {
-                        agent.set_loading_status_tx(loading_status_tx);
-                    }
-                    anyhow::Ok(agent.get_command(vec![], extra_env, &mut cx.to_async()))
-                })??
-                .await?;
+            let (command, local_codex) = store.update(cx, |store, cx| {
+                // A custom command can have the same ID as a registry agent. Never
+                // forward local Codex credentials to an override or a remote host.
+                let local_codex = agent_id.as_ref() == CODEX_ID
+                    && project.read(cx).is_local()
+                    && store.agent_source(&agent_id) == Some(ExternalAgentSource::Registry);
+                let agent = store.get_external_agent(&agent_id).with_context(|| {
+                    format!("Custom agent server `{}` is not registered", agent_id)
+                })?;
+                if let Some(new_version_available_tx) = delegate.new_version_available {
+                    agent.set_new_version_available_tx(new_version_available_tx);
+                }
+                if let Some(loading_status_tx) = delegate.loading_status {
+                    agent.set_loading_status_tx(loading_status_tx);
+                }
+                anyhow::Ok((
+                    agent.get_command(vec![], extra_env, &mut cx.to_async()),
+                    local_codex,
+                ))
+            })??;
+            let mut command = command.await?;
+            if local_codex {
+                add_codex_env(command.command.env.get_or_insert_default(), |key| {
+                    std::env::var(key).ok()
+                });
+            }
             let connection = crate::acp::connect(
                 agent_id,
                 project,
@@ -287,6 +291,21 @@ impl AgentServer for CustomAgentServer {
 
     fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
         self
+    }
+}
+
+fn add_codex_env(env: &mut HashMap<String, String>, read: impl Fn(&str) -> Option<String>) {
+    for key in ["CODEX_API_KEY", "OPENAI_API_KEY", "OPEN_AI_API_KEY"] {
+        if !env.contains_key(key)
+            && let Some(value) = read(key)
+        {
+            env.insert(key.into(), value);
+        }
+    }
+    if !env.contains_key("OPENAI_API_KEY")
+        && let Some(legacy) = env.get("OPEN_AI_API_KEY").cloned()
+    {
+        env.insert("OPENAI_API_KEY".into(), legacy);
     }
 }
 
@@ -403,6 +422,39 @@ mod tests {
         cx.update(|cx| {
             assert!(!is_registry_agent("my-custom-agent", cx));
         });
+    }
+
+    #[test]
+    fn codex_env_prefers_standard_key_and_supports_legacy_spelling() {
+        let mut env = HashMap::default();
+        add_codex_env(&mut env, |key| match key {
+            "CODEX_API_KEY" => Some("codex".into()),
+            "OPEN_AI_API_KEY" => Some("legacy".into()),
+            "OPENAI_API_KEY" => Some("standard".into()),
+            _ => unreachable!(),
+        });
+        assert_eq!(env.get("CODEX_API_KEY").map(String::as_str), Some("codex"));
+        assert_eq!(
+            env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("standard")
+        );
+        assert_eq!(
+            env.get("OPEN_AI_API_KEY").map(String::as_str),
+            Some("legacy")
+        );
+
+        let mut env = HashMap::default();
+        add_codex_env(&mut env, |key| {
+            (key == "OPEN_AI_API_KEY").then(|| "legacy".into())
+        });
+        assert_eq!(
+            env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("legacy")
+        );
+
+        let mut env = HashMap::from_iter([("OPENAI_API_KEY".into(), String::new())]);
+        add_codex_env(&mut env, |_| Some("ambient".into()));
+        assert_eq!(env.get("OPENAI_API_KEY").map(String::as_str), Some(""));
     }
 
     #[gpui::test]

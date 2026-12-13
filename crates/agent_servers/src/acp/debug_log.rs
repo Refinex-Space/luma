@@ -1,6 +1,7 @@
 // The log shows v1 and v2 traffic. v1's ID type also covers the `null` ID of error
 // responses, which v2 keeps even though v2 requests can't use it.
 use agent_client_protocol::{Error, v1::schema::RequestId};
+use collections::HashSet;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -160,6 +161,9 @@ impl AcpDebugMessage {
 struct AcpDebugLogState {
     messages: VecDeque<AcpDebugMessage>,
     subscribers: Vec<async_channel::Sender<AcpDebugMessage>>,
+    // Responses have no method name. Track outstanding probes separately, since
+    // a late reply can arrive after the request has left the debug backlog.
+    quota_requests: HashSet<RequestId>,
     // Startup fallback must not depend on eviction from the diagnostic backlog.
     initialization: Option<InitializationExchange>,
 }
@@ -223,7 +227,32 @@ impl AcpDebugLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         state.subscribers.retain(|sender| !sender.is_closed());
-        for parsed in messages {
+        for mut parsed in messages {
+            // A peer might never reply. Once tracking fills up, redact all response
+            // bodies for this connection rather than leaking a late quota response.
+            let saturated = state.quota_requests.len() == MAX_DEBUG_BACKLOG_MESSAGES;
+            match (parsed.message.direction, &mut parsed.message.message) {
+                (
+                    AcpDebugMessageDirection::Outgoing,
+                    AcpDebugMessageContent::Request { id, method, .. },
+                ) if !saturated && method.as_ref() == "quota/status" => {
+                    state.quota_requests.insert(id.clone());
+                }
+                (
+                    AcpDebugMessageDirection::Incoming,
+                    AcpDebugMessageContent::Response { id, result },
+                ) if saturated || state.quota_requests.remove(id) => {
+                    *result = match result {
+                        Ok(_) => Ok(None),
+                        Err(error) => Err(error.code.into()),
+                    };
+                }
+                (
+                    AcpDebugMessageDirection::Incoming,
+                    AcpDebugMessageContent::Notification { method, params },
+                ) if method.as_ref() == "quota/status_update" => *params = None,
+                _ => {}
+            }
             let message = &parsed.message;
             match (message.direction, &message.message) {
                 (
@@ -290,6 +319,61 @@ impl AcpDebugLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_debug_log_omits_private_payloads() {
+        use AcpDebugMessageDirection::{Incoming, Outgoing};
+
+        let log = AcpDebugLog::default();
+        let (_, live) = log.subscribe();
+        for (direction, line) in [
+            (
+                Outgoing,
+                r#"{"jsonrpc":"2.0","id":1,"method":"quota/status","params":{}}"#,
+            ),
+            (
+                Outgoing,
+                r#"{"jsonrpc":"2.0","id":2,"method":"quota/status","params":{}}"#,
+            ),
+            (
+                Incoming,
+                r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"private","data":{"key":"private"}}}"#,
+            ),
+            (
+                Incoming,
+                r#"{"jsonrpc":"2.0","id":1,"result":{"pools":[],"_meta":{"key":"private"}}}"#,
+            ),
+            (
+                Incoming,
+                r#"{"jsonrpc":"2.0","method":"quota/status_update","params":{"pools":[],"_meta":{"key":"private"}}}"#,
+            ),
+        ] {
+            log.record_line(direction, line);
+        }
+        for messages in [
+            log.subscribe().0,
+            std::iter::from_fn(|| live.try_recv().ok()).collect(),
+        ] {
+            assert_eq!(messages.len(), 5);
+            for entry in messages {
+                match entry.message {
+                    AcpDebugMessageContent::Response {
+                        result: Err(error), ..
+                    } => {
+                        assert_eq!(error.code, agent_client_protocol::ErrorCode::AUTH_REQUIRED);
+                        assert!(error.data.is_none() && !error.message.contains("private"));
+                    }
+                    AcpDebugMessageContent::Response {
+                        result: Ok(value), ..
+                    }
+                    | AcpDebugMessageContent::Notification { params: value, .. } => {
+                        assert!(value.is_none());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 
     #[test]
     fn auth_status_debug_messages_preserve_the_wire_payload() {

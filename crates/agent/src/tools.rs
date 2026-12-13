@@ -31,9 +31,7 @@ mod web_search_tool;
 mod write_file_tool;
 
 use crate::AgentTool;
-use feature_flags::{
-    CreateThreadToolFeatureFlag, FeatureFlagAppExt as _, LspToolFeatureFlag, RenameToolFeatureFlag,
-};
+use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 use gpui::App;
 use language_model::LanguageModelRequestTool;
 use serde::{
@@ -235,11 +233,6 @@ tools! {
 /// a tool the agent would silently drop (see #56778).
 pub fn tool_feature_flag_enabled(tool_name: &str, cx: &App) -> bool {
     match tool_name {
-        RenameTool::NAME => cx.has_flag::<RenameToolFeatureFlag>(),
-        FindReferencesTool::NAME
-        | GetCodeActionsTool::NAME
-        | ApplyCodeActionTool::NAME
-        | GoToDefinitionTool::NAME => cx.has_flag::<LspToolFeatureFlag>(),
         CreateThreadTool::NAME => cx.has_flag::<CreateThreadToolFeatureFlag>(),
         _ => true,
     }
@@ -277,16 +270,27 @@ mod tests {
     }
 
     #[test]
-    fn fetch_and_terminal_are_forbidden_in_restricted_mode() {
-        assert!(!tool_allowed_in_restricted_mode(FetchTool::NAME));
-        assert!(!tool_allowed_in_restricted_mode(TerminalTool::NAME));
+    fn semantic_tools_database_fetch_and_terminal_are_forbidden_in_restricted_mode() {
+        let forbidden = [
+            DatabaseTool::NAME,
+            FetchTool::NAME,
+            TerminalTool::NAME,
+            DiagnosticsTool::NAME,
+            GoToDefinitionTool::NAME,
+            FindReferencesTool::NAME,
+            GetCodeActionsTool::NAME,
+            ApplyCodeActionTool::NAME,
+            RenameTool::NAME,
+        ];
+        for name in forbidden {
+            assert!(!tool_allowed_in_restricted_mode(name), "{name}");
+        }
 
         // Every other built-in tool, and unknown (e.g. MCP) tools, are allowed.
         for name in ALL_TOOL_NAMES {
-            let expected = *name != FetchTool::NAME && *name != TerminalTool::NAME;
             assert_eq!(
                 tool_allowed_in_restricted_mode(name),
-                expected,
+                !forbidden.contains(name),
                 "unexpected restricted-mode policy for tool `{name}`"
             );
         }

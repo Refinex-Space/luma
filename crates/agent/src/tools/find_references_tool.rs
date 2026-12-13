@@ -1,7 +1,6 @@
-use std::fmt::Write;
 use std::sync::Arc;
 
-use super::symbol_locator::{LocationDisplay, SymbolLocator};
+use super::symbol_locator::{LocationDisplay, SymbolLocator, UNAVAILABLE};
 use crate::{AgentTool, ToolCallEventStream, ToolInput};
 use agent_client_protocol::v2::schema as acp;
 use gpui::{App, Entity, SharedString, Task};
@@ -36,6 +35,10 @@ impl AgentTool for FindReferencesTool {
 
     const NAME: &'static str = "find_references";
 
+    fn allow_in_restricted_mode() -> bool {
+        false
+    }
+
     fn kind() -> acp::ToolKind {
         acp::ToolKind::Search
     }
@@ -45,10 +48,15 @@ impl AgentTool for FindReferencesTool {
         input: Result<Self::Input, serde_json::Value>,
         _cx: &mut App,
     ) -> SharedString {
+        let title = ui::t("Find references");
         if let Ok(input) = input {
-            format!("Find references to `{}`", input.symbol.symbol_name).into()
+            format!(
+                "{title} · {}",
+                util::markdown::MarkdownInlineCode(&input.symbol.symbol_name)
+            )
+            .into()
         } else {
-            "Find references".into()
+            title.into()
         }
     }
 
@@ -66,37 +74,34 @@ impl AgentTool for FindReferencesTool {
                 .map_err(|e| format!("Failed to receive tool input: {e}"))?;
 
             let resolved = input.symbol.resolve(&project, cx).await?;
-
-            let references_task = project.update(cx, |project, cx| {
-                project.references(&resolved.buffer, resolved.position, cx)
-            });
-
-            let references = references_task
+            let document = &resolved.document;
+            document.require_capability(
+                &project,
+                |capabilities| {
+                    !matches!(
+                        capabilities.references_provider,
+                        None | Some(lsp::OneOf::Left(false))
+                    )
+                },
+                cx,
+            )?;
+            let references = project
+                .update(cx, |project, cx| {
+                    project.references(&document.buffer, resolved.position, cx)
+                })
                 .await
-                .map_err(|e| format!("Find references failed: {e}"))?
-                .unwrap_or_default();
-
-            if references.is_empty() {
-                return Ok(format!(
-                    "No references found for '{}'.",
-                    input.symbol.symbol_name
-                ));
-            }
-
-            let mut output = format!(
-                "Found {} references to `{}`:\n",
-                references.len(),
-                input.symbol.symbol_name
-            );
-
-            for location in &references {
-                let display = location
-                    .buffer
-                    .read_with(cx, |_, cx| LocationDisplay::from_location(location, cx));
-                write!(output, "\n## {display}\n").ok();
-            }
-
-            Ok(output)
+                .map_err(|_| "Language server query failed.")?
+                .ok_or(UNAVAILABLE)?;
+            project.read_with(cx, |project, cx| {
+                document.validate(project, cx)?;
+                Ok(LocationDisplay::render_locations(
+                    references.iter(),
+                    "reference",
+                    &input.symbol.symbol_name,
+                    project,
+                    cx,
+                ))
+            })
         })
     }
 }
