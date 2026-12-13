@@ -10808,7 +10808,7 @@ impl Render for Workspace {
                                         if navigation.len() == 0 {
                                             return this.child(self.left_dock_buttons.clone());
                                         }
-                                        this.px(px(3.)).pt(dock::DOCK_GAP).child(
+                                        this.px(workbench::TOOL_BAR_INSET).pt(dock::DOCK_GAP).child(
                                             workbench::tool_bar(
                                                 self.left_dock_buttons.clone(),
                                                 navigation.collect(),
@@ -20853,6 +20853,40 @@ mod tests {
                 .await;
             assert!(handle.is_err());
         }
+    }
+
+    #[gpui::test]
+    async fn test_status_bar_aligns_with_workbench_content(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.run_until_parked();
+        let original = cx.debug_bounds("ICON-Terminal").expect("terminal button");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(|_| crate::active_file_name::ActiveFileName::new());
+            workspace.status_bar().update(cx, |bar, cx| {
+                bar.add_navigation_item(item, window, cx);
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let settings = cx.debug_bounds("ICON-Settings").expect("tool window bar");
+        let terminal = cx.debug_bounds("ICON-Terminal").expect("terminal button");
+        let padding =
+            cx.update(|window, cx| DynamicSpacing::Base04.rems(cx).to_pixels(window.rem_size()));
+        assert!(original.origin.x < settings.right());
+        assert_eq!(
+            terminal.origin.x + padding,
+            settings.right() + dock::DOCK_GAP
+        );
     }
 
     #[gpui::test]

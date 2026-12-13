@@ -17,6 +17,11 @@ pub enum WorkbenchLayout {
 type Targets = [Option<usize>; 3];
 
 const TWO_SIDE_DOCK_MIN_WIDTH: gpui::Pixels = px(1060.);
+pub(super) const TOOL_BAR_INSET: Pixels = px(3.);
+
+pub(super) fn tool_button_size() -> Rems {
+    rems_from_px(34_f32)
+}
 
 impl WorkbenchLayout {
     fn targets(
@@ -189,7 +194,7 @@ pub(super) fn tool_bar(
         IconButton::new(id, icon)
             .icon_size(IconSize::Custom(rems_from_px(19_f32)))
             .icon_color(Color::Muted)
-            .width(rems_from_px(34_f32))
+            .width(tool_button_size())
             .size(ButtonSize::Large)
             .aria_label(label)
             .tab_index(0isize)

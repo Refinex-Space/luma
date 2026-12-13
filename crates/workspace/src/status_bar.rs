@@ -1,6 +1,6 @@
 use crate::{
-    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar,
-    sidebar_side_context_menu,
+    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar, dock::DOCK_GAP,
+    sidebar_side_context_menu, workbench,
 };
 use gpui::{
     Anchor, AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, IntoElement,
@@ -181,7 +181,7 @@ impl Render for StatusBar {
                     .border_b(px(1.0))
                     .border_color(cx.theme().colors().status_bar_background),
             })
-            .child(self.render_left_tools(&sidebar, cx))
+            .child(self.render_left_tools(&sidebar, window, cx))
             .child(self.render_right_tools(&sidebar, cx))
     }
 }
@@ -190,16 +190,29 @@ impl StatusBar {
     fn render_left_tools(
         &self,
         sidebar: &SidebarStatus,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let rem = window.rem_size();
+        let padding = DynamicSpacing::Base04.rems(cx).to_pixels(rem);
+        let gap = gpui::rems(0.25);
+        let toggle = (sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Left)
+            .then(|| self.render_sidebar_toggle(sidebar, cx));
         h_flex()
-            .gap_1()
+            .gap(gap)
             .min_w_0()
             .overflow_x_hidden()
-            .when(
-                sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Left,
-                |this| this.child(self.render_sidebar_toggle(sidebar, cx)),
-            )
+            .map(|row| {
+                if self.navigation_items.is_empty() {
+                    return row.children(toggle);
+                }
+                let content_left = workbench::TOOL_BAR_INSET
+                    + workbench::tool_button_size().to_pixels(rem)
+                    + DOCK_GAP;
+                // Align the icon itself, accounting for both the bar and button padding.
+                let width = content_left - padding * 2. - gap.to_pixels(rem);
+                row.child(h_flex().flex_none().w(width).children(toggle))
+            })
             .children(self.left_items.iter().enumerate().map(|(index, item)| {
                 render_hideable_item("status-bar-left", index, item.as_ref(), cx)
             }))
