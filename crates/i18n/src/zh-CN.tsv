@@ -4458,3 +4458,21 @@ Apply these edits to the open buffers without saving the files?	将这些更改�
 Not selected	未选择
 Ask	问答
 The agent could not restore this session. Retry or start a new thread.	智能体无法恢复此会话。请重试或新建会话。
+Enhance Prompt	提示词强化
+Cancel enhancement	取消强化
+Enhancing prompt…	正在强化提示词…
+Prompt enhanced	提示词已强化
+Already clear. Original kept.	原稿已足够清晰，未作修改。
+Restore original	恢复原稿
+Enhancement model	强化模型
+Clear enhancement model	清除独立强化模型
+Current model	当前模型
+Choose a model	选择模型
+Choose an available model for prompt enhancement.	请选择可用于强化的模型。
+AI features are disabled.	AI 功能已停用。
+Finish typing or add text to enhance this draft.	请先完成输入或添加正文。
+Remove sensitive information before enhancing.	请移除敏感信息后再强化。
+Shorten the draft and try again.	请缩短草稿后重试。
+Could not verify the rewrite. Original kept.	强化结果未通过检查，已保留原稿。
+Enhancement failed. Check the model connection.	强化失败，请检查模型连接。
+Enhancement timed out. Original kept.	强化超时，已保留原稿。

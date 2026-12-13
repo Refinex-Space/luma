@@ -18,6 +18,8 @@ If you're using the Agent Panel for the first time, configure either a model for
 - Use [External Agents](./external-agents.md) for ACP-integrated agents.
 - Use [AI Quick Start](./quick-start.md) if you are not sure which path to choose.
 
+Choose [Enhance Prompt](./prompt-enhancer.md) beside the attachment button to revise a draft before you send it.
+
 ## Session details and local actions
 
 Use the **Session details** icon in the composer to check the current agent and model. The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. To work with the Codex runtime, open a Codex thread from the external agent menu or run its CLI in a terminal. Account quota is shown only when the connection reports it. Context use measures the current conversation.

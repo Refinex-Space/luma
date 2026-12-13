@@ -26,6 +26,7 @@ Luma uses the [Fjord mark](./assets/brand/README.md) and its own desktop applica
 | Code Quality | Local SonarLint Core checks run automatically in trusted project folders. Use the Code Quality panel for rule details, supported fixes and optional Agent drafts. [Usage and limits](./docs/src/code-quality.md) · [Build the offline bundle](./docs/src/development/code-quality-bundle.md) |
 | Database preview | Explore SQL objects, Redis keys and Elasticsearch indices in a native panel. Run bounded queries and review changes. [Usage and limits](./docs/src/database.md) |
 | Git | Stage changes, commit, switch branches, compare a branch against its base, review diffs, browse the commit graph, resolve conflicts, and manage linked worktrees. [Git UI](./crates/git_ui) · [Worktree operations](./crates/git_ui_core) |
+| Prompt enhancement | Use the sparkle next to the attachment button to revise a draft in place. You can restore the original or edit the result before sending. [Models and privacy](./docs/src/ai/prompt-enhancer.md) |
 | Terminal and agents | An Alacritty-based terminal backed by a PTY, Terminal Threads, and an Agent Panel for the built-in Luma Agent and compatible Agent Client Protocol (ACP) agents. [Terminal](./crates/terminal) · [Agent UI](./crates/agent_ui) · [ACP threads](./crates/acp_thread) |
 | Extensions | A Wasmtime host runs WebAssembly extensions. Language support, themes, and other contributions depend on what each extension provides. [Extension host](./crates/extension_host) · [Extension API](./crates/extension_api) |
 

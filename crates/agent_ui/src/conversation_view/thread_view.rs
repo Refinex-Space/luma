@@ -21,6 +21,7 @@ use agent::{
 use agent_settings::UserAgentsMd;
 use agent_skills::MAX_SKILL_DESCRIPTION_LEN;
 mod checks;
+mod enhancer;
 mod session_controls;
 use editor::actions::OpenExcerpts;
 use sandbox::{SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
@@ -671,6 +672,7 @@ pub struct ThreadView {
     thread_feedback: ThreadFeedbackState,
     details: Option<SessionDetails>,
     checks: checks::Checks,
+    enhancer: enhancer::Enhancer,
     show_work_steps: bool,
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
@@ -1275,6 +1277,7 @@ impl ThreadView {
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             checks: Default::default(),
+            enhancer: Default::default(),
             show_work_steps: false,
             details: None,
             expanded_tool_call_raw_inputs: HashSet::default(),
@@ -1403,7 +1406,7 @@ impl ThreadView {
             MessageEditorEvent::Send => self.send(window, cx),
             MessageEditorEvent::SendImmediately => self.interrupt_and_send(window, cx),
             MessageEditorEvent::Cancel => {
-                if !self.close_thread_search(window, cx) {
+                if !self.close_thread_search(window, cx) && !self.cancel_enhancement(cx) {
                     self.cancel_generation(cx);
                 }
             }
@@ -1416,7 +1419,7 @@ impl ThreadView {
                 self.run_local_command(*command, window, cx);
             }
             MessageEditorEvent::InputAttempted { .. } => {}
-            MessageEditorEvent::Edited => {}
+            MessageEditorEvent::Edited => self.enhancement_edited(cx),
         }
     }
 
@@ -2242,6 +2245,7 @@ impl ThreadView {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_enhancement(cx);
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -2416,6 +2420,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_enhancement(cx);
         let contents = self.resolve_message_contents(&message_editor, cx);
 
         self.thread_error.take();
@@ -2577,6 +2582,7 @@ impl ThreadView {
 
             let _ = this.update(cx, |this, cx| {
                 this.current_submission = Some(submission_id);
+                this.record_enhancement_source(submission_id, is_native_command, cx);
                 this.sync_generating_indicator(cx);
                 cx.notify();
             });
@@ -2634,6 +2640,7 @@ impl ThreadView {
     }
 
     pub fn interrupt_and_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_enhancement(cx);
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -5792,6 +5799,7 @@ impl ThreadView {
                                     ),
                             ),
                     )
+                    .children(self.render_enhancement_notice(cx))
                     .child(
                         h_flex()
                             .w_full()
@@ -5805,6 +5813,7 @@ impl ThreadView {
                                     .flex_wrap()
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
+                                    .child(self.render_enhance_button(cx))
                                     .child(self.render_follow_toggle(cx))
                                     .child(
                                         IconButton::new("session-details-toggle", IconName::Info)
@@ -14474,6 +14483,9 @@ impl Render for ThreadView {
             .key_context("AcpThread")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                if this.cancel_enhancement(cx) {
+                    return;
+                }
                 if this.details.take().is_some() || this.checks.visible.take().is_some() {
                     this.message_editor.focus_handle(cx).focus(window, cx);
                     cx.notify();

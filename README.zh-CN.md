@@ -23,6 +23,7 @@ Luma 使用 [Fjord 标识](./assets/brand/README.md)和独立的桌面应用标�
 | 代码质量 | 在可信项目目录中自动运行本地 SonarLint Core 分析。在 Code Quality 面板查看规则、应用官方修复或把问题添加到 Agent 草稿。[使用与限制](./docs/src/code-quality.md#zh) · [构建离线组件](./docs/src/development/code-quality-bundle.md#zh) |
 | 数据库预览版 | 在原生面板浏览 SQL 对象、Redis 键和 Elasticsearch 索引，执行有界查询并审查变更。[使用说明与限制](./docs/src/database.md) |
 | Git | 暂存、提交、切换分支、与基准分支比较、审查 Diff、浏览提交图、解决冲突，以及管理关联的 Git Worktree。[Git 界面](./crates/git_ui) · [Worktree 操作](./crates/git_ui_core) |
+| 提示词强化 | 点击附件按钮旁的星光图标，结合相关上下文改写草稿。发送前可以继续编辑或恢复原稿。[模型选择与隐私](./docs/src/ai/prompt-enhancer.md#zh) |
 | 终端与智能体 | 基于 Alacritty 和 PTY 的终端、终端线程。Agent 面板支持内置的 Luma Agent 和兼容 Agent Client Protocol（ACP）的智能体。[终端](./crates/terminal) · [Agent 界面](./crates/agent_ui) · [ACP 线程](./crates/acp_thread) |
 | 扩展 | Wasmtime 运行 WebAssembly 扩展。语言支持、主题和其他能力由各扩展提供。[扩展宿主](./crates/extension_host) · [扩展 API](./crates/extension_api) |
 

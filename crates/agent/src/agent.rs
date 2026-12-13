@@ -4,6 +4,7 @@ mod legacy_thread;
 mod native_agent_server;
 pub mod outline;
 mod pattern_extraction;
+pub mod prompt_enhancer;
 mod sandboxing;
 mod templates;
 #[cfg(test)]

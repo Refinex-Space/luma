@@ -1,3 +1,7 @@
+mod enhancement;
+
+pub(crate) use enhancement::EnhancementDraft;
+
 use crate::DEFAULT_THREAD_TITLE;
 use crate::SendImmediately;
 use crate::{
@@ -2472,14 +2476,15 @@ mod tests {
     use base64::Engine as _;
     use editor::{
         AnchorRangeExt as _, Editor, EditorMode, MultiBufferOffset, SelectionEffects,
-        actions::{Cut, Paste},
+        actions::{Cut, Paste, Redo, Undo},
     };
 
     use fs::FakeFs;
     use futures::{FutureExt as _, StreamExt as _};
     use gpui::{
-        AppContext, ClipboardEntry, ClipboardItem, Entity, EventEmitter, ExternalPaths,
-        FocusHandle, Focusable, Task, TestAppContext, VisualContext, VisualTestContext,
+        AppContext, ClipboardEntry, ClipboardItem, Entity, EntityInputHandler, EventEmitter,
+        ExternalPaths, FocusHandle, Focusable, Task, TestAppContext, VisualContext,
+        VisualTestContext,
     };
     use language_model::LanguageModelRegistry;
     use lsp::{CompletionContext, CompletionTriggerKind};
@@ -6059,6 +6064,278 @@ mod tests {
 
         cx.run_until_parked();
         (message_editor, cx)
+    }
+
+    #[gpui::test]
+    async fn enhancement_is_one_edit_and_preserves_selections(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            let editor = message.editor.clone();
+            let buffer = editor
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("draft buffer");
+            buffer.update(cx, |buffer, _| {
+                buffer.set_group_interval(std::time::Duration::from_millis(300))
+            });
+            message.insert_text("修复中文输入", window, cx);
+            let original = message.enhancement_draft(cx).expect("original");
+            editor.update(cx, |editor, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([Point::new(0, 6)..Point::new(0, 12)]);
+                });
+            });
+            let selection = |cx: &mut Context<MessageEditor>| {
+                editor.update(cx, |editor, cx| {
+                    let snapshot = editor.display_snapshot(cx);
+                    editor.selections.newest::<Point>(&snapshot).range()
+                })
+            };
+            let enhanced = "请修复中文输入，保留选区。\n并验证。";
+            assert!(message.apply_enhancement(&original, enhanced, window, cx));
+            assert_eq!(message.text(cx), enhanced);
+            assert_eq!(selection(cx), Point::new(0, 9)..Point::new(0, 15));
+            let result = message.enhancement_draft(cx).expect("enhanced");
+            message.insert_text("拼音", window, cx);
+            editor.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
+            assert_eq!(message.text(cx), enhanced);
+            assert!(!result.matches(message, cx));
+            editor.update(cx, |editor, cx| editor.undo(&Undo, window, cx));
+            assert_eq!(message.text(cx), original.text());
+            assert_eq!(selection(cx), Point::new(0, 6)..Point::new(0, 12));
+            assert!(!message.apply_enhancement(&original, "旧请求", window, cx));
+            editor.update(cx, |editor, cx| editor.redo(&Redo, window, cx));
+            assert_eq!(message.text(cx), enhanced);
+            assert_eq!(selection(cx), Point::new(0, 9)..Point::new(0, 15));
+            let current = message.enhancement_draft(cx).expect("redone");
+            assert!(message.apply_enhancement(&current, original.text(), window, cx));
+            assert_eq!(message.text(cx), original.text());
+            assert_eq!(selection(cx), Point::new(0, 6)..Point::new(0, 12));
+        });
+    }
+
+    #[gpui::test]
+    async fn enhancement_is_bound_to_the_original_editor_and_tracks_the_caret(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let text = "检查输入法";
+        let draft = {
+            let (message, cx) = setup_message_editor(cx).await;
+            message.update_in(cx, |message, window, cx| {
+                message.set_text(text, window, cx);
+                message.enhancement_draft(cx).expect("first editor")
+            })
+        };
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            message.set_text(text, window, cx);
+            assert!(!message.apply_enhancement(&draft, "另一条草稿", window, cx));
+            assert_eq!(message.text(cx), text);
+            let current = message.enhancement_draft(cx).expect("current editor");
+            message.set_cursor_offset("检查".len(), window, cx);
+            assert!(message.apply_enhancement(&current, "请检查输入法\r\n及其配置", window, cx));
+            assert_eq!(message.text(cx), "请检查输入法\n及其配置");
+            message.insert_text("中文", window, cx);
+            assert_eq!(message.text(cx), "请检查中文输入法\n及其配置");
+        });
+    }
+
+    #[gpui::test]
+    async fn enhancement_rejects_read_only_ime_and_stale_drafts(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            for invalid in ["", " \n", "保留 [[LUMA_0]]"] {
+                message.set_text(invalid, window, cx);
+                assert!(message.enhancement_draft(cx).is_none());
+            }
+            message.set_text("分析问题", window, cx);
+            let draft = message.enhancement_draft(cx).expect("draft");
+            message.set_read_only(true, cx);
+            assert!(message.enhancement_draft(cx).is_none());
+            assert!(!message.apply_enhancement(&draft, "请分析问题", window, cx));
+            message.set_read_only(false, cx);
+            for invalid in ["", " \n", "分析问题", "分析 [[LUMA_0]]"] {
+                assert!(!message.apply_enhancement(&draft, invalid, window, cx));
+            }
+            assert!(draft.matches(message, cx));
+            message.editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+            });
+            assert!(message.enhancement_draft(cx).is_none());
+            assert!(!message.apply_enhancement(&draft, "误写", window, cx));
+            message.editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "中", window, cx);
+            });
+            assert!(message.enhancement_draft(cx).is_some());
+            message.set_text(draft.text(), window, cx);
+            assert!(!message.apply_enhancement(&draft, "误写", window, cx));
+            assert_eq!(message.text(cx), draft.text());
+        });
+    }
+
+    #[gpui::test]
+    async fn enhancement_preserves_file_and_image_and_checks_markers(cx: &mut TestAppContext) {
+        async fn contents(
+            message: &Entity<MessageEditor>,
+            cx: &mut VisualTestContext,
+        ) -> Vec<acp_v2::ContentBlock> {
+            message
+                .update(cx, |message, cx| message.contents(false, cx))
+                .await
+                .expect("message contents")
+                .0
+        }
+
+        init_test(cx);
+        let (message, editor, mut cx) =
+            setup_paste_test_message_editor(json!({"file.txt": "private file contents"}), cx).await;
+        let (_, raw_image) = paste_test_image();
+        paste_image_context(&message, vec![ClipboardEntry::Image(raw_image)], &mut cx);
+        paste_external_paths(&message, vec![path!("/project/file.txt").into()], &mut cx);
+        message.update_in(&mut cx, |message, window, cx| {
+            assert!(message.enhancement_draft(cx).is_none());
+            message.insert_text("请分析", window, cx);
+        });
+        let before = contents(&message, &mut cx).await;
+        let [
+            image @ acp_v2::ContentBlock::Image(_),
+            _,
+            file @ acp_v2::ContentBlock::ResourceLink(_),
+            acp_v2::ContentBlock::Text(_),
+        ] = before.as_slice()
+        else {
+            panic!("expected image and file mentions interleaved with text");
+        };
+        let original = message.update_in(&mut cx, |message, window, cx| {
+            let draft = message.enhancement_draft(cx).expect("draft");
+            assert_eq!(draft.text(), "[[LUMA_0]] [[LUMA_1]] 请分析");
+            for invalid in [
+                "分析 [[LUMA_1]]",
+                "分析 [[LUMA_1]] [[LUMA_0]]",
+                "分析 [[LUMA_0]] [[LUMA_0]] [[LUMA_1]]",
+                "分析 [[LUMA_0]] [[LUMA_1]] [[LUMA_2]]",
+                "分析 [[LUMA_0]] [[LUMA_01]]",
+                "[[LUMA_0]] [[LUMA_1]]",
+            ] {
+                assert!(!message.apply_enhancement(&draft, invalid, window, cx));
+                assert!(draft.matches(message, cx));
+            }
+            assert!(message.apply_enhancement(
+                &draft,
+                "对照 [[LUMA_0]] 和 [[LUMA_1]] 分析原因。",
+                window,
+                cx
+            ));
+            draft
+        });
+        let after = contents(&message, &mut cx).await;
+        assert_eq!(
+            after,
+            vec![
+                "对照 ".into(),
+                image.clone(),
+                " 和 ".into(),
+                file.clone(),
+                " 分析原因。".into()
+            ]
+        );
+        editor.update_in(&mut cx, |editor, window, cx| editor.undo(&Undo, window, cx));
+        assert_eq!(contents(&message, &mut cx).await, before);
+        editor.update_in(&mut cx, |editor, window, cx| editor.redo(&Redo, window, cx));
+        assert_eq!(contents(&message, &mut cx).await, after);
+        message.update_in(&mut cx, |message, window, cx| {
+            let result = message.enhancement_draft(cx).expect("result");
+            assert!(message.apply_enhancement(&result, original.text(), window, cx));
+        });
+        assert_eq!(contents(&message, &mut cx).await, before);
+        editor.update(&mut cx, |editor, cx| {
+            assert_eq!(fold_ranges(editor, cx).len(), 2)
+        });
+        message.update_in(&mut cx, |message, window, cx| {
+            let draft = message.enhancement_draft(cx).expect("restored");
+            let text = message.text(cx);
+            message.clear_mentions(cx);
+            assert!(!message.apply_enhancement(
+                &draft,
+                "[[LUMA_0]] [[LUMA_1]] 分析原因",
+                window,
+                cx
+            ));
+            assert_eq!(message.text(cx), text);
+        });
+    }
+
+    #[gpui::test]
+    async fn enhancement_keeps_text_outside_right_biased_mentions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new()
+                        .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+                );
+            message.set_text("错误", window, cx);
+            message.set_cursor_offset(0, window, cx);
+            message.insert_selections(
+                AgentContextSelection::Terminal(vec!["hidden log".to_owned()]),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let source = cx.new(|cx| language::Buffer::local("private code", cx));
+        message.update_in(cx, |message, window, cx| {
+            let buffer = source.read(cx);
+            let range = buffer.anchor_before(0)..buffer.anchor_after(buffer.len());
+            message.set_cursor_offset(0, window, cx);
+            message.insert_selections(
+                AgentContextSelection::Editor(vec![(source.clone(), range)]),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let (contents, tracked) = message
+            .update_in(cx, |message, window, cx| {
+                let original = message
+                    .enhancement_draft(cx)
+                    .expect("draft with selections");
+                assert_eq!(original.text(), "[[LUMA_0]] [[LUMA_1]] 错误");
+                assert!(!message.apply_enhancement(
+                    &original,
+                    "[[LUMA_0]] [[LUMA_1]]错误原因",
+                    window,
+                    cx
+                ));
+                assert!(message.apply_enhancement(
+                    &original,
+                    "请根据 [[LUMA_0]] 并结合 [[LUMA_1]] 解释错误原因",
+                    window,
+                    cx
+                ));
+                message.contents(false, cx)
+            })
+            .await
+            .expect("selection contents");
+        assert_eq!(tracked, vec![source]);
+        assert!(matches!(&contents[..], [
+            acp_v2::ContentBlock::Text(prefix),
+            acp_v2::ContentBlock::Resource(selection),
+            acp_v2::ContentBlock::Text(middle),
+            acp_v2::ContentBlock::Resource(terminal),
+            acp_v2::ContentBlock::Text(suffix)
+        ] if prefix.text == "请根据 " && middle.text == " 并结合 " && suffix.text == " 解释错误原因" &&
+            matches!(&selection.resource, acp_v2::EmbeddedResourceResource::TextResourceContents(text) if text.text == "private code") &&
+            matches!(&terminal.resource, acp_v2::EmbeddedResourceResource::TextResourceContents(text) if text.text == "hidden log")
+        ));
     }
 
     #[gpui::test]

@@ -286,6 +286,12 @@ pub struct AgentSettingsContent {
     /// thinking, effort, and speed settings when not specified. If the configured
     /// model is unavailable, the parent thread's model is used instead.
     pub subagent_model: Option<LanguageModelSelection>,
+    /// Model for Enhance Prompt. Uses the current Luma model when omitted.
+    /// External agents require an explicit choice.
+    pub prompt_enhancer_model: Option<LanguageModelSelection>,
+    /// Include relevant local project hints and short same-provider follow-ups
+    /// when enhancing a draft. Defaults to true.
+    pub prompt_enhancer_context: Option<bool>,
     /// Favorite models to show at the top of the model selector.
     #[serde(default)]
     pub favorite_models: Vec<LanguageModelSelection>,

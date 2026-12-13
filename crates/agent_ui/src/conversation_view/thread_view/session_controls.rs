@@ -183,6 +183,7 @@ impl ThreadView {
                     panel.child(row(ui::t("Agent version"), version.to_string()))
                 })
                 .child(row(ui::t("Model"),model.unwrap_or_else(||ui::t("Not selected").to_owned())))
+                .child(self.render_enhancement_settings(cx))
                 .when_some(
                     selected(acp_v2::SessionConfigOptionCategory::Mode)
                         .or_else(|| self.current_mode_id(cx).map(|mode| mode.to_string())),

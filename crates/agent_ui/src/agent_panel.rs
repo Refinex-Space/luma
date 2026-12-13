@@ -15315,6 +15315,327 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_prompt_enhancer_isolated_apply_and_restore(cx: &mut TestAppContext) {
+        use language_model::{LanguageModelCompletionEvent, StopReason};
+
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let (editor, native) = view.read_with(&cx, |view, cx| {
+            (
+                view.message_editor.clone(),
+                view.as_native_thread(cx).expect("native"),
+            )
+        });
+        let model = provider.model("fake");
+        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        let original = "修复登录失败的问题";
+        let replacement =
+            "修复登录失败的问题，先复现并确认原因，再验证正常登录和拒绝错误密码的行为。";
+        crate::test_support::type_draft_prompt(&panel, original, &mut cx);
+        view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+        cx.run_until_parked();
+        let requests = provider.pending_completions_for(&model);
+        let [request] = requests.as_slice() else {
+            panic!("expected one isolated request, got {}", requests.len())
+        };
+        assert!(
+            request.thread_id.is_none()
+                && request.prompt_cache_key.is_none()
+                && request.tools.is_empty()
+        );
+        assert_eq!(request.messages.len(), 2);
+        provider.send_last_text(
+            &model,
+            serde_json::json!({"prompt":replacement}).to_string(),
+        );
+        provider.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+        );
+        provider.end_last(&model);
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            replacement
+        );
+        view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+        cx.run_until_parked();
+        assert!(provider.pending_completions().is_empty());
+        view.update_in(&mut cx, |view, window, cx| view.restore_prompt(window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            original
+        );
+        view.read_with(&cx, |view, cx| {
+            assert!(view.thread.read(cx).entries().is_empty());
+            assert!(
+                native
+                    .read(cx)
+                    .model()
+                    .is_some_and(|selected| selected.is_same_as(&model))
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_abandons_pending_requests(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let (editor, native) = view.read_with(&cx, |view, cx| {
+            (
+                view.message_editor.clone(),
+                view.as_native_thread(cx).expect("native"),
+            )
+        });
+        let model = provider.model("fake");
+        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        let original = "Investigate the login issue";
+        crate::test_support::type_draft_prompt(&panel, original, &mut cx);
+        for action in ["cancel", "edit", "model", "timeout", "switch"] {
+            view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+            cx.run_until_parked();
+            let request = provider
+                .pending_completions_for(&model)
+                .pop()
+                .expect("request");
+            match action {
+                "cancel" => view.update_in(&mut cx, |view, window, cx| {
+                    view.handle_message_editor_event(
+                        &editor,
+                        &crate::message_editor::MessageEditorEvent::Cancel,
+                        window,
+                        cx,
+                    )
+                }),
+                "edit" => {
+                    crate::test_support::type_draft_prompt(&panel, "New draft", &mut cx);
+                    crate::test_support::type_draft_prompt(&panel, original, &mut cx);
+                }
+                "model" => {
+                    native.update(&mut cx, |thread, cx| {
+                        thread.set_model(provider.model("second"), cx);
+                        thread.set_model(model.clone(), cx);
+                    });
+                }
+                "timeout" => cx
+                    .executor()
+                    .advance_clock(std::time::Duration::from_secs(36)),
+                _ => cx.dispatch_action(NewThread),
+            }
+            cx.run_until_parked();
+            assert!(provider.is_stream_closed(&model, &request), "{action}");
+            provider.end_stream(&model, &request);
+            assert_eq!(
+                editor.read_with(&cx, |editor, cx| editor.text(cx)),
+                original
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_keeps_unrelated_and_sensitive_context_local(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let native = view.read_with(&cx, |view, cx| view.as_native_thread(cx).expect("native"));
+        let model = provider.model("fake");
+        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        for (draft, expect_path) in [("Review file.txt", true), ("What is a queue?", false)] {
+            crate::test_support::type_draft_prompt(&panel, draft, &mut cx);
+            view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+            cx.run_until_parked();
+            let request = provider
+                .pending_completions_for(&model)
+                .pop()
+                .expect("request");
+            let payload: serde_json::Value =
+                serde_json::from_str(&request.messages.last().expect("data").string_contents())
+                    .expect("draft JSON");
+            assert_eq!(payload["draft"], draft);
+            assert_eq!(
+                payload["evidence"].to_string().contains("file.txt"),
+                expect_path
+            );
+            assert!(!payload["evidence"].to_string().contains("/project/"));
+            view.update(&mut cx, |view, cx| assert!(view.cancel_enhancement(cx)));
+            cx.run_until_parked();
+            provider.end_stream(&model, &request);
+        }
+        crate::test_support::type_draft_prompt(&panel, "password=not-a-real-credential", &mut cx);
+        view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+        cx.run_until_parked();
+        assert!(provider.pending_completions().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_never_replaces_a_sent_draft(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let native = view.read_with(&cx, |view, cx| view.as_native_thread(cx).expect("native"));
+        let model = provider.model("fake");
+        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        let draft = "Fix login";
+        crate::test_support::type_draft_prompt(&panel, draft, &mut cx);
+        view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+        cx.run_until_parked();
+        let request = provider
+            .pending_completions_for(&model)
+            .pop()
+            .expect("enhancement");
+        view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert!(provider.is_stream_closed(&model, &request));
+        let editor = view.read_with(&cx, |view, cx| {
+            assert!(
+                view.thread
+                    .read(cx)
+                    .entries()
+                    .iter()
+                    .any(|entry| matches!(entry, acp_thread::AgentThreadEntry::UserMessage(_)))
+            );
+            view.message_editor.clone()
+        });
+        assert!(editor.read_with(&cx, |editor, cx| editor.is_empty(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_skips_unattributed_history(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let (thread, native) = view.read_with(&cx, |view, cx| {
+            (
+                view.thread.clone(),
+                view.as_native_thread(cx).expect("native"),
+            )
+        });
+        let model = provider.model("fake");
+        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        thread.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_local_user_message(
+                    acp_thread::ClientUserMessageId::new(),
+                    vec!["PREVIOUS_ACCOUNT_MARKER".into()],
+                    cx,
+                )
+                .expect("history");
+        });
+        for draft in ["继续分析", "Test against a fixture"] {
+            crate::test_support::type_draft_prompt(&panel, draft, &mut cx);
+            view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+            cx.run_until_parked();
+            let request = provider
+                .pending_completions_for(&model)
+                .pop()
+                .expect("request");
+            assert!(
+                !request
+                    .messages
+                    .last()
+                    .expect("data")
+                    .string_contents()
+                    .contains("PREVIOUS_ACCOUNT_MARKER")
+            );
+            view.update(&mut cx, |view, cx| assert!(view.cancel_enhancement(cx)));
+            provider.end_stream(&model, &request);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_history_is_bound_to_the_original_provider(
+        cx: &mut TestAppContext,
+    ) {
+        use language_model::{
+            LanguageModelCompletionEvent, LanguageModelProviderId, LanguageModelProviderName,
+            LanguageModelRegistry, StopReason, fake_provider::FakeLanguageModelProvider,
+        };
+        let (panel, first, mut cx) = open_draft(cx).await;
+        let second = Arc::new(FakeLanguageModelProvider::new(
+            LanguageModelProviderId("second".into()),
+            LanguageModelProviderName("Second".into()),
+        ));
+        cx.update(|_, cx| {
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(second.clone(), cx)
+            });
+        });
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let native = view.read_with(&cx, |view, cx| view.as_native_thread(cx).expect("native"));
+        let model = first.model("fake");
+        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        let previous = "Check PREVIOUS_ACCOUNT_MARKER";
+        crate::test_support::type_draft_prompt(&panel, previous, &mut cx);
+        view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let prompt = first
+            .pending_completions_for(&model)
+            .into_iter()
+            .find(|request| !request.tools.is_empty())
+            .expect("native agent call");
+        first.send_text(&model, &prompt, "done");
+        first.send_event(
+            &model,
+            &prompt,
+            LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+        );
+        first.end_stream(&model, &prompt);
+        cx.run_until_parked();
+        view.read_with(&cx, |view, cx| {
+            let thread = view.thread.read(cx);
+            let submission = thread.latest_submission_id().expect("submission");
+            let record = thread.submission(submission).expect("record");
+            assert!(
+                matches!(
+                    record.state,
+                    acp_thread::SubmissionState::Accepted { echoed: true, .. }
+                ),
+                "{:?}",
+                record.state
+            );
+            let last = thread
+                .entries()
+                .iter()
+                .rev()
+                .find_map(acp_thread::AgentThreadEntry::user_message)
+                .expect("visible message");
+            assert_eq!(last.content.source_blocks(), record.content.as_ref());
+        });
+        for (provider, follow_up, include) in [
+            (&first, "Continue the investigation", true),
+            (&first, "Test against a fixture", false),
+            (&second, "Continue the investigation", false),
+        ] {
+            let model = provider.model("fake");
+            native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+            crate::test_support::type_draft_prompt(&panel, follow_up, &mut cx);
+            view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+            cx.run_until_parked();
+            let request = provider
+                .pending_completions_for(&model)
+                .pop()
+                .expect("enhancement");
+            let input = request.messages.last().expect("data").string_contents();
+            assert!(input.contains(follow_up));
+            assert_eq!(input.contains(previous), include, "{follow_up}");
+            view.update(&mut cx, |view, cx| assert!(view.cancel_enhancement(cx)));
+            provider.end_stream(&model, &request);
+        }
+    }
+
+    #[gpui::test]
     async fn test_local_title_edit_cancels_native_regeneration(cx: &mut TestAppContext) {
         let (panel, provider, mut cx) = open_draft(cx).await;
         let view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());

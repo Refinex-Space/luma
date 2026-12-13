@@ -243,6 +243,8 @@ pub struct AgentSettings {
     pub max_content_width: Option<Pixels>,
     pub default_model: Option<LanguageModelSelection>,
     pub subagent_model: Option<LanguageModelSelection>,
+    pub prompt_enhancer_model: Option<LanguageModelSelection>,
+    pub prompt_enhancer_context: bool,
     pub commit_message_model: Option<LanguageModelSelection>,
     pub commit_message_include_project_rules: bool,
     pub commit_message_instructions: Option<String>,
@@ -811,6 +813,8 @@ impl Settings for AgentSettings {
             flexible: agent.flexible.unwrap(),
             default_model: Some(agent.default_model.unwrap()),
             subagent_model: agent.subagent_model,
+            prompt_enhancer_model: agent.prompt_enhancer_model,
+            prompt_enhancer_context: agent.prompt_enhancer_context.unwrap_or(true),
             commit_message_include_project_rules: agent
                 .commit_message_include_project_rules
                 .unwrap(),
