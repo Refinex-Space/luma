@@ -549,6 +549,7 @@ fn init_renderers(cx: &mut App) {
             },
         )
         .add_basic_renderer::<bool>(render_toggle_button)
+        .add_basic_renderer::<page_data::MarkdownWidth>(render_markdown_width)
         .add_basic_renderer::<String>(|field, file, metadata, title, description, window, cx| {
             if field.json_path == Some("markdown_preview.image_asset_directory") {
                 render_image_location(field, file, title, description, window, cx)
@@ -1152,11 +1153,13 @@ enum SettingsPageItem {
     SubPageLink(SubPageLink),
     DynamicItem(DynamicItem),
     ActionLink(ActionLink),
+    ZedAccount,
 }
 
 impl std::fmt::Debug for SettingsPageItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SettingsPageItem::ZedAccount => write!(f, "ZedAccount"),
             SettingsPageItem::SectionHeader(header) => write!(f, "SectionHeader({})", header),
             SettingsPageItem::SettingItem(setting_item) => {
                 write!(f, "SettingItem({})", setting_item.title)
@@ -1416,6 +1419,11 @@ impl SettingsPageItem {
 
                 return content.into_any_element();
             }
+            SettingsPageItem::ZedAccount => v_flex()
+                .px_8()
+                .child(components::zed_account::render(window, cx).map(apply_padding))
+                .when(bottom_border, |this| this.child(Divider::horizontal()))
+                .into_any_element(),
             SettingsPageItem::ActionLink(action_link) => v_flex()
                 .group("setting-item")
                 .px_8()
@@ -2314,6 +2322,7 @@ impl SettingsWindow {
                         any_found_since_last_header = false;
                     }
                     SettingsPageItem::SettingItem(SettingItem { files, .. })
+                    | SettingsPageItem::ActionLink(ActionLink { files, .. })
                     | SettingsPageItem::SubPageLink(SubPageLink { files, .. })
                     | SettingsPageItem::DynamicItem(DynamicItem {
                         discriminant: SettingItem { files, .. },
@@ -2325,8 +2334,8 @@ impl SettingsWindow {
                             any_found_since_last_header = true;
                         }
                     }
-                    SettingsPageItem::ActionLink(ActionLink { files, .. }) => {
-                        if !files.contains(current_file) {
+                    SettingsPageItem::ZedAccount => {
+                        if !USER.contains(current_file) {
                             page_filter[index] = false;
                         } else {
                             any_found_since_last_header = true;
@@ -2575,6 +2584,25 @@ impl SettingsWindow {
                         );
                         for alias in sub_page_link.search_aliases {
                             push_candidates(&mut fuzzy_match_candidates, key_index, alias);
+                        }
+                    }
+                    SettingsPageItem::ZedAccount => {
+                        let terms = [
+                            page.title,
+                            header_str,
+                            "Zed Account",
+                            "Sign In to Zed",
+                            "Sign Out of Zed",
+                            "Manage Subscription",
+                            "Organization",
+                            "Agent",
+                        ];
+                        documents.push(SearchDocument {
+                            id: key_index,
+                            words: split_into_words(&terms),
+                        });
+                        for term in terms.iter().skip(2) {
+                            push_candidates(&mut fuzzy_match_candidates, key_index, term);
                         }
                     }
                     SettingsPageItem::ActionLink(action_link) => {
@@ -5392,6 +5420,56 @@ fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
         .into_any_element()
 }
 
+fn render_markdown_width(
+    field: SettingField<page_data::MarkdownWidth>,
+    file: SettingsUiFile,
+    _: Option<&SettingsFieldMetadata>,
+    _: &'static str,
+    _: &'static str,
+    _: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    use page_data::MarkdownWidth;
+    let current = get_current_value(SettingsStore::global(cx), &file, &field, cx)
+        .map(|value| *value.value)
+        .unwrap_or(MarkdownWidth::Default);
+    let options = [
+        (MarkdownWidth::Default, ui::t("Default")),
+        (MarkdownWidth::Wide, ui::t("Wide")),
+        (MarkdownWidth::Full, ui::t("Full Width")),
+    ];
+    // A custom pixel value belongs to the number field, outside the three presets.
+    let selected = options
+        .iter()
+        .position(|(width, _)| *width == current)
+        .unwrap_or(options.len());
+    ui::ToggleButtonGroup::single_row(
+        "markdown-width",
+        options.map(|(width, label)| {
+            let file = file.clone();
+            ui::ToggleButtonSimple::new(label, move |_, window, cx| {
+                if width != current {
+                    update_settings_file(
+                        file.clone(),
+                        field.json_path,
+                        window,
+                        cx,
+                        move |settings, cx| {
+                            (field.write)(settings, Some(width), cx);
+                        },
+                    )
+                    .log_err();
+                }
+            })
+        }),
+    )
+    .tab_index(&mut 0)
+    .selected_index(selected)
+    .auto_width()
+    .style(ui::ToggleButtonGroupStyle::Outlined)
+    .into_any_element()
+}
+
 fn render_dropdown<T>(
     field: SettingField<T>,
     file: SettingsUiFile,
@@ -5777,6 +5855,7 @@ pub mod test {
                 for item in &page.items {
                     match item {
                         SettingsPageItem::SectionHeader(title) => check(title),
+                        SettingsPageItem::ZedAccount => check("Zed Account"),
                         SettingsPageItem::SettingItem(field) => check_field(field),
                         SettingsPageItem::DynamicItem(item) => {
                             check_field(&item.discriminant);
@@ -5802,6 +5881,56 @@ pub mod test {
                     }
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn zed_account_is_searchable_only_in_user_ai_settings(cx: &mut gpui::TestAppContext) {
+        cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            let page = page_data::settings_data(cx)
+                .into_iter()
+                .find(|page| page.title == "AI")
+                .expect("AI page");
+            let mut settings = settings_window_with_items(Vec::from(page.items), window, cx);
+            settings.build_search_index();
+            let index = settings.search_index.as_ref().expect("index built");
+            let account = settings
+                .visible_page_items()
+                .find_map(|(index, item)| {
+                    matches!(item, SettingsPageItem::ZedAccount).then_some(index)
+                })
+                .expect("Zed account row");
+            let document = index.documents.get(account).expect("account search terms");
+            for query in ["zed", "subscription", "登录", "组织", "订阅"] {
+                assert!(
+                    document
+                        .words
+                        .iter()
+                        .any(|word| matches_setting_word(word, query))
+                );
+            }
+            for file in [
+                SettingsUiFile::Project((
+                    WorktreeId::from_usize(1),
+                    RelPath::empty().to_owned().into_arc(),
+                )),
+                SettingsUiFile::Server("test"),
+                SettingsUiFile::User,
+            ] {
+                settings.current_file = file;
+                settings.build_filter_table();
+                settings.filter_matches_to_file();
+                assert_eq!(
+                    settings
+                        .visible_page_items()
+                        .any(|(index, _)| index == account),
+                    matches!(settings.current_file, SettingsUiFile::User),
+                );
+            }
+            settings
         });
     }
 

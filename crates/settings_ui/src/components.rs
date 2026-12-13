@@ -6,6 +6,7 @@ mod number_field;
 mod ollama_model_picker;
 mod section_items;
 mod theme_picker;
+pub(super) mod zed_account;
 
 pub use dropdown::*;
 pub use font_picker::font_picker;

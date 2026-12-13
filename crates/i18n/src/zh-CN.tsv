@@ -338,12 +338,14 @@ Breadcrumbs	面包屑导航
 Breakpoints	断点
 Browse GGUF Models	浏览 GGUF 模型
 Browse data	浏览数据
+Browse your GitHub repositories. Settings and extensions stay on this device.	浏览你的 GitHub 仓库。设置和扩展只保存在本机。
 Buffer Diagnostics	缓冲区诊断
 Buffer Font	编辑器字体
 Buffer Font Family	编辑器字体系列
 Buffer Font Size	编辑器字号
 Buffer Search	在缓冲区中查找
 Bullet List	无序列表
+Business	企业版
 Busy	忙碌
 But first, to access models on AWS, you need to:	要访问 AWS 模型，请先完成以下步骤。
 Button Layout	按钮布局
@@ -601,6 +603,7 @@ Conflicts	冲突
 Conflicts marked as resolved	冲突已标记为已解决
 Connect	连接
 Connect Dev Container	连接开发容器
+Connect GitHub CLI	连接 GitHub CLI
 Connect SSH Server	连接 SSH 服务器
 Connect another SQL data source first	请先连接另一个 SQL 数据源
 Connect or refresh	连接或刷新
@@ -608,6 +611,7 @@ Connect the data source first	请先连接数据源
 Connect to GitHub	连接到 GitHub
 Connected	已连接
 Connecting Server…	正在连接服务器…
+Connecting to GitHub…	正在连接 GitHub…
 Connecting to kernel...	正在连接内核…
 Connecting…	正在连接…
 Connection Interrupted	连接已中断
@@ -711,7 +715,12 @@ Could not find workspace to import from.	未找到可供导入的工作区。
 Could not install the Luma CLI	无法安装 Luma 命令行工具
 Could not open file	无法打开文件
 Could not open the file picker	无法打开文件选择器
+Could not reach GitHub. Check your connection and try again.	无法连接 GitHub，请检查网络后重试。
+Could not read the GitHub login from the system keychain.	无法从系统钥匙串读取 GitHub 登录信息。
+Could not remove the saved GitHub login. Try again.	无法移除已保存的 GitHub 登录信息，请重试。
 Could not save rule. Check your user settings file.	无法保存规则，请检查用户设置文件。
+Could not save the organization change to Zed.	无法将组织切换结果保存到 Zed。
+Could not sign in to Zed. Please try again.	无法登录 Zed，请重试。
 Could not start ReadDirectoryChangesW	无法启动 ReadDirectoryChangesW
 Could not start inotify	无法启动 inotify
 Could not translate the dropped paths into WSL paths	无法将拖放的路径转换为 WSL 路径
@@ -967,8 +976,10 @@ Discard changes to this data source?	放弃对该数据源的更改？
 Discard draft	丢弃草稿
 Discard local copies only; does not cancel agent work	仅丢弃本地副本，不会取消智能体的工作
 Disconnect	断开连接
+Disconnect GitHub CLI	断开 GitHub CLI
 Disconnected	已断开连接
 Disconnected from SSH host	与 SSH 主机的连接已断开
+Disconnected from Zed collaboration	与 Zed 协作服务的连接已断开
 Disconnected from remote project	与远程项目的连接已断开
 Dismiss	关闭
 Dismiss Hint	关闭提示
@@ -991,6 +1002,7 @@ Do you want to leave the current call?	要离开当前通话吗？
 Do you want to save all changes in the following files?	要保存以下文件的所有更改吗？
 Do you want to save changes to the following files?	要保存以下文件的更改吗？
 Do you want to switch channels?	要切换频道吗？
+Document Width	正文宽度
 Document changed. Reanalyze before applying this fix	文档已更改，请重新分析后再应用修复
 Document folder	文档所在文件夹
 Document name.assets/	文档名.assets/
@@ -1147,6 +1159,7 @@ Enter either access keys OR a Bedrock API Key below (not both)	请在下方输�
 Enter git ref...	输入 Git 引用…
 Enter repository URL…	输入仓库地址…
 Enter the command you use to SSH into this server.	输入用于通过 SSH 连接此服务器的命令。
+Enter this code on GitHub to authorize Luma.	在 GitHub 输入此设备码以授权 Luma。
 Enter to Confirm	按回车确认
 Enter your OAuth client secret, or leave empty for public clients	输入 OAuth 客户端密钥，公共客户端请留空
 Entity Relationship Diagram	实体关系图
@@ -1449,6 +1462,7 @@ From most recent to oldest	从新到旧
 Front-matter	前置元数据
 Full	完整
 Full Error	完整错误
+Full Width	全宽
 Fullscreen Mode	全屏模式
 Function	函数
 GNOME-style layout string such as "close:minimize,maximize".	采用 GNOME 风格的布局字符串，例如 "close:minimize,maximize"。
@@ -1480,10 +1494,16 @@ Git Panel Dock	Git 面板停靠位置
 Git Panel Status Style	Git 面板状态样式
 Git Status	Git 状态
 Git Status Indicator	Git 状态标记
+GitHub CLI is unavailable. Install it and sign in with gh auth login.	无法使用 GitHub CLI。请先安装，再运行 gh auth login 登录。
 GitHub Copilot Edit Predictions	GitHub Copilot 编辑预测
+GitHub Repositories	GitHub 仓库
+GitHub authorization is no longer valid. Sign in again.	GitHub 授权已失效，请重新登录。
+GitHub authorization was declined.	GitHub 未授予访问权限。
+GitHub device authorization is unavailable for this app.	此应用暂不支持 GitHub 设备授权。
 GitHub response was not valid UTF-8	GitHub 响应不是有效的 UTF-8 文本
 GitHub returned 404 while fetching the skill; no repository exists at this URL, or it is private	获取技能时 GitHub 返回 404。该地址对应的仓库不存在或为私有仓库。
 GitHub skill URLs must use https://	GitHub 技能 URL 必须使用 https://
+GitHub's request limit was reached. Try again later.	已达到 GitHub 请求上限，请稍后重试。
 Global Substitution Default	默认全局替换
 Global switch to toggle hints on and off.	统一开启或关闭内嵌提示。
 Global switch to toggle inline values on and off when debugging.	统一开启或关闭调试时的行内值显示。
@@ -1793,6 +1813,7 @@ Key-value pairs to add to the terminal's environment.	要添加到终端环境�
 Keybinding Context	快捷键上下文
 Keybindings	快捷键
 Keyboard Context	键盘上下文
+Keychain unavailable. Signed in for this session only.	系统钥匙串不可用，登录仅在本次会话中有效。
 Keymap	键位映射
 Keymap Editor	快捷键编辑器
 Keystrokes	按键
@@ -1850,7 +1871,6 @@ Light	浅色
 Light Icon Theme	浅色图标主题
 Light Theme	浅色主题
 Limit Content Width	限制内容宽度
-Limit Markdown Preview Width	限制 Markdown 预览宽度
 Limit each scan to 1–5,000 files.	每次扫描的文件数量上限，范围为 1–5,000。
 Limited analysis	分析受限
 Line	行
@@ -2073,6 +2093,7 @@ New…	新建…
 Next Diagnostic	下一条诊断
 Next Hunk	下一个差异块
 Next Match	下一个匹配项
+Next Page	下一页
 Next Problem	下一个问题
 Next Signature	下一个签名
 Next columns	下一组列
@@ -2185,6 +2206,7 @@ No references in open consoles	已打开的控制台内没有引用
 No regex matches, using the default action.	未匹配正则表达式，使用默认操作。
 No remote available to push to. Add a remote to be able to publish changes.	没有可推送的远程仓库。请先添加远程仓库再发布更改。
 No remote configured for repository	仓库未配置远程地址
+No repositories available to this account.	此账户暂无可访问的仓库。
 No repository found	未找到仓库
 No results found in this project for the provided query	未在此项目中找到匹配的结果
 No retrieval runs yet	暂无检索记录
@@ -2285,6 +2307,7 @@ Open Full Error in Buffer	在缓冲区中打开完整错误
 Open Git Blame	打开 Git 逐行追溯
 Open Git Graph	打开 Git 提交图
 Open Git Log in Bottom Dock	在底部停靠区打开 Git 日志
+Open GitHub	打开 GitHub
 Open Global Rules	打开全局规则
 Open In Browser	在浏览器中打开
 Open Keymap	打开键位映射
@@ -2467,6 +2490,7 @@ Preview schema for external Agent	预览要分享给外部智能体的表结构
 Preview to the Right	在右侧预览
 Previous Hunk	上一个差异块
 Previous Match	上一个匹配项
+Previous Page	上一页
 Previous Problem	上一个问题
 Previous Signature	上一个签名
 Previous columns	上一组列
@@ -2475,6 +2499,7 @@ Previous request	上一个请求
 Previous result	上一个结果集
 Primary Click Behavior	单击行为
 Privacy	隐私
+Private	私有
 Private Files	私密文件
 Pro Trial	Pro 试用版
 Problems	问题
@@ -2984,11 +3009,9 @@ Send Immediately	立即发送
 Send Message	发送消息
 Send Now	立即发送
 Send all review comments to the Agent panel	将所有审查评论发送到智能体面板
-Send anonymized usage data like what languages you're using Luma with.	发送匿名使用数据，例如使用的编程语言。
-Send anonymous usage data to Zed	向 Zed 发送匿名使用数据
-Send crash reports to Zed	向 Zed 发送崩溃报告
-Send debug information like crash reports.	发送崩溃报告等调试信息。
+Send crash reports to the reporting service configured for this build, if available.	如果此版本配置了崩溃报告服务，则向该服务发送崩溃报告。
 Send this diff for your last agent to review.	将差异发送给上次使用的智能体进行审查。
+Send usage data and device identifiers to the configured server (Zed by default).	将使用数据和设备标识发送至配置的服务器，默认为 Zed。
 Sending…	正在发送…
 Separate Redis arguments with spaces	请用空格分隔 Redis 参数
 Sequence Diagram	时序图
@@ -3013,10 +3036,12 @@ Set Hit Condition	设置命中条件
 Set Hit Condition Breakpoint	设置命中次数断点
 Set Log Breakpoint	设置日志断点
 Set Log Message	设置日志消息
+Set Up GitHub CLI	配置 GitHub CLI
 Set condition to evaluate when a breakpoint is hit. Program execution will stop only when the condition is met.	设置命中断点时要判断的条件。程序仅在满足条件时暂停。
 Set expiration…	设置过期时间…
 Set expression that controls how many hits of the breakpoint are ignored.	设置控制断点忽略命中次数的表达式。
 Set log message to display (instead of stopping) when a breakpoint is hit.	设置命中断点时要显示的日志消息，程序将继续运行。
+Set the text width for Markdown preview and writing. Full width keeps a margin on both sides.	设置 Markdown 预览和写作时的正文宽度。全宽时两侧仍保留空白。
 Set up different edit prediction providers in complement to Zed's built-in Zeta model.	除内置 Zeta 模型外，配置其他编辑预测提供商。
 Set up regex patterns to auto-allow, auto-deny, or always request confirmation, for specific tool inputs.	使用正则表达式为特定工具输入设置自动允许、自动拒绝或始终请求确认。
 Sets the cursor blinking behavior in the terminal.	设置终端中的光标闪烁方式。
@@ -3075,6 +3100,8 @@ Show Git Status In Tabs	在标签页中显示 Git 状态
 Show Git diff indicators in the scrollbar.	在滚动条中标出 Git 差异。
 Show Git diff information in the editor.	在编辑器中显示 Git 差异信息。
 Show Git status information in the editor.	在编辑器中显示 Git 状态信息。
+Show GitHub Avatar	显示 GitHub 头像
+Show GitHub Sign In	显示 GitHub 登录按钮
 Show Go models	显示 Go 模型
 Show Incoming Calls	显示传入调用
 Show Indent Guides	显示缩进参考线
@@ -3165,6 +3192,7 @@ Show the Git file status on a tab item.	在标签页上显示文件的 Git 状�
 Show the Git panel button in the status bar.	在状态栏中显示 Git 面板按钮。
 Show the Git status in the outline panel.	在大纲面板中显示 Git 状态。
 Show the Git status in the project panel.	在项目面板中显示 Git 状态。
+Show the GitHub sign-in button in the title bar.	在标题栏显示 GitHub 登录按钮。
 Show the active language button in the status bar.	在状态栏中显示当前语言按钮。
 Show the active line endings button in the status bar.	在状态栏中显示当前行尾符按钮。
 Show the avatar of the author of the commit.	显示提交作者的头像。
@@ -3198,6 +3226,7 @@ Show user picture in the titlebar.	在标题栏中显示用户头像。
 Show voting thumbs up/down icon buttons for feedback on agent edits.	显示赞成和反对按钮，用于反馈智能体的修改。
 Show wrap guides (vertical rulers).	显示标记换行位置的垂直参考线。
 Show wrap guides in the editor.	在编辑器中显示换行参考线。
+Show your GitHub avatar in the title bar.	在标题栏显示你的 GitHub 头像。
 Showing diagnostics from the most recent call	显示最近一次通话的诊断信息
 Shows all modules or libraries loaded by the program	显示程序加载的所有模块或库
 Shows current values of local and global variables in the current stack frame	显示当前堆栈帧中局部变量和全局变量的值
@@ -3209,17 +3238,22 @@ Sign In	登录
 Sign In Or Configure a Provider	登录或配置服务商
 Sign In to Copilot Edit Predictions	登录以使用 Copilot 编辑预测
 Sign In to Try GPT Luna	登录试用 GPT Luna
+Sign In to Zed	登录 Zed
 Sign In to use Zed AI	登录以使用 Zed AI
 Sign In with GitHub	通过 GitHub 登录
 Sign Out	退出登录
+Sign Out of GitHub	退出 GitHub 登录
+Sign Out of Zed	退出 Zed 登录
 Sign in and get your key at	登录并获取密钥：
 Sign in to GitHub	登录 GitHub
 Sign in to have access to Zed's complete agentic experience with hosted models.	登录后即可使用托管模型，体验 Zed 智能体的全部功能。
 Sign in to try GPT Luna. Your 14 days begin when you start the trial.	登录即可试用 GPT Luna。14 天试用期从启用试用时开始计算。
 Signature Help	签名帮助
 Signed in	已登录
+Signed in to Zed	已登录 Zed
 Signed out of Copilot Edit Predictions	已退出 Copilot 编辑预测
 Signing In…	正在登录…
+Signing in to Zed…	正在登录 Zed…
 Signing in…	正在登录…
 Signing out of Copilot Edit Predictions…	正在退出 Copilot 编辑预测…
 Signoff	添加签署信息
@@ -3355,6 +3389,7 @@ Stored in the system keychain, not in settings.json.	保存在系统钥匙串中
 Strikethrough	删除线
 String substituted for `${separator}` in the window title format. Include any surrounding whitespace in the value.	替换窗口标题格式中 `${separator}` 的字符串。需要的前后空格也应写入此值。
 Struct	结构体
+Student	学生版
 Subagent	子智能体
 Subagent Canceled	子智能体已取消
 Subagent Cancelled	子智能体已取消
@@ -3449,6 +3484,7 @@ Thanks for your feedback!	感谢你的反馈！
 The API URL to use for Codestral.	Codestral 的 API 地址。
 The API key sent as Authorization: Bearer {key}.	API 密钥将通过 Authorization: Bearer {key} 发送。
 The Codestral model id to use.	要使用的 Codestral 模型 ID。
+The GitHub CLI account changed. Connect again to continue.	GitHub CLI 账户已切换，请重新连接。
 The Ollama model to use for edit predictions.	用于编辑预测的 Ollama 模型。
 The OpenType features to enable for rendering in UI elements.	渲染界面元素时启用的 OpenType 特性。
 The OpenType features to enable for rendering in text buffers.	渲染文本缓冲区时启用的 OpenType 特性。
@@ -3471,6 +3507,7 @@ The debug session is no longer paused here	调试会话已不在此处暂停
 The default mode when Vim starts.	启动 Vim 时使用的默认模式。
 The delay after which the inline blame information is shown.	显示行内追溯信息前的延迟。
 The delay in milliseconds to show inline diagnostics after the last diagnostic update.	诊断上次更新后，延迟多少毫秒显示行内诊断。
+The device code expired. Start again to get a new code.	设备码已过期，请重新登录获取新码。
 The directory path to use (will be shell expanded).	要使用的目录路径，将由 Shell 展开。
 The dock position of the debug panel.	调试器面板的停靠位置。
 The editor has no text, syntax, or semantic token highlights	编辑器没有文本、语法或语义标记高亮
@@ -3787,6 +3824,7 @@ Use System Clipboard	使用系统剪贴板
 Use System Path Prompts	使用系统文件对话框
 Use System Prompts	使用系统确认对话框
 Use System Window Tabs	使用系统窗口标签页
+Use Zed-hosted models. Other providers and external agents work without a Zed account.	使用 Zed 托管模型时登录。自选模型和外部智能体无需登录 Zed。
 Use a folder relative to the document, such as images/notes or {stem}.assets.	请使用相对于文档的文件夹，例如 images/notes 或 {stem}.assets。
 Use debug to log analysis times or warn for warnings and errors.	选择 debug 记录分析耗时，或选择 warn 仅记录警告和错误。
 Use gitignored files when searching.	搜索时包含 Git 忽略的文件。
@@ -3797,6 +3835,7 @@ Use regex search by default in Vim search.	在 Vim 中默认使用正则表达�
 Use regex search by default.	默认使用正则表达式搜索。
 Use separate connection fields without URLs	请分别填写连接信息，不要粘贴完整 URL
 Use simple table and column names for imports	导入仅支持简单表名和列名
+Use the active github.com account from gh auth login for this session.	先用 gh auth login 登录。本次会话将使用当前的 github.com 账户。
 User	用户
 User menu	用户菜单
 Username	用户名
@@ -4001,7 +4040,6 @@ Whether to change focus to a pane when the mouse hovers over it.	鼠标悬停在
 Whether to collapse untracked files in the diff panel.	在差异面板中折叠未跟踪的文件。
 Whether to colorize brackets in the editor.	在编辑器中为括号着色。
 Whether to constrain the agent panel content to a maximum width, centering it when the panel is wider, for optimal readability.	限制智能体面板内容的最大宽度，面板较宽时将内容居中，方便阅读。
-Whether to constrain the markdown preview content to a maximum width, centering it when the pane is wider, for optimal readability.	限制 Markdown 预览内容的最大宽度，窗格较宽时将内容居中，方便阅读。
 Whether to disable all AI features in Luma.	禁用所有 AI 功能。
 Whether to display inline and alongside documentation for items in the completions menu.	在补全菜单内和菜单旁显示补全项的文档。
 Whether to enable automatic language detection in unsaved buffers.	自动检测未保存缓冲区使用的语言。
@@ -4067,6 +4105,7 @@ Which side of the window the Threads Sidebar appears on.	选择会话侧边栏�
 Which-key Menu	Which-key 菜单
 Whitespace	空白字符
 Whole Word	全字匹配
+Wide	较宽
 Width in pixels of the git diff indicators.	Git 差异标记的宽度，单位为像素。
 Width of the git diff indicators in the gutter. Default scales with the buffer font size.	行号栏中 Git 差异标记的宽度。默认随编辑器字号缩放。
 Wildcards are only allowed as a leading label, e.g. *.github.com.	通配符只能出现在域名开头，例如 *.github.com。
@@ -4140,6 +4179,7 @@ Your organization is on a Delta plan. Create a new organization to subscribe to 
 Your saved model is unavailable. Choose another model in the Agent panel.	已保存的模型不可用，请在智能体面板中选择其他模型。
 Your settings are out of date, and need to be updated.	设置已过期，需要更新。
 Your settings file is out of date, automatic migration failed	设置文件已过期，自动迁移失败
+Zed Account	Zed 账户
 Zed Predictions	Zed 预测
 Zed's edit predictions not included in the Free plan.	免费套餐不包含 Zed 编辑预测。
 Zed's hosted models are disabled by your organization's configuration.	你的组织已禁用 Zed 托管模型。

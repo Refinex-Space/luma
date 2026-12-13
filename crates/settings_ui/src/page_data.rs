@@ -449,7 +449,7 @@ fn general_page(cx: &App) -> SettingsPage {
             SettingsPageItem::SectionHeader("Privacy"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Telemetry Diagnostics",
-                description: "Send debug information like crash reports.",
+                description: "Send crash reports to the reporting service configured for this build, if available.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("telemetry.diagnostics"),
@@ -471,7 +471,7 @@ fn general_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Telemetry Metrics",
-                description: "Send anonymized usage data like what languages you're using Luma with.",
+                description: "Send usage data and device identifiers to the configured server (Zed by default).",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("telemetry.metrics"),
@@ -1603,6 +1603,41 @@ fn appearance_page() -> SettingsPage {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum MarkdownWidth {
+    Default,
+    Wide,
+    Full,
+    Custom,
+}
+
+impl MarkdownWidth {
+    fn pick(settings: &SettingsContent) -> Option<&Self> {
+        let preview = settings.markdown_preview.as_ref()?;
+        match (
+            preview.limit_content_width,
+            preview.max_width.map(|width| width.0),
+        ) {
+            (Some(false), _) => Some(&Self::Full),
+            (_, Some(1120.)) => Some(&Self::Wide),
+            (_, Some(800.)) | (Some(true), None) => Some(&Self::Default),
+            (_, Some(_)) => Some(&Self::Custom),
+            (None, None) => None,
+        }
+    }
+
+    fn write(settings: &mut SettingsContent, value: Option<Self>) {
+        let preview = settings.markdown_preview.get_or_insert_default();
+        preview.limit_content_width = value.map(|width| width != Self::Full);
+        match value {
+            Some(Self::Default) => preview.max_width = Some(800.0.into()),
+            Some(Self::Wide) => preview.max_width = Some(1120.0.into()),
+            Some(Self::Full | Self::Custom) => {}
+            None => preview.max_width = None,
+        }
+    }
+}
+
 fn markdown_page() -> SettingsPage {
     fn markdown_preview_font_section() -> [SettingsPageItem; 5] {
         [
@@ -1841,24 +1876,13 @@ fn markdown_page() -> SettingsPage {
             SettingsPageItem::DynamicItem(DynamicItem {
                 discriminant: SettingItem {
                     files: USER,
-                    title: "Limit Markdown Preview Width",
-                    description: "Whether to constrain the markdown preview content to a maximum width, centering it when the pane is wider, for optimal readability.",
-                    field: Box::new(SettingField::<bool> {
+                    title: "Document Width",
+                    description: "Set the text width for Markdown preview and writing. Full width keeps a margin on both sides.",
+                    field: Box::new(SettingField {
                         organization_override: None,
                         json_path: Some("markdown_preview.limit_content_width"),
-                        pick: |settings_content| {
-                            settings_content
-                                .markdown_preview
-                                .as_ref()?
-                                .limit_content_width
-                                .as_ref()
-                        },
-                        write: |settings_content, value, _| {
-                            settings_content
-                                .markdown_preview
-                                .get_or_insert_default()
-                                .limit_content_width = value;
-                        },
+                        pick: MarkdownWidth::pick,
+                        write: |settings, value, _| MarkdownWidth::write(settings, value),
                     }),
                     metadata: None,
                 },
@@ -4361,7 +4385,7 @@ fn search_and_files_page() -> SettingsPage {
             SettingsPageItem::SectionHeader("File Scan"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "File Scan Exclusions",
-                description: "Files or globs of files that will be excluded by Zed entirely. They will be skipped during file scans, file searches, and not be displayed in the project file tree. Takes precedence over \"File Scan Inclusions\"",
+                description: "Files or globs of files that will be excluded by Luma entirely. They will be skipped during file scans, file searches, and not be displayed in the project file tree. Takes precedence over \"File Scan Inclusions\"",
                 field: Box::new(
                     SettingField {
                         organization_override: None,
@@ -4384,7 +4408,7 @@ fn search_and_files_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "File Scan Inclusions",
-                description: "Files or globs of files that will be included by Zed, even when ignored by git. This is useful for files that are not tracked by git, but are still important to your project. Note that globs that are overly broad can slow down Zed's file scanning. \"File Scan Exclusions\" takes precedence over these inclusions",
+                description: "Files or globs of files that will be included by Luma, even when ignored by git. This is useful for files that are not tracked by git, but are still important to your project. Note that globs that are overly broad can slow down Luma's file scanning. \"File Scan Exclusions\" takes precedence over these inclusions",
                 field: Box::new(
                     SettingField {
                         organization_override: None,
@@ -4869,8 +4893,8 @@ fn window_and_layout_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Show Sign In",
-                description: "Show the sign in button in the titlebar.",
+                title: "Show GitHub Sign In",
+                description: "Show the GitHub sign-in button in the title bar.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("title_bar.show_sign_in"),
@@ -4907,8 +4931,8 @@ fn window_and_layout_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Show User Picture",
-                description: "Show user picture in the titlebar.",
+                title: "Show GitHub Avatar",
+                description: "Show your GitHub avatar in the title bar.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("title_bar.show_user_picture"),
@@ -9415,9 +9439,10 @@ fn collaboration_page() -> SettingsPage {
 }
 
 fn ai_page(cx: &App) -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 8] {
+    fn general_section() -> [SettingsPageItem; 9] {
         [
             SettingsPageItem::SectionHeader("General"),
+            SettingsPageItem::ZedAccount,
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Disable AI",
                 description: "Whether to disable all AI features in Luma.",
@@ -12102,6 +12127,29 @@ fn write_helix_mode_inner(settings: &mut SettingsContent, value: Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_width_presets_use_existing_settings() {
+        let mut settings = SettingsContent::default();
+        settings.markdown_preview.get_or_insert_default().max_width = Some(923.0.into());
+        assert_eq!(MarkdownWidth::pick(&settings), Some(&MarkdownWidth::Custom));
+        for (preset, limited, pixels) in [
+            (MarkdownWidth::Full, false, 923.),
+            (MarkdownWidth::Wide, true, 1120.),
+            (MarkdownWidth::Default, true, 800.),
+        ] {
+            MarkdownWidth::write(&mut settings, Some(preset));
+            let preview = settings
+                .markdown_preview
+                .as_ref()
+                .expect("Markdown settings");
+            assert_eq!(preview.limit_content_width, Some(limited));
+            assert_eq!(preview.max_width, Some(pixels.into()));
+            assert_eq!(MarkdownWidth::pick(&settings), Some(&preset));
+        }
+        MarkdownWidth::write(&mut settings, None);
+        assert_eq!(MarkdownWidth::pick(&settings), None);
+    }
 
     #[test]
     fn test_write_vim_helix_mode() {

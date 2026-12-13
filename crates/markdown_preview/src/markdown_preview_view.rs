@@ -2482,7 +2482,8 @@ impl Render for MarkdownPreviewView {
                                 .overflow_y_scroll()
                                 .track_scroll(&self.scroll_handle)
                                 .restrict_scroll_to_axis()
-                                .p_4()
+                                .pt_4()
+                                .px(px(24.))
                                 .pb(px(56.))
                                 .when(
                                     MarkdownPreviewSettings::get_global(cx).show_table_of_contents
@@ -2927,6 +2928,54 @@ mod tests {
     };
 
     use super::{MarkdownPreviewView, open_preview_url, reset_persisted_font_size};
+
+    #[gpui::test]
+    async fn document_width_in_preview_and_writing(cx: &mut TestAppContext) {
+        let (window, _) = open_markdown_file(cx, "width.md", "# Heading\n\nParagraph").await;
+        let preview = open_preview_for_active_editor(cx, &window);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        for writing in [false, true] {
+            if writing {
+                preview.update_in(visual, |view, window, cx| {
+                    view.toggle_writing_mode(window, cx)
+                });
+            }
+            for (width, limit) in [
+                (1500., Some(800.)),
+                (1500., Some(1120.)),
+                (1500., None),
+                (480., None),
+                (480., Some(1120.)),
+            ] {
+                visual.simulate_resize(gpui::size(px(width), px(620.)));
+                visual.update(|_, cx| {
+                    settings::SettingsStore::update_global(cx, |store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            let preview = settings.markdown_preview.get_or_insert_default();
+                            preview.limit_content_width = Some(limit.is_some());
+                            preview.max_width = limit.map(Into::into);
+                        });
+                    });
+                });
+                visual.run_until_parked();
+                let pane = visual.debug_bounds("document-pane").expect("pane");
+                let content = visual
+                    .debug_bounds("markdown-document-content")
+                    .expect("content");
+                assert!(
+                    content.left() - pane.left() >= px(24.),
+                    "{content:?} in {pane:?}"
+                );
+                assert!(pane.right() - content.right() >= px(40.));
+                let available = pane.size.width - px(64.);
+                let expected = limit.map_or(available, |limit| available.min(px(limit)));
+                assert!(
+                    (content.size.width - expected).abs() <= px(1.),
+                    "{content:?} in {pane:?}, limit {limit:?}, writing {writing}"
+                );
+            }
+        }
+    }
 
     #[gpui::test]
     async fn document_tables_fill_the_page_and_standalone_images_are_centered(

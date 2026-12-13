@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
 
+pub mod github_account;
 mod llm_token;
 mod local_proxy;
 mod proxy;

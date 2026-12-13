@@ -2738,33 +2738,15 @@ impl CollabPanel {
             "Work with your team in realtime with collaborative editing, voice, shared notes and more.",
         );
 
-        // Two distinct "not connected" states:
-        //   - Authenticated (has credentials): user just needs to connect.
-        //   - Unauthenticated (no credentials): user needs to sign in via GitHub.
         let is_authenticated = self.client.user_id().is_some();
         let status = *self.client.status().borrow();
         let is_busy = status.is_signing_in();
 
-        let (button_id, button_label, button_icon) = if is_authenticated {
-            (
-                "connect",
-                if is_busy {
-                    ui::t("Connecting…")
-                } else {
-                    ui::t("Connect")
-                },
-                IconName::Public,
-            )
-        } else {
-            (
-                "sign_in",
-                if is_busy {
-                    ui::t("Signing in…")
-                } else {
-                    ui::t("Sign In with GitHub")
-                },
-                IconName::Github,
-            )
+        let (button_id, button_label) = match (is_authenticated, is_busy) {
+            (true, true) => ("connect", ui::t("Connecting…")),
+            (true, false) => ("connect", ui::t("Connect")),
+            (false, true) => ("sign_in", ui::t("Signing in to Zed…")),
+            (false, false) => ("sign_in", ui::t("Sign In to Zed")),
         };
 
         v_flex()
@@ -2778,7 +2760,7 @@ impl CollabPanel {
             .child(
                 Button::new(button_id, button_label)
                     .label_size(LabelSize::Small)
-                    .start_icon(Icon::new(button_icon).color(Color::Muted))
+                    .start_icon(Icon::new(IconName::Public).color(Color::Muted))
                     .style(ButtonStyle::Outlined)
                     .disabled(is_busy)
                     .on_click(cx.listener(|this, _, window, cx| {

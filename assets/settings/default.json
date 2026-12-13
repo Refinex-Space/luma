@@ -649,11 +649,11 @@
     "show_project_items": true,
     // Whether to show onboarding banners in the titlebar.
     "show_onboarding_banner": true,
-    // Whether to show user picture in the titlebar.
+    // Whether to show your GitHub avatar in the title bar.
     "show_user_picture": true,
     // Whether to show the user menu in the titlebar.
     "show_user_menu": true,
-    // Whether to show the sign in button in the titlebar.
+    // Whether to show the GitHub sign-in button in the title bar.
     "show_sign_in": true,
     // Whether to show the menus in the titlebar.
     "show_menus": false,
@@ -1762,12 +1762,12 @@
   //
   // Default: true
   "word_diff_enabled": true,
-  // Control what info is collected by Luma.
+  // Optional client telemetry.
   "telemetry": {
-    // Send debug info like crash reports.
-    "diagnostics": true,
-    // Send anonymized usage data like what languages you're using Luma with.
-    "metrics": true,
+    // Send crash reports to the endpoint configured for this build, if available.
+    "diagnostics": false,
+    // Send usage data and device identifiers to the configured server (Zed by default).
+    "metrics": false,
     // Allow sending requests to Anthropic models that cannot be offered with
     // Zero Data Retention
     "anthropic_retention": false,
