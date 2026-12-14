@@ -34,7 +34,8 @@ async fn database_bridge_opens_real_sqlite_result_and_expires_on_revoke(cx: &mut
         host: String::new(),
         port: 0,
         user: String::new(),
-        tls: false,
+        tls: false.into(),
+        ca_cert: String::new(),
         production: false,
         read_only: false,
     };
@@ -312,7 +313,8 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
             .into(),
             production: false,
             read_only: false,
-            tls: false,
+            tls: false.into(),
+            ca_cert: String::new(),
         };
         let object = format!("ui_{}", source.id.simple());
         let marker = format!("data_{}", Uuid::new_v4().simple());
@@ -327,12 +329,16 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
                 format!("SELECT marker FROM {object} WHERE id=1"),
             ),
         };
-        let session = Session::new(source.clone(), Grant::None);
+        let mut configured = source.clone();
+        if matches!(engine, Engine::Mysql | Engine::Mariadb) {
+            configured.database.clear();
+        }
+        let session = Session::new(configured.clone(), Grant::None);
         keychain
             .state
             .lock()
             .keys
-            .insert(source.credential_key(), secret.as_bytes().to_owned());
+            .insert(configured.credential_key(), secret.as_bytes().to_owned());
         cx.update(|window, cx| {
             DatabasePanel::execute(
                 session.clone(),
@@ -349,7 +355,7 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
         .expect("test connection");
         panel.update(cx, |panel, _| {
             panel.sources.push(Saved {
-                source: source.clone(),
+                source: configured.clone(),
                 credential: true,
                 group: "integration".into(),
             });
@@ -364,6 +370,34 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
                 },
             );
         });
+        if configured.lists_databases() {
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    panel.connect(configured.clone(), String::new(), 0, window, cx);
+                    panel.refresh.take().expect("load visible databases")
+                })
+                .await;
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    let current = panel.connections.get(&source.id).expect("server");
+                    assert!(
+                        current
+                            .page
+                            .rows
+                            .iter()
+                            .any(|row| row.first().and_then(Option::as_deref) == Some("luma"))
+                    );
+                    panel.switch_database(&configured, "luma".into(), window, cx);
+                    panel.refresh.take().expect("load tables")
+                })
+                .await;
+            panel.read_with(cx, |panel, _| {
+                assert!(panel.session(&configured).is_err());
+                let (selected, _) = panel.session(&source).expect("selected database");
+                assert_eq!(selected.configured_source(), &configured);
+                assert_eq!(selected.grant(), Grant::None);
+            });
+        }
         let input = |action, text: String| DatabaseInput {
             action,
             source_id: Some(source.id.to_string()),
@@ -414,6 +448,31 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
                 .active_item(cx)
                 .is_some_and(|item| item.tab_content_text(0, cx).contains(engine.label()))
         }));
+        if configured.lists_databases() {
+            let (previous, _) = panel
+                .read_with(cx, |panel, _| panel.session(&source))
+                .expect("authorized session");
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    panel.switch_database(&source, String::new(), window, cx);
+                    panel.refresh.take().expect("return to databases")
+                })
+                .await;
+            assert!(!previous.active());
+            panel.read_with(cx, |panel, _| {
+                assert!(panel.session(&source).is_err());
+                assert_eq!(
+                    panel.session(&configured).expect("instance").0.grant(),
+                    Grant::None
+                );
+                assert!(!panel.catalogs.contains_key(&source.id));
+            });
+            assert!(
+                submit(input(DatabaseAction::Catalog, String::new()), cx)
+                    .await
+                    .is_err()
+            );
+        }
         panel.update(cx, |panel, _| panel.disconnect(source.id));
         assert!(
             !std::fs::read_to_string(&audit)

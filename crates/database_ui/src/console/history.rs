@@ -15,8 +15,35 @@ fn key_for(target: &str) -> String {
     format!("database.history.{target}")
 }
 
-pub(crate) async fn clear(store: &KeyValueStore, target: &str) -> anyhow::Result<()> {
+fn history_scope(id: uuid::Uuid) -> String {
+    format!("database.history.{id}")
+}
+
+fn read_history(
+    store: &KeyValueStore,
+    id: uuid::Uuid,
+    key: &str,
+) -> anyhow::Result<Option<String>> {
+    match store.scoped(&history_scope(id)).read(key)? {
+        Some(entries) => Ok(Some(entries)),
+        None => store.read_kvp(key),
+    }
+}
+
+pub(crate) async fn clear(
+    store: &KeyValueStore,
+    id: uuid::Uuid,
+    target: &str,
+    all_databases: bool,
+) -> anyhow::Result<()> {
     let _guard = WRITER.lock().await;
+    let namespace = history_scope(id);
+    let history = store.scoped(&namespace);
+    if all_databases {
+        history.delete_all().await?;
+    } else {
+        history.delete(key_for(target)).await?;
+    }
     store.delete_kvp(key_for(target)).await
 }
 
@@ -134,7 +161,8 @@ impl Console {
             if !session.active() {
                 return Ok(());
             }
-            let json = store.read_kvp(&key)?.unwrap_or_else(|| "[]".into());
+            let id = session.source().id;
+            let json = read_history(&store, id, &key)?.unwrap_or_else(|| "[]".into());
             let mut entries: Vec<Entry> = serde_json::from_str(&json)?;
             entries.retain(|entry| entry.statement != statement);
             entries.truncate(49);
@@ -149,7 +177,10 @@ impl Console {
                         .as_secs(),
                 },
             );
-            store.write_kvp(key, serde_json::to_string(&entries)?).await
+            store
+                .scoped(&history_scope(id))
+                .write(key, serde_json::to_string(&entries)?)
+                .await
         })
         .detach_and_log_err(cx);
     }
@@ -166,8 +197,7 @@ impl Console {
                 Tooltip::text(ui::t("Query history")),
             )
             .menu(move |window, cx| {
-                let entries = KeyValueStore::global(cx)
-                    .read_kvp(&key)
+                let entries = read_history(&KeyValueStore::global(cx), source.id, &key)
                     .log_err()
                     .flatten()
                     .and_then(|json| serde_json::from_str::<Vec<Entry>>(&json).log_err())
@@ -203,6 +233,7 @@ impl Console {
                     menu.separator()
                         .entry(ui::t("Clear query history"), None, move |window, cx| {
                             let target = source.credential_key();
+                            let id = source.id;
                             let prompt = window.prompt(
                                 gpui::PromptLevel::Warning,
                                 ui::t("Clear query history"),
@@ -213,7 +244,9 @@ impl Console {
                             let store = KeyValueStore::global(cx);
                             let panel = panel.downgrade();
                             cx.spawn(async move |cx| {
-                                if prompt.await == Ok(1) && clear(&store, &target).await.is_err() {
+                                if prompt.await == Ok(1)
+                                    && clear(&store, id, &target, false).await.is_err()
+                                {
                                     panel
                                         .update(cx, |panel, cx| {
                                             panel.error(ui::t("Cannot clear query history"));
@@ -248,7 +281,27 @@ mod tests {
                 .await
                 .expect("seed history");
         }
-        clear(&store, "primary").await.expect("clear history");
+        let id = uuid::Uuid::new_v4();
+        let namespace = history_scope(id);
+        let history = store.scoped(&namespace);
+        for target in ["primary", "sibling"] {
+            history
+                .write(key_for(target), "[]".into())
+                .await
+                .expect("scoped history");
+        }
+        clear(&store, id, "primary", false)
+            .await
+            .expect("clear history");
+        assert_eq!(
+            read_history(&store, id, &key_for("primary")).expect("read"),
+            None
+        );
+        assert!(history.read(&key_for("sibling")).expect("read").is_some());
+        clear(&store, id, "primary", true)
+            .await
+            .expect("remove source");
+        assert!(history.read(&key_for("sibling")).expect("read").is_none());
         assert_eq!(store.read_kvp(&key_for("primary")).expect("read"), None);
         assert_eq!(
             store

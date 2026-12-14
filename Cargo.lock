@@ -4774,6 +4774,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+ "windows 0.62.2",
  "zed-reqwest",
  "zeroize",
 ]
@@ -17804,10 +17805,10 @@ dependencies = [
  "indexmap 2.14.2",
  "log",
  "memchr",
+ "native-tls",
  "once_cell",
  "percent-encoding",
  "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -23245,7 +23246,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.35.0"
+version = "1.36.0"
 dependencies = [
  "acp_thread",
  "acp_tools",

@@ -443,7 +443,8 @@ mod tests {
                 .join("database.sqlite")
                 .to_string_lossy()
                 .into_owned(),
-            tls: false,
+            tls: false.into(),
+            ca_cert: String::new(),
             production: false,
             read_only: false,
         };

@@ -16,7 +16,7 @@ pub use sql::completion::{
 pub use sql::console::{SqlConsole, sql_statement_ranges};
 pub use sql::language::{SqlAnalysis, SqlDiagnostic, analyze_sql, format_sql, format_sql_script};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -81,6 +81,38 @@ impl Engine {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TlsMode {
+    Disabled,
+    VerifyIdentity,
+    Preferred,
+    Required,
+    VerifyCa,
+}
+
+impl From<bool> for TlsMode {
+    fn from(verified: bool) -> Self {
+        if verified {
+            Self::VerifyIdentity
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+fn deserialize_tls<'de, D: serde::Deserializer<'de>>(input: D) -> Result<TlsMode, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Legacy(bool),
+        Mode(TlsMode),
+    }
+    Ok(match Stored::deserialize(input)? {
+        Stored::Legacy(verified) => verified.into(),
+        Stored::Mode(mode) => mode,
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
@@ -93,7 +125,10 @@ pub struct Source {
     pub port: u16,
     pub user: String,
     pub database: String,
-    pub tls: bool,
+    #[serde(deserialize_with = "deserialize_tls")]
+    pub tls: TlsMode,
+    #[serde(default)]
+    pub ca_cert: String,
     pub read_only: bool,
     pub production: bool,
 }
@@ -137,8 +172,65 @@ impl Risk {
 }
 
 impl Source {
+    pub fn requires_transport_confirmation(&self) -> bool {
+        self.engine != Engine::Sqlite
+            && self.tls != TlsMode::VerifyIdentity
+            && !matches!(self.route, Route::Ssh { .. })
+            && (!matches!(self.host.as_str(), "localhost" | "127.0.0.1")
+                || matches!(&self.route, Route::Cluster { peers } if peers.split(',').any(|node| {
+                    node.trim().rsplit_once(':').is_some_and(|(host, _)| !matches!(host, "localhost" | "127.0.0.1"))
+                })))
+    }
+
+    pub fn lists_databases(&self) -> bool {
+        matches!(self.engine, Engine::Mysql | Engine::Mariadb) && self.database.is_empty()
+    }
+
+    async fn ca_pem(&self) -> Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt as _;
+        if self.ca_cert.is_empty() {
+            return Ok(None);
+        }
+        let error = "Cannot read CA certificate";
+        let metadata = tokio::fs::metadata(&self.ca_cert).await.context(error)?;
+        let limit = 1024 * 1024;
+        ensure!(metadata.is_file() && metadata.len() <= limit, error);
+        let mut pem = Vec::new();
+        tokio::fs::File::open(&self.ca_cert)
+            .await
+            .context(error)?
+            .take(limit + 1)
+            .read_to_end(&mut pem)
+            .await
+            .context(error)?;
+        ensure!(
+            pem.len() <= limit as usize
+                && reqwest::Certificate::from_pem_bundle(&pem).is_ok_and(|certs| !certs.is_empty()),
+            "Invalid CA certificate"
+        );
+        Ok(Some(pem))
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.route.validate(self)?;
+        ensure!(
+            matches!(self.tls, TlsMode::Disabled | TlsMode::VerifyIdentity)
+                || matches!(
+                    self.engine,
+                    Engine::Mysql | Engine::Mariadb | Engine::Postgres
+                ),
+            "Unsupported TLS mode"
+        );
+        ensure!(
+            self.ca_cert.is_empty()
+                || (matches!(self.tls, TlsMode::VerifyIdentity | TlsMode::VerifyCa)
+                    && Path::new(&self.ca_cert).is_absolute()
+                    && !self.ca_cert.starts_with("//")
+                    && !self.ca_cert.starts_with(r"\\")
+                    && self.ca_cert.len() <= 4096
+                    && !self.ca_cert.chars().any(char::is_control)),
+            "Choose a local CA certificate file"
+        );
         ensure!(
             !self.name.trim().is_empty() && self.name.len() <= 128,
             "Enter a data source name"
@@ -171,7 +263,7 @@ impl Source {
                 "Enter a host name and port"
             );
             ensure!(
-                self.tls || self.host == "127.0.0.1" || self.host == "localhost",
+                self.engine != Engine::Elasticsearch || !self.requires_transport_confirmation(),
                 "Remote connections require verified TLS"
             );
             ensure!(
@@ -181,14 +273,11 @@ impl Source {
             );
             match self.engine {
                 Engine::Redis => ensure!(
-                    self.database.parse::<u32>().is_ok(),
+                    self.database.is_empty() || self.database.parse::<u32>().is_ok(),
                     "Enter a Redis database number"
                 ),
                 Engine::Elasticsearch => (),
-                _ => ensure!(
-                    !self.database.is_empty() && !self.user.is_empty(),
-                    "Enter a database and user name"
-                ),
+                _ => ensure!(!self.user.trim().is_empty(), "Enter a user name"),
             }
         }
         Ok(())
@@ -201,13 +290,29 @@ impl Source {
             digest.update([0]);
         }
         digest.update(self.port.to_be_bytes());
-        digest.update([u8::from(self.tls)]);
+        // Existing keychain entries used a single 0/1 byte for TLS.
+        digest.update([match self.tls {
+            TlsMode::Disabled => 0,
+            TlsMode::VerifyIdentity => 1,
+            TlsMode::Preferred => 2,
+            TlsMode::Required => 3,
+            TlsMode::VerifyCa => 4,
+        }]);
+        if !self.ca_cert.is_empty() {
+            digest.update(b"ca\0");
+            digest.update(self.ca_cert.as_bytes());
+            digest.update([0]);
+        }
         self.route.bind(&mut digest);
         format!("luma-database://{}/{:x}", self.id, digest.finalize())
     }
 
     pub fn risk(&self, op: &Operation) -> Result<Risk> {
         self.validate()?;
+        ensure!(
+            !self.lists_databases() || matches!(op, Operation::Test | Operation::Catalog { .. }),
+            "Select a database first"
+        );
         let text = match op {
             Operation::Catalog { filter, .. } => filter,
             Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_) => {
@@ -454,6 +559,7 @@ pub enum Actor {
 pub struct Session {
     pub id: Uuid,
     source: Source,
+    configured: Option<Arc<Source>>,
     grant: Grant,
     active: Arc<AtomicBool>,
 }
@@ -463,6 +569,7 @@ impl Session {
         Self {
             id: Uuid::new_v4(),
             source,
+            configured: None,
             grant,
             active: Arc::new(AtomicBool::new(true)),
         }
@@ -476,6 +583,30 @@ impl Session {
     }
     pub fn source(&self) -> &Source {
         &self.source
+    }
+    pub fn configured_source(&self) -> &Source {
+        self.configured.as_deref().unwrap_or(&self.source)
+    }
+
+    pub fn select_database(&self, database: String) -> Result<Self> {
+        ensure!(
+            self.active() && matches!(self.source.engine, Engine::Mysql | Engine::Mariadb),
+            "Cannot switch databases"
+        );
+        let mut source = self.source.clone();
+        source.database = database;
+        source.validate()?;
+        let mut next = Self::new(source, Grant::None);
+        // Only the catalog can change. The keychain entry stays bound to the saved endpoint.
+        next.configured = Some(Arc::new(self.configured_source().clone()));
+        Ok(next)
+    }
+
+    pub fn renew(&self, grant: Grant) -> Self {
+        Self {
+            configured: self.configured.clone(),
+            ..Self::new(self.source.clone(), grant)
+        }
     }
     pub fn grant(&self) -> Grant {
         self.grant
@@ -705,7 +836,41 @@ impl Request {
             )),
             Ok(Err(error)) => {
                 let diagnostic = format!("{error:#}").to_ascii_lowercase();
-                let reason = if [
+                let source = self.session.source();
+                let testing = matches!(self.operation, Operation::Test);
+                let reason = if diagnostic.contains("ca certificate") {
+                    "Cannot load CA certificate. Check the PEM file"
+                } else if diagnostic.contains("does not support tls")
+                    || diagnostic.contains("does not support ssl")
+                    || diagnostic.contains("require_secure_transport")
+                    || diagnostic.contains("insecure transport")
+                {
+                    "TLS mode is incompatible with the server"
+                } else if diagnostic.contains("tls")
+                    || diagnostic.contains("certificate")
+                    || diagnostic.contains("invalid peer")
+                    || diagnostic.contains("invalidcontenttype")
+                {
+                    "TLS validation failed. Check host and certificate"
+                } else if source.engine == Engine::Redis
+                    && (diagnostic.contains("db index")
+                        || diagnostic.contains("refused to switch database")
+                        || diagnostic.contains("select failed")
+                        || diagnostic.contains("invalid db"))
+                {
+                    "Redis rejected the database number"
+                } else if diagnostic.contains("unknown database")
+                    || diagnostic.contains("3d000")
+                    || diagnostic.contains("database")
+                        && diagnostic.contains("does not exist")
+                        && testing
+                {
+                    "Database not found. Check the default database"
+                } else if diagnostic.contains("noperm")
+                    || diagnostic.contains("denied for user") && diagnostic.contains("to database")
+                {
+                    "Database permission denied"
+                } else if [
                     "password",
                     "authentication",
                     "access denied",
@@ -718,16 +883,24 @@ impl Request {
                 .any(|word| diagnostic.contains(word))
                 {
                     "Authentication failed. Check user and credentials"
-                } else if diagnostic.contains("tls") || diagnostic.contains("certificate") {
-                    "TLS validation failed. Check host and certificate"
+                } else if diagnostic.contains("ssh")
+                    || testing && matches!(source.route, Route::Ssh { .. })
+                {
+                    "Check OpenSSH, the trusted host key, SSH agent and database port"
                 } else if diagnostic.contains("refused") || diagnostic.contains("connect") {
                     "Connection failed. Check host and port"
                 } else if diagnostic.contains("syntax") {
                     "Syntax error. Check the database dialect"
                 } else if diagnostic.contains("permission") || diagnostic.contains("forbidden") {
                     "Database permission denied"
-                } else if matches!(self.operation, Operation::Test) {
-                    "Cannot open database. Check the database name or file"
+                } else if testing {
+                    match source.engine {
+                        Engine::Redis => {
+                            "Redis connection failed. Check the port, TLS mode and authentication"
+                        }
+                        Engine::Sqlite => "Cannot open database. Check the database name or file",
+                        _ => "Connection failed. Check host, port and TLS mode",
+                    }
                 } else {
                     "Database operation failed. Check object, permissions and syntax"
                 };

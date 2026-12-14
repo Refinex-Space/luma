@@ -411,12 +411,15 @@ impl SchemaView {
                     .read(cx)
                     .sources
                     .iter()
-                    .filter(|saved| {
-                        saved.source.id != id
-                            && saved.source.engine.is_sql()
-                            && panel.read(cx).session(&saved.source).is_ok()
+                    .filter_map(|saved| panel.read(cx).connections.get(&saved.source.id))
+                    .map(|connection| connection.session.source())
+                    .filter(|source| {
+                        source.id != id
+                            && source.engine.is_sql()
+                            && !source.lists_databases()
+                            && panel.read(cx).session(source).is_ok()
                     })
-                    .map(|saved| saved.source.clone())
+                    .cloned()
                     .collect::<Vec<_>>();
                 Some(ContextMenu::build(window, cx, |mut menu, _, _| {
                     if candidates.is_empty() {
@@ -670,7 +673,8 @@ mod tests {
                 host: String::new(),
                 port: 0,
                 user: String::new(),
-                tls: false,
+                tls: false.into(),
+                ca_cert: String::new(),
                 read_only: false,
                 production: false,
                 database: file.to_string_lossy().into_owned(),

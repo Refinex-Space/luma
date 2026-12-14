@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use database_core::{Actor, Engine, Grant, Operation, Page, Request, Risk, Session, Source};
 use std::{
     env, fs,
@@ -29,7 +29,8 @@ fn source(engine: Engine, database: String) -> Source {
             _ => "luma".into(),
         },
         database,
-        tls: false,
+        tls: false.into(),
+        ca_cert: String::new(),
         read_only: false,
         production: false,
     }
@@ -244,7 +245,7 @@ async fn exercise(target: Source, directory: &Path, secret: Zeroizing<String>) -
         // None of the fixtures has a trusted certificate for its loopback address.
         let verified = Session::new(
             Source {
-                tls: true,
+                tls: true.into(),
                 ..target.clone()
             },
             Grant::None,
@@ -611,5 +612,79 @@ async fn schema_projection_does_not_share_default_literals() -> Result<()> {
         );
     }
     assert!(page.agent_summary(true).to_string().contains("role"));
+    Ok(())
+}
+
+#[test]
+fn direct_connection_defaults_are_engine_specific() -> Result<()> {
+    for engine in [
+        Engine::Mysql,
+        Engine::Mariadb,
+        Engine::Postgres,
+        Engine::Redis,
+    ] {
+        let mut target = source(engine, String::new());
+        target.host = "192.0.2.1".into();
+        target.validate()?;
+        assert_eq!(target.risk(&Operation::Test)?, Risk::Metadata);
+        if engine == Engine::Redis {
+            target.database = "invalid".into();
+            assert!(target.validate().is_err());
+        } else {
+            target.user.clear();
+            assert!(target.validate().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_tls_keeps_identity_and_keychain_scope() -> Result<()> {
+    use database_core::TlsMode;
+    for verified in [true, false] {
+        let mut original = source(Engine::Mysql, "books".into());
+        original.tls = verified.into();
+        let mut json = serde_json::to_value(&original)?;
+        let fields = json.as_object_mut().context("source fields")?;
+        fields.remove("ca_cert");
+        fields.insert("tls".into(), verified.into());
+        let mut loaded: Source = serde_json::from_value(json)?;
+        assert_eq!(loaded, original);
+        assert_eq!(loaded.credential_key(), original.credential_key());
+        loaded.tls = TlsMode::Required;
+        assert_ne!(loaded.credential_key(), original.credential_key());
+        loaded.tls = TlsMode::VerifyIdentity;
+        let previous = loaded.credential_key();
+        loaded.ca_cert = std::env::temp_dir()
+            .join("root.pem")
+            .to_string_lossy()
+            .into_owned();
+        assert_ne!(loaded.credential_key(), previous);
+        assert_eq!(
+            serde_json::from_slice::<Source>(&serde_json::to_vec(&loaded)?)?,
+            loaded
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mysql_database_selection_does_not_transfer_agent_grants() -> Result<()> {
+    let saved = source(Engine::Mysql, String::new());
+    let root = Session::new(saved.clone(), Grant::None);
+    assert!(saved.risk(&Operation::Query("SELECT 1".into())).is_err());
+    let first = root.select_database("first".into())?.renew(Grant::Data);
+    let second = first.select_database("second".into())?;
+    assert_eq!(second.grant(), Grant::None);
+    assert_ne!(
+        first.source().credential_key(),
+        second.source().credential_key()
+    );
+    assert_eq!(second.configured_source(), &saved);
+    assert_eq!(second.renew(Grant::Metadata).configured_source(), &saved);
+    assert!(second.select_database("invalid\0db".into()).is_err());
+    first.close();
+    assert!(first.select_database("another".into()).is_err());
+    assert!(second.active());
     Ok(())
 }

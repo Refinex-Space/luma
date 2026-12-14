@@ -266,7 +266,7 @@ impl DatabasePanel {
                     connection.columns.clear();
                     connection.revision = Uuid::new_v4();
                     this.results.retain(|entry| entry.session.active());
-                    connection.session = Session::new(source, grant);
+                    connection.session = previous.renew(grant);
                     this.refresh = None;
                     this.status = None;
                     cx.notify();

@@ -35,6 +35,7 @@ A remote operation is already in progress	已有远程操作正在进行
 A unique name used to identify this provider.	用于标识此提供商的唯一名称。
 A worktree creation is already in progress	正在创建工作树
 A worktree with this name already exists	已存在同名工作树
+ACL	ACL
 ACP Docs	ACP 文档
 ACP Registry	ACP 注册表
 AI	AI
@@ -136,6 +137,7 @@ Add your own keys to use AI without signing in.	添加自己的密钥，无需�
 Added to the Agent draft	已添加到智能体草稿
 Additional code actions to run when formatting.	格式化时额外执行的代码操作。
 Admin	管理员
+Advanced	高级
 Advanced Settings	高级设置
 Affected	受影响
 After Delay	延迟后
@@ -183,6 +185,7 @@ All Options	所有选项
 All Servers Operational	所有服务器运行正常
 All conflicts marked as resolved	所有冲突均已标记为已解决
 All data sources	所有数据源
+All databases	所有数据库
 All domains (unrestricted)	所有域名（无限制）
 All highlights are filtered out	已筛除所有高亮项
 All native Agent threads in this workspace can use this source until disconnect. Metadata or sampled data can be sent to your model provider. Changes require separate approval.	此工作区的所有内置智能体会话都可使用该数据源，直至断开。元数据或抽样数据可能发送给模型服务商。每次变更均需单独审批。
@@ -260,6 +263,7 @@ Authenticate	验证身份
 Authenticate To Use	验证身份后使用
 Authenticate to connect this server	连接此服务器需要身份验证
 Authenticating…	正在验证身份…
+Authentication	认证方式
 Authentication Failed	身份验证失败
 Authentication Required	需要验证身份
 Authentication failed. Check user and credentials	身份验证失败，请检查用户名和凭据
@@ -368,6 +372,7 @@ But first, to access models on AWS, you need to:	要访问 AWS 模型，请先�
 Button Layout	按钮布局
 C support is built-in to Luma!	Luma 已内置 C 语言支持！
 C++ support is built-in to Luma!	Luma 已内置 C++ 支持！
+CA certificate	CA 证书
 CLI Default Open Behavior	命令行默认打开方式
 CSS property	CSS 属性
 CSS value	CSS 值
@@ -390,6 +395,7 @@ Cannot create a named worktree in a project with multiple repositories	包含多
 Cannot create worktree: remote connection is not active	无法创建工作树，远程连接未激活
 Cannot drop files on a remote project	无法将文件拖放到远程项目
 Cannot drop local files on a remote SSH/Docker project	无法将本地文件拖放到远程 SSH 或 Docker 项目
+Cannot load CA certificate. Check the PEM file	无法加载 CA 证书，请检查 PEM 文件
 Cannot load saved data sources	无法加载已保存的数据源
 Cannot load the issue file	无法加载问题所在的文件
 Cannot open Dev Container from remote project	无法从远程项目打开开发容器
@@ -404,6 +410,7 @@ Cannot start Code Quality runtime	无法启动代码质量运行环境
 Cannot start OpenSSH	无法启动 OpenSSH
 Cannot start database transaction	无法启动数据库事务
 Cannot store system credentials	无法保存系统凭据
+Cannot switch databases	无法切换数据库
 Cannot verify import target. Refresh and preview again	无法确认导入目标，请刷新后重新预览
 Cannot write database audit log	无法写入数据库审计日志
 Caps lock is on.	大写锁定已开启。
@@ -430,12 +437,14 @@ Character counts at which to show wrap guides in the editor.	指定在编辑器�
 Character counts at which to show wrap guides.	指定在哪些字符列显示换行参考线。
 Chat about anything with no tools.	不使用工具的自由对话。
 Chat about your codebase.	讨论你的代码库。
+Check OpenSSH, the trusted host key, SSH agent and database port	请检查 OpenSSH、受信任的主机密钥、SSH 代理和数据库端口
 Check Out Tracking Branch	检出跟踪分支
 Check for Updates	检查更新
 Check your payment status or contact us at billing-support@zed.dev to continue using this feature.	请检查付款状态或联系 billing-support@zed.dev 以继续使用此功能。
 Checking for Luma Updates…	正在检查 Luma 更新…
 Cherry-Pick	拣选
 Chevron	箭头
+Choose CA certificate	选择 CA 证书
 Choose CSV or JSON	选择 CSV 或 JSON
 Choose File or Folder…	选择文件或文件夹…
 Choose Which Changes to Show	选择要显示的更改
@@ -445,6 +454,7 @@ Choose a base branch	选择目标分支
 Choose a different model or configure other providers to get started	选择其他模型或配置其他服务商以开始使用
 Choose a file or directory in this project	选择此项目中的文件或目录
 Choose a folder name supported on both macOS and Windows.	请选择 macOS 和 Windows 都支持的文件夹名称。
+Choose a local CA certificate file	请选择本地 CA 证书文件
 Choose a static, fixed theme or dynamically select themes based on appearance and light/dark modes.	选择固定主题，或根据外观和明暗模式动态切换主题。
 Choose a supported image file.	请选择支持的图片文件。
 Choose an existing image file	请选择已有的图片文件
@@ -622,6 +632,7 @@ Configure unicode confusables warning	配置 Unicode 易混淆字符警告
 Configured Servers	已配置的服务器
 Confirm	确认
 Confirm Selections	确认选择
+Confirm the connection risk before testing or saving	请先确认连接风险，再测试或保存
 Conflict marked as resolved	冲突已标记为已解决
 Conflict with Accept Keybinding	与接受建议的快捷键冲突
 Conflicts	冲突
@@ -641,6 +652,7 @@ Connecting to kernel...	正在连接内核…
 Connecting…	正在连接…
 Connection Interrupted	连接已中断
 Connection failed. Check host and port	连接失败，请检查主机和端口
+Connection failed. Check host, port and TLS mode	连接失败，请检查主机、端口和 TLS 模式
 Connection lost	连接已断开
 Connection successful	连接成功
 Console	控制台
@@ -659,6 +671,20 @@ Continue	继续
 Continue Iterating	继续迭代
 Continue Program	继续运行程序
 Continue Thread	继续执行线程
+Database not found. Check the default database	未找到数据库，请检查默认数据库
+Databases	数据库
+Default database	默认数据库
+Disabled · Plain TCP	关闭 · 普通 TCP
+Enter a Redis ACL username	请输入 Redis ACL 用户名
+Enter a Redis password or select No auth	请输入 Redis 密码，或选择无认证
+Enter a user name	请输入用户名
+I accept connecting without certificate verification	我接受不验证服务器证书的风险
+I accept sending credentials and data in plaintext	我接受凭据和数据可能以明文传输的风险
+I accept skipping hostname verification	我接受不验证服务器主机名的风险
+I accept that TLS may fall back to plaintext	我接受 TLS 不可用时使用明文连接
+Invalid cluster node	集群节点无效
+Legacy protection	旧版保护
+No auth	无认证
 Open a local preview or control a shared browser tab	打开本地预览或控制已共享的浏览器标签页
 Control characters are not supported in imports	导入数据不能包含控制字符
 Control when to show the active encoding in the status bar.	选择何时在状态栏中显示当前编码。
@@ -2457,6 +2483,8 @@ Option As Meta	将 Option 用作 Meta
 Optional OAuth client ID	可选的 OAuth 客户端 ID
 Optional OAuth client ID used to authenticate with the server.	可选。用于向服务器验证身份的 OAuth 客户端 ID。
 Optional credit packs for additional usage	可选购额外用量包
+Optional · Browse databases	可选，留空浏览所有可访问的库
+Optional · Defaults to username	可选，默认为用户名
 Optionally provide a stash message	输入贮藏说明（可选）
 Options	选项
 Organization	组织
@@ -2559,6 +2587,7 @@ Prefer Lf	优先 LF
 Prefer Line	优先整行
 Preferred Line Length	首选行长度
 Preferred debuggers for this language.	此语言首选的调试器。
+Preferred · May use plain TCP	优先加密 · 允许明文连接
 Prefill Query From Selection	用选中文本预填搜索词
 Prerequisites	前提条件
 Preserve	保留
@@ -2701,7 +2730,9 @@ Redact Private Values	隐藏私密值
 Redis Cluster	Redis 集群
 Redis Cluster requires database 0	Redis 集群要求使用 0 号数据库
 Redis command is too long	Redis 命令过长
+Redis connection failed. Check the port, TLS mode and authentication	Redis 连接失败，请检查端口、TLS 模式和认证方式
 Redis pattern is too long	Redis 匹配模式过长
+Redis rejected the database number	Redis 拒绝了该数据库编号，请检查编号范围
 Redo	重做
 Redo Failed	重做失败
 Redo style change	重做样式更改
@@ -2769,6 +2800,7 @@ Remove from Favorites	从收藏中移除
 Remove from Project	从项目中移除
 Remove from Recent Projects	从最近的项目中移除
 Remove from Window	从窗口中移除
+Remove legacy protection?	解除旧版连接保护？
 Remove the local configuration, query history and saved credential? The database will be kept.	移除本地配置、查询历史和已保存的凭据？数据库将保留。
 Remove the old credential from your system keychain	请从系统钥匙串中移除旧凭据
 Rename	重命名
@@ -2800,6 +2832,7 @@ Request Refused	请求被拒绝
 Request Stop (Activity Unconfirmed)	请求停止（活动状态未确认）
 Request exceeds the 16 KiB limit	请求超出 16 KiB 限制
 Requests	请求
+Required · No certificate verification	强制加密 · 不验证证书
 Required. A unique name used to identify this MCP server.	必填。用于标识此 MCP 服务器的唯一名称。
 Required. A unique name used to identify this agent.	必填。用于标识此智能体的唯一名称。
 Required. Path to the executable that launches the agent.	必填。启动智能体的可执行文件路径。
@@ -2969,6 +3002,8 @@ Save inserted images relative to the document. Missing folders are created autom
 Save the document before importing images	请先保存文档再导入图片
 Save the document locally to choose an image.	请先将文档保存到本地，再选择图片。
 Saved credential missing. Edit the data source	未找到已保存的凭据，请编辑数据源
+Saving allows writes within the account’s permissions. Agent access still requires a separate grant.	保存后可按账号权限写入数据。智能体访问仍需另行授权。
+Saving removes the stored password	保存后将移除已存储的密码
 Saving…	正在保存…
 Scan Symbolic Links	扫描符号链接
 Schema change	结构变更
@@ -3079,6 +3114,7 @@ Select a Debug Session	选择调试会话
 Select a Model	选择模型
 Select a base keymap...	选择基础键位方案…
 Select a branch…	选择分支…
+Select a database first	请先选择数据库
 Select a database identifier	请选择数据库标识符
 Select a different base branch.	请选择其他目标分支。
 Select a kernel...	选择内核…
@@ -3565,6 +3601,9 @@ Syntax Tree	语法树
 Syntax error. Check the database dialect	语法错误，请检查数据库方言
 System	系统
 System Default	系统默认
+System trust store or absolute PEM path	使用系统信任库，或指定 PEM 文件绝对路径
+TLS mode	TLS 模式
+TLS mode is incompatible with the server	TLS 模式与服务器不兼容，请检查服务端加密要求
 TLS validation failed. Check host and certificate	TLS 校验失败，请检查主机和证书
 Tab Bar	标签栏
 Tab Close Position	关闭按钮位置
@@ -3699,6 +3738,7 @@ This binding is overridden by other bindings.	此快捷键已被其他绑定覆�
 This binding is overridden.	此快捷键已被覆盖。
 This buffer contains unsaved edits. Do you want to save it?	此缓冲区包含未保存的编辑。要保存吗？
 This cannot be undone.	此操作无法撤销。
+This change may be irreversible.	此更改可能无法撤销。
 This commit is at the boundary of a shallow clone.	此提交位于浅克隆的边界。
 This data source is read-only	此数据源为只读
 This file has been deleted on disk since you started editing it. Do you want to recreate it?	开始编辑后，此文件已从磁盘删除。要重新创建它吗？
@@ -3916,6 +3956,7 @@ Unsupported Elasticsearch operation. Updates and deletes require the document ve
 Unsupported GPU	不支持此 GPU
 Unsupported Git remote	不支持此 Git 远程仓库
 Unsupported Redis command or range. Use SCAN or a bounded read	不支持此 Redis 命令或范围，请用 SCAN 或有界读取
+Unsupported TLS mode	此数据源不支持该 TLS 模式
 Unsupported media type	不支持的媒体类型
 Unsupported operation. Use WHERE for UPDATE and DELETE	不支持该操作，UPDATE 和 DELETE 需要 WHERE 条件
 Unsupported search option, query or page size	不支持此搜索选项、查询或分页大小
@@ -3963,6 +4004,8 @@ Use System Prompts	使用系统确认对话框
 Use System Window Tabs	使用系统窗口标签页
 Use Zed-hosted models. Other providers and external agents work without a Zed account.	使用 Zed 托管模型时登录。自选模型和外部智能体无需登录 Zed。
 Use a folder relative to the document, such as images/notes or {stem}.assets.	请使用相对于文档的文件夹，例如 images/notes 或 {stem}.assets。
+Use account permissions	使用账号权限
+Use account permissions…	使用账号权限…
 Use debug to log analysis times or warn for warnings and errors.	选择 debug 记录分析耗时，或选择 warn 仅记录警告和错误。
 Use gitignored files when searching.	搜索时包含 Git 忽略的文件。
 Use native OS dialogs for 'Open' and 'Save As'.	使用系统原生对话框打开文件和另存为。
@@ -3991,6 +4034,8 @@ Variables	变量
 Variance or fluctuation in latency	延迟的变化或波动
 Verbose	详细
 Verified TLS	TLS 证书校验
+Verify CA · Skip hostname check	验证 CA · 不检查主机名
+Verify identity · CA and hostname	完整验证 · 检查 CA 和主机名
 Version	版本
 Version Control	版本控制
 Vertical Scroll Margin	垂直滚动边距
