@@ -175,7 +175,7 @@ async fn connect_endpoint(
         {
             bail!("SSH unavailable on this platform");
         }
-    } else if source.tls {
+    } else if source.tls == crate::TlsMode::VerifyIdentity {
         ConnectionAddr::TcpTls {
             host: source.host.clone(),
             port: source.port,
@@ -202,7 +202,18 @@ async fn connect_endpoint(
     let config = AsyncConnectionConfig::new()
         .set_connection_timeout(Some(Duration::from_secs(5)))
         .set_response_timeout(Some(Duration::from_secs(10)));
-    let client = redis::Client::open(addr.into_connection_info()?.set_redis_settings(settings))?;
+    let info = addr.into_connection_info()?.set_redis_settings(settings);
+    let client = if let Some(pem) = source.ca_pem().await? {
+        redis::Client::build_with_tls(
+            info,
+            redis::TlsCertificates {
+                client_tls: None,
+                root_cert: Some(pem),
+            },
+        )?
+    } else {
+        redis::Client::open(info)?
+    };
     Ok(client
         .get_multiplexed_async_connection_with_config(&config)
         .await?)
@@ -647,7 +658,8 @@ mod tests {
             port: env::var("LUMA_DATABASE_TEST_REDIS_PORT")?.parse()?,
             user: String::new(),
             database: "0".into(),
-            tls: false,
+            tls: false.into(),
+            ca_cert: String::new(),
             read_only: false,
             production: false,
         };

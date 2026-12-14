@@ -1,5 +1,5 @@
 use super::*;
-use database_core::Route;
+use database_core::{Route, TlsMode};
 use gpui::{DismissEvent, PathPromptOptions, Subscription};
 use ui::{ContextMenu, ContextMenuEntry, PopoverMenu};
 use workspace::{DismissDecision, ModalView};
@@ -9,6 +9,47 @@ enum Tab {
     General,
     Transport,
     Options,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RedisAuth {
+    None,
+    Password,
+    Acl,
+}
+
+fn tls_modes(engine: Engine) -> &'static [TlsMode] {
+    match engine {
+        Engine::Sqlite => &[],
+        Engine::Redis | Engine::Elasticsearch => &[TlsMode::Disabled, TlsMode::VerifyIdentity],
+        Engine::Postgres | Engine::Mysql | Engine::Mariadb => &[
+            TlsMode::Disabled,
+            TlsMode::Preferred,
+            TlsMode::Required,
+            TlsMode::VerifyCa,
+            TlsMode::VerifyIdentity,
+        ],
+    }
+}
+
+fn tls_label(mode: TlsMode) -> &'static str {
+    match mode {
+        TlsMode::Disabled => t("Disabled · Plain TCP"),
+        TlsMode::Preferred => t("Preferred · May use plain TCP"),
+        TlsMode::Required => t("Required · No certificate verification"),
+        TlsMode::VerifyCa => t("Verify CA · Skip hostname check"),
+        TlsMode::VerifyIdentity => t("Verify identity · CA and hostname"),
+    }
+}
+
+fn tls_risk(mode: TlsMode) -> Option<&'static str> {
+    match mode {
+        TlsMode::Disabled => Some(t("I accept sending credentials and data in plaintext")),
+        TlsMode::Preferred => Some(t("I accept that TLS may fall back to plaintext")),
+        TlsMode::Required => Some(t("I accept connecting without certificate verification")),
+        TlsMode::VerifyCa => Some(t("I accept skipping hostname verification")),
+        TlsMode::VerifyIdentity => None,
+    }
 }
 
 struct ConnectionDialog {
@@ -83,11 +124,14 @@ pub(super) fn engine_icon(engine: Engine, cx: &App) -> Icon {
 }
 
 fn supports_ssh(engine: Engine) -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
-        && matches!(
-            engine,
-            Engine::Postgres | Engine::Mysql | Engine::Mariadb | Engine::Redis
-        )
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )) && matches!(
+        engine,
+        Engine::Postgres | Engine::Mysql | Engine::Mariadb | Engine::Redis
+    )
 }
 
 fn engine_menu(menu: ContextMenu, panel: &Entity<DatabasePanel>, cx: &App) -> ContextMenu {
@@ -139,7 +183,7 @@ pub(super) fn new_menu(
                 .icon(IconName::FolderOpen)
                 .handler(move |window, cx| {
                     let panel = panel.clone();
-                    let prompt = choose_path(cx);
+                    let prompt = choose_path(t("Choose database file"), cx);
                     window
                         .spawn(cx, async move |cx| {
                             if let Ok(Ok(Some(paths))) = prompt.await
@@ -177,13 +221,14 @@ pub(super) fn new_menu(
 }
 
 fn choose_path(
+    prompt: &'static str,
     cx: &mut App,
 ) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<Vec<std::path::PathBuf>>>> {
     cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some(t("Choose database file").into()),
+        prompt: Some(prompt.into()),
     })
 }
 
@@ -260,6 +305,9 @@ pub(super) struct Form {
     tab: Tab,
     via_ssh: bool,
     cluster: bool,
+    redis_auth: RedisAuth,
+    confirmed_target: Option<String>,
+    ca_cert: Entity<Editor>,
     bastion: Entity<Editor>,
     ssh_user: Entity<Editor>,
     ssh_port: Entity<Editor>,
@@ -301,6 +349,39 @@ pub(super) fn input(editor: &Entity<Editor>, cx: &App) -> impl IntoElement {
         .child(editor.clone())
 }
 
+fn file_input(path: &Entity<Editor>, prompt: &'static str, cx: &App) -> impl IntoElement {
+    let path = path.clone();
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(input(&path, cx))
+        .child(
+            IconButton::new("file", IconName::FolderOpen)
+                .tooltip(Tooltip::text(prompt))
+                .on_click(move |_, window, cx| {
+                    let select = choose_path(prompt, cx);
+                    let path = path.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            if let Some(paths) = select.await??
+                                && let Some(selected) = paths.first()
+                            {
+                                path.update_in(cx, |editor, window, cx| {
+                                    editor.set_text(
+                                        selected.to_string_lossy().into_owned(),
+                                        window,
+                                        cx,
+                                    )
+                                })?;
+                            }
+                            anyhow::Ok(())
+                        })
+                        .detach_and_log_err(cx);
+                }),
+        )
+}
+
 fn labeled(label: &'static str, editor: &Entity<Editor>, cx: &App) -> impl IntoElement {
     row(label, input(editor, cx))
 }
@@ -311,24 +392,46 @@ fn row(label: &'static str, widget: impl IntoElement) -> impl IntoElement {
         .gap_2()
         .child(
             div()
-                .w(px(108.))
+                .w(px(124.))
                 .flex_none()
                 .child(Label::new(label).color(Color::Muted)),
         )
         .child(widget)
 }
 impl Form {
-    fn saved(&self, cx: &App) -> Result<Saved> {
+    fn show_user(&self) -> bool {
+        self.draft.engine != Engine::Redis || self.redis_auth == RedisAuth::Acl
+    }
+
+    fn show_password(&self) -> bool {
+        match self.draft.engine {
+            Engine::Redis => self.redis_auth != RedisAuth::None,
+            Engine::Sqlite => false,
+            _ => true,
+        }
+    }
+
+    fn show_ca_cert(&self) -> bool {
+        matches!(self.draft.tls, TlsMode::VerifyCa | TlsMode::VerifyIdentity)
+    }
+
+    fn source(&self, cx: &App) -> Result<Source> {
         let mut source = self.draft.clone();
         source.name = self.name.read(cx).text(cx).trim().to_string();
         source.database = self.database.read(cx).text(cx).trim().to_string();
-        let group = self.group.read(cx).text(cx).trim().to_string();
-        ensure!(group.len() <= 80 && !group.contains("://"), "Invalid group");
+        if source.engine == Engine::Redis && (self.cluster || source.database.is_empty()) {
+            source.database = "0".into();
+        }
+        source.ca_cert = if self.show_ca_cert() {
+            self.ca_cert.read(cx).text(cx).trim().to_string()
+        } else {
+            String::new()
+        };
         if source.engine == Engine::Sqlite {
             source.user.clear();
             source.host.clear();
             source.port = 0;
-            source.tls = false;
+            source.tls = TlsMode::Disabled;
         } else {
             source.host = self.host.read(cx).text(cx).trim().to_string();
             source.port = self
@@ -337,7 +440,11 @@ impl Form {
                 .text(cx)
                 .parse()
                 .context(t("Invalid port"))?;
-            source.user = self.user.read(cx).text(cx).trim().to_string();
+            source.user = if self.show_user() {
+                self.user.read(cx).text(cx).trim().to_string()
+            } else {
+                String::new()
+            };
         }
         source.route = if self.via_ssh {
             Route::Ssh {
@@ -367,12 +474,49 @@ impl Form {
                 format!("{} @ {}", source.engine.label(), source.host)
             };
         }
+        Ok(source)
+    }
+
+    fn saved(&self, sources: &[Saved], cx: &App) -> Result<(Saved, Option<Zeroizing<String>>)> {
+        let source = self.source(cx)?;
+        let group = self.group.read(cx).text(cx).trim().to_string();
+        ensure!(group.len() <= 80 && !group.contains("://"), "Invalid group");
         source.validate()?;
-        Ok(Saved {
-            source,
-            credential: false,
-            group,
-        })
+        let key = source.credential_key();
+        ensure!(
+            !source.requires_transport_confirmation()
+                || self.confirmed_target.as_ref() == Some(&key),
+            "Confirm the connection risk before testing or saving"
+        );
+        let password = self
+            .show_password()
+            .then(|| Zeroizing::new(self.password.read(cx).text(cx)))
+            .filter(|password| !password.is_empty());
+        let credential = password.is_some()
+            || (self.show_password()
+                && sources.iter().any(|old| {
+                    old.source.id == source.id
+                        && old.credential
+                        && old.source.credential_key() == key
+                }));
+        if source.engine == Engine::Redis {
+            ensure!(
+                self.redis_auth != RedisAuth::Acl || !source.user.is_empty(),
+                "Enter a Redis ACL username"
+            );
+            ensure!(
+                self.redis_auth == RedisAuth::None || credential,
+                "Enter a Redis password or select No auth"
+            );
+        }
+        Ok((
+            Saved {
+                source,
+                credential,
+                group,
+            },
+            password,
+        ))
     }
 }
 
@@ -384,14 +528,11 @@ impl DatabasePanel {
             engine,
             host: "127.0.0.1".into(),
             port: engine.port(),
-            database: if engine == Engine::Redis {
-                "0".into()
-            } else {
-                String::new()
-            },
+            database: String::new(),
             user: String::new(),
-            tls: false,
-            read_only: true,
+            tls: TlsMode::Disabled,
+            ca_cert: String::new(),
+            read_only: false,
             production: false,
             route: Route::Direct,
         };
@@ -461,10 +602,22 @@ impl DatabasePanel {
                 engine: Engine::Sqlite,
                 user: String::new(),
                 database: String::new(),
-                read_only: true,
-                tls: false,
+                read_only: false,
+                tls: TlsMode::Disabled,
+                ca_cert: String::new(),
                 production: false,
             });
+        let redis_auth = if !draft.user.is_empty() {
+            RedisAuth::Acl
+        } else if self
+            .sources
+            .iter()
+            .any(|old| old.source.id == draft.id && !old.credential)
+        {
+            RedisAuth::None
+        } else {
+            RedisAuth::Password
+        };
         if duplicate {
             draft.id = Uuid::new_v4();
             draft.name.push_str(" (2)");
@@ -505,6 +658,21 @@ impl DatabasePanel {
         );
         let port = field(&draft.port.to_string(), false, window, cx);
         let database = field(&draft.database, false, window, cx);
+        let placeholder = match draft.engine {
+            Engine::Redis => Some("0"),
+            Engine::Postgres => Some(t("Optional · Defaults to username")),
+            Engine::Mysql | Engine::Mariadb => Some(t("Optional · Browse databases")),
+            _ => None,
+        };
+        if let Some(placeholder) = placeholder {
+            database.update(cx, |editor, cx| {
+                editor.set_placeholder_text(placeholder, window, cx)
+            });
+        }
+        let ca_cert = field(&draft.ca_cert, false, window, cx);
+        ca_cert.update(cx, |editor, cx| {
+            editor.set_placeholder_text(t("System trust store or absolute PEM path"), window, cx)
+        });
         let user = field(&draft.user, false, window, cx);
         let password = field("", true, window, cx);
         let group = field(
@@ -515,7 +683,7 @@ impl DatabasePanel {
         );
         let subscriptions = [
             &name, &host, &port, &database, &user, &password, &group, &ssh_user, &bastion,
-            &ssh_port, &peers,
+            &ssh_port, &peers, &ca_cert,
         ]
         .into_iter()
         .map(|editor| {
@@ -557,6 +725,9 @@ impl DatabasePanel {
             tab: Tab::General,
             via_ssh: matches!(draft.route, Route::Ssh { .. }),
             cluster: matches!(draft.route, Route::Cluster { .. }),
+            redis_auth,
+            confirmed_target: None,
+            ca_cert,
             bastion,
             ssh_port,
             ssh_user,
@@ -611,19 +782,34 @@ impl DatabasePanel {
                     Tab::General if form.draft.engine == Engine::Sqlite => {
                         fields.push(&form.database)
                     }
-                    Tab::General => fields.extend([
-                        &form.host,
-                        &form.port,
-                        &form.user,
-                        &form.password,
-                        &form.database,
-                    ]),
-                    Tab::Options => fields.push(&form.group),
-                    Tab::Transport if form.via_ssh => {
-                        fields.extend([&form.bastion, &form.ssh_port, &form.ssh_user])
+                    Tab::General => {
+                        fields.extend([&form.host, &form.port]);
+                        if form.show_user() {
+                            fields.push(&form.user);
+                        }
+                        if form.show_password() {
+                            fields.push(&form.password);
+                        }
+                        if form.draft.engine != Engine::Redis {
+                            fields.push(&form.database);
+                        }
                     }
-                    Tab::Transport if form.cluster => fields.push(&form.peers),
-                    _ => {}
+                    Tab::Options => {
+                        if form.draft.engine == Engine::Redis && !form.cluster {
+                            fields.push(&form.database);
+                        }
+                        fields.push(&form.group);
+                    }
+                    Tab::Transport => {
+                        if form.show_ca_cert() {
+                            fields.push(&form.ca_cert);
+                        }
+                        if form.via_ssh {
+                            fields.extend([&form.bastion, &form.ssh_port, &form.ssh_user]);
+                        } else if form.cluster {
+                            fields.push(&form.peers);
+                        }
+                    }
                 }
                 let Some(index) = fields
                     .iter()
@@ -645,6 +831,34 @@ impl DatabasePanel {
         cx.stop_propagation();
     }
 
+    fn use_account_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else { return };
+        let id = form.draft.id;
+        let confirm = window.prompt(
+            PromptLevel::Warning,
+            t("Remove legacy protection?"),
+            Some(t("Saving allows writes within the account’s permissions. Agent access still requires a separate grant.")),
+            &[t("Cancel"), t("Use account permissions")],
+            cx,
+        );
+        cx.spawn(async move |panel, cx| {
+            if confirm.await == Ok(1) {
+                panel
+                    .update(cx, |panel, cx| {
+                        if let Some(form) = &mut panel.form
+                            && form.draft.id == id
+                        {
+                            form.draft.read_only = false;
+                            form.draft.production = false;
+                            panel.invalidate(cx);
+                        }
+                    })
+                    .log_err();
+            }
+        })
+        .detach();
+    }
+
     fn submit(&mut self, test: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             return;
@@ -652,7 +866,7 @@ impl DatabasePanel {
         let Some(form) = &self.form else {
             return;
         };
-        let mut saved = match form.saved(cx) {
+        let (saved, password) = match form.saved(&self.sources, cx) {
             Ok(saved) => saved,
             Err(error) => {
                 self.error(t(&error.to_string()));
@@ -660,13 +874,6 @@ impl DatabasePanel {
                 return;
             }
         };
-        let password = Zeroizing::new(form.password.read(cx).text(cx));
-        let password =
-            (!password.is_empty() && saved.source.engine != Engine::Sqlite).then_some(password);
-        saved.credential = password.is_some()
-            || self.sources.iter().any(|old| {
-                old.credential && old.source.credential_key() == saved.source.credential_key()
-            });
         if test {
             if form.testing.is_some() {
                 return;
@@ -720,6 +927,7 @@ impl DatabasePanel {
         let id = saved.source.id;
         let mut sources = self.sources.clone();
         let key = saved.source.credential_key();
+        let clear_credential = remove || !saved.credential;
         let old = sources
             .iter()
             .find(|s| s.source.id == id && s.credential)
@@ -746,7 +954,7 @@ impl DatabasePanel {
             let result = async {
                 let json = serde_json::to_string(&sources)?;
                 if remove {
-                    console::history::clear(&store, &key)
+                    console::history::clear(&store, id, &key, true)
                         .await
                         .map_err(|_| anyhow!(t("Cannot clear query history")))?;
                 }
@@ -761,7 +969,7 @@ impl DatabasePanel {
                     .await
                     .map_err(|_| anyhow!(t("Cannot save data sources")))?;
                 let cleanup = if let Some(old) = old
-                    && (remove || old != key)
+                    && (clear_credential || old != key)
                 {
                     provider.delete_credentials(&old, cx).await.is_err()
                 } else {
@@ -821,57 +1029,61 @@ impl DatabasePanel {
 
     fn connection_fields(&self, form: &Form, cx: &mut Context<Self>) -> impl IntoElement {
         let engine = form.draft.engine;
-        let mut fields = v_flex().w_full().gap_3();
+        let mut fields = v_flex().w_full().flex_none().gap_3();
         match form.tab {
             Tab::General => {
                 if engine == Engine::Sqlite {
-                    let path = form.database.clone();
                     fields = fields.child(row(
                         t("Database file"),
+                        file_input(&form.database, t("Choose database file"), cx),
+                    ));
+                } else {
+                    fields = fields.child(row(
+                        t("Host"),
                         h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
-                            .child(input(&form.database, cx))
-                            .child(
-                                IconButton::new("file", IconName::FolderOpen)
-                                    .tooltip(Tooltip::text(t("Choose database file")))
-                                    .on_click(move |_, window, cx| {
-                                        let select = choose_path(cx);
-                                        let path = path.clone();
-                                        window
-                                            .spawn(cx, async move |cx| {
-                                                if let Ok(Ok(Some(paths))) = select.await
-                                                    && let Some(selected) = paths.first()
-                                                {
-                                                    path.update_in(cx, |editor, window, cx| {
-                                                        editor.set_text(
-                                                            selected.to_string_lossy().into_owned(),
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .log_err();
-                                                }
-                                            })
-                                            .detach();
-                                    }),
-                            ),
+                            .gap_2()
+                            .child(input(&form.host, cx))
+                            .child(Label::new(t("Port")).color(Color::Muted))
+                            .child(h_flex().w_20().child(input(&form.port, cx))),
                     ));
-                } else {
-                    fields = fields
-                        .child(row(
-                            t("Host"),
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .child(input(&form.host, cx))
-                                .child(Label::new(t("Port")).color(Color::Muted))
-                                .child(h_flex().w_20().child(input(&form.port, cx))),
-                        ))
-                        .child(labeled(t("Username"), &form.user, cx))
-                        .child(labeled(
+                    if engine == Engine::Redis {
+                        let mut auth = h_flex().flex_wrap().gap_1();
+                        for (mode, label) in [
+                            (RedisAuth::None, t("No auth")),
+                            (RedisAuth::Password, t("Password")),
+                            (RedisAuth::Acl, t("ACL")),
+                        ] {
+                            auth = auth.child(
+                                Button::new(label, label)
+                                    .toggle_state(form.redis_auth == mode)
+                                    .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        if let Some(form) = &mut panel.form
+                                            && form.redis_auth != mode
+                                        {
+                                            form.redis_auth = mode;
+                                            form.password
+                                                .update(cx, |editor, cx| editor.clear(window, cx));
+                                            let focus = match mode {
+                                                RedisAuth::Acl => &form.user,
+                                                RedisAuth::Password => &form.password,
+                                                RedisAuth::None => &form.name,
+                                            };
+                                            focus.focus_handle(cx).focus(window, cx);
+                                            panel.invalidate(cx);
+                                        }
+                                    })),
+                            );
+                        }
+                        fields = fields.child(row(t("Authentication"), auth));
+                    }
+                    if form.show_user() {
+                        fields = fields.child(labeled(t("Username"), &form.user, cx));
+                    }
+                    if form.show_password() {
+                        fields = fields.child(labeled(
                             if engine == Engine::Elasticsearch
                                 && form.user.read(cx).text(cx).is_empty()
                             {
@@ -881,68 +1093,67 @@ impl DatabasePanel {
                             },
                             &form.password,
                             cx,
-                        ))
-                        .child(labeled(
-                            match engine {
-                                Engine::Elasticsearch => t("Index (optional)"),
-                                Engine::Redis => t("Database number"),
-                                _ => t("Database"),
+                        ));
+                    }
+                    if let Some(saved) = self
+                        .sources
+                        .iter()
+                        .find(|s| s.source.id == form.draft.id && s.credential)
+                    {
+                        if !form.show_password() {
+                            fields = fields.child(row(
+                                "",
+                                Label::new(t("Saving removes the stored password"))
+                                    .color(Color::Warning)
+                                    .size(LabelSize::Small),
+                            ));
+                        } else if form.source(cx).is_ok_and(|source| {
+                            source.credential_key() == saved.source.credential_key()
+                        }) {
+                            fields = fields.child(row(
+                                "",
+                                Label::new(t(
+                                    "Leave blank to reuse credentials for the same target",
+                                ))
+                                .color(Color::Muted)
+                                .size(LabelSize::Small),
+                            ));
+                        }
+                    }
+                    if engine != Engine::Redis {
+                        fields = fields.child(labeled(
+                            if engine == Engine::Elasticsearch {
+                                t("Index (optional)")
+                            } else {
+                                t("Default database")
                             },
                             &form.database,
                             cx,
                         ));
-                    if self
-                        .sources
-                        .iter()
-                        .any(|s| s.source.id == form.draft.id && s.credential)
-                    {
-                        fields = fields.child(row(
-                            "",
-                            Label::new(t("Leave blank to reuse credentials for the same target"))
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
-                        ));
                     }
                 }
-                fields = fields.child(row(
-                    t("Access"),
-                    h_flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .child(
-                            ui::Checkbox::new(
-                                "read-only",
-                                (form.draft.read_only || form.draft.production).into(),
-                            )
-                            .disabled(form.draft.production)
-                            .label(t("Read-only"))
-                            .on_click(cx.listener(
-                                |panel, _, _, cx| {
-                                    if let Some(form) = &mut panel.form {
-                                        form.draft.read_only = !form.draft.read_only;
-                                        panel.invalidate(cx);
-                                    }
-                                },
-                            )),
-                        )
-                        .child(
-                            ui::Checkbox::new("production", form.draft.production.into())
-                                .label(t("Production"))
-                                .label_color(if form.draft.production {
-                                    Color::Warning
-                                } else {
-                                    Color::Muted
-                                })
-                                .on_click(cx.listener(|panel, _, _, cx| {
-                                    if let Some(form) = &mut panel.form {
-                                        form.draft.production = !form.draft.production;
-                                        panel.invalidate(cx);
-                                    }
-                                })),
+                if form.draft.read_only || form.draft.production {
+                    fields = fields.child(row(
+                        t("Legacy protection"),
+                        Button::new("account-access", t("Use account permissions…")).on_click(
+                            cx.listener(|panel, _, window, cx| {
+                                panel.use_account_permissions(window, cx);
+                            }),
                         ),
-                ));
+                    ));
+                }
             }
             Tab::Options => {
+                if engine == Engine::Redis {
+                    fields = if form.cluster {
+                        fields.child(row(
+                            t("Database number"),
+                            Label::new("0").color(Color::Muted),
+                        ))
+                    } else {
+                        fields.child(labeled(t("Database number"), &form.database, cx))
+                    };
+                }
                 fields = fields
                     .child(labeled(t("Group"), &form.group, cx))
                     .child(row(
@@ -955,22 +1166,54 @@ impl DatabasePanel {
                     .child(row(t("Scope"), Label::new(t("Current workspace"))));
             }
             Tab::Transport => {
+                let panel = cx.entity();
+                let selected = form.draft.tls;
                 fields = fields.child(row(
-                    t("Security"),
-                    ui::Checkbox::new("tls", form.draft.tls.into())
-                        .disabled(form.via_ssh)
-                        .label(t("Verified TLS"))
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            if let Some(form) = &mut panel.form {
-                                form.draft.tls = !form.draft.tls;
-                                panel.invalidate(cx);
-                            }
-                        })),
+                    t("TLS mode"),
+                    PopoverMenu::new("tls-mode")
+                        .trigger(
+                            Button::new("tls", tls_label(selected))
+                                .style(ButtonStyle::Outlined)
+                                .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small))
+                                .disabled(form.via_ssh),
+                        )
+                        .menu(move |window, cx| {
+                            Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                                for &mode in tls_modes(engine) {
+                                    let panel = panel.clone();
+                                    menu = menu.toggleable_entry(
+                                        tls_label(mode),
+                                        mode == selected,
+                                        IconPosition::Start,
+                                        None,
+                                        move |_, cx| {
+                                            panel.update(cx, |panel, cx| {
+                                                if let Some(form) = &mut panel.form
+                                                    && !form.via_ssh
+                                                    && form.draft.tls != mode
+                                                {
+                                                    form.draft.tls = mode;
+                                                    form.confirmed_target = None;
+                                                    panel.invalidate(cx);
+                                                }
+                                            });
+                                        },
+                                    );
+                                }
+                                menu
+                            }))
+                        }),
                 ));
+                if form.show_ca_cert() {
+                    fields = fields.child(row(
+                        t("CA certificate"),
+                        file_input(&form.ca_cert, t("Choose CA certificate"), cx),
+                    ));
+                }
                 if supports_ssh(engine) {
                     let toggle = ui::Checkbox::new("ssh", form.via_ssh.into())
                         .label(t("Use SSH agent"))
-                        .disabled(form.cluster || form.draft.tls)
+                        .disabled(form.cluster || form.draft.tls != TlsMode::Disabled)
                         .tooltip(Tooltip::text(t("Requires a trusted host key and a database on the SSH server’s loopback interface.")))
                         .on_click(cx.listener(|panel, _, _, cx| {
                             if let Some(form) = &mut panel.form {
@@ -1136,7 +1379,14 @@ impl DatabasePanel {
                     t("Security")
                 },
             ),
-            (Tab::Options, t("Options")),
+            (
+                Tab::Options,
+                if engine == Engine::Redis {
+                    t("Advanced")
+                } else {
+                    t("Options")
+                },
+            ),
         ] {
             if engine == Engine::Sqlite && tab == Tab::Transport {
                 continue;
@@ -1210,6 +1460,47 @@ impl DatabasePanel {
                     .overflow_y_scroll()
                     .child(self.connection_fields(form, cx)),
             );
+        let mut blocked = false;
+        if let Ok(source) = form.source(cx)
+            && !source.host.is_empty()
+            && source.requires_transport_confirmation()
+            && let Some(risk) = tls_risk(source.tls)
+        {
+            let key = source.credential_key();
+            let confirmed = form.confirmed_target.as_ref() == Some(&key);
+            blocked = !confirmed || engine == Engine::Elasticsearch;
+            let warning = h_flex()
+                .w_full()
+                .flex_none()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .rounded_md()
+                .bg(cx.theme().status().warning_background.opacity(0.5))
+                .child(
+                    Icon::new(IconName::Warning)
+                        .size(IconSize::Small)
+                        .color(Color::Warning),
+                );
+            right = right.child(if engine == Engine::Elasticsearch {
+                warning.child(
+                    Label::new(t("Remote connections require verified TLS")).color(Color::Warning),
+                )
+            } else {
+                warning.child(
+                    ui::Checkbox::new("accept-transport-risk", confirmed.into())
+                        .label(risk)
+                        .label_size(LabelSize::Small)
+                        .label_color(Color::Warning)
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            if let Some(form) = &mut panel.form {
+                                form.confirmed_target = (!confirmed).then(|| key.clone());
+                                panel.invalidate(cx);
+                            }
+                        })),
+                )
+            });
+        }
         if let Some((message, color)) = &self.status {
             right = right.child(
                 Label::new(message.clone())
@@ -1229,7 +1520,7 @@ impl DatabasePanel {
                     Button::new("test", t("Test connection"))
                         .color(Color::Accent)
                         .start_icon(Icon::new(IconName::BoltOutlined).size(IconSize::Small))
-                        .disabled(form.testing.is_some() || self.saving)
+                        .disabled(blocked || form.testing.is_some() || self.saving)
                         .on_click(
                             cx.listener(|panel, _, window, cx| panel.submit(true, window, cx)),
                         ),
@@ -1248,7 +1539,7 @@ impl DatabasePanel {
                 .child(
                     Button::new("save", t("Save"))
                         .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                        .disabled(self.saving || form.testing.is_some())
+                        .disabled(blocked || self.saving || form.testing.is_some())
                         .on_click(
                             cx.listener(|panel, _, window, cx| panel.submit(false, window, cx)),
                         ),
@@ -1274,9 +1565,29 @@ mod tests {
     use gpui::TestAppContext;
     use settings::SettingsStore;
 
-    #[gpui::test]
-    async fn source_editor_is_a_workspace_modal_and_cancel_discards_fields(
+    #[test]
+    fn transport_choices_follow_driver_capabilities() {
+        assert!(tls_modes(Engine::Sqlite).is_empty());
+        for engine in [Engine::Elasticsearch, Engine::Redis] {
+            assert_eq!(
+                tls_modes(engine),
+                &[TlsMode::Disabled, TlsMode::VerifyIdentity]
+            );
+        }
+        for engine in [Engine::Mysql, Engine::Mariadb, Engine::Postgres] {
+            assert_eq!(tls_modes(engine).len(), 5);
+            for &mode in tls_modes(engine) {
+                assert_eq!(tls_risk(mode).is_some(), mode != TlsMode::VerifyIdentity);
+            }
+        }
+    }
+
+    async fn setup(
         cx: &mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        Entity<DatabasePanel>,
+        &mut gpui::VisualTestContext,
     ) {
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
@@ -1294,6 +1605,165 @@ mod tests {
         let panel = workspace
             .read_with(cx, |workspace, cx| workspace.panel::<DatabasePanel>(cx))
             .expect("database panel");
+        (workspace, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn sql_database_is_optional_and_transport_consent_is_target_specific(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, cx) = setup(cx).await;
+        for engine in [Engine::Mysql, Engine::Mariadb, Engine::Postgres] {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.create(engine, window, cx);
+                let form = panel.form.as_mut().expect("SQL form");
+                form.user
+                    .update(cx, |editor, cx| editor.set_text("reader", window, cx));
+                let (saved, _) = form.saved(&[], cx).expect("optional default database");
+                assert!(saved.source.database.is_empty());
+                assert_eq!(saved.source.tls, TlsMode::Disabled);
+                form.host
+                    .update(cx, |editor, cx| editor.set_text("db.example", window, cx));
+                for mode in [
+                    TlsMode::Disabled,
+                    TlsMode::Preferred,
+                    TlsMode::Required,
+                    TlsMode::VerifyCa,
+                ] {
+                    form.draft.tls = mode;
+                    assert!(form.saved(&[], cx).is_err());
+                    form.confirmed_target = Some(form.source(cx).expect("target").credential_key());
+                    assert!(form.saved(&[], cx).is_ok());
+                }
+                form.port
+                    .update(cx, |editor, cx| editor.set_text("1234", window, cx));
+                assert!(form.saved(&[], cx).is_err());
+                form.draft.tls = TlsMode::VerifyIdentity;
+                assert!(form.saved(&[], cx).is_ok());
+                form.ca_cert
+                    .update(cx, |editor, cx| editor.set_text("relative.pem", window, cx));
+                assert!(form.saved(&[], cx).is_err());
+                form.draft.tls = TlsMode::Disabled;
+                assert!(
+                    form.source(cx)
+                        .expect("plain connection")
+                        .ca_cert
+                        .is_empty()
+                );
+                form.tab = Tab::Transport;
+            });
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| workspace.hide_modal(window, cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn redis_authentication_controls_hidden_fields_and_credential_cleanup(
+        cx: &mut TestAppContext,
+    ) {
+        let keychain = std::sync::Arc::new(
+            credentials_provider::test_support::FakeCredentialsProvider::default(),
+        );
+        cx.update(|cx| {
+            cx.set_global(zed_credentials_provider::ZedCredentialsProvider(
+                keychain.clone(),
+            ))
+        });
+        let (_workspace, panel, cx) = setup(cx).await;
+        panel.update_in(cx, |panel, window, cx| {
+            panel.create(Engine::Redis, window, cx);
+            let form = panel.form.as_mut().expect("Redis form");
+            assert_eq!(form.redis_auth, RedisAuth::Password);
+            assert!(form.database.read(cx).text(cx).is_empty());
+            assert!(form.saved(&[], cx).is_err());
+            form.password
+                .update(cx, |editor, cx| editor.set_text("fixture", window, cx));
+            let (saved, _) = form.saved(&[], cx).expect("password only");
+            assert_eq!(saved.source.database, "0");
+            assert!(saved.source.user.is_empty() && saved.credential);
+            form.redis_auth = RedisAuth::Acl;
+            assert!(form.saved(&[], cx).is_err());
+            form.user
+                .update(cx, |editor, cx| editor.set_text("reader", window, cx));
+            form.database
+                .update(cx, |editor, cx| editor.set_text("7", window, cx));
+            let (acl, _) = form.saved(&[], cx).expect("ACL");
+            assert_eq!(acl.source.user, "reader");
+            assert_eq!(acl.source.database, "7");
+            form.cluster = true;
+            form.peers.update(cx, |editor, cx| {
+                editor.set_text("127.0.0.1:6380", window, cx)
+            });
+            assert_eq!(form.saved(&[], cx).expect("cluster").0.source.database, "0");
+            keychain
+                .state
+                .lock()
+                .keys
+                .insert(saved.source.credential_key(), vec![1]);
+            panel.sources.push(saved.clone());
+            panel.show_form(Some(saved), false, window, cx);
+            let form = panel.form.as_mut().expect("edited source");
+            assert!(form.saved(&panel.sources, cx).expect("reuse").0.credential);
+            form.password
+                .update(cx, |editor, cx| editor.set_text("fixture", window, cx));
+            form.redis_auth = RedisAuth::None;
+            let (anonymous, password) = form.saved(&panel.sources, cx).expect("anonymous");
+            assert!(
+                !anonymous.credential && password.is_none() && anonymous.source.user.is_empty()
+            );
+            panel.submit(false, window, cx);
+        });
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.form.is_none());
+            let saved = panel.sources.first().expect("saved source").clone();
+            assert!(!saved.credential);
+            panel.edit(Some(saved), false, window, cx);
+            let form = panel.form.as_ref().expect("anonymous source");
+            assert_eq!(form.redis_auth, RedisAuth::None);
+            assert!(!form.show_user() && !form.show_password());
+        });
+        assert!(keychain.state.lock().keys.is_empty());
+        keychain.assert_reads(&[]);
+    }
+
+    #[gpui::test]
+    async fn legacy_protection_requires_confirmation_and_save(cx: &mut TestAppContext) {
+        let (_workspace, panel, cx) = setup(cx).await;
+        panel.update_in(cx, |panel, window, cx| {
+            panel.create(Engine::Mysql, window, cx);
+            let form = panel.form.as_mut().expect("draft");
+            form.draft.production = true;
+            form.draft.read_only = true;
+            panel.sources.push(Saved {
+                source: form.draft.clone(),
+                credential: false,
+                group: String::new(),
+            });
+            panel.use_account_permissions(window, cx);
+        });
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            let draft = &panel.form.as_ref().expect("draft").draft;
+            assert!(draft.production && draft.read_only);
+            panel.use_account_permissions(window, cx);
+        });
+        cx.simulate_prompt_answer("Use account permissions");
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let draft = &panel.form.as_ref().expect("draft").draft;
+            assert!(!draft.production && !draft.read_only);
+            assert!(panel.sources.first().expect("saved").source.production);
+        });
+    }
+
+    #[gpui::test]
+    async fn source_editor_is_a_workspace_modal_and_cancel_discards_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, cx) = setup(cx).await;
         for engine in Engine::ALL {
             panel.update_in(cx, |panel, window, cx| panel.create(engine, window, cx));
             cx.run_until_parked();
@@ -1304,7 +1774,8 @@ mod tests {
                 let form = panel.form.as_ref().expect("draft");
                 assert_eq!(form.draft.engine, engine);
                 assert_eq!(form.port.read(cx).text(cx), engine.port().to_string());
-                assert!(form.draft.read_only && form.testing.is_none());
+                assert!(!form.draft.read_only && !form.draft.production);
+                assert!(form.testing.is_none());
                 assert!(panel.connections.is_empty());
             });
             workspace.update_in(cx, |workspace, window, cx| workspace.hide_modal(window, cx));

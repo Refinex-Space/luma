@@ -697,7 +697,8 @@ pub(super) mod tests {
             port: 0,
             user: String::new(),
             database: file.path().to_string_lossy().into_owned(),
-            tls: false,
+            tls: false.into(),
+            ca_cert: String::new(),
             read_only: false,
             production: false,
         };

@@ -88,6 +88,35 @@ fn object_row(
     values: &[Option<String>],
 ) -> Option<AnyElement> {
     let name = values.first()?.as_ref()?;
+    if source.lists_databases() {
+        let name = name.clone();
+        let source = source.clone();
+        return Some(
+            ListItem::new(("database-name", index))
+                .height(rems(1.75))
+                .indent_level(1)
+                .indent_step_size(px(16.))
+                .aria_role(gpui::Role::Button)
+                .aria_label(SharedString::from(name.clone()))
+                .start_slot(
+                    Icon::new(IconName::Database)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(Label::new(name.clone()).single_line().truncate())
+                .end_slot(
+                    Icon::new(IconName::ChevronRight)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .on_click(move |_, window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.switch_database(&source, name.clone(), window, cx)
+                    });
+                })
+                .into_any_element(),
+        );
+    }
     let kind = values.get(1).and_then(Option::as_deref).unwrap_or_default();
     let extra = values.get(2).and_then(Option::as_deref);
     let (icon, badge, color) = match source.engine {

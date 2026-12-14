@@ -19,7 +19,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteRow},
 };
 
-use crate::{Engine, MAX_BYTES, MAX_CELL, MAX_ROWS, Operation, Page, Risk, Source};
+use crate::{Engine, MAX_BYTES, MAX_CELL, MAX_ROWS, Operation, Page, Risk, Source, TlsMode};
 
 pub(super) fn classify(source: &Source, operation: &Operation) -> Result<Risk> {
     match operation {
@@ -74,6 +74,9 @@ const POSTGRES_CATALOG: &str = "SELECT table_name::text AS name, table_type::tex
 const MYSQL_CATALOG: &str = "SELECT TABLE_NAME AS name, TABLE_TYPE AS type
     FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
     AND LOCATE(LOWER(?), LOWER(TABLE_NAME)) > 0 ORDER BY TABLE_NAME";
+const MYSQL_DATABASES: &str = "SELECT SCHEMA_NAME AS name, 'DATABASE' AS type
+    FROM information_schema.SCHEMATA
+    WHERE LOCATE(LOWER(?), LOWER(SCHEMA_NAME)) > 0 ORDER BY SCHEMA_NAME";
 
 const SQLITE_COLUMNS: &str = "SELECT 'column' AS kind, name, type ||
     CASE WHEN [notnull] THEN ' NOT NULL' ELSE '' END ||
@@ -462,11 +465,17 @@ async fn open_postgres(
         .port(source.port)
         .username(&source.user)
         .password(secret)
-        .database(&source.database)
-        .ssl_mode(if source.tls {
-            PgSslMode::VerifyFull
+        .database(if source.database.is_empty() {
+            &source.user
         } else {
-            PgSslMode::Disable
+            &source.database
+        })
+        .ssl_mode(match source.tls {
+            TlsMode::Disabled => PgSslMode::Disable,
+            TlsMode::Preferred => PgSslMode::Prefer,
+            TlsMode::Required => PgSslMode::Require,
+            TlsMode::VerifyCa => PgSslMode::VerifyCa,
+            TlsMode::VerifyIdentity => PgSslMode::VerifyFull,
         })
         .application_name(application)
         .options([
@@ -476,6 +485,9 @@ async fn open_postgres(
             ("client_min_messages", "error"),
         ])
         .disable_statement_logging();
+    if let Some(pem) = source.ca_pem().await? {
+        options = options.ssl_root_cert_from_pem(pem);
+    }
     if let Some(socket) = endpoint.socket() {
         let directory = socket
             .parent()
@@ -495,14 +507,21 @@ async fn open_mysql(
         .port(source.port)
         .username(&source.user)
         .password(secret)
-        .database(&source.database)
         .pipes_as_concat(false)
-        .ssl_mode(if source.tls {
-            MySqlSslMode::VerifyIdentity
-        } else {
-            MySqlSslMode::Disabled
+        .ssl_mode(match source.tls {
+            TlsMode::Disabled => MySqlSslMode::Disabled,
+            TlsMode::Preferred => MySqlSslMode::Preferred,
+            TlsMode::Required => MySqlSslMode::Required,
+            TlsMode::VerifyCa => MySqlSslMode::VerifyCa,
+            TlsMode::VerifyIdentity => MySqlSslMode::VerifyIdentity,
         })
         .disable_statement_logging();
+    if !source.database.is_empty() {
+        options = options.database(&source.database);
+    }
+    if let Some(pem) = source.ca_pem().await? {
+        options = options.ssl_ca_from_pem(pem);
+    }
     if let Some(socket) = endpoint.socket() {
         options = options.socket(socket);
     }
@@ -645,6 +664,11 @@ pub(super) async fn execute(
             ) {
                 return mysql_routines(&mut connection, operation).await;
             }
+            let mysql_catalog = if source.lists_databases() {
+                MYSQL_DATABASES
+            } else {
+                MYSQL_CATALOG
+            };
             run_sql!(
                 connection,
                 source,
@@ -653,7 +677,7 @@ pub(super) async fn execute(
                 mysql_cell,
                 mysql_metadata_cell,
                 "SELECT VERSION() AS version, DATABASE() AS current_database",
-                MYSQL_CATALOG,
+                mysql_catalog,
                 mysql_description,
                 MYSQL_KEYS,
                 mysql,
@@ -679,7 +703,8 @@ mod tests {
             port: 0,
             user: String::new(),
             database: file.path().to_string_lossy().into_owned(),
-            tls: false,
+            tls: false.into(),
+            ca_cert: String::new(),
             read_only: false,
             production: false,
         }
@@ -1127,7 +1152,8 @@ mod tests {
             port: std::env::var(port_variable)?.parse()?,
             user: "luma".into(),
             database: "luma".into(),
-            tls: false,
+            tls: false.into(),
+            ca_cert: String::new(),
             read_only: false,
             production: false,
         };

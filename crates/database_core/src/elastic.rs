@@ -321,13 +321,22 @@ pub(super) fn classify(source: &Source, op: &Operation) -> Result<Risk> {
 }
 
 async fn send(source: &Source, secret: &str, request: Request) -> Result<Vec<u8>> {
-    let client = Client::builder()
+    let mut client = Client::builder()
         .no_proxy()
         .redirect_policy(Policy::none())
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12))
-        .build()?;
-    let scheme = if source.tls { "https" } else { "http" };
+        .timeout(Duration::from_secs(12));
+    if let Some(pem) = source.ca_pem().await? {
+        for certificate in reqwest::Certificate::from_pem_bundle(&pem)? {
+            client = client.add_root_certificate(certificate);
+        }
+    }
+    let client = client.build()?;
+    let scheme = if source.tls == crate::TlsMode::VerifyIdentity {
+        "https"
+    } else {
+        "http"
+    };
     let url = format!("{scheme}://{}:{}{}", source.host, source.port, request.path);
     let mut builder = client.request(request.method, url);
     if !source.user.is_empty() {
@@ -574,7 +583,8 @@ mod tests {
             port: std::env::var("LUMA_DATABASE_TEST_ELASTICSEARCH_PORT")?.parse()?,
             user: "elastic".into(),
             database: index.clone(),
-            tls: false,
+            tls: false.into(),
+            ca_cert: String::new(),
             read_only: false,
             production: false,
         };

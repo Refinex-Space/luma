@@ -235,15 +235,15 @@ impl DatabasePanel {
     }
 
     fn session(&self, source: &Source) -> Result<(Session, bool)> {
-        let saved = self
-            .sources
-            .iter()
-            .find(|saved| saved.source == *source)
-            .context(t("Data source changed. Reopen the console"))?;
         let connection = self
             .connections
             .get(&source.id)
             .context(t("Connect the data source first"))?;
+        let saved = self
+            .sources
+            .iter()
+            .find(|saved| &saved.source == connection.session.configured_source())
+            .context(t("Data source changed. Reopen the console"))?;
         ensure!(
             connection.session.active() && connection.session.source() == source,
             "Database session closed"
@@ -640,7 +640,7 @@ impl DatabasePanel {
                 let message = format!(
                     "{origin} · {} · {risk}\n{target}\n{}\n\n{text}",
                     source.engine.label(),
-                    t("Development · This change may be irreversible.")
+                    t("This change may be irreversible.")
                 );
                 let response = cx.update(|window, cx| {
                     window.prompt(
@@ -659,7 +659,7 @@ impl DatabasePanel {
                 password
             } else if credential && (!write || approved) {
                 let stored = provider
-                    .read_credentials(&source.credential_key(), &app)
+                    .read_credentials(&session.configured_source().credential_key(), &app)
                     .await
                     .map_err(|_| anyhow!(t("Cannot read system credentials")))?
                     .context(t("Saved credential missing. Edit the data source"))?;
@@ -693,15 +693,66 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(saved) = self.sources.iter().find(|s| s.source == source) else {
+        let id = source.id;
+        let session = if let Some(current) = self.connections.get(&id) {
+            if current.session.source() != &source {
+                return;
+            }
+            current.session.clone()
+        } else {
+            Session::new(source, Grant::None)
+        };
+        self.load_catalog(session, filter, cursor, window, cx);
+    }
+
+    fn switch_database(
+        &mut self,
+        source: &Source,
+        database: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok((current, _)) = self.session(source) else {
             return;
         };
-        let id = source.id;
-        let session = self
-            .connections
-            .get(&id)
-            .map(|c| c.session.clone())
-            .unwrap_or_else(|| Session::new(source, Grant::None));
+        if !database.is_empty()
+            && !self.connections.get(&source.id).is_some_and(|connection| {
+                source.lists_databases()
+                    && connection
+                        .page
+                        .rows
+                        .iter()
+                        .any(|row| row.first().and_then(Option::as_ref) == Some(&database))
+            })
+        {
+            return;
+        }
+        match current.select_database(database) {
+            Ok(session) => self.load_catalog(session, String::new(), 0, window, cx),
+            Err(error) => {
+                self.error(t(&error.to_string()));
+                cx.notify();
+            }
+        }
+    }
+
+    fn load_catalog(
+        &mut self,
+        session: Session,
+        filter: String,
+        cursor: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = session.source().id;
+        let Some(saved) = self
+            .sources
+            .iter()
+            .find(|s| &s.source == session.configured_source())
+        else {
+            return;
+        };
+        let previous = self.connections.get(&id).map(|current| current.session.id);
         let job = Self::execute(
             session.clone(),
             saved.credential,
@@ -717,17 +768,33 @@ impl DatabasePanel {
         );
         self.status = Some((t("Loading objects…").into(), Color::Muted));
         self.selected = Some(id);
-        self.refresh = Some(cx.spawn(async move |this, cx| {
+        self.refresh = Some(cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
-            this.update(cx, |this, cx| {
-                if !session.active() || this.selected != Some(id) {
+            this.update_in(cx, |this, window, cx| {
+                if !session.active()
+                    || this.selected != Some(id)
+                    || this.connections.get(&id).map(|current| current.session.id) != previous
+                    || !this
+                        .sources
+                        .iter()
+                        .any(|s| &s.source == session.configured_source())
+                {
                     return;
                 }
                 match result {
                     Ok(page) => {
+                        if previous.is_some_and(|old| old != session.id) {
+                            this.connections.remove(&id);
+                            this.routines.remove(&id);
+                            this.results.retain(|entry| entry.session.active());
+                            if let Some(search) = &this.search {
+                                search.update(cx, |editor, cx| editor.set_text("", window, cx));
+                            }
+                        }
                         let revision = Uuid::new_v4();
                         this.catalogs.remove(&id);
                         if session.source().engine.is_sql()
+                            && !session.source().lists_databases()
                             && cursor == 0
                             && filter.is_empty()
                             && page.next.is_none()
@@ -819,10 +886,13 @@ impl DatabasePanel {
                 continue;
             }
             matched = true;
-            let source = saved.source.clone();
-            let id = source.id;
+            let id = saved.source.id;
             let selected = self.selected == Some(id);
             let connected = self.connections.get(&id);
+            let source = connected
+                .map(|current| current.session.source())
+                .unwrap_or(&saved.source)
+                .clone();
             if !saved.group.is_empty() && last_group != Some(&saved.group) {
                 list = list.child(
                     div().px_2().pt_1().child(
@@ -894,7 +964,9 @@ impl DatabasePanel {
                 );
             }
             let menu_panel = cx.entity();
-            let sql_tools = connected.is_some() && source.engine.is_sql();
+            let sql_tools =
+                connected.is_some() && source.engine.is_sql() && !source.lists_databases();
+            let active_source = source.clone();
             let menu_source = saved.clone();
             let menu = move |window: &mut Window, cx: &mut App| {
                 let edit = menu_panel.clone();
@@ -927,7 +999,7 @@ impl DatabasePanel {
                                 continue;
                             }
                             let panel = menu_panel.clone();
-                            let source = menu_source.source.clone();
+                            let source = active_source.clone();
                             menu = menu.item(ui::ContextMenuEntry::new(label).icon(icon).handler(
                                 move |window, cx| {
                                     schema::open(panel.clone(), source.clone(), mode, window, cx)
@@ -958,42 +1030,48 @@ impl DatabasePanel {
             }
             let mut bar = h_flex().w_full().pl_3().pr_1().gap_1().flex_wrap();
             if let Some(connection) = connected {
-                let target = source.clone();
-                let panel = cx.entity();
-                bar = bar
-                    .child(
-                        Button::new("console", t("Console"))
-                            .start_icon(Icon::new(IconName::Terminal).size(IconSize::Small))
-                            .label_size(LabelSize::Small)
-                            .style(ButtonStyle::Filled)
-                            .on_click(move |_, window, cx| {
-                                console::open(
-                                    panel.clone(),
-                                    target.clone(),
-                                    Operation::Query(String::new()),
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    )
-                    .child(div().flex_1());
-                if !source.production {
+                if !source.lists_databases() {
                     let target = source.clone();
-                    let (color, access) = match connection.session.grant() {
-                        Grant::None => (Color::Muted, t("Database access for Agent")),
-                        Grant::Metadata => (Color::Accent, t("Agent access · Metadata only")),
-                        Grant::Data => (Color::Warning, t("Agent access · Includes data")),
-                    };
-                    bar = bar.child(
-                        IconButton::new("grant", IconName::Sparkle)
-                            .icon_color(color)
-                            .aria_label(access)
-                            .tooltip(Tooltip::text(access))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.grant(target.clone(), window, cx)
-                            })),
-                    );
+                    let panel = cx.entity();
+                    bar = bar
+                        .child(
+                            Button::new("console", t("Console"))
+                                .start_icon(Icon::new(IconName::Terminal).size(IconSize::Small))
+                                .label_size(LabelSize::Small)
+                                .style(ButtonStyle::Filled)
+                                .on_click(move |_, window, cx| {
+                                    console::open(
+                                        panel.clone(),
+                                        target.clone(),
+                                        Operation::Query(String::new()),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                        )
+                        .child(div().flex_1());
+                    if !source.production {
+                        let target = source.clone();
+                        let (color, access) = match connection.session.grant() {
+                            Grant::None => (Color::Muted, t("Database access for Agent")),
+                            Grant::Metadata => (Color::Accent, t("Agent access · Metadata only")),
+                            Grant::Data => (Color::Warning, t("Agent access · Includes data")),
+                        };
+                        bar = bar.child(
+                            IconButton::new("grant", IconName::Sparkle)
+                                .icon_color(color)
+                                .aria_label(access)
+                                .tooltip(Tooltip::text(access))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.grant(target.clone(), window, cx)
+                                })),
+                        );
+                    }
+                } else {
+                    bar = bar
+                        .child(Label::new(t("Databases")).size(LabelSize::Small))
+                        .child(div().flex_1());
                 }
                 bar = bar.child(
                     IconButton::new("disconnect", IconName::Disconnected)
@@ -1034,6 +1112,31 @@ impl DatabasePanel {
             list = list.child(bar);
 
             if let Some(connection) = connected {
+                if matches!(source.engine, Engine::Mysql | Engine::Mariadb)
+                    && !source.lists_databases()
+                {
+                    let target = source.clone();
+                    list = list.child(
+                        h_flex()
+                            .pl_3()
+                            .pr_1()
+                            .gap_1()
+                            .child(
+                                IconButton::new("all-databases", IconName::ChevronLeft)
+                                    .aria_label(t("All databases"))
+                                    .tooltip(Tooltip::text(t("All databases")))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.switch_database(&target, String::new(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                Icon::new(IconName::Database)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(Label::new(source.database.clone()).truncate()),
+                    );
+                }
                 if let Some(search) = &self.search {
                     let target = source.clone();
                     list = list.child(
@@ -1057,10 +1160,12 @@ impl DatabasePanel {
                     );
                 }
                 list = list.child(self.objects(&source, connection, cx));
-                if matches!(
-                    source.engine,
-                    Engine::Mysql | Engine::Mariadb | Engine::Postgres
-                ) {
+                if !source.lists_databases()
+                    && matches!(
+                        source.engine,
+                        Engine::Mysql | Engine::Mariadb | Engine::Postgres
+                    )
+                {
                     list = list.child(self.routine_list(&source, cx));
                 }
             }

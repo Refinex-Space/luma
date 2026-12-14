@@ -8,9 +8,13 @@
 
 `database_core` has no GPUI dependency. An immutable `Source` contains the engine, target, UUID and safety flags. `Session` binds this snapshot to a grant and a revocation flag. A session represents access to a data source. Ordinary requests use short connections. A manual transaction pins a connection to the console and session. At most three transactions can be open. Expiration after 180 seconds of inactivity triggers a rollback attempt. Session changes invalidate the old transaction. SQL console cancellation uses the SQLite progress handler, a scoped PostgreSQL backend cancellation, or MySQL/MariaDB KILL QUERY on a checked connection and query marker.
 
-`Request::prepare` classifies a typed operation, checks session access and records the decision. The UI asks for confirmation before a change. It executes the same owned request once and checks the session again. Production and read-only sources reject writes. Administrative operations outside driver allowlists fail closed. Generic SQL changes can affect many rows. A WHERE clause does not prove a change is small.
+`Request::prepare` classifies a typed operation, checks session access and records the decision. The UI asks for confirmation before a change. It executes the same owned request once and checks the session again. New connections use account permissions. Legacy production and read-only sources reject writes until protection is explicitly removed and saved. Administrative operations outside driver allowlists fail closed. Generic SQL changes can affect many rows. A WHERE clause does not prove a change is small.
 
 The local app database directory holds `database-audit.log` and one rotated file. Entries include a timestamp, request ID, source ID, session ID, actor, risk and phase. No query, bound value or row is written. An approved dispatch without a final outcome requires independent verification. The log is local and mutable. It cannot replace server-side auditing.
+
+MySQL and MariaDB connections without a default database query `information_schema.SCHEMATA` with pagination and a bound filter. Selecting a database creates a new session with no grant. The original endpoint determines credential lookup. The selected database determines query history, editor state and write approval. Replacing the session closes the previous one and invalidates cached results.
+
+SQLx uses native TLS for SQL connections. The locked rustls adapter in SQLx 0.8.6 does not recognize the newer hostname mismatch error in CA-only mode. The legacy booleans retain their credential digest bytes. A custom CA path and each additional TLS mode have distinct keys. Windows OpenSSH forwarding uses a reserved loopback port with exclusive binding and checks the connected process ID. Linux and macOS use a private Unix socket.
 
 ## Drivers and limits {#drivers}
 
@@ -47,6 +51,7 @@ cargo test --locked -p database_core
 node script/test-database.mjs --ui
 node script/test-database.mjs --ui --mysql57
 node script/test-database-routes.mjs
+node script/test-database-tls.mjs
 cargo test --locked -p database_ui --lib console::
 cargo test --locked -p agent --lib database_tool
 cargo test --locked -p zed --bin zed test_database_panel_coexists_with_outline

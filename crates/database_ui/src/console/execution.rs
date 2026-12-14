@@ -194,7 +194,7 @@ impl Console {
         let provider = crate::credentials(cx);
         let app = cx.to_async();
         let console = self.execution.console.clone();
-        let key = self.source.credential_key();
+        let key = session.configured_source().credential_key();
         #[cfg(test)]
         let audit = cx.global::<crate::tests::Audit>().0.clone();
         #[cfg(not(test))]
@@ -376,7 +376,8 @@ mod tests {
             port: 0,
             user: String::new(),
             database: db_path.to_string_lossy().into_owned(),
-            tls: false,
+            tls: false.into(),
+            ca_cert: String::new(),
             read_only: false,
             production: false,
         };

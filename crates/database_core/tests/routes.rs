@@ -39,7 +39,8 @@ impl Connection {
             } else {
                 String::new()
             },
-            tls: false,
+            tls: false.into(),
+            ca_cert: String::new(),
             read_only: false,
             production: false,
         };
