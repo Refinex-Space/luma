@@ -650,6 +650,40 @@ pub struct Remote {
     pub name: SharedString,
 }
 
+#[derive(Clone)]
+pub struct BranchSyncTarget {
+    pub branch: Branch,
+    pub remote: Remote,
+    pub remote_branch: String,
+    pub head_branch: Option<SharedString>,
+    pub head: Oid,
+}
+
+pub enum BranchSyncAction {
+    Verify,
+    Fetch(AskPassDelegate),
+    Push(AskPassDelegate),
+    FastForward(Oid),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BranchSyncResult {
+    Complete,
+    Fetched(Oid),
+    UpToDate,
+    Ahead,
+}
+
+#[derive(Debug, Error)]
+pub enum BranchSyncError {
+    #[error("Cannot verify branch and upstream")]
+    InvalidTarget,
+    #[error("Branch is checked out in a worktree")]
+    InUse,
+    #[error("Branches have diverged")]
+    Diverged,
+}
+
 pub enum ResetMode {
     /// Reset the branch pointer, leave index and worktree unchanged (this will make it look like things that were
     /// committed are now staged).
@@ -758,6 +792,18 @@ impl LogSource {
         }
         args
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LogAuthor {
+    pub name: SharedString,
+    pub email: SharedString,
+}
+
+#[derive(Default)]
+pub struct LogFilterIndex {
+    pub email: Option<SharedString>,
+    pub commits: HashMap<LogAuthor, Vec<(Oid, i64)>>,
 }
 
 pub struct SearchCommitArgs {
@@ -1117,6 +1163,16 @@ pub trait GitRepository: Send + Sync {
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>>;
 
+    fn sync_branch(
+        &self,
+        _target: BranchSyncTarget,
+        _action: BranchSyncAction,
+        _env: Arc<HashMap<String, String>>,
+        _cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<BranchSyncResult>> {
+        async { bail!("Branch sync is not supported by this repository") }.boxed()
+    }
+
     fn push(
         &self,
         branch_name: String,
@@ -1203,6 +1259,10 @@ pub trait GitRepository: Send + Sync {
         log_order: LogOrder,
         request_tx: Sender<Vec<Arc<InitialGraphCommitData>>>,
     ) -> BoxFuture<'_, Result<()>>;
+
+    fn log_filter_index(&self) -> BoxFuture<'_, Result<LogFilterIndex>> {
+        async { bail!("commit metadata is unavailable") }.boxed()
+    }
 
     fn search_commits(
         &self,
@@ -3174,6 +3234,174 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn sync_branch(
+        &self,
+        target: BranchSyncTarget,
+        action: BranchSyncAction,
+        env: Arc<HashMap<String, String>>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<BranchSyncResult>> {
+        let executor = cx.background_executor().clone();
+        async move {
+            let mut git = GitBinary::new(
+                self.system_git_binary_path
+                    .clone()
+                    .context("Git not found")?,
+                self.working_directory()?,
+                self.path(),
+                executor,
+                self.is_trusted(),
+            );
+            // Resolve the upstream and run the network operation with the same Git configuration.
+            git.envs = (*env).clone();
+            let check_trust = || {
+                anyhow::ensure!(
+                    git.is_trusted && self.is_trusted(),
+                    "Repository access denied"
+                );
+                Ok(())
+            };
+            check_trust()?;
+            let remote = target.remote.name.as_str();
+            let source = format!("refs/heads/{}", target.remote_branch);
+            let tracking = format!("refs/remotes/{remote}/{}", target.remote_branch);
+            let tip = git
+                .validate_sync_target(&target, &source, &tracking)
+                .await
+                .map_err(|_| BranchSyncError::InvalidTarget)?;
+            check_trust()?;
+            match action {
+                BranchSyncAction::Verify => {}
+                BranchSyncAction::Fetch(askpass) => {
+                    git.run_remote_command(
+                        Some(askpass),
+                        &env,
+                        &[
+                            "-c",
+                            &format!("remote.{remote}.followRemoteHEAD=never"),
+                            "fetch",
+                            "--refmap=",
+                            "--no-tags",
+                            "--no-prune",
+                            "--no-prune-tags",
+                            "--no-recurse-submodules",
+                            "--no-write-fetch-head",
+                            "--",
+                            remote,
+                            &format!("+{source}:{tracking}"),
+                        ],
+                        |command| {
+                            command
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::piped());
+                        },
+                    )
+                    .await?;
+                    let fetched = git
+                        .run(&["show-ref", "--verify", "--hash", &tracking])
+                        .await?;
+                    return Ok(BranchSyncResult::Fetched(fetched.parse()?));
+                }
+                BranchSyncAction::Push(askpass) => {
+                    anyhow::ensure!(!target.branch.is_remote(), BranchSyncError::InvalidTarget);
+                    let urls = git
+                        .run(&["remote", "get-url", "--push", "--all", remote])
+                        .await?;
+                    anyhow::ensure!(urls.lines().count() == 1, BranchSyncError::InvalidTarget);
+                    let publish = target.branch.upstream.is_none();
+                    let local = if publish {
+                        target.branch.ref_name.as_str()
+                    } else {
+                        &tip
+                    };
+                    check_trust()?;
+                    git.run_remote_command(
+                        Some(askpass),
+                        &env,
+                        &[
+                            "-c",
+                            &format!("remote.{remote}.mirror=false"),
+                            "push",
+                            "--no-follow-tags",
+                            "--recurse-submodules=no",
+                        ],
+                        |command| {
+                            if publish {
+                                command.arg("--set-upstream");
+                            }
+                            command
+                                .args(["--", remote, &format!("{local}:{source}")])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::piped())
+                                .stderr(Stdio::piped());
+                        },
+                    )
+                    .await?;
+                }
+                BranchSyncAction::FastForward(fetched) => {
+                    let local = target.branch.ref_name.as_str();
+                    anyhow::ensure!(
+                        !target.branch.is_remote() && target.branch.upstream.is_some(),
+                        BranchSyncError::InvalidTarget
+                    );
+                    let fetched = fetched.to_string();
+                    anyhow::ensure!(
+                        git.run(&["show-ref", "--verify", "--hash", &tracking])
+                            .await?
+                            == fetched,
+                        BranchSyncError::InvalidTarget
+                    );
+                    if tip == fetched {
+                        return Ok(BranchSyncResult::UpToDate);
+                    }
+                    if !git.is_ancestor(&tip, &fetched).await? {
+                        if git.is_ancestor(&fetched, &tip).await? {
+                            return Ok(BranchSyncResult::Ahead);
+                        }
+                        bail!(BranchSyncError::Diverged);
+                    }
+                    let worktrees = git.run(&["worktree", "list", "--porcelain", "-z"]).await?;
+                    anyhow::ensure!(
+                        !worktrees
+                            .split('\0')
+                            .any(|line| line.strip_prefix("branch ") == Some(local)),
+                        BranchSyncError::InUse
+                    );
+                    check_trust()?;
+                    // Check both old values in one ref transaction, even if a background fetch races us.
+                    let mut child = git
+                        .build_command(&[
+                            "update-ref",
+                            "--no-deref",
+                            "-m",
+                            "Luma: fast-forward from upstream",
+                            "--stdin",
+                        ])
+                        .stdin(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()?;
+                    let mut stdin = child.stdin.take().context("Missing update-ref stdin")?;
+                    stdin
+                        .write_all(
+                            format!(
+                                "verify {tracking} {fetched}\nupdate {local} {fetched} {tip}\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .await?;
+                    drop(stdin);
+                    anyhow::ensure!(
+                        child.status().await?.success(),
+                        BranchSyncError::InvalidTarget
+                    );
+                }
+            }
+            Ok(BranchSyncResult::Complete)
+        }
+        .boxed()
+    }
+
     fn push(
         &self,
         branch_name: String,
@@ -3668,6 +3896,58 @@ impl GitRepository for RealGitRepository {
         .boxed()
     }
 
+    fn log_filter_index(&self) -> BoxFuture<'_, Result<LogFilterIndex>> {
+        let git = self.git_binary();
+        self.executor
+            .spawn(async move {
+                let config = git
+                    .build_command(&["config", "--get", "user.email"])
+                    .output()
+                    .await?;
+                let email = match config.status.code() {
+                    Some(0) => Some(SharedString::from(
+                        String::from_utf8(config.stdout)?.trim().to_owned(),
+                    )),
+                    Some(1) => None,
+                    _ => bail!("failed to read Git author identity"),
+                };
+                let source = LogSource::All.get_args();
+                let mut args = vec![
+                    "log",
+                    "--no-show-signature",
+                    "--format=%H%x00%at%x00%an%x00%ae",
+                ];
+                args.extend(source.iter().map(|arg| arg.as_ref()));
+                let output = git.run(&args).await?;
+                // Borrow repeated identities from the log buffer until grouping is complete.
+                let mut groups: HashMap<(&str, &str), Vec<(Oid, i64)>> = HashMap::default();
+                for line in output.lines() {
+                    let (sha, identity) = line.split_once('\0').context("missing Git author")?;
+                    let (timestamp, identity) =
+                        identity.split_once('\0').context("missing author time")?;
+                    let (name, email) = identity.split_once('\0').context("missing Git email")?;
+                    groups
+                        .entry((name, email))
+                        .or_default()
+                        .push((sha.parse()?, timestamp.parse()?));
+                }
+                let commits = groups
+                    .into_iter()
+                    .map(|((name, email), commits)| {
+                        (
+                            LogAuthor {
+                                name: name.to_owned().into(),
+                                email: email.to_owned().into(),
+                            },
+                            commits,
+                        )
+                    })
+                    .collect();
+                Ok(LogFilterIndex { email, commits })
+            })
+            .boxed()
+    }
+
     fn search_commits(
         &self,
         log_source: LogSource,
@@ -4097,6 +4377,110 @@ impl GitBinary {
             }
         }
         Ok(())
+    }
+
+    async fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        let output = self
+            .build_command(&[
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                ancestor,
+                descendant,
+            ])
+            .output()
+            .await?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("Unable to check branch ancestry"),
+        }
+    }
+
+    async fn validate_sync_target(
+        &self,
+        target: &BranchSyncTarget,
+        source: &str,
+        tracking: &str,
+    ) -> Result<String> {
+        let remote = target.remote.name.as_str();
+        let branch = &target.branch;
+        let reference = branch.ref_name.as_str();
+        let tip = branch
+            .most_recent_commit
+            .as_ref()
+            .context("Missing commit")?
+            .sha
+            .parse::<Oid>()?
+            .to_string();
+        anyhow::ensure!(
+            !remote.starts_with('-')
+                && self
+                    .run(&["remote"])
+                    .await?
+                    .lines()
+                    .any(|name| name == remote)
+        );
+        self.run(&["check-ref-format", source]).await?;
+        self.run(&["check-ref-format", tracking]).await?;
+        let mapping = self
+            .run(&["config", "--get-all", &format!("remote.{remote}.fetch")])
+            .await?;
+        let mapping = mapping.strip_prefix('+').unwrap_or(&mapping);
+        anyhow::ensure!(
+            mapping == format!("refs/heads/*:refs/remotes/{remote}/*")
+                || mapping == format!("{source}:{tracking}")
+        );
+        // for-each-ref omits dangling symbolic references. Never fetch through one.
+        let symbolic = self
+            .build_command(&["symbolic-ref", "--quiet", tracking])
+            .output()
+            .await?;
+        anyhow::ensure!(symbolic.status.code() == Some(1));
+        if branch.is_remote() {
+            anyhow::ensure!(reference == tracking);
+        } else {
+            let name = reference
+                .strip_prefix("refs/heads/")
+                .context("Expected local branch")?;
+            self.validate_branch_name(name).await?;
+        }
+        let details = self
+            .run(&[
+                "for-each-ref",
+                concat!(
+                    "--format=%(refname)%00%(objectname)%00%(symref)%00",
+                    "%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
+                ),
+                reference,
+            ])
+            .await?;
+        let upstream = if let Some(upstream) = &branch.upstream {
+            anyhow::ensure!(upstream.ref_name == tracking);
+            format!("{tracking}\0{remote}\0{source}")
+        } else {
+            if !branch.is_remote() {
+                anyhow::ensure!(reference == source);
+                let merge = self
+                    .build_command(&[
+                        "config",
+                        "--get-all",
+                        &format!("branch.{}.merge", branch.name()),
+                    ])
+                    .output()
+                    .await?;
+                anyhow::ensure!(merge.status.code() == Some(1));
+            }
+            "\0\0".to_owned()
+        };
+        anyhow::ensure!(details == format!("{reference}\0{tip}\0\0{upstream}"));
+        let current = self.run(&["branch", "--show-current"]).await?;
+        let current = (!current.is_empty()).then(|| format!("refs/heads/{current}"));
+        anyhow::ensure!(
+            current.as_deref() == target.head_branch.as_deref()
+                && self.run(&["rev-parse", "--verify", "HEAD"]).await? == target.head.to_string()
+        );
+        Ok(tip)
     }
 
     async fn validate_branch_name(&self, name: &str) -> Result<()> {
@@ -5056,6 +5440,386 @@ mod tests {
         );
 
         (remote_directory, clone_directory)
+    }
+
+    fn branch_sync_repository(cx: &mut TestAppContext) -> (tempfile::TempDir, RealGitRepository) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (_, path) = clone_remote_repository_with_main_and_feature(directory.path());
+        git_command(&path, ["branch", "topic/local", "origin/feature"]);
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("open repository");
+        repository.set_trusted(true);
+        (directory, repository)
+    }
+
+    async fn branch_sync_target(repository: &RealGitRepository) -> BranchSyncTarget {
+        let branches = repository.branches().await.expect("scan branches").branches;
+        let head = branches.iter().find(|branch| branch.is_head).expect("HEAD");
+        BranchSyncTarget {
+            branch: branches
+                .iter()
+                .find(|branch| branch.name() == "topic/local")
+                .expect("local branch")
+                .clone(),
+            remote: Remote {
+                name: "origin".into(),
+            },
+            remote_branch: "feature".into(),
+            head_branch: Some(head.ref_name.clone()),
+            head: head
+                .most_recent_commit
+                .as_ref()
+                .expect("HEAD commit")
+                .sha
+                .parse()
+                .expect("HEAD SHA"),
+        }
+    }
+
+    #[gpui::test]
+    async fn test_branch_sync_fetch_is_scoped(cx: &mut TestAppContext) {
+        let (directory, repository) = branch_sync_repository(cx);
+        let path = directory.path().join("clone");
+        let seed = directory.path().join("seed");
+        let main = git_command_output(&path, ["rev-parse", "main"]);
+        let feature = git_command_output(&path, ["rev-parse", "topic/local"]);
+        git_command(&path, ["config", "fetch.prune", "true"]);
+        git_command(&path, ["update-ref", "refs/remotes/origin/stale", "main"]);
+        git_command(&seed, ["commit", "--allow-empty", "-m", "newer"]);
+        git_command(&seed, ["tag", "unrelated"]);
+        git_command(
+            &seed,
+            ["push", "origin", "feature", "feature:main", "--tags"],
+        );
+        let expected = git_command_output(&seed, ["rev-parse", "feature"]);
+        fs::write(path.join("file.txt"), "staged").expect("stage data");
+        git_command(&path, ["add", "file.txt"]);
+        fs::write(path.join("file.txt"), "unstaged").expect("working data");
+        fs::write(path.join("new.txt"), "untracked").expect("untracked data");
+        let index = git_command_output(&path, ["write-tree"]);
+        let fetch_head = path.join(".git/FETCH_HEAD");
+        fs::write(&fetch_head, "previous").expect("write fetch metadata");
+        let target = branch_sync_target(&repository).await;
+        let fetched = repository
+            .sync_branch(
+                target.clone(),
+                BranchSyncAction::Fetch(AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {})),
+                Arc::new(test_commit_envs()),
+                cx.to_async(),
+            )
+            .await
+            .expect("fetch feature");
+        let BranchSyncResult::Fetched(fetched) = fetched else {
+            panic!("expected fetched tip");
+        };
+        assert_eq!(
+            git_command_output(&path, ["rev-parse", "origin/feature"]),
+            expected
+        );
+        assert_eq!(
+            git_command_output(&path, ["rev-parse", "origin/main"]),
+            main
+        );
+        assert_eq!(
+            git_command_output(&path, ["rev-parse", "origin/stale"]),
+            main
+        );
+        assert_eq!(git_command_output(&path, ["tag"]), "");
+        assert_eq!(
+            fs::read_to_string(&fetch_head).expect("read fetch metadata"),
+            "previous"
+        );
+        assert_eq!(
+            git_command_output(&path, ["rev-parse", "topic/local"]),
+            feature
+        );
+        repository
+            .sync_branch(
+                target,
+                BranchSyncAction::FastForward(fetched),
+                Arc::new(test_commit_envs()),
+                cx.to_async(),
+            )
+            .await
+            .expect("fast-forward");
+        assert_eq!(
+            git_command_output(&path, ["rev-parse", "topic/local"]),
+            expected
+        );
+        assert_eq!(
+            git_command_output(&path, ["symbolic-ref", "HEAD"]),
+            "refs/heads/main"
+        );
+        assert_eq!(git_command_output(&path, ["rev-parse", "HEAD"]), main);
+        assert_eq!(git_command_output(&path, ["write-tree"]), index);
+        assert_eq!(
+            fs::read_to_string(path.join("file.txt")).expect("file"),
+            "unstaged"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("new.txt")).expect("file"),
+            "untracked"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_branch_sync_stops_when_upstream_is_deleted(cx: &mut TestAppContext) {
+        let (directory, repository) = branch_sync_repository(cx);
+        let path = directory.path().join("clone");
+        let remote = directory.path().join("remote.git");
+        let target = branch_sync_target(&repository).await;
+        let before = git_command_output(&path, ["show-ref"]);
+        git_command(&remote, ["update-ref", "-d", "refs/heads/feature"]);
+        repository
+            .sync_branch(
+                target,
+                BranchSyncAction::Fetch(AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {})),
+                Arc::new(test_commit_envs()),
+                cx.to_async(),
+            )
+            .await
+            .expect_err("upstream removed");
+        assert_eq!(git_command_output(&path, ["show-ref"]), before);
+    }
+
+    #[gpui::test]
+    async fn test_branch_sync_push_is_scoped(cx: &mut TestAppContext) {
+        let (directory, repository) = branch_sync_repository(cx);
+        let path = directory.path().join("clone");
+        let remote = directory.path().join("remote.git");
+        git_command(&path, ["config", "push.followTags", "true"]);
+        git_command(
+            &path,
+            ["tag", "-a", "private", "-m", "local", "topic/local"],
+        );
+        let feature = git_command_output(&path, ["rev-parse", "topic/local"]);
+        git_command(&remote, ["update-ref", "refs/heads/feature", "main"]);
+        repository
+            .sync_branch(
+                branch_sync_target(&repository).await,
+                BranchSyncAction::Push(AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {})),
+                Arc::new(test_commit_envs()),
+                cx.to_async(),
+            )
+            .await
+            .expect("push feature");
+        assert_eq!(
+            git_command_output(&remote, ["rev-parse", "feature"]),
+            feature
+        );
+        assert_eq!(git_command_output(&remote, ["tag"]), "");
+    }
+
+    #[gpui::test]
+    async fn test_branch_sync_fast_forward_guards(cx: &mut TestAppContext) {
+        let (directory, repository) = branch_sync_repository(cx);
+        let path = directory.path().join("clone");
+        let feature = git_command_output(&path, ["rev-parse", "origin/feature"])
+            .parse::<Oid>()
+            .expect("feature");
+        let target = branch_sync_target(&repository).await;
+        let main = target.head;
+        let update = |target, fetched| {
+            repository.sync_branch(
+                target,
+                BranchSyncAction::FastForward(fetched),
+                Arc::new(test_commit_envs()),
+                cx.to_async(),
+            )
+        };
+        assert_eq!(
+            update(target.clone(), feature).await.expect("equal"),
+            BranchSyncResult::UpToDate
+        );
+        git_command(&path, ["update-ref", "refs/remotes/origin/feature", "main"]);
+        assert!(update(target.clone(), feature).await.is_err());
+        assert_eq!(
+            update(target.clone(), main).await.expect("ahead"),
+            BranchSyncResult::Ahead
+        );
+        git_command(
+            &path,
+            ["update-ref", "refs/remotes/origin/feature", "topic/local"],
+        );
+        git_command(&path, ["update-ref", "refs/heads/topic/local", "main"]);
+        assert!(update(target, feature).await.is_err());
+        let target = branch_sync_target(&repository).await;
+        repository.set_trusted(false);
+        assert!(update(target.clone(), feature).await.is_err());
+        repository.set_trusted(true);
+        git_command(&path, ["worktree", "add", "../linked", "topic/local"]);
+        let error = update(target, feature).await.expect_err("checked out");
+        assert!(matches!(
+            error.downcast_ref::<BranchSyncError>(),
+            Some(BranchSyncError::InUse)
+        ));
+        assert_eq!(
+            git_command_output(&path, ["rev-parse", "topic/local"]),
+            main.to_string()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_branch_sync_rejects_divergence_and_non_fast_forward_push(
+        cx: &mut TestAppContext,
+    ) {
+        let (directory, repository) = branch_sync_repository(cx);
+        let path = directory.path().join("clone");
+        let remote = directory.path().join("remote.git");
+        let feature = git_command_output(&path, ["rev-parse", "origin/feature"]);
+        let tree = git_command_output(&path, ["rev-parse", "main^{tree}"]);
+        let divergent = git_command_output(
+            &path,
+            ["commit-tree", &tree, "-p", "main", "-m", "divergent"],
+        );
+        git_command(&path, ["update-ref", "refs/heads/topic/local", &divergent]);
+        let target = branch_sync_target(&repository).await;
+        let error = repository
+            .sync_branch(
+                target.clone(),
+                BranchSyncAction::FastForward(feature.parse().expect("feature")),
+                Arc::new(test_commit_envs()),
+                cx.to_async(),
+            )
+            .await
+            .expect_err("divergent");
+        assert!(matches!(
+            error.downcast_ref::<BranchSyncError>(),
+            Some(BranchSyncError::Diverged)
+        ));
+        repository
+            .sync_branch(
+                target,
+                BranchSyncAction::Push(AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {})),
+                Arc::new(test_commit_envs()),
+                cx.to_async(),
+            )
+            .await
+            .expect_err("non-fast-forward");
+        assert_eq!(
+            git_command_output(&path, ["rev-parse", "topic/local"]),
+            divergent
+        );
+        assert_eq!(
+            git_command_output(&remote, ["rev-parse", "feature"]),
+            feature
+        );
+    }
+
+    #[gpui::test]
+    async fn test_branch_sync_verifies_remote_ref_and_rejects_aliases(cx: &mut TestAppContext) {
+        let (directory, repository) = branch_sync_repository(cx);
+        let path = directory.path().join("clone");
+        let mut target = branch_sync_target(&repository).await;
+        let verify = |target| {
+            repository.sync_branch(
+                target,
+                BranchSyncAction::Verify,
+                Arc::new(test_commit_envs()),
+                cx.to_async(),
+            )
+        };
+        let mut remote = target.clone();
+        remote.branch = repository
+            .branches()
+            .await
+            .expect("scan branches")
+            .branches
+            .into_iter()
+            .find(|branch| branch.name() == "origin/feature")
+            .expect("remote branch");
+        verify(remote).await.expect("remote branch");
+        git_command(
+            &path,
+            [
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/other:refs/remotes/origin/feature",
+            ],
+        );
+        git_command(
+            &path,
+            ["config", "branch.topic/local.merge", "refs/heads/other"],
+        );
+        assert!(verify(target.clone()).await.is_err());
+        git_command(
+            &path,
+            [
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        git_command(
+            &path,
+            ["config", "branch.topic/local.merge", "refs/heads/feature"],
+        );
+        git_command(
+            &path,
+            [
+                "symbolic-ref",
+                "refs/remotes/origin/feature",
+                "refs/heads/topic/local",
+            ],
+        );
+        assert!(verify(target.clone()).await.is_err());
+        git_command(
+            &path,
+            [
+                "update-ref",
+                "--no-deref",
+                "refs/remotes/origin/feature",
+                "topic/local",
+            ],
+        );
+        git_command(
+            &path,
+            ["symbolic-ref", "refs/heads/topic/local", "refs/heads/main"],
+        );
+        target
+            .branch
+            .most_recent_commit
+            .as_mut()
+            .expect("commit")
+            .sha = target.head.to_string().into();
+        assert!(verify(target).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn test_branch_sync_publishes_new_upstream(cx: &mut TestAppContext) {
+        let (directory, repository) = branch_sync_repository(cx);
+        let path = directory.path().join("clone");
+        let remote = directory.path().join("remote.git");
+        git_command(&path, ["branch", "--unset-upstream", "topic/local"]);
+        let mut target = branch_sync_target(&repository).await;
+        target.remote_branch = "topic/local".into();
+        repository
+            .sync_branch(
+                target,
+                BranchSyncAction::Push(AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {})),
+                Arc::new(test_commit_envs()),
+                cx.to_async(),
+            )
+            .await
+            .expect("publish");
+        assert_eq!(
+            git_command_output(
+                &path,
+                [
+                    "rev-parse",
+                    "--symbolic-full-name",
+                    "topic/local@{upstream}"
+                ]
+            ),
+            "refs/remotes/origin/topic/local"
+        );
+        assert_eq!(
+            git_command_output(&remote, ["rev-parse", "topic/local"]),
+            git_command_output(&path, ["rev-parse", "topic/local"])
+        );
     }
 
     fn test_commit_envs() -> HashMap<String, String> {
@@ -6675,6 +7439,60 @@ mod tests {
                 SharedString::from("refs/remotes/origin/main"),
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn test_log_authors_distinguishes_same_name_across_branches(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("test directory");
+        let path = directory.path();
+        git_init_repo(path);
+        git_command(path, ["config", "user.email", "one@example.test"]);
+        git_command(
+            path,
+            [
+                "commit",
+                "--allow-empty",
+                "--author=Lee <one@example.test>",
+                "-m",
+                "one",
+            ],
+        );
+        git_command(path, ["switch", "-c", "other"]);
+        git_command(
+            path,
+            [
+                "commit",
+                "--allow-empty",
+                "--author=Lee <two@example.test>",
+                "-m",
+                "two",
+            ],
+        );
+        git_command(path, ["switch", "main"]);
+        let repo =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("test repository");
+        let authors = repo.log_filter_index().await.expect("list authors");
+        assert_eq!(authors.email.as_deref(), Some("one@example.test"));
+        assert_eq!(authors.commits.len(), 2);
+        for (email, reference) in [("one@example.test", "main"), ("two@example.test", "other")] {
+            let sha = git_command_output(path, ["rev-parse", reference])
+                .parse::<Oid>()
+                .expect("oid");
+            let author = LogAuthor {
+                name: "Lee".into(),
+                email: email.into(),
+            };
+            let timestamp = git_command_output(path, ["show", "-s", "--format=%at", reference])
+                .parse::<i64>()
+                .expect("author timestamp");
+            assert_eq!(
+                authors.commits.get(&author).map(Vec::as_slice),
+                Some([(sha, timestamp)].as_slice())
+            );
+        }
     }
 
     #[gpui::test]

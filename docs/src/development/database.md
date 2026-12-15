@@ -12,9 +12,29 @@
 
 The local app database directory holds `database-audit.log` and one rotated file. Entries include a timestamp, request ID, source ID, session ID, actor, risk and phase. No query, bound value or row is written. An approved dispatch without a final outcome requires independent verification. The log is local and mutable. It cannot replace server-side auditing.
 
-MySQL and MariaDB connections without a default database query `information_schema.SCHEMATA` with pagination and a bound filter. Selecting a database creates a new session with no grant. The original endpoint determines credential lookup. The selected database determines query history, editor state and write approval. Replacing the session closes the previous one and invalidates cached results.
+MySQL and MariaDB keep a grant-free instance catalog from `information_schema.SCHEMATA` with a bound filter and pagination. The panel expands a configured default database on initial connect. Each expanded database has its own catalog request, cursor history and metadata. A single virtual list renders visible database, table, column and routine rows. The tree and the selected database share the saved endpoint for credential lookup. Schema and routine operations use the exact branch session.
+
+The toolbar tracks one active database. Changing or collapsing that database revokes the previous grant. MySQL and MariaDB use an opaque session UUID as the Agent source ID for each grant. An old tool request cannot resolve to a database authorized later on the same server. Native consoles use a separate grant-free session per target, and keep independent execution state. An explicit grant change invalidates native targets for that database. Disconnecting or editing the connection closes all its branches and native targets.
+
+The table designer validates one typed change at a time. The plan quotes identifiers, validates literal defaults and a restricted CHECK expression tree, and compares live metadata on the execution connection after approval. Foreign keys require a matching complete unique key. PostgreSQL locks involved tables within a transaction. The [SQLite rebuild](https://www.sqlite.org/lang_altertable.html) runs inside an immediate transaction, checks storage classes, values, row identity, sequences and foreign keys, and recreates supported indexes and triggers. Unsupported structures such as generated columns or WITHOUT ROWID tables prevent a rebuild.
+
+For [MySQL MODIFY](https://dev.mysql.com/doc/refman/8.4/en/alter-table.html) and MariaDB, the designer checks strict mode and preserves supported column attributes from the original definition. It rejects an unrecognized definition. There is a short race between comparison and implicit-commit DDL. Identical metadata cannot reliably distinguish every replacement table. These dedicated operations leave ordinary SQL and Agent permissions unchanged.
+
+Routine calls use dedicated signature and call operations. PostgreSQL resolves overloads from [pg_proc](https://www.postgresql.org/docs/current/catalog-pg-proc.html), checks identity and definition again and explicitly casts bound inputs. [MySQL CALL](https://dev.mysql.com/doc/refman/8.4/en/call.html) and MariaDB calls use connection-local variables for OUT and INOUT parameters on a private connection. The UI separates named output from the first ordinary result set. Remaining results are drained. The signature check cannot exclude concurrent DDL between verification and invocation. The Agent cannot call routines or receive their result pages. The MySQL fixture disables binary logging to let its test account create functions without server administration privileges.
+
+The result grid uses page identity and local type flags for copying and exporting. Full export accepts a local user's original read-only operation and rechecks its result columns. SQL uses a single stream on a separate read connection. SQL and Redis batches flush at 128 rows or about 256 KiB, with an 8 MiB decoded row limit. Redis can buffer a full command reply before applying that limit. Hashes and sets track member digests to detect duplicates during [SCAN](https://redis.io/docs/latest/commands/scan/). Length and type checks cannot detect every concurrent edit.
+
+[Elasticsearch pagination](https://www.elastic.co/guide/en/elasticsearch/reference/8.19/paginate-search-results.html) uses a point in time, search_after and a shard document tie-breaker. Each response is capped at 8 MiB. A sorted search also tracks document numbers in up to 16,384 sparse 4,096-bit blocks. A duplicate, partial response, early termination or mismatched total fails the export. The worker tries to close the latest snapshot even when the receiver goes away. If close cannot be confirmed, the worker records the failure. Network loss can leave a snapshot until its one-minute keep-alive expires.
+
+A bounded channel feeds a buffered temporary file in the destination directory. After the read and write agree on the row count, the writer synchronizes the file, checks session and cancellation state, and publishes without replacement. The 15-minute deadline applies to the full database read. Audit records include the target digest prefix and the published row count. CSV protections are retained during import. The normal import limits still apply to JSON arrays.
 
 SQLx uses native TLS for SQL connections. The locked rustls adapter in SQLx 0.8.6 does not recognize the newer hostname mismatch error in CA-only mode. The legacy booleans retain their credential digest bytes. A custom CA path and each additional TLS mode have distinct keys. Windows OpenSSH forwarding uses a reserved loopback port with exclusive binding and checks the connected process ID. Linux and macOS use a private Unix socket.
+
+### Object search
+
+`Operation::Search` requires a local user. [DataGrip’s object navigation](https://www.jetbrains.com/help/datagrip/database-explorer.html) informed the separation between browsing a filtered page and locating an object across catalogs. MySQL and MariaDB use one parameterized [metadata query](https://dev.mysql.com/doc/refman/26.10/en/information-schema-introduction.html) per page with name predicates on each catalog branch. The search never fetches routine bodies. PostgreSQL limits results to the active schema and visible relations.
+
+[Redis SCAN](https://redis.io/docs/latest/commands/scan/) can return empty batches with nonzero cursors and repeat keys. The driver filters key names before reading types and expiry, reuses a connection for up to 20 scans and checks a 250 ms budget between batches. A regular expression uses the existing Rust regex dependency with bounded compilation. The panel debounces input for 200 ms, deduplicates Redis keys, and limits automatic fetching to eight requests per round. Continuing a search reuses its cursor. Clearing input, closing the window or changing the session abandons pending results. A request already sent may finish.
 
 ## Drivers and limits {#drivers}
 
@@ -50,12 +70,17 @@ cargo build --locked -p zed --bin zed
 cargo test --locked -p database_core
 node script/test-database.mjs --ui
 node script/test-database.mjs --ui --mysql57
+node script/test-database.mjs --visual
 node script/test-database-routes.mjs
 node script/test-database-tls.mjs
 cargo test --locked -p database_ui --lib console::
 cargo test --locked -p agent --lib database_tool
 cargo test --locked -p zed --bin zed test_database_panel_coexists_with_outline
 ```
+
+On macOS with Metal, `--visual` renders the native GPUI workspace in Chinese against the local MySQL and Redis fixtures. It exercises two simultaneously expanded MySQL databases, same-name tables with different columns, the database context menu, search and query results. It writes screenshots to `target/database-visual/` or `VISUAL_TEST_OUTPUT_DIR`. The visual check uses an offscreen window. It does not exercise system focus, native dialogs or OS-level input.
+
+Set `LUMA_DATABASE_MILLION_ROWS=1` for the SQLite export test to write and check 1,000,003 rows instead of 100,003. Allow about 300 MiB of scratch space in addition to build artifacts. The test also cancels a second export and verifies competing-file and session revocation behavior.
 
 The SQLite bridge test uses an isolated project with a Java record and a MyBatis mapper. It compares the projected metadata with the fixture, resolves a misspelled column, opens a corrected draft and runs the corrected read. The test supplies the tool calls deterministically. It does not assess a model’s reasoning or parse arbitrary Java projects.
 
@@ -64,6 +89,8 @@ The SQLite bridge test uses an isolated project with a Java record and a MyBatis
 The desktop crates use GPL-3.0-or-later. SQLx 0.8.6 is MIT or Apache-2.0. redis 1.8.4 is BSD-3-Clause. sqlparser 0.64 and sqlparser_derive 0.7 are Apache-2.0. arcstr 1.2 is Apache-2.0, MIT or Zlib. combine 4.6.10 is MIT. The CSV reader uses csv 1.4 and csv-core 0.1 under MIT or Unlicense. Redis slot routing uses the existing crc crate for XMODEM checksums. Elasticsearch uses the workspace fork of reqwest. The Docker images are test fixtures and are not bundled.
 
 The [Zed proposal](https://github.com/zed-industries/zed/pull/50877) separates connection management, rendering and tools. Luma keeps protocol code independent of GPUI and uses the current native thread registry. [Oxyn](https://github.com/so-keyldzn/oxyn) separates driver contracts from the application. [DataGrip query consoles](https://www.jetbrains.com/help/datagrip/query-consoles.html), [introspection](https://www.jetbrains.com/help/datagrip/introspection.html) and [AI permissions](https://www.jetbrains.com/help/datagrip/settings-database-ai-tools.html) informed the target binding, object discovery and sharing decisions. No client source or proprietary assets were imported.
+
+The toolbar follows the current schema model in [DataGrip](https://www.jetbrains.com/help/datagrip/quick-start-guide.html). The object editor combines [Navicat’s object-specific controls](https://www.navicat.com/en/products/navicat-for-mysql) with a [DDL preview](https://www.jetbrains.com/help/datagrip/create-and-modify-dialogs.html). The grid uses the accessed cell as the starting point for [format-aware copying](https://dbeaver.com/docs/dbeaver/Data-Viewing-and-Editing/). The Redis and Elasticsearch editors use the key and request concepts from [Redis Insight](https://redis.io/docs/latest/develop/connect/insight/) and [Kibana Console](https://www.elastic.co/docs/explore-analyze/query-filter/tools/console).
 
 ## Alternatives considered {#alternatives}
 

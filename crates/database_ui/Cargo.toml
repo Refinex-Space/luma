@@ -37,6 +37,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 settings.workspace = true
 theme.workspace = true
+tempfile.workspace = true
 ui.workspace = true
 util.workspace = true
 uuid = { workspace = true, features = ["v4"] }
@@ -52,6 +53,9 @@ fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 theme_settings.workspace = true
 workspace = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+assets.workspace = true
+gpui_apple = { git = "https://github.com/zed-industries/gpui", rev = "72729192efec27c9f1072f5fba3c272dc38ee2fa", features = ["font-kit", "test-support"] }

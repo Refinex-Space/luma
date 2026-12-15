@@ -6,7 +6,10 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use git::{
     Oid,
-    repository::{Branch, BranchOperation, FetchOptions, GitAccess, PushOptions, Remote},
+    repository::{
+        Branch, BranchOperation, BranchSyncAction, BranchSyncError, BranchSyncResult,
+        BranchSyncTarget, GitAccess, GitRepository, REMOTE_CANCELLED_BY_USER, Remote,
+    },
 };
 use gpui::{ClipboardItem, Entity, PromptLevel, WeakEntity};
 use project::git_store::{Repository, RepositoryState};
@@ -245,6 +248,7 @@ enum SyncAction {
     Push,
     Pull,
     PullRebase,
+    FastForward,
     SwitchAndUpdate,
 }
 
@@ -256,6 +260,7 @@ impl SyncAction {
             Self::Push => ui::t("Push"),
             Self::Pull => ui::t("Pull"),
             Self::PullRebase => ui::t("Pull (Rebase)"),
+            Self::FastForward => ui::t("Update Branch (Fast-Forward Only)"),
             Self::SwitchAndUpdate => ui::t("Switch and Update"),
         }
     }
@@ -264,7 +269,9 @@ impl SyncAction {
         match self {
             Self::Fetch => RemoteOperationKind::Fetch,
             Self::Push => RemoteOperationKind::Push,
-            Self::Pull | Self::PullRebase | Self::SwitchAndUpdate => RemoteOperationKind::Pull,
+            Self::Pull | Self::PullRebase | Self::FastForward | Self::SwitchAndUpdate => {
+                RemoteOperationKind::Pull
+            }
         }
     }
 }
@@ -395,12 +402,18 @@ impl BranchSync {
                 self.execute(state, remote, remote_branch, askpass, cx)
             })
         });
-        job.await??;
+        let outcome = job.await??;
         workspace.update(cx, |workspace, cx| {
-            let message = if ui::is_chinese() {
-                format!("{label}完成 · {branch_name}")
-            } else {
-                format!("{label} complete · {branch_name}")
+            let message = match outcome {
+                BranchSyncResult::UpToDate => {
+                    format!("{} · {branch_name}", ui::t("Branch is already up to date"))
+                }
+                BranchSyncResult::Ahead => format!(
+                    "{} · {branch_name}",
+                    ui::t("Local branch is ahead. No changes made.")
+                ),
+                _ if ui::is_chinese() => format!("{label}完成 · {branch_name}"),
+                _ => format!("{label} complete · {branch_name}"),
             };
             workspace.show_toast(
                 workspace::Toast::new(
@@ -421,10 +434,17 @@ impl BranchSync {
     ) -> Result<Option<(Remote, String)>> {
         let remotes = repository
             .update(cx, |repo, _| repo.get_remotes(None, false))
-            .await??;
+            .await?
+            .map_err(sync_error)?;
         if let Some(reference) = remote_reference(&self.branch) {
             return resolve_remote(reference, &remotes).map(Some);
         }
+        ensure!(
+            self.action == SyncAction::Push
+                && self.branch.upstream.is_none()
+                && !self.branch.is_remote(),
+            ui::t("Invalid or ambiguous remote branch")
+        );
         ensure!(
             !remotes.is_empty(),
             ui::t("No remote configured for repository")
@@ -461,63 +481,68 @@ impl BranchSync {
         remote_branch: String,
         askpass: askpass::AskPassDelegate,
         cx: gpui::AsyncApp,
-    ) -> Result<git::repository::RemoteCommandOutput> {
+    ) -> Result<BranchSyncResult> {
         let RepositoryState::Local(local) = state else {
             anyhow::bail!(ui::t("Requires a local repository"));
         };
         let action = self.action;
         let backend = local.backend;
-        ensure!(
-            matches!(backend.check_access().await?, GitAccess::Yes),
-            ui::t("Repository access denied")
-        );
-        let remotes = backend.get_all_remotes().await?;
-        if let Some(reference) = remote_reference(&self.branch) {
-            ensure!(
-                resolve_remote(reference, &remotes)? == (remote.clone(), remote_branch.clone()),
-                ui::t("Invalid or ambiguous remote branch")
-            );
-        } else {
-            ensure!(
-                remotes.contains(&remote),
-                ui::t("No remote configured for repository")
-            );
-        }
-        let branches = backend.branches().await?.branches;
-        self.validate_branches(&branches)?;
-        cx.update(|cx| self.target.validate(cx))?;
         let environment = local.environment;
-        let remote_name = remote.name.to_string();
+        let target = BranchSyncTarget {
+            branch: self.branch.clone(),
+            remote,
+            remote_branch,
+            head_branch: self.target.branch.clone(),
+            head: self.target.head,
+        };
+        self.validate_sync(backend.as_ref(), &target, &cx).await?;
         match action {
-            SyncAction::Fetch => {
-                backend
-                    .fetch(FetchOptions::Remote(remote), Some(askpass), environment, cx)
-                    .await
-            }
-            SyncAction::Push => {
-                let options = self
-                    .branch
-                    .upstream
-                    .is_none()
-                    .then_some(PushOptions::SetUpstream);
-                backend
-                    .push(
-                        // Publishing needs the local ref to set its upstream. Otherwise pin the confirmed commit.
-                        if options.is_some() {
-                            self.branch.ref_name.to_string()
-                        } else {
-                            self.target.source_tip.to_string()
-                        },
-                        format!("refs/heads/{remote_branch}"),
-                        remote_name,
-                        options,
-                        askpass,
-                        environment,
-                        cx,
+            SyncAction::Fetch | SyncAction::FastForward => {
+                let outcome = backend
+                    .sync_branch(
+                        target.clone(),
+                        BranchSyncAction::Fetch(askpass),
+                        environment.clone(),
+                        cx.clone(),
                     )
                     .await
+                    .map_err(sync_error)?;
+                if action == SyncAction::Fetch {
+                    return Ok(outcome);
+                }
+                let BranchSyncResult::Fetched(fetched) = outcome else {
+                    anyhow::bail!(ui::t("Could not read branches. Refresh and try again."));
+                };
+                async {
+                    self.validate_sync(backend.as_ref(), &target, &cx).await?;
+                    backend
+                        .sync_branch(
+                            target,
+                            BranchSyncAction::FastForward(fetched),
+                            environment,
+                            cx,
+                        )
+                        .await
+                        .map_err(sync_error)
+                }
+                .await
+                .context(ui::t("Fetched upstream. Local branch was not updated."))
             }
+            SyncAction::Push => backend
+                .sync_branch(target, BranchSyncAction::Push(askpass), environment, cx)
+                .await
+                .map_err(sync_error),
             SyncAction::Pull | SyncAction::PullRebase | SyncAction::SwitchAndUpdate => {
+                backend
+                    .sync_branch(
+                        target.clone(),
+                        BranchSyncAction::Verify,
+                        environment.clone(),
+                        cx.clone(),
+                    )
+                    .await
+                    .map_err(sync_error)?;
+                cx.update(|cx| self.target.validate(cx))?;
                 if action == SyncAction::SwitchAndUpdate {
                     backend
                         .apply_branch_operation(
@@ -528,28 +553,67 @@ impl BranchSync {
                             self.target.head,
                         )
                         .await?;
-                    let branches = backend.branches().await?.branches;
+                    let scan = backend.branches().await.map_err(sync_error)?;
                     ensure!(
-                        branches.iter().any(|branch| branch.is_head
-                            && branch.ref_name == self.branch.ref_name
-                            && branch.most_recent_commit == self.branch.most_recent_commit
-                            && branch.upstream == self.branch.upstream),
+                        scan.error.is_none()
+                            && scan.branches.iter().any(|branch| branch.is_head
+                                && branch.ref_name == self.branch.ref_name
+                                && branch.most_recent_commit == self.branch.most_recent_commit
+                                && branch.upstream == self.branch.upstream),
                         ui::t("Current branch or HEAD changed. Reopen the menu.")
                     );
                     cx.update(|cx| self.target.validate_repository(cx))?;
                 }
                 backend
                     .pull(
-                        Some(format!("refs/heads/{remote_branch}")),
-                        remote_name,
+                        Some(format!("refs/heads/{}", target.remote_branch)),
+                        target.remote.name.to_string(),
                         action == SyncAction::PullRebase,
                         askpass,
                         environment,
                         cx,
                     )
                     .await
+                    .map_err(sync_error)?;
+                Ok(BranchSyncResult::Complete)
             }
         }
+    }
+
+    async fn validate_sync(
+        &self,
+        backend: &dyn GitRepository,
+        target: &BranchSyncTarget,
+        cx: &gpui::AsyncApp,
+    ) -> Result<()> {
+        ensure!(
+            matches!(
+                backend.check_access().await.map_err(sync_error)?,
+                GitAccess::Yes
+            ),
+            ui::t("Repository access denied")
+        );
+        let remotes = backend.get_all_remotes().await.map_err(sync_error)?;
+        if let Some(reference) = remote_reference(&self.branch) {
+            ensure!(
+                resolve_remote(reference, &remotes)?
+                    == (target.remote.clone(), target.remote_branch.clone()),
+                ui::t("Invalid or ambiguous remote branch")
+            );
+        } else {
+            ensure!(
+                remotes.contains(&target.remote),
+                ui::t("No remote configured for repository")
+            );
+        }
+        let scan = backend.branches().await.map_err(sync_error)?;
+        ensure!(
+            scan.error.is_none(),
+            ui::t("Could not read branches. Refresh and try again.")
+        );
+        self.validate_branches(&scan.branches)?;
+        cx.update(|cx| self.target.validate(cx))?;
+        Ok(())
     }
 
     fn validate_branches(&self, branches: &[Branch]) -> Result<()> {
@@ -561,11 +625,51 @@ impl BranchSync {
                         commit.sha.parse::<Oid>().ok() == Some(self.target.head)
                     })
                 })
-                && branches.contains(&self.branch),
+                && branches.iter().any(|branch| {
+                    branch.ref_name == self.branch.ref_name
+                        && branch.is_head == self.branch.is_head
+                        && branch.most_recent_commit == self.branch.most_recent_commit
+                        // Fetch can change ahead/behind counts without changing the upstream.
+                        && branch.upstream.as_ref().map(|upstream| &upstream.ref_name)
+                            == self.branch.upstream.as_ref().map(|upstream| &upstream.ref_name)
+                }),
             ui::t("Current branch or HEAD changed. Reopen the menu.")
         );
         Ok(())
     }
+}
+
+fn sync_error(error: anyhow::Error) -> anyhow::Error {
+    // The prompt helper logs its entire error chain. Remote errors can contain credentials.
+    let message = match error.downcast_ref::<BranchSyncError>() {
+        Some(BranchSyncError::InvalidTarget) => ui::t(
+            "Cannot verify the branch and its remote mapping. Refresh and check the upstream configuration.",
+        ),
+        Some(BranchSyncError::InUse) => ui::t("Branch is checked out in a worktree."),
+        Some(BranchSyncError::Diverged) => {
+            ui::t("Branches have diverged. Switch to the branch to merge or rebase.")
+        }
+        None => {
+            let reason = error.to_string();
+            if reason == REMOTE_CANCELLED_BY_USER {
+                ui::t("Remote connection was cancelled")
+            } else if reason.contains("[rejected]")
+                || reason.contains("non-fast-forward")
+                || reason.contains("[remote rejected]")
+            {
+                ui::t("Push rejected: fetch and integrate remote changes before pushing again")
+            } else if reason.contains("couldn't find remote ref") {
+                ui::t("Remote branch not found. Check the upstream configuration.")
+            } else if reason.contains("Authentication failed")
+                || reason.contains("Permission denied")
+            {
+                ui::t("Authentication Failed")
+            } else {
+                ui::t("Git operation failed. Check the branch, remote and access permissions.")
+            }
+        }
+    };
+    anyhow::anyhow!(message)
 }
 
 fn sync_actions(branch: &Branch, has_head: bool) -> &'static [SyncAction] {
@@ -583,7 +687,7 @@ fn sync_actions(branch: &Branch, has_head: bool) -> &'static [SyncAction] {
     } else if branch.is_head {
         &[Fetch, Pull, PullRebase, Push]
     } else {
-        &[SwitchAndUpdate, Fetch, Push]
+        &[Fetch, FastForward, Push, SwitchAndUpdate]
     }
 }
 
@@ -858,7 +962,10 @@ mod tests {
         let mut local = branch("refs/heads/local", true, Some(remote));
         assert_eq!(sync_actions(&local, true), &[Fetch, Pull, PullRebase, Push]);
         local.is_head = false;
-        assert_eq!(sync_actions(&local, true), &[SwitchAndUpdate, Fetch, Push]);
+        assert_eq!(
+            sync_actions(&local, true),
+            &[Fetch, FastForward, Push, SwitchAndUpdate]
+        );
         assert_eq!(remote_reference(&local), Some("origin/topic/editor"));
         local.upstream = None;
         assert_eq!(sync_actions(&local, true), &[Push]);
@@ -903,6 +1010,20 @@ mod tests {
     }
 
     #[test]
+    fn sync_error_drops_remote_details_and_preserves_actionable_reasons() {
+        let error = sync_error(anyhow::anyhow!("private-detail [rejected]"));
+        assert!(!format!("{error:?}").contains("private-detail"));
+        assert_eq!(
+            error.to_string(),
+            ui::t("Push rejected: fetch and integrate remote changes before pushing again")
+        );
+        assert_eq!(
+            sync_error(anyhow::anyhow!(REMOTE_CANCELLED_BY_USER)).to_string(),
+            ui::t("Remote connection was cancelled")
+        );
+    }
+
+    #[test]
     fn sync_rechecks_head_and_selected_upstream_after_confirmation() -> Result<()> {
         let mut current = branch("refs/heads/main", true, None);
         let mut selected = branch("refs/heads/other", false, Some("refs/remotes/origin/base"));
@@ -926,6 +1047,12 @@ mod tests {
                 .is_err()
         );
         current.is_head = true;
+        selected.upstream.as_mut().expect("upstream").tracking =
+            UpstreamTracking::Tracked(UpstreamTrackingStatus {
+                ahead: 0,
+                behind: 4,
+            });
+        sync.validate_branches(&[current.clone(), selected.clone()])?;
         selected.upstream = None;
         assert!(
             sync.validate_branches(&[current.clone(), selected])

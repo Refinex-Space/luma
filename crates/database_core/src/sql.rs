@@ -1,9 +1,13 @@
 pub mod completion;
 pub(crate) mod console;
 mod edit;
+pub(crate) mod export;
 pub(crate) mod import;
 pub mod language;
 mod policy;
+pub(crate) mod routine;
+pub(crate) mod schema_change;
+mod search;
 
 use std::{
     sync::Arc,
@@ -28,6 +32,26 @@ pub(super) fn classify(source: &Source, operation: &Operation) -> Result<Risk> {
         | Operation::Routines
         | Operation::Routine(_)
         | Operation::RoutineUses(_) => Ok(Risk::Metadata),
+        Operation::Search { regex, cursor, .. } => {
+            ensure!(!regex, "Regular expressions require Redis");
+            ensure!(
+                i64::try_from(*cursor).is_ok(),
+                "Invalid or oversized request"
+            );
+            Ok(Risk::Metadata)
+        }
+        Operation::RoutineSignature { name, kind } => {
+            routine::check_target(source, name, kind)?;
+            Ok(Risk::Metadata)
+        }
+        Operation::TableDesign(plan) => {
+            plan.check_source(source)?;
+            Ok(Risk::Schema)
+        }
+        Operation::CallRoutine(call) => {
+            call.check_source(source)?;
+            Ok(Risk::Write)
+        }
         Operation::Describe(name) | Operation::Browse { object: name, .. } => {
             validate_identifier(name)?;
             Ok(if matches!(operation, Operation::Describe(_)) {
@@ -87,6 +111,12 @@ const SQLITE_COLUMNS: &str = "SELECT 'column' AS kind, name, type ||
     UNION ALL SELECT 'foreign key', [from], [table] || '.' || [to] FROM pragma_foreign_key_list(?1)
     UNION ALL SELECT type, name, sql FROM main.sqlite_schema
       WHERE type IN ('table', 'view', 'trigger') AND tbl_name=?1
+    UNION ALL SELECT 'unique key', 'pk', pk || ':' || name FROM pragma_table_info(?1) WHERE pk>0
+    UNION ALL SELECT 'unique key', 'unique:' || l.name, (i.seqno+1) || ':' || i.name
+      FROM pragma_index_list(?1) l, pragma_index_info(l.name) i
+      WHERE l.[unique]=1 AND l.partial=0 AND l.origin!='pk'
+        AND NOT EXISTS (SELECT 1 FROM pragma_index_info(l.name) WHERE name IS NULL)
+    UNION ALL SELECT 'default', name, dflt_value FROM pragma_table_info(?1) WHERE dflt_value IS NOT NULL
     UNION ALL SELECT 'schema version', 'main', CAST(schema_version AS TEXT)
       FROM pragma_schema_version
       WHERE EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)";
@@ -101,6 +131,17 @@ const POSTGRES_COLUMNS: &str = "SELECT 'column' AS kind, a.attname::text AS name
     UNION ALL SELECT 'constraint', c.conname::text, pg_catalog.pg_get_constraintdef(c.oid)
       FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid=c.conrelid
       JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      WHERE t.relname=$1 AND n.nspname=current_schema()
+    UNION ALL SELECT 'unique key', c.conname::text, k.seq::text || ':' || a.attname
+      FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class t ON t.oid=c.conrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      CROSS JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(num,seq)
+      JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=k.num
+      WHERE t.relname=$1 AND n.nspname=current_schema() AND c.contype IN ('p','u') AND NOT c.condeferrable
+    UNION ALL SELECT 'default', a.attname::text, pg_catalog.pg_get_expr(d.adbin, d.adrelid)
+      FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_class t ON t.oid=d.adrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
+      JOIN pg_catalog.pg_attribute a ON a.attrelid=t.oid AND a.attnum=d.adnum
       WHERE t.relname=$1 AND n.nspname=current_schema()
     UNION ALL SELECT 'foreign key', local_column.attname::text, target.relname || '.' || remote_column.attname
       FROM pg_catalog.pg_constraint c
@@ -123,20 +164,32 @@ const POSTGRES_COLUMNS: &str = "SELECT 'column' AS kind, a.attname::text AS name
           FROM pg_catalog.pg_attrdef d WHERE d.adrelid=t.oid), ''))
       FROM pg_catalog.pg_class t JOIN pg_catalog.pg_namespace n ON n.oid=t.relnamespace
       WHERE t.relname=$1 AND n.nspname=current_schema()";
-const MYSQL_COLUMNS: &str = "SELECT 'column' AS kind, COLUMN_NAME AS name,
-    CONCAT(COLUMN_TYPE, IF(IS_NULLABLE = 'NO', ' NOT NULL', ''), IF(COLUMN_KEY='PRI', ' PRIMARY KEY', '')) AS definition
+const MYSQL_COLUMNS: &str = "SELECT kind, name, definition FROM (
+    SELECT 'column' AS kind, COLUMN_NAME AS name,
+    CONCAT(COLUMN_TYPE, IF(IS_NULLABLE = 'NO', ' NOT NULL', ''), IF(COLUMN_KEY='PRI', ' PRIMARY KEY', '')) AS definition, 1 AS section_id, ORDINAL_POSITION AS entry_id
     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
-    UNION ALL SELECT 'index', INDEX_NAME, CONCAT(SEQ_IN_INDEX, ': ', COLUMN_NAME)
+    UNION ALL SELECT 'index', INDEX_NAME, CONCAT(SEQ_IN_INDEX, ': ', COLUMN_NAME), 2, SEQ_IN_INDEX
       FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
-    UNION ALL SELECT 'foreign key', COLUMN_NAME, CONCAT(REFERENCED_TABLE_NAME, '.', REFERENCED_COLUMN_NAME)
+    UNION ALL SELECT 'foreign key', COLUMN_NAME, CONCAT(REFERENCED_TABLE_NAME, '.', REFERENCED_COLUMN_NAME), 3, ORDINAL_POSITION
       FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
       AND REFERENCED_TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_NAME NOT LIKE '%.%'
       AND REFERENCED_COLUMN_NAME NOT LIKE '%.%'
-    UNION ALL SELECT 'engine', CONCAT('engine ', COALESCE(CAST(CREATE_TIME AS CHAR), '')), ENGINE
+    UNION ALL SELECT 'engine', CONCAT('engine ', COALESCE(CAST(CREATE_TIME AS CHAR), '')), ENGINE, 4, 0
       FROM information_schema.TABLES
       WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'
-    UNION ALL SELECT 'trigger', TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS
-      WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE=?";
+    UNION ALL SELECT 'trigger', TRIGGER_NAME, ACTION_STATEMENT, 5, 0 FROM information_schema.TRIGGERS
+      WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE=?
+    UNION ALL SELECT 'constraint', CONSTRAINT_NAME, CONSTRAINT_TYPE, 6, 0 FROM information_schema.TABLE_CONSTRAINTS
+      WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
+    UNION ALL SELECT 'unique key', INDEX_NAME, CONCAT(SEQ_IN_INDEX, ':', COLUMN_NAME), 7, SEQ_IN_INDEX
+      FROM information_schema.STATISTICS s WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND NON_UNIQUE=0
+      AND NOT EXISTS (SELECT 1 FROM information_schema.STATISTICS part
+         WHERE part.TABLE_SCHEMA=s.TABLE_SCHEMA AND part.TABLE_NAME=s.TABLE_NAME AND part.INDEX_NAME=s.INDEX_NAME
+           AND (part.SUB_PART IS NOT NULL OR part.COLUMN_NAME IS NULL))
+    UNION ALL SELECT 'default', COLUMN_NAME, COLUMN_DEFAULT, 8, ORDINAL_POSITION FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_DEFAULT IS NOT NULL
+    UNION ALL SELECT 'version', 'server', VERSION(), 9, 0
+    ) AS descriptors ORDER BY section_id, entry_id, name";
 
 const SQLITE_KEYS: &str = "SELECT name FROM pragma_table_info(?1) WHERE pk>0 ORDER BY pk LIMIT 64";
 const POSTGRES_KEYS: &str = "SELECT k.column_name::text FROM information_schema.key_column_usage k
@@ -191,7 +244,7 @@ fn sqlite_cell(row: &SqliteRow, index: usize) -> Result<String> {
     let raw = row.try_get_raw(index)?;
     Ok(match raw.type_info().name() {
         "INTEGER" => row.try_get::<i64, _>(index)?.to_string(),
-        "REAL" => row.try_get::<f64, _>(index)?.to_string(),
+        "REAL" => format!("{:?}", row.try_get::<f64, _>(index)?),
         kind => display_bytes(row.try_get_unchecked::<&[u8], _>(index)?, kind == "BLOB"),
     })
 }
@@ -208,12 +261,41 @@ fn mysql_metadata_cell(row: &MySqlRow, index: usize) -> Result<String> {
 fn mysql_cell(row: &MySqlRow, index: usize) -> Result<String> {
     let raw = row.try_get_raw(index)?;
     let kind = raw.type_info();
-    let binary = kind.name().ends_with("BLOB")
-        || matches!(kind.name(), "BINARY" | "VARBINARY" | "BIT" | "GEOMETRY");
     Ok(display_bytes(
         row.try_get_unchecked::<&[u8], _>(index)?,
-        binary,
+        is_binary(kind.name()),
     ))
+}
+
+fn is_binary(kind: &str) -> bool {
+    kind.ends_with("BLOB")
+        || matches!(
+            kind,
+            "BINARY" | "VARBINARY" | "BIT" | "VARBIT" | "GEOMETRY" | "BYTEA"
+        )
+}
+
+fn is_numeric(kind: &str) -> bool {
+    matches!(
+        kind.strip_suffix(" UNSIGNED").unwrap_or(kind),
+        "TINYINT"
+            | "SMALLINT"
+            | "MEDIUMINT"
+            | "INT"
+            | "BIGINT"
+            | "INTEGER"
+            | "INT2"
+            | "INT4"
+            | "INT8"
+            | "NUMERIC"
+            | "DECIMAL"
+            | "DOUBLE"
+            | "FLOAT"
+            | "FLOAT4"
+            | "FLOAT8"
+            | "REAL"
+            | "BOOLEAN"
+    )
 }
 
 fn postgres_cell(row: &PgRow, index: usize) -> Result<String> {
@@ -260,9 +342,18 @@ where
         }
         ensure!(row.len() == page.columns.len(), "Column count changed");
         let mut values = Vec::with_capacity(row.len());
+        let mut numeric = Vec::new();
+        let mut binary = Vec::new();
+        let retain_types = matches!(operation, Operation::Query(_) | Operation::Browse { .. });
         let mut bytes = 0usize;
         for index in 0..row.len() {
-            let value = if row.try_get_raw(index)?.is_null() {
+            let raw = row.try_get_raw(index)?;
+            if retain_types {
+                let kind = raw.type_info();
+                numeric.push(!raw.is_null() && is_numeric(kind.name()));
+                binary.push(!raw.is_null() && is_binary(kind.name()));
+            }
+            let value = if raw.is_null() {
                 None
             } else {
                 Some(cell(&row, index)?)
@@ -275,7 +366,9 @@ where
         if !page.push(values) {
             let offset = match operation {
                 Operation::Browse { offset, .. } => Some(*offset),
-                Operation::Catalog { cursor, .. } => Some(*cursor),
+                Operation::Catalog { cursor, .. } | Operation::Search { cursor, .. } => {
+                    Some(*cursor)
+                }
                 _ => None,
             };
             if !page.rows.is_empty() {
@@ -287,6 +380,10 @@ where
                 }
             }
             break;
+        }
+        if retain_types {
+            page.numeric_cells.push(numeric);
+            page.binary_cells.push(binary);
         }
     }
     if matches!(operation, Operation::RoutineUses(_)) {
@@ -347,6 +444,9 @@ async fn mysql_description(
         .bind(name)
         .bind(name)
         .bind(name)
+        .bind(name)
+        .bind(name)
+        .bind(name)
         .fetch(&mut *connection);
     let mut page = collect(rows, operation, Vec::new(), mysql_metadata_cell).await?;
     let show = format!("SHOW CREATE TABLE {}", quote(Engine::Mysql, name)?);
@@ -374,8 +474,27 @@ macro_rules! run_sql {
       $test:literal, $catalog:ident, $description:ident, $keys:ident, $schema:ident, $edit:ident) => {{
         let sql = match $operation {
             Operation::Test => $test.to_string(),
-            Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_) => {
+            Operation::TableDesign(_) => bail!("Invalid schema change"),
+            Operation::Routines
+            | Operation::Routine(_)
+            | Operation::RoutineUses(_)
+            | Operation::RoutineSignature { .. }
+            | Operation::CallRoutine(_) => {
                 bail!("Unsupported routine operation")
+            }
+            Operation::Search { filter, cursor, .. } => {
+                let (sql, bindings) = search::statement($source.engine, filter, *cursor)?;
+                let mut query = sqlx::query(&sql);
+                for value in bindings {
+                    query = query.bind(value);
+                }
+                return collect(
+                    query.fetch(&mut $connection),
+                    $operation,
+                    vec!["name".into(), "kind".into(), "database".into()],
+                    $metadata,
+                )
+                .await;
             }
             Operation::Catalog { filter, cursor } => {
                 let sql = catalog($catalog, *cursor);
@@ -506,7 +625,6 @@ async fn open_mysql(
         .host(&source.host)
         .port(source.port)
         .username(&source.user)
-        .password(secret)
         .pipes_as_concat(false)
         .ssl_mode(match source.tls {
             TlsMode::Disabled => MySqlSslMode::Disabled,
@@ -516,6 +634,10 @@ async fn open_mysql(
             TlsMode::VerifyIdentity => MySqlSslMode::VerifyIdentity,
         })
         .disable_statement_logging();
+    // An empty password would send a scramble instead of the protocol's empty response.
+    if !secret.is_empty() {
+        options = options.password(secret);
+    }
     if !source.database.is_empty() {
         options = options.database(&source.database);
     }
@@ -713,6 +835,35 @@ mod tests {
     async fn query(source: &Source, sql: &str) -> Result<Page> {
         let op = Operation::Query(sql.to_string());
         execute(source, "", &op, source.risk(&op)?).await
+    }
+
+    #[tokio::test]
+    async fn sql_result_preserves_storage_types_for_export() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let source = local_source(&file);
+        let mut connection = open_sqlite(&source, true).await?;
+        connection
+            .execute(
+                "CREATE TABLE values_to_copy (n, s, b, unknown);
+            INSERT INTO values_to_copy VALUES (42, '42', X'0102', NULL), ('42', 42.5, '', NULL)",
+            )
+            .await?;
+        let page = query(&source, "SELECT * FROM values_to_copy").await?;
+        assert_eq!(
+            page.numeric_cells,
+            [[true, false, false, false], [false, true, false, false]]
+        );
+        assert_eq!(
+            page.binary_cells,
+            [[false, false, true, false], [false, false, false, false]]
+        );
+        let real = query(&source, "SELECT 1.0 AS exact_float, -0.0 AS signed_zero").await?;
+        assert_eq!(
+            real.rows,
+            [[Some("1.0".to_owned()), Some("-0.0".to_owned())]]
+        );
+        assert!(!serde_json::to_string(&page)?.contains("_cells"));
+        Ok(())
     }
 
     #[test]
@@ -1159,6 +1310,7 @@ mod tests {
         };
         console::tests::exercise(&source, &secret).await?;
         console::tests::routines(&source, &secret).await?;
+        routine::tests::exercise(&source, &secret).await?;
         verify_edits(&source, &secret).await?;
         let table = format!("driver_{}", source.id.simple());
         let version = execute(&source, &secret, &Operation::Test, Risk::Metadata).await?;
@@ -1181,6 +1333,7 @@ mod tests {
             "INSERT INTO {table} (id, label, amount, marker) VALUES (9223372036854775807, '原生 🚀', 123456789012345678901234.56780000, '2026-09-15')"
         );
         assert_eq!(network_query(&source, &secret, &insert).await?.affected, 1);
+        search::tests::network(&source, &secret, &table).await?;
         let catalog = execute(
             &source,
             &secret,
@@ -1206,6 +1359,16 @@ mod tests {
             Risk::Metadata,
         )
         .await?;
+        let fields = details
+            .rows
+            .iter()
+            .filter_map(|row| {
+                (row.first()?.as_deref()? == "column")
+                    .then(|| row.get(1)?.as_deref())
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fields, ["id", "label", "amount", "marker"]);
         assert!(
             details
                 .rows
@@ -1234,6 +1397,8 @@ mod tests {
         }
         let read = format!("SELECT id, label, amount, marker FROM {table}");
         let page = network_query(&source, &secret, &read).await?;
+        assert_eq!(page.numeric_cells, [[true, false, true, false]]);
+        assert_eq!(page.binary_cells, [[false; 4]]);
         assert_eq!(
             page.rows,
             vec![vec![
@@ -1306,6 +1471,35 @@ mod tests {
                 .await?
                 .rows
                 .is_empty()
+        );
+        let audit = tempfile::tempdir()?;
+        let session = crate::Session::new(source.clone(), crate::Grant::None);
+        let operation = Operation::Query(format!(
+            "ALTER TABLE {} ADD COLUMN {} INTEGER",
+            quote(engine, &table)?,
+            quote(engine, "extra")?
+        ));
+        let change = crate::Request::prepare(
+            session,
+            crate::Actor::User,
+            operation,
+            audit.path().join("ddl.log"),
+        )
+        .await?
+        .with_schema_change(table.clone(), details)?;
+        change.execute(secret.clone(), true).await?;
+        let after = execute(
+            &source,
+            &secret,
+            &Operation::Describe(table.clone()),
+            Risk::Metadata,
+        )
+        .await?;
+        assert!(
+            after
+                .rows
+                .iter()
+                .any(|row| row.get(1).and_then(Option::as_deref) == Some("extra"))
         );
         network_query(&source, &secret, &format!("DROP TABLE {table}")).await?;
         Ok(())

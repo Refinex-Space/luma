@@ -1,5 +1,9 @@
 use gpui::{Action, Anchor, Entity, MouseButton, Window};
-use ui::{ButtonLike, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, Tooltip, prelude::*};
+use ui::{
+    ButtonLike, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, TintColor,
+    ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonWithIcon,
+    Tooltip, prelude::*,
+};
 use util::ResultExt as _;
 use workspace::{
     ToggleAllDocks, ToggleFileFinder, WorkbenchLayout, Workspace,
@@ -7,10 +11,11 @@ use workspace::{
     notifications::NotifyTaskExt as _,
 };
 
-use crate::TitleBar;
+use crate::{TitleBar, UseAgenticLayout, UseClassicLayout};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum TitleBarWidth {
+    Compact,
     Narrow,
     Medium,
     Wide,
@@ -31,7 +36,9 @@ impl TitleBarWidth {
             })
             .unwrap_or_default();
         let width = (window.viewport_size().width - sidebar_width) / window.rem_size().max(px(14.));
-        if width < 58. {
+        if width < 46. {
+            Self::Compact
+        } else if width < 58. {
             Self::Narrow
         } else if width < 82. {
             Self::Medium
@@ -39,6 +46,39 @@ impl TitleBarWidth {
             Self::Wide
         }
     }
+}
+
+pub(super) fn workspace_modes(width: TitleBarWidth, agent_mode: bool) -> Div {
+    let mode = |label: &'static str, icon, action: Box<dyn Action>| {
+        let tooltip = Tooltip::for_action_title(label, action.as_ref());
+        let on_click = move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+            window.dispatch_action(action.boxed_clone(), cx);
+        };
+        if width == TitleBarWidth::Compact {
+            ToggleButtonWithIcon::icon_only(label, icon, on_click)
+        } else {
+            ToggleButtonWithIcon::new(label, icon, on_click)
+        }
+        .tooltip(tooltip)
+    };
+
+    div()
+        .debug_selector(|| "titlebar-workspace-modes".into())
+        .flex_none()
+        .child(
+            ToggleButtonGroup::single_row(
+                "workspace-modes",
+                [
+                    mode(ui::t("Classic"), IconName::Code, Box::new(UseClassicLayout)),
+                    mode(ui::t("Agentic"), IconName::Chat, Box::new(UseAgenticLayout)),
+                ],
+            )
+            .auto_width()
+            .size(ToggleButtonGroupSize::Custom(rems_from_px(24_f32)))
+            .style(ToggleButtonGroupStyle::Filled)
+            .selected_index(usize::from(agent_mode))
+            .tab_index(&mut 0),
+        )
 }
 
 pub(super) fn quick_open(width: TitleBarWidth, cx: &App) -> Div {
@@ -66,7 +106,7 @@ pub(super) fn quick_open(width: TitleBarWidth, cx: &App) -> Div {
                         .size(IconSize::Small)
                         .color(Color::Muted),
                 )
-                .when(width != TitleBarWidth::Narrow, |button| {
+                .when(width >= TitleBarWidth::Medium, |button| {
                     button.child(
                         h_flex()
                             .w(if width == TitleBarWidth::Wide {
@@ -185,10 +225,14 @@ fn layout_menu(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<ContextMenu> {
-    ContextMenu::build(window, cx, |mut menu, _, cx| {
+    ContextMenu::build(window, cx, |mut menu, window, cx| {
         let state = workspace.read(cx);
-        let (label, _, available) = focus_entry(state, cx);
-        menu = menu.header(ui::t("Workspace Layout"));
+        let agent_mode = state.is_agent_mode();
+        menu = menu.header(if agent_mode {
+            ui::t("Switch to Classic Layout")
+        } else {
+            ui::t("Workspace Layout")
+        });
         for (layout, name) in [
             (WorkbenchLayout::Coding, ui::t("Daily Coding")),
             (WorkbenchLayout::Inspect, ui::t("Investigate Issues")),
@@ -203,7 +247,10 @@ fn layout_menu(
             let handle = workspace.downgrade();
             menu = menu.item(
                 ContextMenuEntry::new(name)
-                    .toggleable(IconPosition::Start, state.matches_layout(layout, cx))
+                    .toggleable(
+                        IconPosition::Start,
+                        !agent_mode && state.matches_layout(layout, cx),
+                    )
                     .disabled(!enabled)
                     .handler(move |window, cx| {
                         handle
@@ -214,21 +261,39 @@ fn layout_menu(
                     }),
             );
         }
-        menu = menu
-            .action_disabled_when(!available, label, ToggleAllDocks.boxed_clone())
-            .separator();
+        menu = if agent_mode {
+            menu.separator().header(ui::t("Agentic"))
+        } else {
+            let (label, _, available) = focus_entry(state, cx);
+            menu.action_disabled_when(!available, label, ToggleAllDocks.boxed_clone())
+                .separator()
+        };
         for dock in state.all_docks() {
             let dock = dock.read(cx);
-            menu = menu.action_checked_with_disabled(
-                match dock.position() {
-                    DockPosition::Left => ui::t("Left dock"),
-                    DockPosition::Bottom => ui::t("Bottom dock"),
-                    DockPosition::Right => ui::t("Right dock"),
-                },
-                dock.toggle_action(),
-                dock_visible(dock, state),
-                !dock.has_enabled_panel(cx),
-            );
+            let (label, checked, disabled) = match dock.position() {
+                DockPosition::Left if agent_mode => (
+                    ui::t("Navigation"),
+                    state.agent_navigation_visible(window),
+                    false,
+                ),
+                DockPosition::Right if agent_mode => {
+                    (ui::t("Editor"), state.agent_editor_open(), false)
+                }
+                position => {
+                    let label = match position {
+                        DockPosition::Left => ui::t("Left dock"),
+                        DockPosition::Bottom => ui::t("Bottom dock"),
+                        DockPosition::Right => ui::t("Right dock"),
+                    };
+                    (
+                        label,
+                        dock_visible(dock, state),
+                        !dock.has_enabled_panel(cx),
+                    )
+                }
+            };
+            menu =
+                menu.action_checked_with_disabled(label, dock.toggle_action(), checked, disabled);
         }
         let handle = workspace.downgrade();
         menu.separator()
@@ -285,6 +350,73 @@ fn layout_menu(
 }
 
 impl TitleBar {
+    pub(super) fn agent_navigation_button(&self, visible: bool) -> Div {
+        let workspace = self.workspace.clone();
+        let label = if visible {
+            ui::t("Hide Navigation")
+        } else {
+            ui::t("Show Navigation")
+        };
+        div()
+            .debug_selector(|| "titlebar-agent-navigation".into())
+            .flex_none()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                IconButton::new(
+                    "toggle-agent-navigation",
+                    IconName::ThreadsSidebarLeftClosed,
+                )
+                .selected_icon(IconName::ThreadsSidebarLeftOpen)
+                .toggle_state(visible)
+                .selected_style(ButtonStyle::Subtle)
+                .icon_color(Color::Muted)
+                .aria_label(label)
+                .aria_expanded(visible)
+                .tab_index(0isize)
+                .tooltip(Tooltip::for_action_title(label, &workspace::ToggleLeftDock))
+                .on_click(move |_, window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.toggle_agent_navigation(window, cx)
+                        })
+                        .log_err();
+                }),
+            )
+    }
+
+    pub(super) fn agent_editor_button(&self, open: bool) -> Div {
+        let workspace = self.workspace.clone();
+        let label = if open {
+            ui::t("Hide Editor")
+        } else {
+            ui::t("Show Editor")
+        };
+        div()
+            .debug_selector(|| "titlebar-agent-editor".into())
+            .flex_none()
+            .child(
+                IconButton::new("toggle-agent-editor", IconName::ThreadsSidebarRightClosed)
+                    .selected_icon(IconName::ThreadsSidebarRightOpen)
+                    .toggle_state(open)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                    .icon_color(Color::Muted)
+                    .aria_label(label)
+                    .aria_expanded(open)
+                    .tab_index(0isize)
+                    .tooltip(Tooltip::for_action_title(
+                        label,
+                        &workspace::ToggleRightDock,
+                    ))
+                    .on_click(move |_, window, cx| {
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.toggle_agent_editor(window, cx)
+                            })
+                            .log_err();
+                    }),
+            )
+    }
+
     pub(super) fn render_layout_controls(
         &self,
         width: TitleBarWidth,
@@ -292,6 +424,7 @@ impl TitleBar {
     ) -> Option<impl IntoElement + use<>> {
         let workspace = self.workspace.upgrade()?;
         let state = workspace.read(cx);
+        let show_dock_buttons = width >= TitleBarWidth::Medium && !state.is_agent_mode();
         let (focus_label, collapsed, available) = focus_entry(state, cx);
         let label = ui::t("Layout");
         let handle = workspace.downgrade();
@@ -318,7 +451,7 @@ impl TitleBar {
                         .menu(move |window, cx| Some(layout_menu(&handle.upgrade()?, window, cx)))
                         .anchor(Anchor::TopRight),
                 )
-                .when(width != TitleBarWidth::Narrow, |row| {
+                .when(show_dock_buttons, |row| {
                     row.children(
                         state
                             .all_docks()

@@ -47,19 +47,32 @@ pub(super) fn open(
     window: &mut Window,
     cx: &mut App,
 ) {
+    open_with_table(panel, source, mode, None, window, cx);
+}
+
+pub(super) fn open_with_table(
+    panel: Entity<DatabasePanel>,
+    source: Source,
+    mode: Mode,
+    table: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.defer(cx, move |window, cx| {
         let Some(workspace) = panel.read(cx).workspace.upgrade() else {
             return;
         };
+        let binding = panel.update(cx, |panel, _| panel.bind_query(&source)).ok();
         let item = cx.new(|cx| {
             let mut view = SchemaView {
+                _binding: binding,
                 panel,
                 source,
                 mode,
                 focus: cx.focus_handle(),
                 comparison: None,
                 tables: Default::default(),
-                selected: None,
+                selected: table,
                 task: None,
                 error: None,
                 graph: None,
@@ -149,11 +162,10 @@ struct BoundSource {
 
 impl BoundSource {
     fn new(panel: Entity<DatabasePanel>, source: Source, cx: &App) -> Result<Self> {
-        let (session, _) = panel.read(cx).session(&source)?;
+        let (session, _) = panel.read(cx).query_session(&source)?;
         let revision = panel
             .read(cx)
-            .connections
-            .get(&source.id)
+            .connection_for(&source)
             .context("Database session closed")?
             .revision;
         Ok(Self {
@@ -165,12 +177,11 @@ impl BoundSource {
     }
 
     fn check(&self, cx: &App) -> Result<()> {
-        self.panel.read(cx).session(&self.source)?;
+        self.panel.read(cx).query_session(&self.source)?;
         ensure!(
             self.panel
                 .read(cx)
-                .connections
-                .get(&self.source.id)
+                .connection_for(&self.source)
                 .is_some_and(|connection| connection.revision == self.revision
                     && connection.session.id == self.session_id),
             "Stale column metadata"
@@ -182,7 +193,8 @@ impl BoundSource {
         let task = cx.update(|window, cx| {
             self.check(cx)?;
             self.panel.update(cx, |panel, _| {
-                panel.catalogs.remove(&self.source.id);
+                let key = panel.cache_key(&self.source);
+                panel.catalogs.remove(&key);
             });
             anyhow::Ok(DatabasePanel::catalog(
                 self.panel.clone(),
@@ -301,6 +313,7 @@ enum Loaded {
 }
 
 struct SchemaView {
+    _binding: Option<std::sync::Arc<Uuid>>,
     panel: Entity<DatabasePanel>,
     source: Source,
     mode: Mode,
@@ -328,7 +341,7 @@ impl SchemaView {
         self.error = None;
         self.status = None;
         self.graph = None;
-        self.selected = None;
+        let selected = self.selected.take();
         self.tables = Default::default();
         self.scroll.set_offset(point(px(0.), px(0.)));
         let mode = self.mode;
@@ -366,7 +379,10 @@ impl SchemaView {
             this.update_in(cx, |this, window, cx| {
                 this.task = None;
                 match result {
-                    Ok(Loaded::Tables(tables)) => this.tables = tables.into(),
+                    Ok(Loaded::Tables(tables)) => {
+                        this.selected = selected.filter(|name| tables.contains(name));
+                        this.tables = tables.into();
+                    }
                     Ok(Loaded::Diagram(graph)) => this.graph = Some(graph),
                     Ok(Loaded::Diff(count, text)) => {
                         if count == 0 {
@@ -411,7 +427,7 @@ impl SchemaView {
                     .read(cx)
                     .sources
                     .iter()
-                    .filter_map(|saved| panel.read(cx).connections.get(&saved.source.id))
+                    .filter_map(|saved| panel.read(cx).active_connection(saved.source.id))
                     .map(|connection| connection.session.source())
                     .filter(|source| {
                         source.id != id
@@ -505,7 +521,7 @@ impl SchemaView {
             )
             .when(!busy || self.mode == Mode::Import, |bar| {
                 bar.child(
-                    IconButton::new("schema-refresh", IconName::RefreshTitle)
+                    IconButton::new("schema-refresh", IconName::RotateCw)
                         .aria_label(t("Refresh"))
                         .tooltip(Tooltip::text(t("Refresh")))
                         .disabled(busy || self.mode == Mode::Compare && self.comparison.is_none())

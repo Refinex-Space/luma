@@ -1,3 +1,6 @@
+mod export;
+pub(crate) use export::stream_export;
+
 use crate::{MAX_CELL, MAX_ROWS, Operation, Page, Risk, Source};
 use anyhow::{Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -5,9 +8,15 @@ use redis::{
     AsyncConnectionConfig, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo, Value,
     aio::MultiplexedConnection, cmd,
 };
-use std::time::Duration;
+use regex::{Regex, RegexBuilder};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 const SCAN_SIZE: usize = 100;
+const SEARCH_SCANS: usize = 20;
+const SEARCH_BUDGET: Duration = Duration::from_millis(250);
 
 fn arguments(mut input: &str) -> Result<Vec<String>> {
     ensure!(input.len() <= MAX_CELL, "Redis command is too long");
@@ -133,20 +142,40 @@ fn valid_key(name: &str) -> bool {
 }
 
 pub(super) fn classify(source: &Source, op: &Operation) -> Result<Risk> {
+    checked_operation(source, op).map(|(risk, _)| risk)
+}
+
+fn checked_operation(source: &Source, op: &Operation) -> Result<(Risk, Option<Regex>)> {
     ensure!(
         source.database.is_empty() || source.database.parse::<u32>().is_ok(),
         "Specify a Redis database number"
     );
-    Ok(match op {
+    let mut expression = None;
+    let risk = match op {
         Operation::Routines
+        | Operation::RoutineSignature { .. }
+        | Operation::TableDesign(_)
+        | Operation::CallRoutine(_)
         | Operation::Routine(_)
         | Operation::RoutineUses(_)
         | Operation::Edit { .. } => {
             bail!("Unsupported row edit")
         }
         Operation::Test => Risk::Metadata,
-        Operation::Catalog { filter, .. } => {
+        Operation::Catalog { filter, .. } | Operation::Search { filter, .. } => {
             ensure!(filter.len() <= 256, "Redis pattern is too long");
+            if matches!(op, Operation::Search { regex: true, .. }) {
+                expression = Some(
+                    RegexBuilder::new(filter)
+                        .nest_limit(32)
+                        .size_limit(1024 * 1024)
+                        .dfa_size_limit(1024 * 1024)
+                        .build()
+                        .map_err(|_| {
+                            anyhow::anyhow!("Invalid or overly complex Redis regular expression")
+                        })?,
+                );
+            }
             Risk::Read
         }
         Operation::Describe(name) | Operation::Browse { object: name, .. } => {
@@ -154,7 +183,8 @@ pub(super) fn classify(source: &Source, op: &Operation) -> Result<Risk> {
             Risk::Read
         }
         Operation::Query(input) => command_risk(&arguments(input)?)?,
-    })
+    };
+    Ok((risk, expression))
 }
 
 async fn connect(source: &Source, secret: &str) -> Result<MultiplexedConnection> {
@@ -220,54 +250,92 @@ async fn connect_endpoint(
 }
 
 async fn catalog(
-    connection: &mut MultiplexedConnection,
+    connection: &mut impl redis::aio::ConnectionLike,
     filter: &str,
-    cursor: u64,
+    mut cursor: u64,
+    search: bool,
+    expression: Option<&Regex>,
 ) -> Result<Page> {
-    let mut query = cmd("SCAN");
-    query.arg(cursor);
-    if !filter.is_empty() {
-        let pattern = if filter.contains(['*', '?', '[']) {
+    let pattern = (expression.is_none() && !filter.is_empty()).then(|| {
+        if filter.contains(['*', '?', '[']) {
             filter.to_owned()
         } else {
             format!("*{filter}*")
-        };
-        query.arg("MATCH").arg(pattern);
-    }
-    let (next, keys): (u64, Vec<Vec<u8>>) = query
-        .arg("COUNT")
-        .arg(SCAN_SIZE)
-        .query_async(connection)
-        .await?;
+        }
+    });
     let mut page = Page::new(&["Key", "Type", "TTL (s)"]);
-    page.next = (next != 0).then_some(next);
-    // COUNT is a hint. A single SCAN reply can contain more than the requested count.
+    let start = Instant::now();
+    let limit = if search { SEARCH_SCANS } else { 1 };
+    let mut count = SCAN_SIZE;
+    for round in 1..=limit {
+        let mut query = cmd("SCAN");
+        query.arg(cursor);
+        if let Some(pattern) = &pattern {
+            query.arg("MATCH").arg(pattern);
+        }
+        let (next, keys): (u64, Vec<Vec<u8>>) = query
+            .arg("COUNT")
+            .arg(count)
+            .query_async(connection)
+            .await?;
+        // COUNT is a hint. Retry oversized batches at the same cursor before advancing.
+        if keys.len() > MAX_ROWS && count > 1 && round < limit && start.elapsed() < SEARCH_BUDGET {
+            count /= 2;
+            continue;
+        }
+        page.next = (next != 0).then_some(next);
+        key_metadata(connection, &keys, expression, &mut page).await?;
+        if !page.rows.is_empty() || next == 0 || start.elapsed() >= SEARCH_BUDGET {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(page)
+}
+
+async fn key_metadata(
+    connection: &mut impl redis::aio::ConnectionLike,
+    keys: &[Vec<u8>],
+    expression: Option<&Regex>,
+    page: &mut Page,
+) -> Result<()> {
     let mut names = Vec::new();
+    let mut seen = HashSet::new();
     let mut metadata = redis::pipe();
     for key in keys {
-        let Some(name) = String::from_utf8(key).ok().filter(|name| valid_key(name)) else {
+        let Some(name) = std::str::from_utf8(key).ok().filter(|name| valid_key(name)) else {
             page.truncated = true;
             continue;
         };
+        if expression.is_some_and(|pattern| !pattern.is_match(name)) || !seen.insert(name) {
+            continue;
+        }
         if names.len() >= MAX_ROWS {
             page.truncated = true;
             break;
         }
-        metadata.cmd("TYPE").arg(&name).cmd("TTL").arg(&name);
+        metadata.cmd("TYPE").arg(name).cmd("TTL").arg(name);
         names.push(name);
     }
     if !names.is_empty() {
         let info: Vec<Value> = metadata.query_async(connection).await?;
+        ensure!(info.len() == names.len() * 2, "Incomplete Redis row");
         for (name, fields) in names.into_iter().zip(info.chunks_exact(2)) {
-            if let [Value::SimpleString(kind), Value::Int(ttl)] = fields
-                && *ttl != -2
-                && !page.push(vec![Some(name), Some(kind.clone()), Some(ttl.to_string())])
+            let [Value::SimpleString(kind), Value::Int(ttl)] = fields else {
+                bail!("Unexpected Redis response");
+            };
+            if *ttl != -2
+                && !page.push(vec![
+                    Some(name.to_owned()),
+                    Some(kind.clone()),
+                    Some(ttl.to_string()),
+                ])
             {
                 break;
             }
         }
     }
-    Ok(page)
+    Ok(())
 }
 
 fn cell(value: &Value, truncated: &mut bool) -> Result<Option<String>> {
@@ -397,6 +465,19 @@ async fn run_command(connection: &mut MultiplexedConnection, args: &[String]) ->
     }
 }
 
+fn length_command(kind: &str) -> Result<&'static str> {
+    Ok(match kind {
+        "hash" => "HLEN",
+        "set" => "SCARD",
+        "zset" => "ZCARD",
+        "list" => "LLEN",
+        "stream" => "XLEN",
+        "string" => "STRLEN",
+        "none" => bail!("Redis key no longer exists"),
+        _ => bail!("Unsupported Redis type"),
+    })
+}
+
 async fn browse(
     connection: &mut MultiplexedConnection,
     key: &str,
@@ -409,17 +490,10 @@ async fn browse(
         .arg(key)
         .query_async(connection)
         .await?;
-    let length_command = match kind.as_str() {
-        "hash" => "HLEN",
-        "set" => "SCARD",
-        "zset" => "ZCARD",
-        "list" => "LLEN",
-        "stream" => "XLEN",
-        "string" => "STRLEN",
-        "none" => bail!("Redis key no longer exists"),
-        _ => bail!("Unsupported Redis type"),
-    };
-    let length: u64 = cmd(length_command).arg(key).query_async(connection).await?;
+    let length: u64 = cmd(length_command(&kind)?)
+        .arg(key)
+        .query_async(connection)
+        .await?;
     let Some(offset) = start else {
         let mut page = Page::new(&["Key", "Type", "TTL (s)", "Length"]);
         page.push(vec![
@@ -456,6 +530,7 @@ async fn browse(
         // Redis stream IDs are two u64s. A single numeric offset cannot identify the next entry.
         page.truncated = true;
     }
+    page.redis_type = Some(kind);
     Ok(page)
 }
 
@@ -517,7 +592,9 @@ async fn cluster_connection(
         "List every Redis primary exactly once"
     );
     let index = match op {
-        Operation::Catalog { cursor, .. } => usize::try_from(cursor & 31)?,
+        Operation::Catalog { cursor, .. } | Operation::Search { cursor, .. } => {
+            usize::try_from(cursor & 31)?
+        }
         _ if target.is_none() => 0,
         _ => selected.ok_or_else(|| anyhow::anyhow!("Redis slot unavailable"))?,
     };
@@ -533,41 +610,62 @@ async fn cluster_connection(
     connect(&node, secret).await
 }
 
+async fn open_connection(
+    source: &Source,
+    secret: &str,
+    operation: &Operation,
+) -> Result<(crate::transport::Endpoint, MultiplexedConnection)> {
+    let route = crate::transport::open(source).await?;
+    let connection = if matches!(&source.route, crate::Route::Cluster { .. }) {
+        cluster_connection(source, secret, operation).await?
+    } else {
+        connect_endpoint(&route.source, secret, route.socket()).await?
+    };
+    Ok((route, connection))
+}
+
 pub(super) async fn execute(
     source: &Source,
     secret: &str,
     op: &Operation,
     risk: Risk,
 ) -> Result<Page> {
-    ensure!(classify(source, op)? == risk, "Redis operation changed");
-    let route = crate::transport::open(source).await?;
-    let mut connection = if matches!(&source.route, crate::Route::Cluster { .. }) {
-        let mut primary = cluster_connection(source, secret, op).await?;
-        if let Operation::Catalog { filter, cursor } = op {
-            let node = cursor & 31;
-            let mut page = catalog(&mut primary, filter, cursor >> 5).await?;
-            // Pack the primary index separately from the server cursor. Reject overflow instead of skipping keys.
-            page.next = match page.next {
-                Some(next) if next <= u64::MAX >> 5 => Some((next << 5) | node),
-                Some(_) => bail!("Redis cursor is too large"),
-                None if node + 1 < source.route.nodes(source)?.len() as u64 => Some(node + 1),
-                None => None,
-            };
-            return Ok(page);
-        }
-        primary
-    } else {
-        connect_endpoint(&route.source, secret, route.socket()).await?
-    };
+    let (checked, expression) = checked_operation(source, op)?;
+    ensure!(checked == risk, "Redis operation changed");
+    let cluster = matches!(&source.route, crate::Route::Cluster { .. });
+    let (_route, mut connection) = open_connection(source, secret, op).await?;
     match op {
         Operation::Routines
+        | Operation::RoutineSignature { .. }
+        | Operation::TableDesign(_)
+        | Operation::CallRoutine(_)
         | Operation::Routine(_)
         | Operation::RoutineUses(_)
         | Operation::Edit { .. } => {
             bail!("Unsupported row edit")
         }
         Operation::Test => run_command(&mut connection, &["PING".into()]).await,
-        Operation::Catalog { filter, cursor } => catalog(&mut connection, filter, *cursor).await,
+        Operation::Catalog { filter, cursor } | Operation::Search { filter, cursor, .. } => {
+            let mut page = catalog(
+                &mut connection,
+                filter,
+                if cluster { cursor >> 5 } else { *cursor },
+                matches!(op, Operation::Search { .. }),
+                expression.as_ref(),
+            )
+            .await?;
+            if cluster {
+                let node = cursor & 31;
+                // Pack the primary index separately from the server cursor. Reject overflow instead of skipping keys.
+                page.next = match page.next {
+                    Some(next) if next <= u64::MAX >> 5 => Some((next << 5) | node),
+                    Some(_) => bail!("Redis cursor is too large"),
+                    None if node + 1 < source.route.nodes(source)?.len() as u64 => Some(node + 1),
+                    None => None,
+                };
+            }
+            Ok(page)
+        }
         Operation::Describe(key) => browse(&mut connection, key, None).await,
         Operation::Browse { object, offset } => {
             browse(&mut connection, object, Some(*offset)).await
@@ -579,6 +677,194 @@ pub(super) async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct ScanTrace {
+        replies: std::collections::VecDeque<(u64, Vec<Vec<u8>>)>,
+        commands: Vec<Vec<u8>>,
+    }
+
+    impl redis::aio::ConnectionLike for ScanTrace {
+        fn req_packed_command<'a>(
+            &'a mut self,
+            command: &'a redis::Cmd,
+        ) -> redis::RedisFuture<'a, Value> {
+            self.commands.push(command.get_packed_command());
+            let (next, names) = self.replies.pop_front().expect("unexpected SCAN call");
+            Box::pin(async move {
+                Ok(Value::Array(vec![
+                    Value::BulkString(next.to_string().into_bytes()),
+                    Value::Array(names.into_iter().map(Value::BulkString).collect()),
+                ]))
+            })
+        }
+
+        fn req_packed_commands<'a>(
+            &'a mut self,
+            pipeline: &'a redis::Pipeline,
+            offset: usize,
+            count: usize,
+        ) -> redis::RedisFuture<'a, Vec<Value>> {
+            assert_eq!(offset, 0);
+            self.commands
+                .extend(pipeline.cmd_iter().map(redis::Cmd::get_packed_command));
+            Box::pin(async move {
+                Ok((0..count)
+                    .map(|index| {
+                        if index % 2 == 0 {
+                            Value::SimpleString("string".into())
+                        } else {
+                            Value::Int(-1)
+                        }
+                    })
+                    .collect())
+            })
+        }
+
+        fn get_db(&self) -> i64 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn regex_scans_names_only_and_fetches_metadata_once_per_match() -> Result<()> {
+        let source = redis_source(6379);
+        let pattern = r"^tickets:\d+$";
+        let operation = |filter: &str| Operation::Search {
+            cursor: 0,
+            filter: filter.into(),
+            regex: true,
+        };
+        for invalid in ["[", "(?:a{1000}){1000}", &"a".repeat(257)] {
+            assert!(source.risk(&operation(invalid)).is_err());
+        }
+        let (risk, expression) = checked_operation(&source, &operation(pattern))?;
+        assert_eq!(risk, Risk::Read);
+        let mut trace = ScanTrace::default();
+        trace.replies.extend([
+            (46, vec![b"tickets:other".to_vec()]),
+            (21, vec![]),
+            (
+                89,
+                vec![
+                    vec![255],
+                    b"tickets:1".to_vec(),
+                    b"tickets:1".to_vec(),
+                    b"unrelated".to_vec(),
+                ],
+            ),
+        ]);
+        let page = catalog(&mut trace, pattern, 0, true, expression.as_ref()).await?;
+        assert_eq!(page.next, Some(89));
+        assert!(page.truncated);
+        assert_eq!(page.columns, ["Key", "Type", "TTL (s)"]);
+        assert_eq!(
+            page.rows,
+            vec![vec![
+                Some("tickets:1".into()),
+                Some("string".into()),
+                Some("-1".into())
+            ]]
+        );
+        let mut expected: Vec<_> = [0, 46, 21]
+            .into_iter()
+            .map(|cursor| {
+                cmd("SCAN")
+                    .arg(cursor)
+                    .arg("COUNT")
+                    .arg(SCAN_SIZE)
+                    .get_packed_command()
+            })
+            .collect();
+        expected
+            .extend(["TYPE", "TTL"].map(|name| cmd(name).arg("tickets:1").get_packed_command()));
+        assert_eq!(trace.commands, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_search_retries_the_same_cursor_without_skipping_matches() -> Result<()> {
+        let mut trace = ScanTrace::default();
+        trace.replies.extend([
+            (
+                0,
+                (0..=MAX_ROWS)
+                    .map(|index| format!("ticket:{index}").into_bytes())
+                    .collect(),
+            ),
+            (86, vec![b"ticket:0".to_vec()]),
+        ]);
+        let page = catalog(&mut trace, "ticket:*", 17, true, None).await?;
+        assert_eq!(page.next, Some(86));
+        assert!(!page.truncated);
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(
+            trace.commands.get(1),
+            Some(
+                &cmd("SCAN")
+                    .arg(17)
+                    .arg("MATCH")
+                    .arg("ticket:*")
+                    .arg("COUNT")
+                    .arg(SCAN_SIZE / 2)
+                    .get_packed_command()
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn glob_and_contains_use_match_and_can_resume_an_empty_page() -> Result<()> {
+        for (filter, pattern) in [
+            ("name", "*name*"),
+            ("name:*", "name:*"),
+            ("a?b", "a?b"),
+            ("[ab]", "[ab]"),
+        ] {
+            let mut trace = ScanTrace::default();
+            trace.replies.push_back((7, Vec::new()));
+            let page = catalog(&mut trace, filter, 0, false, None).await?;
+            assert_eq!(page.next, Some(7));
+            assert_eq!(
+                trace.commands,
+                vec![
+                    cmd("SCAN")
+                        .arg(0)
+                        .arg("MATCH")
+                        .arg(pattern)
+                        .arg("COUNT")
+                        .arg(SCAN_SIZE)
+                        .get_packed_command()
+                ]
+            );
+        }
+        let mut trace = ScanTrace::default();
+        trace
+            .replies
+            .extend((1..=SEARCH_SCANS as u64).map(|next| (next, Vec::new())));
+        trace.replies.push_back((0, vec![b"tail:match".to_vec()]));
+        let empty = catalog(&mut trace, "match", 0, true, None).await?;
+        assert!(empty.rows.is_empty() && !empty.truncated);
+        assert_eq!(trace.commands.len(), SEARCH_SCANS);
+        let cursor = empty.next.expect("continuation after empty batches");
+        assert_eq!(cursor, SEARCH_SCANS as u64);
+        let last = catalog(&mut trace, "match", cursor, true, None).await?;
+        assert!(last.next.is_none());
+        assert_eq!(last.rows.len(), 1);
+        assert_eq!(
+            trace.commands.get(SEARCH_SCANS),
+            Some(
+                &cmd("SCAN")
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg("*match*")
+                    .arg("COUNT")
+                    .arg(SCAN_SIZE)
+                    .get_packed_command()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn permits_only_bounded_single_commands() -> Result<()> {
@@ -645,24 +931,109 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    #[ignore = "requires the isolated Luma Redis fixture"]
-    async fn live_redis_types_and_ttl() -> Result<()> {
-        use std::env;
-        let source = Source {
+    pub(super) fn redis_source(port: u16) -> Source {
+        Source {
             route: Default::default(),
             id: uuid::Uuid::new_v4(),
             name: "test".into(),
             engine: crate::Engine::Redis,
             host: "127.0.0.1".into(),
-            port: env::var("LUMA_DATABASE_TEST_REDIS_PORT")?.parse()?,
+            port,
             user: String::new(),
             database: "0".into(),
             tls: false.into(),
             ca_cert: String::new(),
             read_only: false,
             production: false,
-        };
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated Luma Redis fixture"]
+    async fn live_redis_sparse_search_does_not_match_values() -> Result<()> {
+        use std::{collections::BTreeSet, env};
+        let mut source = redis_source(env::var("LUMA_DATABASE_TEST_REDIS_PORT")?.parse()?);
+        source.database = "9".into();
+        let password = zeroize::Zeroizing::new(env::var("LUMA_DATABASE_TEST_PASSWORD")?);
+        let mut connection = connect(&source, &password).await?;
+        let prefix = source.id.simple().to_string();
+        let value_only = format!("value-only-{prefix}");
+        for batch in 0..16 {
+            let mut seed = redis::pipe();
+            for index in 0..500 {
+                seed.cmd("SET")
+                    .arg(format!("{prefix}:filler:{batch}:{index}"))
+                    .arg(&value_only)
+                    .arg("EX")
+                    .arg(300)
+                    .ignore();
+            }
+            seed.query_async::<()>(&mut connection).await?;
+        }
+        for suffix in ["A1", "B2", "C3"] {
+            cmd("SET")
+                .arg(format!("{prefix}:ticket:{suffix}"))
+                .arg(&value_only)
+                .arg("EX")
+                .arg(300)
+                .query_async::<()>(&mut connection)
+                .await?;
+        }
+        for (filter, regex, expected) in [
+            (format!("{prefix}:ticket:"), false, vec!["A1", "B2", "C3"]),
+            (format!("{prefix}:ticket:*"), false, vec!["A1", "B2", "C3"]),
+            (format!("{prefix}:ticket:?2"), false, vec!["B2"]),
+            (format!("{prefix}:ticket:[AB]*"), false, vec!["A1", "B2"]),
+            (
+                format!("^{prefix}:ticket:[AC][0-9]$"),
+                true,
+                vec!["A1", "C3"],
+            ),
+            (value_only.clone(), false, vec![]),
+            (value_only.clone(), true, vec![]),
+        ] {
+            let mut found = BTreeSet::new();
+            let mut visited = HashSet::new();
+            let mut cursor = Some(0);
+            while let Some(current) = cursor {
+                ensure!(
+                    visited.len() <= 256 && visited.insert(current),
+                    "Invalid Redis cursor"
+                );
+                let operation = Operation::Search {
+                    filter: filter.clone(),
+                    cursor: current,
+                    regex,
+                };
+                let page = execute(&source, &password, &operation, Risk::Read).await?;
+                assert!(!page.truncated);
+                for row in page.rows {
+                    let [Some(name), Some(kind), Some(ttl)] = row.as_slice() else {
+                        bail!("Incomplete Redis row");
+                    };
+                    assert_eq!(kind, "string");
+                    assert!(ttl.parse::<u32>()? > 0);
+                    found.insert(name.clone());
+                }
+                cursor = page.next;
+            }
+            assert!(visited.len() > 1);
+            assert_eq!(
+                found,
+                expected
+                    .into_iter()
+                    .map(|suffix| format!("{prefix}:ticket:{suffix}"))
+                    .collect()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated Luma Redis fixture"]
+    async fn live_redis_types_and_ttl() -> Result<()> {
+        use std::env;
+        let source = redis_source(env::var("LUMA_DATABASE_TEST_REDIS_PORT")?.parse()?);
         let password = zeroize::Zeroizing::new(env::var("LUMA_DATABASE_TEST_PASSWORD")?);
         assert!(
             execute(&source, "invalid", &Operation::Test, Risk::Metadata)

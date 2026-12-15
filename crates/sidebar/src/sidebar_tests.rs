@@ -3438,6 +3438,427 @@ fn setup_sidebar_with_agent_panel(
 }
 
 #[gpui::test]
+async fn agent_workspace_refreshes_groups_restored_after_sidebar_mount(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/beacon", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |mw, _| mw.workspace().clone());
+    add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| sidebar.contents.project_count),
+        1
+    );
+    let key = ProjectGroupKey::new(None, PathList::new(&[Path::new(util::path!("/atlas"))]));
+    multi.update(cx, |mw, cx| {
+        mw.restore_project_groups(
+            vec![workspace::SerializedProjectGroupState {
+                key: key.clone(),
+                expanded: false,
+            }],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(sidebar.contents.project_count, 2);
+        assert!(sidebar.is_group_collapsed(&key, cx));
+        assert!(matches!(sidebar.contents.entries.first(), Some(ListEntry::ProjectHeader { key: first, .. }) if first == &key));
+    });
+    let plus = cx
+        .debug_bounds("project-new-thread-atlas")
+        .expect("closed project plus");
+    cx.simulate_mouse_move(plus.center(), None, Modifiers::none());
+    cx.simulate_click(plus.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert!(
+        cx.debug_bounds(if ui::is_chinese() {
+            "MENU_ITEM-打开项目以选择会话类型…"
+        } else {
+            "MENU_ITEM-Open Project to Choose Thread Type…"
+        })
+        .is_some()
+    );
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_none());
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert_eq!(
+        multi.read_with(cx, |mw, _| mw.workspace().clone()),
+        workspace
+    );
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspaces().count()), 1);
+}
+
+#[gpui::test]
+async fn agent_workspace_project_navigation_separates_switch_from_fold(cx: &mut TestAppContext) {
+    let first = init_test_project_with_agent_panel("/studio", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/web", serde_json::json!({"src": {}}))
+        .await;
+    let second = project::Project::test(fs, ["/web".as_ref()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(first, window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let studio = multi.read_with(cx, |mw, _| mw.workspace().clone());
+    add_agent_panel(&studio, cx);
+    studio.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    cx.run_until_parked();
+    let web = multi.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(second, window, cx)
+    });
+    add_agent_panel(&web, cx);
+    cx.run_until_parked();
+    let project = studio.read_with(cx, |ws, cx| ws.project_group_key(cx));
+    let studio_index = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .position(
+                |entry| matches!(entry, ListEntry::ProjectHeader {key, ..} if *key == project),
+            )
+            .expect("studio project")
+    });
+    let row = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .list_state
+            .bounds_for_item(studio_index)
+            .expect("studio project row")
+    });
+    cx.simulate_click(
+        point(row.left() + px(19.), row.top() + px(14.)),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(sidebar.read_with(cx, |sidebar, cx| sidebar.is_group_collapsed(&project, cx)));
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), web);
+    cx.simulate_click(
+        point(row.left() + px(75.), row.top() + px(14.)),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), studio);
+    assert!(!sidebar.read_with(cx, |sidebar, cx| sidebar.is_group_collapsed(&project, cx)));
+    assert!(studio.read_with(cx, |ws, _| ws.is_agent_mode()));
+    focus_sidebar(&sidebar, cx);
+    let web_key = web.read_with(cx, |ws, cx| ws.project_group_key(cx));
+    sidebar.update(cx, |sidebar, _| {
+        sidebar.selection = sidebar.contents.entries.iter().position(
+            |entry| matches!(entry, ListEntry::ProjectHeader { key, .. } if *key == web_key),
+        );
+    });
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), web);
+    assert!(!multi.read_with(cx, |mw, _| mw.sidebar_open()));
+    type_in_search(&sidebar, "studio", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.contents.project_count, 2);
+        assert_eq!(sidebar.contents.project_header_indices.len(), 1);
+    });
+    assert!(cx.debug_bounds("agent-add-project").is_some());
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), web);
+}
+
+#[gpui::test]
+async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
+    cx: &mut TestAppContext,
+) {
+    let first = init_test_project_with_agent_panel("/studio", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/web", serde_json::json!({"src": {}}))
+        .await;
+    let second = project::Project::test(fs, ["/web".as_ref()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(first, window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    setup_sidebar_closed(&multi, cx);
+    let studio = multi.read_with(cx, |mw, _| mw.workspace().clone());
+    let studio_panel = add_agent_panel(&studio, cx);
+    studio_panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Studio", true, window, cx)
+        })
+        .expect("active studio terminal");
+    studio.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    let web = multi.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(second, window, cx)
+    });
+    let web_panel = add_agent_panel(&web, cx);
+    cx.run_until_parked();
+    let web_thread = web_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx));
+    let plus = cx
+        .debug_bounds("project-new-thread-studio")
+        .expect("studio plus button");
+    let editor_visible = web.read_with(cx, |workspace, _| workspace.agent_editor_open());
+    cx.simulate_mouse_move(plus.center(), None, Modifiers::none());
+    cx.simulate_click(plus.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert_eq!(
+        web.read_with(cx, |workspace, _| workspace.agent_editor_open()),
+        editor_visible
+    );
+    assert_eq!(
+        studio_panel.read_with(cx, |panel, cx| panel.terminals(cx).len()),
+        1
+    );
+    assert!(web_panel.read_with(cx, |panel, cx| panel.terminals(cx).is_empty()));
+    let entry = cx
+        .debug_bounds("MENU_ITEM-Luma Agent")
+        .expect("native choice on inactive project");
+    assert!(entry.left() > px(12.));
+    assert!(
+        cx.debug_bounds(if ui::is_chinese() {
+            "MENU_ITEM-添加更多智能体"
+        } else {
+            "MENU_ITEM-Add More Agents"
+        })
+        .is_some()
+    );
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), web);
+    assert!(studio_panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
+    cx.dispatch_action(SelectFirst);
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), studio);
+    assert!(studio_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx).is_some()));
+    assert_eq!(
+        web_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
+        web_thread
+    );
+}
+
+#[gpui::test]
+async fn agent_workspace_project_picker_is_visible_above_threads(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/studio", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |mw, _| mw.workspace().clone());
+    add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    cx.run_until_parked();
+    let add = cx
+        .debug_bounds("agent-add-project")
+        .expect("labelled add project button");
+    let new_thread = cx
+        .debug_bounds("sidebar-agent-new-thread")
+        .expect("new thread");
+    assert!(add.top() >= new_thread.bottom());
+    assert!(add.size.width > px(60.));
+    let first = sidebar.read_with(cx, |sidebar, _| {
+        sidebar
+            .list_state
+            .bounds_for_item(0)
+            .expect("first project")
+    });
+    assert!(add.bottom() <= first.top());
+    cx.simulate_click(add.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(sidebar.read_with(cx, |sidebar, _| {
+        sidebar.recent_projects_popover_handle.is_deployed()
+    }));
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert!(!sidebar.read_with(cx, |sidebar, _| {
+        sidebar.recent_projects_popover_handle.is_deployed()
+    }));
+    workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(false, window, cx));
+    multi.update(cx, |mw, cx| mw.open_sidebar(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("agent-add-project").is_none());
+    assert!(cx.debug_bounds("sidebar-header").is_some());
+}
+
+#[gpui::test]
+async fn agent_workspace_lists_external_session_with_classic_sidebar_closed(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/cedar", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+    let panel = add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx);
+    });
+    cx.run_until_parked();
+    let connection = StubAgentConnection::new().with_supports_load_session(false);
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Done".into()),
+    )]);
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let session = active_session_id(&panel, cx);
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        vec!["v [cedar]", "  Hello *"]
+    );
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_active_thread(sidebar, &session, "current session")
+    });
+    let thread_bounds = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, _| {
+            sidebar
+                .list_state
+                .bounds_for_item(1)
+                .expect("active conversation")
+        })
+    };
+    let compact = thread_bounds(cx).size.height;
+    assert!(
+        compact <= px(36.),
+        "single-line conversation, got {compact:?}"
+    );
+    assert!(cx.debug_bounds("ICON-FolderOpen").is_some());
+    assert!(!multi_workspace.read_with(cx, |multi, _| multi.sidebar_open()));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(false, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!multi_workspace.read_with(cx, |multi, _| multi.sidebar_open()));
+    multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
+    cx.run_until_parked();
+    assert!(thread_bounds(cx).size.height > compact);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(thread_bounds(cx).size.height, compact);
+}
+
+#[gpui::test]
+async fn agent_workspace_restores_active_session_without_import_banners(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/cedar", cx).await;
+    cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+    let panel = add_agent_panel(&workspace, cx);
+    let connection = StubAgentConnection::new();
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Done".into()),
+    )]);
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let session = active_session_id(&panel, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx);
+    });
+    cx.run_until_parked();
+    let sidebar = setup_sidebar_closed(&multi_workspace, cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.cross_channel_import_channels = vec!["Preview".into()];
+        cx.notify();
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_active_thread(sidebar, &session, "restored session")
+    });
+    assert!(cx.debug_bounds("sidebar-import-onboarding").is_none());
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(ToggleThreadHistory);
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("ICON-Download").is_some(),
+        "history keeps its import action"
+    );
+    assert!(cx.debug_bounds("sidebar-import-onboarding").is_none());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(false, window, cx);
+    });
+    multi_workspace.update_in(cx, |multi, window, cx| multi.toggle_sidebar(window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-import-onboarding").is_some());
+}
+
+#[gpui::test]
+async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+    sidebar.update(cx, |sidebar, cx| sidebar.set_width(Some(px(348.)), cx));
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Dev Server", true, window, cx)
+        })
+        .expect("test terminal should be active");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header").is_some());
+    assert!(cx.debug_bounds("sidebar-agent-new-thread").is_none());
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header").is_none());
+    let new_thread = cx
+        .debug_bounds("sidebar-agent-new-thread")
+        .expect("new thread");
+    let search = cx.debug_bounds("sidebar-header-search").expect("search");
+    assert!(search.top() > new_thread.bottom());
+    assert!(new_thread.size.width < px(348.));
+    assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
+
+    let picker = cx
+        .debug_bounds("sidebar-agent-new-thread-menu")
+        .expect("thread type picker");
+    cx.simulate_click(picker.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_some());
+    assert_eq!(
+        cx.debug_bounds(if ui::is_chinese() {
+            "MENU_ITEM-终端"
+        } else {
+            "MENU_ITEM-Terminal"
+        })
+        .is_some(),
+        panel.read_with(cx, |panel, cx| panel.supports_terminal(cx)),
+    );
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
+
+    cx.simulate_click(new_thread.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_some()));
+    type_in_search(&sidebar, "Dev Server", cx);
+    assert!(
+        visible_entries_as_strings(&sidebar, cx)
+            .iter()
+            .any(|entry| entry.contains("Dev Server"))
+    );
+    cx.dispatch_action(ToggleThreadHistory);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("threads-archive-header-search").is_some());
+    cx.dispatch_action(ToggleThreadHistory);
+    cx.run_until_parked();
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(false, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-agent-new-thread").is_none());
+    assert!(cx.debug_bounds("sidebar-agent-new-thread-menu").is_none());
+    assert!(cx.debug_bounds("sidebar-header").is_some());
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(sidebar.width(cx), px(348.));
+        assert_eq!(sidebar.filter_editor.read(cx).text(cx), "Dev Server");
+    });
+}
+
+#[gpui::test]
 async fn test_agent_panel_terminals_appear_in_sidebar_and_search(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =

@@ -6,7 +6,7 @@ Open a local project, then run {#action database::ToggleFocus} in the command pa
 
 1. Choose an engine in the empty panel or use **+ → Data source**. The name is optional. Use the gear button to manage saved connections.
 2. For SQLite, choose an existing file. For other engines, enter the host and port separately, then supply the credentials for that server.
-   - **MySQL and MariaDB** accept a username and password without a default database. Expand the instance to browse databases visible to this account, then click a database to see tables and views. Use the back arrow beside the database name to switch. Switching closes the previous session, including Agent access. Open a new console for the selected database.
+   - **MySQL and MariaDB** list the databases visible to your account under the connection. A configured default database expands automatically on first connect. Click a database name or its arrow to expand or collapse it in place. You can keep several databases open at once. Expand a table to see its columns, or open **Procedures and functions** under the same database.
    - **PostgreSQL** uses the username as the database name when the field is empty. If that database does not exist, enter an accessible database explicitly.
    - **Redis** defaults to password authentication. Select **No auth** for an unauthenticated instance or **ACL** for a named user. Under **Advanced**, the optional database number defaults to 0. Changing to **No auth** removes the stored password on save.
    - **Elasticsearch** accepts an optional index. Leave the username empty to use an API key.
@@ -34,9 +34,27 @@ For SSH on Windows, macOS or Linux, first verify the remote host key in OpenSSH 
 
 Redis Cluster always uses database 0. Enter one primary on the first tab. Enable **Redis Cluster** under **SSH / TLS** and list the other primaries as comma-separated `host:port` pairs. Use the addresses reported by the server. Refresh the list after a topology change. The key browser scans each primary. A raw SCAN command scans the selected node.
 
+## Find objects and keys {#find-objects}
+
+For MySQL and MariaDB, **Filter databases** narrows the list of databases. To filter tables in just one database, click the filter icon beside **Tables and views**, type a name and press Enter. Click the icon again to clear the filter. Right-click a database for **New query** or **Refresh**. The query uses that database even when a different one is active.
+
+The highlighted database is the target of the connection toolbar. Expanding another database makes it active once its tables load. To activate an already expanded database, right-click it and choose **Set as active database**. Changing or collapsing the active database revokes its Agent grant. SQL tabs keep their own targets.
+
+Open the connection and choose **Find across databases** or **Search keys** next to the console button. You can also right-click a connected source. The search window starts empty. Use Up and Down to select a match and press Enter to open it. Escape closes the window. The filter in the tree stays separate.
+
+- **MySQL and MariaDB** search the visible databases on this instance, including tables, views, procedures and functions. Search for `orders` to compare matches across databases or `reporting.orders` to limit the search to one database. Exact object names and prefixes appear first. Opening a result leaves other tabs and the tree on their existing databases.
+- **PostgreSQL** searches the current schema. **SQLite** searches the current file. **Elasticsearch** searches index names within the connection scope.
+- **Redis** matches key names in the selected logical database. Use `cart` for a substring, `cart:*` for a prefix, or `cart:??` for two trailing characters. Enable the regular expression button to use patterns such as `^cart:[0-9]+$`. In this mode matching happens locally on scanned keys. Searching does not fetch values. **Stop** pauses the scan and **Continue search** uses the next cursor. A scan of a changing keyspace is not a snapshot.
+
+Search terms are limited to 256 bytes. Results accumulate up to 4,000 entries or 2 MiB of labels. Refine the search if the list is truncated.
+
 ## Run a request {#run}
 
-Choose **Console** on an expanded source. Check the target in the tab. Use {#action database::RunQuery} for the selection or the statement at the cursor. Use {#action database::RunScript} for the entire SQL editor. A script can contain up to 16 statements and 16 KiB. Review each change separately. Switch results with the arrows above the grid. On failure, the remaining statements are skipped. Previously committed changes remain in the database. The execution policy rejects comments, arbitrary functions and EXPLAIN ANALYZE.
+Right-click a source or database and choose **New query**. From a table, the same command opens an editable SELECT with a row limit. Click the table name to browse immediately. Expand the chevron to see column names and types, then click a field to jump to its definition.
+
+In MySQL and MariaDB, the selector next to **Run** changes the current tab's database. Type to filter the list and use the arrow keys and Enter to choose. Check the database in the tab before running SQL. Switching preserves the draft and clears its previous results. If the new database cannot be opened, the original target stays selected. Finish any active transaction or row edit before switching. Disconnecting or changing the connection invalidates its tabs.
+
+Use {#action database::RunQuery} for the selection or the statement at the cursor. Use {#action database::RunScript} for the entire SQL editor. A script can contain up to 16 statements and 16 KiB. Review each change separately. Click a result tab above the grid to revisit a statement. Drag the separator to resize the editor and results. Double-click it to reset the split. On failure, the remaining statements are skipped. Previously committed changes remain in the database. The execution policy rejects comments, arbitrary functions and EXPLAIN ANALYZE.
 
 ```sql
 SELECT 1 AS example
@@ -59,15 +77,32 @@ Refresh the source after changing the schema. Completion loads catalog pages ind
 
 **Format SQL** formats up to 16 statements together. It leaves the entire editor unchanged if any statement fails the safety or parse checks. The line and column indicator jumps to the syntax issue. The **Problems** control lists unknown objects, misspelled columns and ambiguous names. Select an issue to jump to the identifier. When a suggestion is available, **Apply quick fix** changes only that identifier. Undo restores the original text. Neither action runs the query. The checker skips uncertain conclusions when catalog information is incomplete. It does not execute your SQL.
 
-Use {#action database::GoToDefinition} to open a referenced table, field or routine. Use {#action database::FindReferences} to navigate up to 128 matches in open consoles for the same source. For a routine, this action also checks visible caller definitions in the current schema, including routines you have not opened. Click a match to open the caller at the exact location. PostgreSQL, MySQL and MariaDB also expose **Procedures and functions** in the source tree. The definitions are read-only. Dynamic SQL inside a routine may not resolve.
+Use {#action database::GoToDefinition} to open a referenced table, field or routine. Use {#action database::FindReferences} to navigate up to 128 matches in open consoles for the same source. For a routine, this action also checks visible caller definitions in the current schema, including routines you have not opened. Click a match to open the caller at the exact location. PostgreSQL, MySQL and MariaDB also expose **Procedures and functions** in the source tree. Click a name to view its read-only definition. Dynamic SQL inside a routine may not resolve.
+
+To execute a routine, right-click it and choose **Run procedure…** or **Run function…**. For an overloaded PostgreSQL routine, select the signature by its input types. Enter values for IN and INOUT parameters. Select NULL for a null argument. OUT parameters need no input. The dialog shows named outputs separately from the first ordinary result set.
+
+Review the target, signature and arguments before approving. Even a function can have side effects. Each call uses a separate connection and requires its own approval. Calls support up to 128 simple parameters and 16 KiB of input values in total. Default and variadic parameters, unsupported types and ambiguous signatures prevent execution. Avoid concurrent changes to routine definitions. Read-only and production profiles cannot run routines.
 
 The clock opens up to 50 recent successful query templates per target. Opening a template creates a draft. Replace placeholders before running it. SQL values, Redis arguments and Elasticsearch request bodies are omitted. Use **Clear query history** to remove templates for this target. Removing the source also clears its current history. History remains disabled for legacy production sources.
 
 ### Results {#results}
 
-Use **Explain query** for a read plan. Browse a table for server-side paging. A query returns one bounded page. Select cells, rows or columns to copy them. Export writes the current page as JSON. SQL NULL is distinct from an empty string. Truncated values are incomplete.
+Use **Explain query** for a read plan. Browse a table for server-side paging. A query returns one bounded page. Right-click a value, row number or column heading for copy options. **Copy row as INSERT** quotes identifiers for the active SQL dialect and preserves SQL NULL and numeric values. For joins, aliases and other ambiguous projections, specify a target table and check the output column names before using the SQL. Copying does not run it.
 
-For Redis, scan a pattern or read a bounded range. Run each command separately.
+Choose **Export results** in the grid toolbar or the right-click menu, then select a scope and format.
+
+- **Current page · new file only** saves the displayed result. Check the row count and truncation indicator. Incomplete cells and binary previews cannot be saved.
+- **All rows · re-run read** opens a new read for the selected result. Check the original query and target in the prompt. Editing the console does not change the export. A SQL query keeps its own LIMIT and OFFSET. Browsing a table starts at the first row. Finish any manual transaction first. The new read may see changes since the preview.
+
+Use JSON for an array of records that distinguishes NULL from empty strings. CSV includes headers, represents NULL as `\N`, doubles an initial backslash and adds an apostrophe to text that might be treated as a spreadsheet formula. The CSV importer keeps these protections as text. SQL results can also be saved as INSERT statements. Check the target table and column names before executing the file. Duplicate column names can prevent export.
+
+Choose a new filename. The row count advances while writing. **Cancel export** stops a full export. Existing files are never replaced. A failed or cancelled export does not publish a partial file. A full read times out after 15 minutes. SQL and Redis exports reject rows above 8 MiB and unsupported binary data.
+
+For Redis, browse a single key to export its contents from the beginning. Hashes and sets support up to 262,144 members. Use a quiet period if you need a consistent copy. Edits that leave the length unchanged can go undetected.
+
+For Elasticsearch, use a single concrete index with metadata access. A full search opens a new snapshot, keeps the filter, sort, projection and `from`, and ignores the preview `size`. Use fixed dates in place of `now`. Narrow the search if a response exceeds 8 MiB or the sorted search exceeds the duplicate detection budget.
+
+For Redis, right-click a key for a type-specific read, TTL, or an editable change. **Commands** opens common reads in a new console. Put one command per line and run the line at the cursor or select a single command.
 
 ```text
 SCAN 0 MATCH cache:* COUNT 100
@@ -75,7 +110,7 @@ TTL cache:example
 LRANGE recent 0 19
 ```
 
-For Elasticsearch, place the method and path on one line and an optional JSON object below. Substitute your index for books.
+For Elasticsearch, right-click an index to see its mapping or open a search. **Requests** offers common Query DSL examples. Check the index and field names in the draft. Start each request with a method and path on one line and an optional JSON object below. Run one request at the cursor or select it explicitly. Substitute your index for books.
 
 ```text
 POST /books/_search
@@ -98,7 +133,14 @@ Choose **Begin** to keep a transaction open in one SQL console. Review individua
 
 Open a connected SQL source's menu. **ER Diagram** shows relationships found in metadata. **Compare schemas** compares the selected source with a second connected SQL source. The comparison is read-only. Both views support up to 64 tables and 1,500 columns.
 
-Choose **Import data** on a writable source. Pick a regular table and a UTF-8 CSV with a header or a JSON array of flat objects. Review the generated INSERT before approving. Each batch is limited to 100 rows, 64 columns and 16 KiB. Unsupported table types, triggers and unsafe conflict policies can prevent import.
+Right-click a regular table and choose **Modify table…**. Select a column to rename or drop, add a column, rename the table or select columns in order to create an index.
+
+- **Modify column** changes an existing type, nullability or literal default. For example, widen `VARCHAR(40)` to `VARCHAR(120)` or `DECIMAL(10,2)` to `DECIMAL(14,2)`. MySQL, MariaDB and PostgreSQL accept supported lossless widening. SQLite may rebuild the table and verifies the stored values before committing.
+- **Constraints** adds or removes a primary key, unique constraint, foreign key or CHECK. Select composite key columns in order, up to 16. For a foreign key, specify a matching unique key in the referenced table and choose update and delete actions. For a CHECK, use a condition such as `quantity >= 0 AND price >= 0`. The designer rejects unsupported expressions and engines that cannot enforce the condition, including MySQL 5.7.
+
+Choose **Preview SQL** and review one change at a time. Dropping a column removes its data. Cascading actions may later modify or delete related rows. The designer refuses changes when it cannot preserve attributes or verify dependencies. MySQL and MariaDB DDL can commit implicitly. Avoid concurrent schema changes and refresh if a preview becomes stale. Verify the actual structure before retrying an interrupted operation.
+
+Choose **Import data** on a writable source, on a table, or in the results toolbar. Check the destination table even when it is preselected. Pick a regular table and a UTF-8 CSV with a header or a JSON array of flat objects. Review the generated INSERT before approving. Each batch is limited to 100 rows, 64 columns and 16 KiB. Unsupported table types, triggers and unsafe conflict policies can prevent import.
 
 ## Work with the native Agent {#agent}
 

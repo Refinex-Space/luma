@@ -685,6 +685,8 @@ pub struct ThreadView {
     acknowledged_confusable_warnings: HashSet<acp_v2::ToolCallId>,
     pub subagent_scroll_handles: RefCell<HashMap<acp_v2::SessionId, ScrollHandle>>,
     pub edits_expanded: bool,
+    agent_workspace_edits_expanded: bool,
+    pub(super) workspace_placeholder: Option<&'static str>,
     pub plan_expanded: bool,
     pub queue_expanded: bool,
     pub editor_expanded: bool,
@@ -1286,6 +1288,8 @@ impl ThreadView {
             acknowledged_confusable_warnings: HashSet::default(),
             subagent_scroll_handles: RefCell::new(HashMap::default()),
             edits_expanded: false,
+            agent_workspace_edits_expanded: true,
+            workspace_placeholder: None,
             plan_expanded: false,
             queue_expanded: true,
             editor_expanded: false,
@@ -1561,6 +1565,50 @@ impl ThreadView {
 
     fn is_subagent(&self) -> bool {
         self.parent_session_id.is_some()
+    }
+
+    fn in_agent_workspace(&self, cx: &App) -> bool {
+        self.workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).is_agent_mode())
+    }
+
+    fn update_workspace_placeholder(
+        &mut self,
+        agent_workspace: bool,
+        has_messages: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let commands = self.session_capabilities.read().has_slash_completions();
+        let placeholder = agent_workspace.then(|| {
+            match (
+                has_messages,
+                commands || self.agent_id == *agent::ZED_AGENT_ID,
+            ) {
+                (true, true) => {
+                    ui::t("Continue the conversation, @ to include files, / for commands")
+                }
+                (true, false) => ui::t("Continue the conversation, @ to include files"),
+                (false, true) => ui::t("Describe a task, @ to include files, / for commands"),
+                (false, false) => ui::t("Describe a task, @ to include files"),
+            }
+        });
+        if placeholder != self.workspace_placeholder {
+            self.workspace_placeholder = placeholder;
+            self.message_editor.update(cx, |editor, cx| {
+                let classic;
+                let text = match placeholder {
+                    Some(text) => text,
+                    None => {
+                        classic =
+                            placeholder_text(&self.agent_id, &self.agent_display_name, commands);
+                        &classic
+                    }
+                };
+                editor.set_placeholder_text(text, window, cx);
+            });
+        }
     }
 
     fn has_visible_conversation(&self, cx: &App) -> bool {
@@ -4170,7 +4218,12 @@ impl ThreadView {
         let pending_edits = false;
 
         let plan_expanded = self.plan_expanded;
-        let edits_expanded = self.edits_expanded;
+        let agent_workspace = self.in_agent_workspace(cx);
+        let edits_expanded = if agent_workspace {
+            self.agent_workspace_edits_expanded
+        } else {
+            self.edits_expanded
+        };
         let queue_expanded = self.queue_expanded;
 
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
@@ -4195,6 +4248,7 @@ impl ThreadView {
                     .border_b_0()
                     .border_color(cx.theme().colors().border)
                     .rounded_t_md()
+                    .when(agent_workspace, |this| this.border_b_1().rounded_b_md())
                     .when(opaque_window, |this| {
                         this.shadow(vec![
                             gpui::BoxShadow::new(px(1.), px(-1.), gpui::black().opacity(0.12))
@@ -5431,6 +5485,7 @@ impl ThreadView {
         const EDIT_NOT_READY_TOOLTIP_LABEL: &str = "Wait until file edits are complete.";
 
         let focus_handle = self.focus_handle(cx);
+        let agent_workspace = self.in_agent_workspace(cx);
 
         h_flex()
             .p_1()
@@ -5476,21 +5531,34 @@ impl ThreadView {
                             };
 
                             this.child(
-                                Label::new(ui::t("Edits"))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
+                                Label::new(if agent_workspace {
+                                    ui::t("Conversation changes")
+                                } else {
+                                    ui::t("Edits")
+                                })
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
                             )
                             .child(dot_divider())
                             .child(
-                                Label::new(format!(
-                                    "{} {}",
-                                    changed_buffers.len(),
+                                Label::new(if agent_workspace {
                                     if changed_buffers.len() == 1 {
-                                        "file"
+                                        ui::t("1 file").to_owned()
                                     } else {
-                                        "files"
+                                        ui::t("{count} files")
+                                            .replace("{count}", &changed_buffers.len().to_string())
                                     }
-                                ))
+                                } else {
+                                    format!(
+                                        "{} {}",
+                                        changed_buffers.len(),
+                                        if changed_buffers.len() == 1 {
+                                            "file"
+                                        } else {
+                                            "files"
+                                        }
+                                    )
+                                })
                                 .size(LabelSize::Small)
                                 .color(Color::Muted),
                             )
@@ -5502,32 +5570,55 @@ impl ThreadView {
                             ))
                         }
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.edits_expanded = !this.edits_expanded;
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if agent_workspace {
+                            this.agent_workspace_edits_expanded =
+                                !this.agent_workspace_edits_expanded;
+                        } else {
+                            this.edits_expanded = !this.edits_expanded;
+                        }
                         cx.notify();
                     })),
             )
             .child(
                 h_flex()
                     .gap_1()
-                    .child(
-                        IconButton::new("review-changes", IconName::ListTodo)
-                            .icon_size(IconSize::Small)
-                            .tooltip({
-                                let focus_handle = focus_handle.clone();
-                                move |_window, cx| {
-                                    Tooltip::for_action_in(
-                                        ui::t("Review Changes"),
-                                        &OpenAgentDiff,
-                                        &focus_handle,
-                                        cx,
-                                    )
-                                }
-                            })
-                            .on_click(cx.listener(|_, _, window, cx| {
-                                window.dispatch_action(OpenAgentDiff.boxed_clone(), cx);
-                            })),
-                    )
+                    .when(agent_workspace, |this| {
+                        this.flex_wrap().child(
+                            Button::new("review-changes", ui::t("Review Changes"))
+                                .label_size(LabelSize::Small)
+                                .tab_index(0isize)
+                                .color(Color::Accent)
+                                .end_icon(
+                                    Icon::new(IconName::ArrowUpRight)
+                                        .size(IconSize::Small)
+                                        .color(Color::Accent),
+                                )
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(OpenAgentDiff.boxed_clone(), cx)
+                                }),
+                        )
+                    })
+                    .when(!agent_workspace, |this| {
+                        this.child(
+                            IconButton::new("review-changes", IconName::ListTodo)
+                                .icon_size(IconSize::Small)
+                                .tooltip({
+                                    let focus_handle = focus_handle.clone();
+                                    move |_window, cx| {
+                                        Tooltip::for_action_in(
+                                            ui::t("Review Changes"),
+                                            &OpenAgentDiff,
+                                            &focus_handle,
+                                            cx,
+                                        )
+                                    }
+                                })
+                                .on_click(cx.listener(|_, _, window, cx| {
+                                    window.dispatch_action(OpenAgentDiff.boxed_clone(), cx);
+                                })),
+                        )
+                    })
                     .child(Divider::vertical().color(DividerColor::Border))
                     .child(
                         Button::new("reject-all-changes", ui::t("Reject All"))
@@ -5706,6 +5797,7 @@ impl ThreadView {
         }
 
         let focus_handle = self.message_editor.focus_handle(cx);
+        let agent_workspace = self.in_agent_workspace(cx);
         let editor_bg_color = cx.theme().colors().editor_background;
         let composer_border = if focus_handle.contains_focused(window, cx) {
             cx.theme().colors().border_focused
@@ -5743,6 +5835,7 @@ impl ThreadView {
             .debug_selector(|| "agent-composer".into())
             .p(DynamicSpacing::Base08.rems(cx))
             .bg(cx.theme().colors().panel_background)
+            .when(agent_workspace, |this| this.bg(editor_bg_color))
             .justify_center()
             .on_action(cx.listener(Self::handle_message_editor_move_up))
             .on_action(cx.listener(Self::expand_message_editor))
@@ -5759,6 +5852,13 @@ impl ThreadView {
                     .border_color(composer_border)
                     .px_2()
                     .py_1p5()
+                    .when(agent_workspace, |this| {
+                        this.bg(cx.theme().colors().elevated_surface_background)
+                            .rounded_xl()
+                            .px_3()
+                            .py_2()
+                            .when(!editor_expanded, |this| this.min_h(rems_from_px(120_f32)))
+                    })
                     .flex_shrink_1()
                     .flex_grow_0()
                     .justify_between()
@@ -5771,6 +5871,7 @@ impl ThreadView {
                             .when(editor_expanded, |this| this.flex_1())
                             .pt_1()
                             .pr_2p5()
+                            .when(agent_workspace, |this| this.pt_2().pr_5())
                             .child(self.message_editor.clone())
                             .child(
                                 h_flex()
@@ -5811,11 +5912,13 @@ impl ThreadView {
                             .flex_none()
                             .flex_wrap()
                             .justify_between()
+                            .when(agent_workspace, |this| this.gap_y_1())
                             .child(
                                 h_flex()
                                     .min_w_0()
                                     .flex_wrap()
                                     .gap_0p5()
+                                    .when(agent_workspace, |this| this.gap_1p5())
                                     .child(self.render_add_context_button(cx))
                                     .child(self.render_enhance_button(cx))
                                     .child(self.render_follow_toggle(cx))
@@ -5842,6 +5945,9 @@ impl ThreadView {
                                     .min_w_0()
                                     .flex_wrap()
                                     .gap_1()
+                                    .when(agent_workspace, |this| {
+                                        this.ml_auto().justify_end().gap_1p5()
+                                    })
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
                                     .children(self.render_token_usage(cx))
@@ -7014,12 +7120,15 @@ impl ThreadView {
                 .on_click(cx.listener(|this, _event, _, cx| this.cancel_generation(cx)))
                 .into_any_element()
         } else {
+            let agent_workspace = self.in_agent_workspace(cx);
             let send_icon = if is_generating {
                 IconName::QueueMessage
+            } else if agent_workspace {
+                IconName::ArrowUp
             } else {
                 IconName::Send
             };
-            IconButton::new("send-message", send_icon)
+            let button = IconButton::new("send-message", send_icon)
                 .map(|this| {
                     if is_editor_empty && !is_generating {
                         this.style(ButtonStyle::Filled)
@@ -7029,6 +7138,15 @@ impl ThreadView {
                         this.style(ButtonStyle::Tinted(TintColor::Accent))
                             .icon_color(Color::Accent)
                     }
+                })
+                .when(agent_workspace, |this| {
+                    this.size(ButtonSize::Medium)
+                        .style(ButtonStyle::Transparent)
+                        .aria_label(if is_generating {
+                            ui::t("Queue and Send")
+                        } else {
+                            ui::t("Send Message")
+                        })
                 })
                 .tooltip(move |_window, cx| {
                     if is_editor_empty && !is_generating {
@@ -7068,8 +7186,24 @@ impl ThreadView {
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.send(window, cx);
-                }))
-                .into_any_element()
+                }));
+            if agent_workspace {
+                h_flex()
+                    .flex_none()
+                    .size_7()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .justify_center()
+                    .bg(if is_editor_empty {
+                        cx.theme().colors().element_background
+                    } else {
+                        cx.theme().colors().text_accent.opacity(0.16)
+                    })
+                    .child(button)
+                    .into_any_element()
+            } else {
+                button.into_any_element()
+            }
         }
     }
 
@@ -14517,11 +14651,19 @@ impl Render for ThreadView {
 
         let has_messages = self.has_visible_conversation(cx);
         let list_state = self.list_state.clone();
+        let agent_workspace = self.in_agent_workspace(cx);
+        self.update_workspace_placeholder(agent_workspace, has_messages, window, cx);
+        let centered_draft = agent_workspace
+            && !has_messages
+            && !self.is_subagent()
+            && !self.resumed_without_history
+            && !self.editor_expanded;
 
         let conversation = v_flex()
             .flex_1()
             .min_h_0()
             .w_full()
+            .when(agent_workspace && has_messages, |this| this.pt_3())
             .when(self.resumed_without_history, |this| {
                 this.child(Self::render_resume_notice(cx))
             })
@@ -14532,7 +14674,8 @@ impl Render for ThreadView {
                         .into_any()
                 } else {
                     this.when(
-                        !self.is_subagent()
+                        !agent_workspace
+                            && !self.is_subagent()
                             && !self.resumed_without_history
                             && !self.editor_expanded,
                         |this| this.child(self.render_empty_state(cx)),
@@ -14870,6 +15013,15 @@ impl Render for ThreadView {
                 |this, bar| this.child(bar),
             )
             .child(conversation)
+            .when(centered_draft, |this| {
+                this.when_some(self.project.upgrade(), |this, project| {
+                    this.child(agent_workspace::render_heading(
+                        project.read(cx),
+                        &self.message_editor,
+                        cx,
+                    ))
+                })
+            })
             .children(self.render_session_details(cx))
             .children(self.render_checks(cx))
             .children(self.render_work_plan(cx))
@@ -14901,6 +15053,20 @@ impl Render for ThreadView {
             .children(self.render_token_limit_callout(cx))
             .children(self.render_request_elicitations(cx))
             .child(self.render_message_editor(window, cx))
+            .when(centered_draft, |this| {
+                this.when(
+                    !self.message_editor.read(cx).editor().read(cx).read_only(cx)
+                        && !self.is_submitting_draft(),
+                    |this| {
+                        this.child(agent_workspace::render_shortcuts(
+                            &self.workspace,
+                            &self.message_editor,
+                            cx,
+                        ))
+                    },
+                )
+                .child(div().flex_1().min_h_0())
+            })
     }
 }
 

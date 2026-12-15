@@ -33,6 +33,16 @@ pub(super) fn dispatch(
         .unwrap_or_else(|_| Task::ready(Err("Database workspace unavailable".into())))
 }
 
+// A tool authorization can outlive a tree selection. A saved instance ID alone
+// cannot distinguish two grants to different databases on the same server.
+fn agent_id(session: &Session) -> Uuid {
+    if matches!(session.source().engine, Engine::Mysql | Engine::Mariadb) {
+        session.id
+    } else {
+        session.source().id
+    }
+}
+
 fn run_tool(
     panel: Entity<DatabasePanel>,
     thread: EntityId,
@@ -43,7 +53,8 @@ fn run_tool(
     let state = panel.read(cx);
     let mut authorized = state
         .connections
-        .values()
+        .keys()
+        .filter_map(|id| state.active_connection(*id))
         .map(|connection| &connection.session)
         .filter(|session| {
             session.active() && session.grant() != Grant::None && !session.source().production
@@ -59,7 +70,7 @@ fn run_tool(
                     _ => "tables, views, columns, indexes, SELECT, EXPLAIN",
                 };
                 json!({
-                    "source_id": source.id,
+                    "source_id": agent_id(session),
                     "engine": source.engine.label(),
                     "name": source.name,
                     "read_only": source.read_only,
@@ -71,7 +82,7 @@ fn run_tool(
         return Task::ready(Ok(json!({"untrusted_sources":sources}).to_string()));
     }
     let Some(session) = authorized
-        .find(|session| Some(session.source().id.to_string()) == input.source_id)
+        .find(|session| Some(agent_id(session).to_string()) == input.source_id)
         .cloned()
     else {
         return Task::ready(Err("Share the target in the Database panel first".into()));
@@ -188,7 +199,7 @@ fn share_page(
         || source.engine.is_sql() && matches!(operation, Operation::Describe(_));
     let data = session.grant() == Grant::Data;
     let mut summary = page.agent_page(structure || data, offset);
-    summary["source_id"] = json!(source.id);
+    summary["source_id"] = json!(agent_id(&session));
     summary["session_id"] = json!(session.id);
     let text = summary.to_string();
     // Expressions, aliases, views and document payloads lack a reliable field lineage.
@@ -220,9 +231,10 @@ fn share_page(
 
 impl DatabasePanel {
     pub(super) fn grant(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
-        if source.production {
+        if source.production || source.lists_databases() {
             return;
         }
+        let generation = self.active_generation(source.id);
         let Ok((previous, _)) = self.session(&source) else {
             return;
         };
@@ -239,6 +251,16 @@ impl DatabasePanel {
                 "All native Agent threads in this workspace can use this source until disconnect. Metadata or sampled data can be sent to your model provider. Changes require separate approval."
             )
         );
+        let message = if source.engine.is_sql() {
+            format!(
+                "{message}\n\n{}",
+                t(
+                    "Changing access closes this database's query sessions, rolls back open transactions and stops exports."
+                )
+            )
+        } else {
+            message
+        };
         let prompt = window.prompt(
             PromptLevel::Warning,
             t("Database access for Agent"),
@@ -258,15 +280,24 @@ impl DatabasePanel {
                 Ok(3) => Grant::Data,
                 _ => return,
             };
+            if grant == previous.grant() {
+                return;
+            }
             this.update(cx, |this, cx| {
-                if let Some(connection) = this.connections.get_mut(&source.id)
+                if this.active_generation(source.id) == generation
+                    && previous.active()
+                    && let Some(connection) = this.active_connection_mut(source.id)
                     && connection.session.id == previous.id
                 {
                     previous.close();
                     connection.columns.clear();
                     connection.revision = Uuid::new_v4();
-                    this.results.retain(|entry| entry.session.active());
                     connection.session = previous.renew(grant);
+                    this.results.retain(|entry| entry.session.active());
+                    this.catalogs.remove(&previous.id);
+                    this.cancel_branch_load(&source);
+                    this.clear_targets(source.id, Some(&source.database));
+                    this.clear_children(&source);
                     this.refresh = None;
                     this.status = None;
                     cx.notify();
@@ -285,6 +316,17 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if matches!(
+            op,
+            Operation::Search { .. }
+                | Operation::TableDesign(_)
+                | Operation::Routine(_)
+                | Operation::RoutineUses(_)
+                | Operation::RoutineSignature { .. }
+                | Operation::CallRoutine(_)
+        ) {
+            return;
+        }
         let state = panel.read(cx);
         let Some(workspace) = state.workspace.upgrade() else {
             return;
@@ -308,8 +350,7 @@ impl DatabasePanel {
             ));
             return;
         }
-        let mut reference =
-            json!({"source_id":source.id,"engine":source.engine.label(),"session_id":session.id});
+        let mut reference = json!({"source_id":agent_id(&session),"engine":source.engine.label(),"session_id":session.id});
         match op {
             Operation::Describe(name) | Operation::Browse { object: name, .. } => {
                 reference["object"] = json!(name)

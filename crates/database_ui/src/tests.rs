@@ -370,6 +370,9 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
                 },
             );
         });
+        if engine == Engine::Postgres {
+            routine::test_call(&panel, &source, cx).await;
+        }
         if configured.lists_databases() {
             panel
                 .update_in(cx, |panel, window, cx| {
@@ -387,20 +390,30 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
                             .iter()
                             .any(|row| row.first().and_then(Option::as_deref) == Some("luma"))
                     );
-                    panel.switch_database(&configured, "luma".into(), window, cx);
-                    panel.refresh.take().expect("load tables")
+                    panel.toggle_database(source.clone(), window, cx);
+                    panel.take_branch_task(&source).expect("load tables")
                 })
                 .await;
             panel.read_with(cx, |panel, _| {
+                let instance = panel.connections.get(&source.id).expect("instance");
+                assert!(instance.session.source().lists_databases(), "Expanding a database must keep the instance catalog");
+                assert!(instance.page.rows.iter().any(|row| row.first().and_then(Option::as_deref) == Some("luma_secondary")));
                 assert!(panel.session(&configured).is_err());
                 let (selected, _) = panel.session(&source).expect("selected database");
                 assert_eq!(selected.configured_source(), &configured);
                 assert_eq!(selected.grant(), Grant::None);
             });
         }
+        if configured.lists_databases() {
+            tree::test_inline(&panel, &source, cx).await;
+            console::test_targets(&panel, &source, cx).await;
+            search::test_search(&panel, &source, cx).await;
+        }
+        console::test_export(&panel, &source, cx).await;
+        let tool_source = std::cell::Cell::new(source.id);
         let input = |action, text: String| DatabaseInput {
             action,
-            source_id: Some(source.id.to_string()),
+            source_id: Some(tool_source.get().to_string()),
             text: Some(text),
             object: None,
             filter: None,
@@ -422,6 +435,24 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
         });
         cx.simulate_prompt_answer("Include data");
         cx.run_until_parked();
+        if configured.lists_databases() {
+            let mut list = input(DatabaseAction::List, String::new());
+            list.source_id = None;
+            let response = submit(list, cx).await.expect("granted database");
+            let response: serde_json::Value = serde_json::from_str(&response).expect("JSON");
+            let id = response
+                .pointer("/untrusted_sources/0/source_id")
+                .and_then(serde_json::Value::as_str)
+                .expect("grant-specific target");
+            let id = Uuid::parse_str(id).expect("opaque target UUID");
+            assert_ne!(id, source.id);
+            assert!(
+                submit(input(DatabaseAction::Catalog, String::new()), cx)
+                    .await
+                    .is_err()
+            );
+            tool_source.set(id);
+        }
         let mut writes = vec![write];
         if engine.is_sql() {
             writes.push(format!("INSERT INTO {object} VALUES (1, '{marker}')"));
@@ -430,6 +461,9 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
             let mutation = submit(input(DatabaseAction::RequestChange, write.clone()), cx);
             answer(cx, &write, "Apply once");
             mutation.await.expect("approved change");
+        }
+        if engine == Engine::Redis {
+            search::test_key_search(&panel, &source, &object, cx).await;
         }
         let catalog = submit(input(DatabaseAction::Catalog, String::new()), cx)
             .await
@@ -452,13 +486,47 @@ async fn database_live_network_bridge(cx: &mut TestAppContext) {
             let (previous, _) = panel
                 .read_with(cx, |panel, _| panel.session(&source))
                 .expect("authorized session");
+            let mut second = source.clone();
+            second.database = "luma_secondary".into();
             panel
                 .update_in(cx, |panel, window, cx| {
-                    panel.switch_database(&source, String::new(), window, cx);
-                    panel.refresh.take().expect("return to databases")
+                    panel.toggle_database(second.clone(), window, cx);
+                    panel.take_branch_task(&second).expect("second database")
                 })
                 .await;
             assert!(!previous.active());
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(
+                    panel
+                        .tree_session(&source)
+                        .expect("first remains expanded")
+                        .0
+                        .grant(),
+                    Grant::None
+                );
+                assert_eq!(
+                    panel.session(&second).expect("new active branch").0.grant(),
+                    Grant::None
+                );
+            });
+            panel.update_in(cx, |panel, window, cx| {
+                panel.grant(second.clone(), window, cx)
+            });
+            cx.simulate_prompt_answer("Metadata only");
+            cx.run_until_parked();
+            let granted = panel.read_with(cx, |panel, _| {
+                panel.session(&second).expect("second grant").0
+            });
+            assert_eq!(granted.grant(), Grant::Metadata);
+            assert!(
+                submit(input(DatabaseAction::Catalog, String::new()), cx)
+                    .await
+                    .is_err()
+            );
+            panel.update_in(cx, |panel, window, cx| {
+                panel.toggle_database(second.clone(), window, cx)
+            });
+            assert!(!granted.active());
             panel.read_with(cx, |panel, _| {
                 assert!(panel.session(&source).is_err());
                 assert_eq!(

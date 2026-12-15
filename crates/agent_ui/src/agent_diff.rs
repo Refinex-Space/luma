@@ -1,4 +1,4 @@
-use crate::{Keep, KeepAll, OpenAgentDiff, Reject, RejectAll};
+use crate::{AgentPanel, ConversationView, Keep, KeepAll, OpenAgentDiff, Reject, RejectAll};
 use acp_thread::{AcpThread, AcpThreadEvent};
 use action_log::{ActionLogTelemetry, LastRejectUndo};
 use agent_settings::AgentSettings;
@@ -8,7 +8,7 @@ use collections::{HashMap, HashSet};
 use editor::{
     DiffHunkRenderer, Direction, Editor, EditorEvent, EditorSettings, MultiBuffer,
     MultiBufferSnapshot, SelectionEffects, SplittableEditor, ToPoint,
-    actions::{GoToHunk, GoToPreviousHunk},
+    actions::{GoToHunk, GoToPreviousHunk, OpenExcerpts},
     multibuffer_context_lines,
     scroll::Autoscroll,
 };
@@ -28,7 +28,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{CommonAnimationExt, Divider, IconButtonShape, KeyBinding, Tooltip, prelude::*};
+use ui::{CommonAnimationExt, DiffStat, Divider, IconButtonShape, KeyBinding, Tooltip, prelude::*};
 use util::{ResultExt, truncate_and_trailoff};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
@@ -44,6 +44,7 @@ pub struct AgentDiffPane {
     thread: Entity<AcpThread>,
     focus_handle: FocusHandle,
     workspace: WeakEntity<Workspace>,
+    viewed_versions: HashMap<text::BufferId, clock::Global>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -69,7 +70,7 @@ impl AgentDiffPane {
             .items_of_type::<AgentDiffPane>(cx)
             .find(|diff| diff.read(cx).thread == thread);
 
-        if let Some(existing_diff) = existing_diff {
+        let pane = if let Some(existing_diff) = existing_diff {
             workspace.activate_item(&existing_diff, true, true, window, cx);
             existing_diff
         } else {
@@ -77,7 +78,9 @@ impl AgentDiffPane {
                 .new(|cx| AgentDiffPane::new(thread.clone(), workspace.weak_handle(), window, cx));
             workspace.add_item_to_center(Box::new(agent_diff.clone()), window, cx);
             agent_diff
-        }
+        };
+        workspace.show_agent_editor(window, cx);
+        pane
     }
 
     pub fn new(
@@ -120,7 +123,8 @@ impl AgentDiffPane {
                 }),
                 cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
                     if event == &(EditorEvent::SelectionsChanged { local: true }) {
-                        cx.emit(event.clone())
+                        cx.emit(event.clone());
+                        cx.notify();
                     }
                 }),
             ],
@@ -129,6 +133,7 @@ impl AgentDiffPane {
             thread,
             focus_handle,
             workspace,
+            viewed_versions: HashMap::default(),
         };
         this.update_excerpts(window, cx);
         this
@@ -225,6 +230,14 @@ impl AgentDiffPane {
             }
         });
 
+        self.viewed_versions.retain(|id, version| {
+            self.multibuffer
+                .read(cx)
+                .buffer(*id)
+                .is_some_and(|buffer| buffer.read(cx).version == *version)
+        });
+        cx.notify();
+
         if self.multibuffer.read(cx).is_empty()
             && self
                 .editor
@@ -265,6 +278,204 @@ impl AgentDiffPane {
                 }
             });
         }
+    }
+
+    fn toggle_viewed(&mut self, id: text::BufferId, cx: &mut Context<Self>) {
+        let Some(buffer) = self.multibuffer.read(cx).buffer(id) else {
+            return;
+        };
+        if self.viewed_versions.remove(&id).is_none() {
+            self.viewed_versions.insert(id, buffer.read(cx).version());
+        }
+        cx.notify();
+    }
+
+    fn reference_target(
+        &self,
+        id: text::BufferId,
+        cx: &App,
+    ) -> Option<(Entity<ConversationView>, ProjectPath)> {
+        let workspace = self.workspace.upgrade()?;
+        let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
+        let conversation = panel.read(cx).active_conversation_view()?;
+        let view = conversation.read(cx).active_thread()?.read(cx);
+        // A review tab can outlive the conversation that opened it.
+        if view.thread != self.thread
+            || view.parent_session_id.is_some()
+            || self.thread.read(cx).is_observation_closed()
+            || view.message_editor.read(cx).editor().read(cx).read_only(cx)
+        {
+            return None;
+        }
+        let buffer = self.multibuffer.read(cx).buffer(id)?;
+        if buffer.read(cx).file()?.disk_state().is_deleted() {
+            return None;
+        }
+        let path = buffer.read(cx).project_path(cx)?;
+        workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .entry_for_path(&path, cx)?;
+        Some((conversation.clone(), path))
+    }
+
+    fn render_review_header(&self, total: usize, deleted: bool, cx: &App) -> gpui::Div {
+        let stats = self.thread.read(cx).action_log().read(cx).diff_stats(cx);
+        let progress = ui::t("{viewed}/{total} viewed")
+            .replace("{viewed}", &self.viewed_versions.len().to_string())
+            .replace("{total}", &total.to_string());
+        let focus = self.editor.read(cx).rhs_editor().focus_handle(cx);
+        h_flex()
+            .w_full()
+            .flex_none()
+            .flex_wrap()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(
+                h_flex()
+                    .id("review-scope")
+                    .gap_2()
+                    .child(Label::new(ui::t("Conversation changes")).size(LabelSize::Small))
+                    .child(DiffStat::new(
+                        "conversation-stats",
+                        stats.lines_added as usize,
+                        stats.lines_removed as usize,
+                    ))
+                    .tooltip(Tooltip::text(ui::t(
+                        "Only changes tracked in this conversation are shown. They may include manual edits.",
+                    ))),
+            )
+            .child(div().flex_1())
+            .child(Label::new(progress).size(LabelSize::Small).color(Color::Muted))
+            .child(
+                Button::new("review-source", ui::t("Source code"))
+                    .tab_index(0_isize)
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::Code).size(IconSize::Small))
+                    .disabled(deleted)
+                    .tooltip(Tooltip::for_action_title_in(ui::t("Open File"), &OpenExcerpts, &focus))
+                    .on_click(move |_, window, cx| focus.dispatch_action(&OpenExcerpts, window, cx)),
+            )
+    }
+
+    fn render_agent_review(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let editor = self.editor.read(cx).rhs_editor().read(cx);
+        let buffer = editor.active_buffer(cx)?;
+        let file = buffer.read(cx).file()?;
+        let id = buffer.read(cx).remote_id();
+        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let current = snapshot.path_for_buffer(id)?;
+        let paths = || snapshot.buffers_with_paths().map(|(_, path)| path);
+        let header = self.render_review_header(paths().count(), file.disk_state().is_deleted(), cx);
+        let navigation = |id: &'static str, icon, label: &'static str, target: Option<&PathKey>| {
+            IconButton::new(id, icon)
+                .tab_index(0_isize)
+                .icon_size(IconSize::Small)
+                .aria_label(label)
+                .tooltip(Tooltip::text(label))
+                .disabled(target.is_none())
+                .when_some(target.cloned(), |button, path| {
+                    button.on_click(cx.listener(move |this, _, window, cx| {
+                        this.move_to_path(path.clone(), window, cx);
+                        this.editor
+                            .read(cx)
+                            .rhs_editor()
+                            .focus_handle(cx)
+                            .focus(window, cx);
+                    }))
+                })
+        };
+        let file_navigation = h_flex()
+            .flex_1()
+            .min_w(rems(7.0))
+            .gap_1()
+            .child(navigation(
+                "review-previous",
+                IconName::ChevronLeft,
+                ui::t("Previous file"),
+                paths().filter(|path| *path < current).max(),
+            ))
+            .child(
+                div()
+                    .id("review-file")
+                    .min_w_0()
+                    .child(
+                        Label::new(file.file_name(cx).to_owned())
+                            .size(LabelSize::Small)
+                            .truncate_middle(),
+                    )
+                    .tooltip(Tooltip::text(
+                        file.full_path(cx).to_string_lossy().into_owned(),
+                    )),
+            )
+            .child(navigation(
+                "review-next",
+                IconName::ChevronRight,
+                ui::t("Next file"),
+                paths().filter(|path| *path > current).min(),
+            ));
+        let viewed = self.viewed_versions.contains_key(&id);
+        let (viewed_label, viewed_icon) = if viewed {
+            (ui::t("Viewed"), IconName::Check)
+        } else {
+            (ui::t("Mark as viewed"), IconName::Circle)
+        };
+        let footer = h_flex()
+            .w_full()
+            .flex_none()
+            .flex_wrap()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .border_t_1()
+            .border_color(cx.theme().colors().border)
+            .child(file_navigation)
+            .child(
+                Button::new("review-toggle-viewed", viewed_label)
+                    .tab_index(0_isize)
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(viewed_icon).size(IconSize::Small))
+                    .toggle_state(viewed)
+                    .tooltip(Tooltip::text(ui::t(
+                        "Toggles reading progress without keeping or rejecting edits.",
+                    )))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_viewed(id, cx))),
+            )
+            .child(
+                Button::new("review-add-to-draft", ui::t("Add to draft"))
+                    .tab_index(0_isize)
+                    .start_icon(Icon::new(IconName::Chat).size(IconSize::Small))
+                    .label_size(LabelSize::Small)
+                    .color(Color::Accent)
+                    .disabled(self.reference_target(id, cx).is_none())
+                    .tooltip(Tooltip::text(ui::t(
+                        "Reference this file in the original conversation draft.",
+                    )))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some((conversation, path)) = this.reference_target(id, cx) else {
+                            return;
+                        };
+                        this.workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.focus_panel::<AgentPanel>(window, cx);
+                            })
+                            .log_err();
+                        conversation.update(cx, |view, cx| {
+                            view.insert_dragged_files(vec![path], Vec::new(), window, cx);
+                        });
+                    })),
+            );
+        Some(
+            v_flex()
+                .size_full()
+                .child(header)
+                .child(div().flex_1().min_h_0().w_full().child(self.editor.clone()))
+                .child(footer),
+        )
     }
 
     fn keep(&mut self, _: &Keep, window: &mut Window, cx: &mut Context<Self>) {
@@ -683,7 +894,9 @@ impl Item for AgentDiffPane {
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
         match self.thread.read(cx).title() {
-            Some(title) => format!("Review: {}", truncate_and_trailoff(&title, 20)).into(),
+            Some(title) => {
+                format!("{}: {}", ui::t("Review"), truncate_and_trailoff(&title, 20)).into()
+            }
             None => ui::t("Review").into(),
         }
     }
@@ -692,6 +905,10 @@ impl Item for AgentDiffPane {
 impl Render for AgentDiffPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.multibuffer.read(cx).is_empty();
+        let agent_mode = self
+            .workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).is_agent_mode());
         let focus_handle = &self.focus_handle;
 
         div()
@@ -714,7 +931,11 @@ impl Render for AgentDiffPane {
                     v_flex()
                         .items_center()
                         .gap_2()
-                        .child(ui::t("No changes to review"))
+                        .child(if agent_mode {
+                            ui::t("No pending changes in this conversation")
+                        } else {
+                            ui::t("No changes to review")
+                        })
                         .child(
                             Button::new("continue-iterating", ui::t("Continue Iterating"))
                                 .style(ButtonStyle::Filled)
@@ -735,7 +956,13 @@ impl Render for AgentDiffPane {
                         ),
                 )
             })
-            .when(!is_empty, |el| el.child(self.editor.clone()))
+            .when(!is_empty, |el| {
+                if agent_mode && let Some(review) = self.render_agent_review(cx) {
+                    el.child(review)
+                } else {
+                    el.child(self.editor.clone())
+                }
+            })
     }
 }
 
@@ -1878,8 +2105,13 @@ mod tests {
     use util::path;
     use workspace::{MultiWorkspace, PathList};
 
-    #[gpui::test]
-    async fn test_multibuffer_agent_diff(cx: &mut TestAppContext) {
+    async fn setup_agent_diff(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<AgentDiffPane>,
+        Entity<Buffer>,
+        &mut VisualTestContext,
+    ) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -1895,7 +2127,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/test"),
-            json!({"file1": "abc\ndef\nghi\njkl\nmno\npqr\nstu\nvwx\nyz"}),
+            json!({"file1": "abc\ndef\nghi\njkl\nmno\npqr\nstu\nvwx\nyz", "file2": "abc\ndef"}),
         )
         .await;
         let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
@@ -1925,8 +2157,6 @@ mod tests {
         let agent_diff = cx.new_window_entity(|window, cx| {
             AgentDiffPane::new(thread.clone(), workspace.downgrade(), window, cx)
         });
-        let editor = agent_diff.read_with(cx, |diff, cx| diff.editor.read(cx).rhs_editor().clone());
-
         let buffer = project
             .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
             .await
@@ -1950,6 +2180,82 @@ mod tests {
             action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
         });
         cx.run_until_parked();
+        (agent_diff, buffer, cx)
+    }
+
+    #[gpui::test]
+    async fn test_agent_workspace_review_progress_and_navigation(cx: &mut TestAppContext) {
+        let (pane, first, cx) = setup_agent_diff(cx).await;
+        let project = pane.read_with(cx, |pane, cx| pane.thread.read(cx).project().clone());
+        let path = project.read_with(cx, |project, cx| {
+            project
+                .find_project_path("test/file2", cx)
+                .expect("second file")
+        });
+        let second = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .expect("open second file");
+        second.update(cx, |buffer, cx| {
+            buffer.edit([(0..1, "A")], None, cx).expect("manual edit");
+        });
+        cx.run_until_parked();
+
+        pane.update(cx, |pane, cx| {
+            let log = pane.thread.read(cx).action_log().clone();
+            let pending = log.read(cx).diff_stats(cx);
+            let id = first.read(cx).remote_id();
+            assert_eq!(pane.multibuffer.read(cx).all_buffers_iter().count(), 1);
+            assert!(pane.reference_target(id, cx).is_none());
+            pane.toggle_viewed(id, cx);
+            assert!(pane.viewed_versions.contains_key(&id));
+            assert_eq!(log.read(cx).diff_stats(cx), pending);
+            pane.toggle_viewed(id, cx);
+            assert!(pane.viewed_versions.is_empty());
+            pane.toggle_viewed(id, cx);
+
+            log.update(cx, |log, cx| log.buffer_read(second.clone(), cx));
+            second.update(cx, |buffer, cx| {
+                buffer.edit([(4..5, "D")], None, cx).expect("agent edit");
+            });
+            log.update(cx, |log, cx| log.buffer_edited(second.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        pane.update_in(cx, |pane, window, cx| {
+            assert_eq!(pane.multibuffer.read(cx).all_buffers_iter().count(), 2);
+            assert_eq!(pane.viewed_versions.len(), 1);
+            pane.move_to_path(PathKey::for_buffer(&second, cx), window, cx);
+            assert_eq!(
+                pane.active_project_path(cx),
+                second.read(cx).project_path(cx)
+            );
+            pane.toggle_viewed(second.read(cx).remote_id(), cx);
+            pane.move_to_path(PathKey::for_buffer(&first, cx), window, cx);
+            assert_eq!(
+                pane.active_project_path(cx),
+                first.read(cx).project_path(cx)
+            );
+            first.update(cx, |buffer, cx| {
+                buffer.edit([(0..1, "A")], None, cx).expect("mixed edit");
+            });
+        });
+        cx.run_until_parked();
+
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.viewed_versions.len(), 1);
+            assert!(
+                pane.viewed_versions
+                    .contains_key(&second.read(cx).remote_id())
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_multibuffer_agent_diff(cx: &mut TestAppContext) {
+        let (agent_diff, _, cx) = setup_agent_diff(cx).await;
+        let thread = agent_diff.read_with(cx, |diff, _| diff.thread.clone());
+        let editor = agent_diff.read_with(cx, |diff, cx| diff.editor.read(cx).rhs_editor().clone());
 
         // When opening the assistant diff, the cursor is positioned on the first hunk.
         assert_eq!(

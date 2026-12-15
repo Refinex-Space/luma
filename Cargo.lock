@@ -4766,6 +4766,7 @@ dependencies = [
  "crc",
  "futures 0.3.34",
  "redis",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4786,6 +4787,7 @@ dependencies = [
  "agent",
  "agent_ui",
  "anyhow",
+ "assets",
  "credentials_provider",
  "csv",
  "database_core",
@@ -4794,6 +4796,7 @@ dependencies = [
  "fs",
  "futures 0.3.34",
  "gpui",
+ "gpui_apple",
  "gpui_tokio",
  "indexmap 2.14.2",
  "language",
@@ -23246,7 +23249,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.36.0"
+version = "1.37.0"
 dependencies = [
  "acp_thread",
  "acp_tools",

@@ -23,6 +23,7 @@ pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
 pub(super) const DOCK_GAP: Pixels = px(2.);
 const RESIZE_HITBOX: Pixels = px(10.);
 
+#[derive(Clone, Copy)]
 pub enum PanelEvent {
     ZoomIn,
     ZoomOut,
@@ -81,6 +82,14 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     }
     fn set_zoomed(&mut self, _zoomed: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
     fn set_active(&mut self, _active: bool, _window: &mut Window, _cx: &mut Context<Self>) {}
+    /// Unlike activating a dock, switching layouts must not start a terminal.
+    fn set_agent_workspace_active(
+        &mut self,
+        _active: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
     fn pane(&self) -> Option<Entity<Pane>> {
         None
     }
@@ -109,6 +118,7 @@ pub trait PanelHandle: Send + Sync {
     fn is_zoomed(&self, window: &Window, cx: &App) -> bool;
     fn set_zoomed(&self, zoomed: bool, window: &mut Window, cx: &mut App);
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
+    fn set_agent_workspace_active(&self, active: bool, window: &mut Window, cx: &mut App);
     fn remote_id(&self) -> Option<proto::PanelId>;
     fn pane(&self, cx: &App) -> Option<Entity<Pane>>;
     fn default_size(&self, window: &Window, cx: &App) -> Pixels;
@@ -184,6 +194,12 @@ where
 
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App) {
         self.update(cx, |this, cx| this.set_active(active, window, cx))
+    }
+
+    fn set_agent_workspace_active(&self, active: bool, window: &mut Window, cx: &mut App) {
+        self.update(cx, |this, cx| {
+            this.set_agent_workspace_active(active, window, cx)
+        })
     }
 
     fn pane(&self, cx: &App) -> Option<Entity<Pane>> {
@@ -764,10 +780,33 @@ impl Dock {
                     }
                 })
             },
-            cx.subscribe_in(
-                &panel,
-                window,
-                move |this, panel, event, window, cx| match event {
+            cx.subscribe_in(&panel, window, move |this, panel, event, window, cx| {
+                if (this.position != DockPosition::Bottom
+                    || T::persistent_name() == crate::agent_workspace::AGENT_PANEL)
+                    && let Some(workspace) = workspace.upgrade()
+                    && workspace.read(cx).is_agent_mode()
+                {
+                    // Routing can read this dock, so finish its update first.
+                    let event = *event;
+                    let focus = panel.clone();
+                    window.defer(cx, move |window, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            if workspace.is_agent_mode() && workspace.owns_window_chrome() {
+                                workspace.route_agent_panel(
+                                    T::persistent_name(),
+                                    &event,
+                                    window,
+                                    cx,
+                                );
+                                if matches!(event, PanelEvent::Activate) {
+                                    focus.read(cx).activation_focus_handle(cx).focus(window, cx);
+                                }
+                            }
+                        });
+                    });
+                    return;
+                }
+                match event {
                     PanelEvent::ZoomIn => {
                         this.set_panel_zoomed(&panel.to_any(), true, window, cx);
                         if !PanelHandle::panel_focus_handle(panel, cx).contains_focused(window, cx)
@@ -815,8 +854,8 @@ impl Dock {
                             this.set_open(false, window, cx);
                         }
                     }
-                },
-            ),
+                }
+            }),
         ];
 
         let index = match self
@@ -961,6 +1000,10 @@ impl Dock {
         } else {
             false
         }
+    }
+
+    pub(super) fn panels(&self) -> impl Iterator<Item = &Arc<dyn PanelHandle>> {
+        self.panel_entries.iter().map(|entry| &entry.panel)
     }
 
     pub fn panels_len(&self) -> usize {
@@ -1725,6 +1768,53 @@ impl StatusItemView for PanelButtons {
 pub mod test {
     use super::*;
     use gpui::{App, Context, Window, actions, div};
+
+    pub struct TestAgentPanel(pub FocusHandle);
+
+    impl EventEmitter<PanelEvent> for TestAgentPanel {}
+    impl Focusable for TestAgentPanel {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.0.clone()
+        }
+    }
+    impl Render for TestAgentPanel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().id("test-agent-panel").track_focus(&self.0)
+        }
+    }
+    impl Panel for TestAgentPanel {
+        fn persistent_name() -> &'static str {
+            "AgentPanel"
+        }
+        fn panel_key() -> &'static str {
+            "agent_panel"
+        }
+        fn position(&self, _: &Window, _: &App) -> DockPosition {
+            DockPosition::Right
+        }
+        fn position_is_valid(&self, _: DockPosition) -> bool {
+            true
+        }
+        fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
+        fn default_size(&self, _: &Window, _: &App) -> Pixels {
+            px(300.)
+        }
+        fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
+            None
+        }
+        fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
+            None
+        }
+        fn toggle_action(&self) -> Box<dyn Action> {
+            ToggleTestPanel.boxed_clone()
+        }
+        fn activation_priority(&self) -> u32 {
+            0
+        }
+        fn enabled(&self, cx: &App) -> bool {
+            agent_settings::AgentSettings::get_global(cx).enabled(cx)
+        }
+    }
 
     pub struct TestPanel {
         pub position: DockPosition,

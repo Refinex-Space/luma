@@ -12771,6 +12771,44 @@ async fn test_panel_keeps_focus_highlight_while_context_menu_is_deployed(
     });
 }
 
+#[gpui::test]
+async fn agent_workspace_escape_finishes_file_edit_before_hiding_the_tree(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test_with_editor(cx);
+    let (panel, mut cx) = open_panel_with_files(2, DockSide::Left, cx).await;
+    let workspace = panel.read_with(&cx, |panel, _| {
+        panel.workspace.upgrade().expect("workspace")
+    });
+    cx.simulate_resize(gpui::size(px(960.), px(768.)));
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let agent = cx.new(|cx| workspace::dock::test::TestAgentPanel(cx.focus_handle()));
+        workspace.add_panel(agent, window, cx);
+        workspace.set_agent_mode(true, window, cx);
+        workspace.show_agent_editor(window, cx);
+        workspace.focus_panel::<ProjectPanel>(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("agent-tools-right").is_some());
+    select_path(&panel, "root", &mut cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.new_file(&NewFile, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(panel.read_with(&cx, |panel, _| panel.state.edit_state.is_some()));
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    assert!(panel.read_with(&cx, |panel, _| panel.state.edit_state.is_none()));
+    assert!(cx.debug_bounds("agent-tools-right").is_some());
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("agent-tools-right").is_none());
+    assert!(cx.debug_bounds("agent-editor-region").is_some());
+    assert!(workspace.read_with(&cx, |workspace, cx| {
+        workspace.left_dock().read(cx).is_open()
+    }));
+}
+
 async fn open_panel_with_files(
     file_count: usize,
     dock: DockSide,

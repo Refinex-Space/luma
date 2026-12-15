@@ -27,6 +27,7 @@ fn original_row(page: &Page, row: usize) -> Option<Vec<(String, Option<String>)>
 impl Console {
     pub(super) fn can_edit(&self) -> bool {
         self.source.engine.is_sql()
+            && self.exporting.is_none()
             && !self.execution.manual()
             && !self.source.read_only
             && !self.source.production
@@ -35,7 +36,7 @@ impl Console {
     }
 
     pub(super) fn edit_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_edit() || self.running.is_some() {
+        if !self.can_edit() || !self.check_target(cx) || self.running.is_some() {
             return;
         }
         let (Some(page), Some(Selection::Cell(row, column))) = (&self.page, self.selection) else {
@@ -77,7 +78,11 @@ impl Console {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_edit() || self.running.is_some() || self.edit.is_some() == delete {
+        if !self.can_edit()
+            || !self.check_target(cx)
+            || self.running.is_some()
+            || self.edit.is_some() == delete
+        {
             return;
         }
         let (
@@ -191,7 +196,7 @@ impl Console {
             .child(
                 Button::new("review-change", ui::t("Review change…"))
                     .disabled(busy)
-                    .style(ButtonStyle::Tinted(TintColor::Accent))
+                    .style(ButtonStyle::Filled)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.submit_edit(false, window, cx)),
                     ),

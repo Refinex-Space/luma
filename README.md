@@ -15,7 +15,7 @@ Luma is an independent, AI-native developer workbench built on [Zed](https://git
 
 [![Editor license: GPL-3.0-or-later](https://img.shields.io/badge/editor-GPL--3.0--or--later-blue)](./LICENSE-GPL)
 
-Luma uses the [Fjord mark](./assets/brand/README.md) and its own desktop application identifiers. The Cargo package and development binary retain the name `zed`. The source package is `zed` version `1.36.0`, on the `dev` channel. [Package manifest](./crates/zed/Cargo.toml) · [Channel file](./crates/zed/RELEASE_CHANNEL)
+Luma uses the [Fjord mark](./assets/brand/README.md) and its own desktop application identifiers. The Cargo package and development binary retain the name `zed`. The source package is `zed` version `1.37.0`, on the `dev` channel. [Package manifest](./crates/zed/Cargo.toml) · [Channel file](./crates/zed/RELEASE_CHANNEL)
 
 ## What works in the current source tree
 

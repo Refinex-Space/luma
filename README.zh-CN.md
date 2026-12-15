@@ -12,7 +12,7 @@ Luma 是基于 [Zed](https://github.com/zed-industries/zed) 独立演进的 AI �
 
 [![编辑器许可证：GPL-3.0-or-later](https://img.shields.io/badge/editor-GPL--3.0--or--later-blue)](./LICENSE-GPL)
 
-Luma 使用 [Fjord 标识](./assets/brand/README.md)和独立的桌面应用标识符。开发构建仍生成名为 `zed` 的二进制文件。源码中的包名是 `zed`，版本为 `1.36.0`，发布渠道为 `dev`。[包清单](./crates/zed/Cargo.toml) · [渠道配置](./crates/zed/RELEASE_CHANNEL)
+Luma 使用 [Fjord 标识](./assets/brand/README.md)和独立的桌面应用标识符。开发构建仍生成名为 `zed` 的二进制文件。源码中的包名是 `zed`，版本为 `1.37.0`，发布渠道为 `dev`。[包清单](./crates/zed/Cargo.toml) · [渠道配置](./crates/zed/RELEASE_CHANNEL)
 
 ## 当前源码已有的能力
 

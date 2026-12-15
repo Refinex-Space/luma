@@ -8,6 +8,10 @@ import { promisify } from "node:util";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const run = promisify(execFile);
 const password = randomBytes(24).toString("hex");
+const exportFixture = `CREATE TABLE export_probe (id INT PRIMARY KEY, title VARCHAR(32), amount DECIMAL(30,8));
+    INSERT INTO export_probe VALUES ${Array.from({ length: 1031 }, (_, index) =>
+        `(${index + 1}, ${["NULL", "''", "'O''Brien'", "'=example'"][index % 4]}, 12345678901234567890.12345678)`).join(",")};`;
+const visual = process.argv.includes("--visual");
 const mysql57 = process.argv.includes("--mysql57");
 const mysql = (prefix) => ({
     [prefix + "_USER"]: "luma",
@@ -38,7 +42,7 @@ const fixtures = [
         image: mysql57 ? "mysql:5.7.44" : "mysql:8.4.11",
         port: 3306,
         env: mysql("MYSQL"),
-        command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci"],
+        command: ["--skip-log-bin", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci"],
         ready: ["mysqladmin", "ping", "-h", "127.0.0.1", "--silent"],
     },
     {
@@ -63,7 +67,7 @@ const fixtures = [
         command: ["sh", "-c", 'echo "requirepass $REDISCLI_AUTH" | redis-server -'],
         ready: ["redis-cli", "-e", "PING"],
     },
-];
+].filter(({ engine }) => !visual || engine === "MYSQL" || engine === "REDIS");
 
 const containers = [];
 const testEnv = {
@@ -136,23 +140,86 @@ try {
     for (const [index, fixture] of fixtures.entries()) await ready(fixture, containers[index]);
     if (interrupted) throw new Error("Interrupted");
     const suites = [["database_core", testEnv.CARGO_TARGET_DIR]];
-    if (process.argv.includes("--ui")) {
-        const postgres = containers[fixtures.findIndex(({ engine }) => engine === "POSTGRES")];
-        await docker([
-            "exec", postgres, "psql", "-U", "luma", "-d", "luma", "-v", "ON_ERROR_STOP=1", "-c",
-            `CREATE PROCEDURE demo_target() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;
-             CREATE PROCEDURE demo_caller() LANGUAGE plpgsql AS $$ BEGIN CALL demo_target(); END $$;
-             CREATE PROCEDURE demo_noise() LANGUAGE plpgsql AS $$ BEGIN
-               /* CALL demo_target(); */
-               PERFORM 'CALL demo_target();';
-             END $$;`,
-        ]);
-        testEnv.LUMA_DATABASE_TEST_ROUTINES = "1";
+    if (process.argv.includes("--ui") || visual) {
+        for (const engine of visual ? ["MYSQL"] : ["MYSQL", "MARIADB"]) {
+            const container = containers[fixtures.findIndex((fixture) => fixture.engine === engine)];
+            const client = engine === "MYSQL" ? "mysql" : "mariadb";
+            await docker([
+                "exec", container, "sh", "-c",
+                'export MYSQL_PWD="$' + engine + '_ROOT_PASSWORD"; exec ' + client + ' -uroot -e "$1"',
+                "seed",
+                `CREATE DATABASE luma_secondary;
+                 CREATE TABLE luma.target_probe (marker INT, primary_field INT);
+                 INSERT INTO luma.target_probe VALUES (17, 1);
+                 CREATE TABLE luma_secondary.target_probe (marker INT, secondary_field INT);
+                 INSERT INTO luma_secondary.target_probe VALUES (29, 2);
+                 GRANT SELECT ON luma_secondary.* TO 'luma'@'%';
+                 USE luma;
+                 ${visual ? "" : exportFixture}`,
+            ]);
+        }
+        if (visual) {
+            testEnv.VISUAL_TEST_OUTPUT_DIR ||= fileURLToPath(new URL("../target/database-visual/", import.meta.url));
+            if (process.platform !== "darwin") throw new Error("Search captures require macOS and Metal");
+            const database = containers[fixtures.findIndex(({ engine }) => engine === "MYSQL")];
+            await docker([
+                "exec", database, "sh", "-c",
+                'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -uroot -e "$1"',
+                "seed",
+                `CREATE TABLE luma.customers (id INT PRIMARY KEY, name VARCHAR(100));
+                 CREATE TABLE luma.orders (id INT PRIMARY KEY, customer_id INT, total DECIMAL(10,2));
+                 INSERT INTO luma.orders VALUES (1, 100, 42.25);
+                 CREATE DEFINER='luma'@'%' PROCEDURE luma.adjust_order(IN delta INT, INOUT amount INT, OUT doubled INT)
+                     SET amount = amount + delta, doubled = amount * 2;
+                 CREATE TABLE luma_secondary.orders (id INT PRIMARY KEY, region TEXT);
+                 INSERT INTO luma_secondary.orders VALUES (29, 'Shanghai');
+                 CREATE VIEW luma.open_orders AS SELECT * FROM luma.orders;
+                 CREATE PROCEDURE luma.order_report() SELECT 1;
+                 CREATE FUNCTION luma.order_total() RETURNS INT DETERMINISTIC RETURN 1;`,
+            ]);
+            const redis = containers[fixtures.findIndex(({ engine }) => engine === "REDIS")];
+            for (const command of [
+                ["HSET", "store:customer:42", "city", "Chengdu"],
+                ["SET", "store:customer:265", "active"],
+                ["RPUSH", "store:customer:history", "order"],
+                ["SET", "store:product:27", "stock"],
+            ]) await docker(["exec", redis, "redis-cli", "-e", ...command]);
+            suites.length = 0;
+        } else {
+            const redis = containers[fixtures.findIndex(({ engine }) => engine === "REDIS")];
+            await docker(["exec", redis, "redis-cli", "-e", "RPUSH", "export_queue",
+                ...Array.from({ length: 257 }, (_, index) => `item-${index}`)]);
+            const elastic = containers[fixtures.findIndex(({ engine }) => engine === "ELASTICSEARCH")];
+            const documents = Array.from({ length: 257 }, (_, serial) =>
+                JSON.stringify({ index: { _id: String(serial) } }) + "\n" + JSON.stringify({ serial })
+            ).join("\n") + "\n";
+            const uploaded = await docker(["exec", elastic, "sh", "-c",
+                'echo "user = elastic:$ELASTIC_PASSWORD" | curl -K - -fsS --max-time 15 -H "Content-Type: application/x-ndjson" --data-binary "$1" "http://127.0.0.1:9200/export_docs/_bulk?refresh=true&filter_path=errors"',
+                "seed", documents]);
+            if (JSON.parse(uploaded).errors !== false) throw new Error("Failed to prepare export fixture");
+            const postgres = containers[fixtures.findIndex(({ engine }) => engine === "POSTGRES")];
+            await docker([
+                "exec", postgres, "psql", "-U", "luma", "-d", "luma", "-v", "ON_ERROR_STOP=1", "-c",
+                `${exportFixture}
+                 CREATE FUNCTION demo_echo(message text) RETURNS text LANGUAGE sql AS $$ SELECT message $$;
+                 CREATE FUNCTION demo_echo(INOUT amount integer, OUT doubled integer) LANGUAGE sql AS $$ SELECT amount + 1, amount * 2 $$;
+                 CREATE PROCEDURE demo_target() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;
+                 CREATE PROCEDURE demo_caller() LANGUAGE plpgsql AS $$ BEGIN CALL demo_target(); END $$;
+                 CREATE PROCEDURE demo_noise() LANGUAGE plpgsql AS $$ BEGIN
+                   /* CALL demo_target(); */
+                   PERFORM 'CALL demo_target();';
+                 END $$;`,
+            ]);
+            testEnv.LUMA_DATABASE_TEST_ROUTINES = "1";
+        }
         suites.push(["database_ui", "target/database-regression"]);
     }
     for (const [name, directory] of suites) {
         if (interrupted) throw new Error("Interrupted");
-        cargo = spawn("cargo", ["test", "--locked", "-p", name, "--", "--include-ignored", "--skip", "live_routes_"], {
+        const options = visual
+            ? ["--lib", "database_search_visual", "--", "--ignored", "--test-threads=1"]
+            : ["--", "--include-ignored", "--skip", "live_routes_", "--skip", "database_search_visual"];
+        cargo = spawn("cargo", ["test", "--locked", "-p", name, ...options], {
             cwd: root, env: { ...testEnv, CARGO_TARGET_DIR: directory }, stdio: "inherit",
         });
         const [code] = await once(cargo, "close");

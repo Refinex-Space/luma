@@ -1,83 +1,452 @@
+mod databases;
+pub(super) use databases::Databases;
+
 use super::*;
 use gpui::{ClipboardItem, uniform_list};
-use ui::{ContextMenu, ListItem, right_click_menu};
+use ui::{ContextMenu, ContextMenuEntry, ListItem, right_click_menu};
+
+pub(super) enum Columns {
+    Loading(Task<()>),
+    Ready(Vec<(String, String)>),
+    Failed(String),
+}
+
+#[derive(Clone, Copy)]
+enum TreeRow {
+    Object(usize),
+    Field(usize, usize),
+}
+
+fn draft(
+    panel: Entity<DatabasePanel>,
+    source: Source,
+    text: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    console::open(panel, source, Operation::Query(text), None, window, cx)
+}
+
+fn query_action(
+    panel: &Entity<DatabasePanel>,
+    source: &Source,
+    label: &'static str,
+    text: String,
+) -> ContextMenuEntry {
+    let panel = panel.clone();
+    let source = source.clone();
+    ContextMenuEntry::new(label)
+        .icon(IconName::Terminal)
+        .handler(move |window, cx| {
+            draft(panel.clone(), source.clone(), text.clone(), window, cx);
+        })
+}
+
+pub(super) fn redis_read(key: &str, kind: &str) -> String {
+    let key = serde_json::to_string(key).unwrap_or_default();
+    match kind {
+        "string" => format!("GET {key}"),
+        "hash" => format!("HSCAN {key} 0 COUNT 100"),
+        "list" => format!("LRANGE {key} 0 99"),
+        "set" => format!("SSCAN {key} 0 COUNT 100"),
+        "zset" => format!("ZRANGE {key} 0 99 WITHSCORES"),
+        "stream" => format!("XRANGE {key} - + COUNT 100"),
+        _ => format!("TYPE {key}"),
+    }
+}
 
 impl DatabasePanel {
+    fn expand(
+        &mut self,
+        source: &Source,
+        table: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (source.id, source.database.clone(), table.clone());
+        if matches!(
+            self.expanded.remove(&key),
+            Some(Columns::Ready(_) | Columns::Loading(_))
+        ) {
+            cx.notify();
+            return;
+        }
+        let Ok((session, credential)) = self.tree_session(source) else {
+            return;
+        };
+        let request = Self::execute(
+            session.clone(),
+            credential,
+            None,
+            Operation::Describe(table),
+            Actor::User,
+            false,
+            window,
+            cx,
+        );
+        let pending = cx.spawn({
+            let key = key.clone();
+            async move |panel, cx| {
+                let result = request.await;
+                panel
+                    .update(cx, |panel, cx| {
+                        if !session.active() || !panel.expanded.contains_key(&key) {
+                            return;
+                        }
+                        let columns = match result {
+                            Ok(page) if !page.truncated && page.next.is_none() => {
+                                let columns: Vec<_> = page
+                                    .rows
+                                    .into_iter()
+                                    .filter_map(|row| {
+                                        let mut row = row.into_iter();
+                                        if row.next()?? != "column" {
+                                            return None;
+                                        }
+                                        Some((
+                                            row.next()??,
+                                            row.next().flatten().unwrap_or_default(),
+                                        ))
+                                    })
+                                    .collect();
+                                if columns.is_empty() {
+                                    Columns::Failed(t("Table metadata is incomplete").into())
+                                } else {
+                                    Columns::Ready(columns)
+                                }
+                            }
+                            Ok(_) => Columns::Failed(t("Table metadata is incomplete").into()),
+                            Err(error) => Columns::Failed(t(&error.to_string()).to_owned()),
+                        };
+                        panel.expanded.insert(key, columns);
+                        cx.notify();
+                    })
+                    .log_err();
+            }
+        });
+        self.expanded.insert(key, Columns::Loading(pending));
+        cx.notify();
+    }
+
+    fn field_row(
+        &self,
+        source: &Source,
+        table: &str,
+        field: usize,
+        index: usize,
+        is_view: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let columns = self
+            .expanded
+            .get(&(source.id, source.database.clone(), table.to_owned()))?;
+        let table = table.to_owned();
+        let source = source.clone();
+        let values = match columns {
+            Columns::Ready(columns) => columns.get(field)?,
+            Columns::Loading(_task) => {
+                return Some(
+                    h_flex()
+                        .pl_8()
+                        .h(rems(1.75))
+                        .child(ui::SpinnerLabel::new())
+                        .into_any_element(),
+                );
+            }
+            Columns::Failed(message) => {
+                return Some(
+                    h_flex()
+                        .pl_8()
+                        .h(rems(1.75))
+                        .child(Button::new(("retry-columns", index), t("Retry")).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.expand(&source, table.clone(), window, cx)
+                            }),
+                        ))
+                        .child(
+                            Label::new(message.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Error)
+                                .truncate(),
+                        )
+                        .into_any_element(),
+                );
+            }
+        };
+        let (name, kind) = values.clone();
+        let title = format!("{name}  {kind}");
+        let display_type = kind.replace(" PRIMARY KEY", "").replace(" NOT NULL", "");
+        let display_type = if kind.contains("PRIMARY KEY") {
+            format!("PK · {display_type}")
+        } else {
+            display_type
+        };
+        let panel = cx.entity();
+        let show = {
+            let panel = panel.clone();
+            let table = table.clone();
+            let source = source.clone();
+            let name = name.clone();
+            move |window: &mut Window, cx: &mut App| {
+                console::open_column(
+                    panel.clone(),
+                    source.clone(),
+                    table.clone(),
+                    name.clone(),
+                    window,
+                    cx,
+                )
+            }
+        };
+        let row = ListItem::new(("field", index))
+            .height(rems(1.75))
+            .indent_level(
+                if matches!(source.engine, Engine::Mysql | Engine::Mariadb) {
+                    4
+                } else {
+                    3
+                },
+            )
+            .indent_step_size(px(14.))
+            .start_slot(
+                Icon::new(if kind.contains("PRIMARY KEY") {
+                    IconName::Hash
+                } else {
+                    IconName::Code
+                })
+                .size(IconSize::Small)
+                .color(if kind.contains("PRIMARY KEY") {
+                    Color::Accent
+                } else {
+                    Color::Muted
+                }),
+            )
+            .child(Label::new(name.clone()).truncate().single_line())
+            .end_slot(
+                div().max_w(rems(7.)).overflow_hidden().child(
+                    Label::new(display_type)
+                        .single_line()
+                        .truncate()
+                        .color(Color::Muted)
+                        .size(LabelSize::XSmall),
+                ),
+            )
+            .on_click({
+                let show = show.clone();
+                move |_, window, cx| show(window, cx)
+            });
+        Some(
+            right_click_menu(("field-menu", index))
+                .trigger(move |active, _, _| row.toggle_state(active).tooltip(Tooltip::text(title)))
+                .menu(move |window, cx| {
+                    ContextMenu::build(window, cx, |menu, _, _| {
+                        let quote = if matches!(source.engine, Engine::Mysql | Engine::Mariadb) {
+                            '`'
+                        } else {
+                            '"'
+                        };
+                        let quoted = |name: &str| {
+                            format!(
+                                "{quote}{}{quote}",
+                                name.replace(quote, &format!("{quote}{quote}"))
+                            )
+                        };
+                        let sql = format!(
+                            "SELECT {} FROM {} LIMIT {}",
+                            quoted(&name),
+                            quoted(&table),
+                            database_core::MAX_ROWS
+                        );
+                        menu.item(query_action(&panel, &source, t("New query"), sql))
+                            .entry(t("View column definition"), None, show.clone())
+                            .when(
+                                !is_view && !source.production && !source.read_only,
+                                |menu| {
+                                    let (panel, source, table, name) = (
+                                        panel.clone(),
+                                        source.clone(),
+                                        table.clone(),
+                                        name.clone(),
+                                    );
+                                    menu.entry(t("Modify table…"), None, move |window, cx| {
+                                        table_design::open(
+                                            panel.clone(),
+                                            source.clone(),
+                                            table.clone(),
+                                            Some(name.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                },
+                            )
+                            .separator()
+                            .entry(t("Copy name"), None, {
+                                let name = name.clone();
+                                move |_, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+                                }
+                            })
+                    })
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn object_rows(&self, connection: &Connection) -> Vec<TreeRow> {
+        let source = connection.session.source();
+        let mut rows = Vec::new();
+        for (index, row) in connection.page.rows.iter().enumerate() {
+            rows.push(TreeRow::Object(index));
+            if let Some(Some(name)) = row.first()
+                && let Some(fields) =
+                    self.expanded
+                        .get(&(source.id, source.database.clone(), name.clone()))
+            {
+                let count = match fields {
+                    Columns::Ready(columns) => columns.len(),
+                    _ => 1,
+                };
+                rows.extend((0..count).map(|field| TreeRow::Field(index, field)));
+            }
+        }
+        rows
+    }
+
+    fn render_object(
+        &self,
+        connection: &Connection,
+        row: TreeRow,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let source = connection.session.source();
+        let object = match row {
+            TreeRow::Object(object) | TreeRow::Field(object, _) => object,
+        };
+        let values = connection.page.rows.get(object)?;
+        let name = values.first()?.as_ref()?;
+        match row {
+            TreeRow::Object(_) => object_row(
+                cx.entity(),
+                source,
+                index,
+                values,
+                self.expanded
+                    .contains_key(&(source.id, source.database.clone(), name.clone())),
+            ),
+            TreeRow::Field(_, field) => self.field_row(
+                source,
+                name,
+                field,
+                index,
+                values
+                    .get(1)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("view")),
+                cx,
+            ),
+        }
+    }
+
     pub(super) fn objects(
         &self,
         source: &Source,
         connection: &Connection,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let count = connection.page.rows.len();
-        let source = source.clone();
-        let filter = connection.filter.clone();
-        let list_source = source.clone();
-        v_flex()
-            .w_full()
-            .flex_none()
-            .when(count == 0, |tree| {
-                tree.child(
-                    div().pl_6().py_1().child(
-                        Label::new(if connection.page.next.is_some() {
-                            t("No matches on this page")
-                        } else {
-                            t("No matching objects")
-                        })
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                    ),
+        let rows = self.object_rows(connection);
+        let count = rows.len();
+        let next = connection.page.next;
+        let target = source.clone();
+        let revision = connection.revision;
+        let mut tree = v_flex().w_full().flex_none();
+        if count == 0 {
+            tree = tree.child(
+                div().pl_6().py_1().child(
+                    Label::new(if next.is_some() {
+                        t("No matches on this page")
+                    } else {
+                        t("No matching objects")
+                    })
+                    .color(Color::Muted)
+                    .size(LabelSize::Small),
+                ),
+            );
+        } else {
+            tree = tree.child(
+                uniform_list(
+                    SharedString::from(format!("objects-{revision}")),
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        let Some(current) = this
+                            .connections
+                            .get(&target.id)
+                            .filter(|current| current.revision == revision)
+                        else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|index| {
+                                this.render_object(current, *rows.get(index)?, index, cx)
+                            })
+                            .collect()
+                    }),
                 )
-            })
-            .when(count != 0, |tree| {
-                tree.child(
-                    uniform_list(
-                        SharedString::from(format!("objects-{}", source.id)),
-                        count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            let Some(current) = this.connections.get(&list_source.id) else {
-                                return Vec::new();
-                            };
-                            if current.session.source() != &list_source {
-                                return Vec::new();
-                            }
-                            range
-                                .filter_map(|index| {
-                                    let values = current.page.rows.get(index)?;
-                                    object_row(cx.entity(), &list_source, index, values)
-                                })
-                                .collect()
-                        }),
-                    )
-                    .h(rems(1.75 * count.min(16) as f32))
-                    .w_full(),
-                )
-            })
-            .when(connection.page.truncated, |tree| {
-                tree.child(
-                    div().pl_6().child(
-                        Label::new(t("Object list truncated"))
-                            .color(Color::Warning)
-                            .size(LabelSize::Small),
-                    ),
-                )
-            })
-            .when_some(connection.page.next, |tree, cursor| {
-                tree.child(
-                    h_flex().pl_5().child(
-                        Button::new(
-                            SharedString::from(format!("next-{}", source.id)),
-                            t("Next page"),
-                        )
-                        .end_icon(Icon::new(IconName::ChevronRight).size(IconSize::Small))
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.connect(source.clone(), filter.clone(), cursor, window, cx);
-                            },
-                        )),
-                    ),
-                )
-            })
+                .h(rems(1.75 * count.min(20) as f32))
+                .w_full(),
+            );
+        }
+        if connection.page.truncated {
+            tree = tree.child(
+                div().pl_6().child(
+                    Label::new(t("Object list truncated"))
+                        .color(Color::Warning)
+                        .size(LabelSize::Small),
+                ),
+            );
+        }
+        tree.children(self.page_controls(connection, cx))
+    }
+
+    fn page_controls(
+        &self,
+        connection: &Connection,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let source = connection.session.source();
+        let (previous, loading) = self.page_state(source);
+        let next = connection.page.next;
+        if previous.is_none() && next.is_none() {
+            return None;
+        }
+        let mut pages = h_flex()
+            .id(SharedString::from(format!(
+                "catalog-pages-{}",
+                connection.session.id
+            )))
+            .h(rems(1.75))
+            .pl_4()
+            .gap_1();
+        for (id, label, cursor, icon) in [
+            ("back", t("Previous page"), previous, IconName::ChevronLeft),
+            ("forward", t("Next page"), next, IconName::ChevronRight),
+        ] {
+            let source = source.clone();
+            let filter = connection.filter.clone();
+            pages = pages.child(
+                Button::new(id, label)
+                    .start_icon(Icon::new(icon).size(IconSize::Small))
+                    .label_size(LabelSize::Small)
+                    .disabled(cursor.is_none() || loading)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(cursor) = cursor {
+                            this.change_catalog_page(&source, filter.clone(), cursor, window, cx);
+                        }
+                    })),
+            );
+        }
+        Some(pages)
     }
 }
 
@@ -86,37 +455,9 @@ fn object_row(
     source: &Source,
     index: usize,
     values: &[Option<String>],
+    expanded: bool,
 ) -> Option<AnyElement> {
     let name = values.first()?.as_ref()?;
-    if source.lists_databases() {
-        let name = name.clone();
-        let source = source.clone();
-        return Some(
-            ListItem::new(("database-name", index))
-                .height(rems(1.75))
-                .indent_level(1)
-                .indent_step_size(px(16.))
-                .aria_role(gpui::Role::Button)
-                .aria_label(SharedString::from(name.clone()))
-                .start_slot(
-                    Icon::new(IconName::Database)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(Label::new(name.clone()).single_line().truncate())
-                .end_slot(
-                    Icon::new(IconName::ChevronRight)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
-                )
-                .on_click(move |_, window, cx| {
-                    panel.update(cx, |panel, cx| {
-                        panel.switch_database(&source, name.clone(), window, cx)
-                    });
-                })
-                .into_any_element(),
-        );
-    }
     let kind = values.get(1).and_then(Option::as_deref).unwrap_or_default();
     let extra = values.get(2).and_then(Option::as_deref);
     let (icon, badge, color) = match source.engine {
@@ -125,7 +466,14 @@ fn object_row(
                 Some("-1") | None => kind.to_owned(),
                 Some(ttl) => format!("{kind} · {ttl}s"),
             };
-            (IconName::Hash, label, Color::Muted)
+            let icon = match kind {
+                "hash" => IconName::Hash,
+                "string" => IconName::Quote,
+                "stream" => IconName::BoltOutlined,
+                "list" => IconName::ListTree,
+                _ => IconName::Table,
+            };
+            (icon, label, Color::Muted)
         }
         Engine::Elasticsearch => {
             let color = match extra {
@@ -134,13 +482,20 @@ fn object_row(
                 Some("red") => Color::Error,
                 _ => Color::Muted,
             };
-            (IconName::ListTree, extra.unwrap_or(kind).to_owned(), color)
+            let status = extra.unwrap_or(kind);
+            let label = match values.get(4).and_then(Option::as_deref) {
+                Some(count) => format!("{count} · {status}"),
+                None => status.to_owned(),
+            };
+            (IconName::ListTree, label, color)
         }
         _ if kind.eq_ignore_ascii_case("view") => {
             (IconName::Eye, t("View").to_owned(), Color::Muted)
         }
         _ => (IconName::Table, String::new(), Color::Muted),
     };
+    let is_view = kind.eq_ignore_ascii_case("view");
+    let kind = kind.to_owned();
     let source = source.clone();
     let name = name.clone();
     let redis_key = (source.engine == Engine::Redis && !source.production && !source.read_only)
@@ -167,8 +522,23 @@ fn object_row(
     };
     let item = ListItem::new(("database-object", index))
         .height(rems(1.75))
-        .indent_level(1)
-        .indent_step_size(px(16.))
+        .indent_level(match source.engine {
+            Engine::Mysql | Engine::Mariadb => 3,
+            _ if source.engine.is_sql() => 2,
+            _ => 1,
+        })
+        .indent_step_size(px(14.))
+        .when(source.engine.is_sql(), |row| {
+            let (panel, source, name) = (panel.clone(), source.clone(), name.clone());
+            row.toggle(expanded)
+                .always_show_disclosure_icon(true)
+                .on_toggle(move |_, window, cx| {
+                    cx.stop_propagation();
+                    panel.update(cx, |this, cx| {
+                        this.expand(&source, name.clone(), window, cx)
+                    });
+                })
+        })
         .aria_role(gpui::Role::Button)
         .aria_label(label.clone())
         .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
@@ -193,26 +563,136 @@ fn object_row(
         right_click_menu(("object-menu", index))
             .trigger(move |active, _, _| item.toggle_state(active).tooltip(Tooltip::text(label)))
             .menu(move |window, cx| {
+                let shareable = !source.production && panel.read(cx).session(&source).is_ok();
                 ContextMenu::build(window, cx, |menu, _, _| {
                     let describe = Operation::Describe(name.clone());
-                    menu.entry(t("Browse data"), None, browse.clone())
-                        .entry(t("Describe object"), None, {
-                            let panel = panel.clone();
-                            let source = source.clone();
-                            let describe = describe.clone();
-                            move |window, cx| {
-                                console::open(
-                                    panel.clone(),
-                                    source.clone(),
-                                    describe.clone(),
-                                    None,
-                                    window,
-                                    cx,
+                    let template = match source.engine {
+                        Engine::Redis => redis_read(&name, &kind),
+                        _ => console::initial_text(source.engine, &describe),
+                    };
+                    let label = match source.engine {
+                        Engine::Redis => t("New command"),
+                        Engine::Elasticsearch => t("New search"),
+                        _ => t("New query"),
+                    };
+                    menu.item(query_action(&panel, &source, label, template))
+                        .item(
+                            ContextMenuEntry::new(t("Browse data"))
+                                .icon(IconName::Table)
+                                .handler(browse.clone()),
+                        )
+                        .entry(
+                            match source.engine {
+                                Engine::Redis => t("Key details"),
+                                Engine::Elasticsearch => t("View mapping"),
+                                _ => t("View structure"),
+                            },
+                            None,
+                            {
+                                let panel = panel.clone();
+                                let source = source.clone();
+                                let describe = describe.clone();
+                                move |window, cx| {
+                                    console::open(
+                                        panel.clone(),
+                                        source.clone(),
+                                        describe.clone(),
+                                        None,
+                                        window,
+                                        cx,
+                                    )
+                                }
+                            },
+                        )
+                        .when(
+                            source.engine.is_sql()
+                                && !is_view
+                                && !source.production
+                                && !source.read_only,
+                            |menu| {
+                                let (edit, table, target) =
+                                    (panel.clone(), name.clone(), source.clone());
+                                let (import, object, destination) =
+                                    (panel.clone(), name.clone(), source.clone());
+                                menu.item(
+                                    ContextMenuEntry::new(t("Modify table…"))
+                                        .icon(IconName::Pencil)
+                                        .handler(move |window, cx| {
+                                            table_design::open(
+                                                edit.clone(),
+                                                target.clone(),
+                                                table.clone(),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
                                 )
-                            }
+                                .item(
+                                    ContextMenuEntry::new(t("Import data"))
+                                        .icon(IconName::FolderOpen)
+                                        .handler(move |window, cx| {
+                                            schema::open_with_table(
+                                                import.clone(),
+                                                destination.clone(),
+                                                schema::Mode::Import,
+                                                Some(object.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                            },
+                        )
+                        .when(source.engine == Engine::Elasticsearch, |menu| {
+                            menu.item(query_action(
+                                &panel,
+                                &source,
+                                t("View aliases"),
+                                format!("GET /{name}/_alias"),
+                            ))
+                            .when(
+                                !source.production && !source.read_only,
+                                |menu| {
+                                    menu.item(query_action(
+                                        &panel,
+                                        &source,
+                                        t("New document…"),
+                                        format!(
+                                            "PUT /{name}/_doc/\n{{\n  \"field\": \"value\"\n}}"
+                                        ),
+                                    ))
+                                },
+                            )
+                        })
+                        .when(source.engine == Engine::Redis, |menu| {
+                            let key = serde_json::to_string(&name).unwrap_or_default();
+                            menu.item(query_action(
+                                &panel,
+                                &source,
+                                t("Check TTL"),
+                                format!("TTL {key}"),
+                            ))
                         })
                         .when_some(redis_key.as_ref(), |menu, key| {
                             let mut menu = menu.separator();
+                            let edit = match kind.as_str() {
+                                "string" => Some(format!("SET {key} ")),
+                                "hash" => Some(format!("HSET {key} ")),
+                                "list" => Some(format!("RPUSH {key} ")),
+                                "set" => Some(format!("SADD {key} ")),
+                                "zset" => Some(format!("ZADD {key} ")),
+                                "stream" => Some(format!("XADD {key} * ")),
+                                _ => None,
+                            };
+                            if let Some(text) = edit {
+                                menu = menu.item(query_action(
+                                    &panel,
+                                    &source,
+                                    t("Write value…"),
+                                    text,
+                                ));
+                            }
                             for (label, text) in [
                                 (t("Set expiration…"), format!("EXPIRE {key} 3600")),
                                 (t("Remove expiration…"), format!("PERSIST {key}")),
@@ -246,7 +726,7 @@ fn object_row(
                                 cx.write_to_clipboard(ClipboardItem::new_string(qualified.clone()));
                             })
                         })
-                        .when(!source.production && source.engine.is_sql(), |menu| {
+                        .when(shareable && source.engine.is_sql(), |menu| {
                             let panel = panel.clone();
                             let source = source.clone();
                             let name = name.clone();
@@ -264,7 +744,7 @@ fn object_row(
                                 },
                             )
                         })
-                        .when(!source.production, |menu| {
+                        .when(shareable, |menu| {
                             menu.entry(t("Add object to Agent"), None, {
                                 let panel = panel.clone();
                                 let source = source.clone();
@@ -298,80 +778,128 @@ fn qualified_name(source: &Source, name: &str) -> Option<String> {
     }
 }
 
+pub(super) enum Routines {
+    Loading(Task<()>),
+    Ready(Page),
+    Failed(String),
+}
+
 impl DatabasePanel {
-    pub(super) fn routine_list(&self, source: &Source, cx: &mut Context<Self>) -> impl IntoElement {
-        let id = source.id;
-        let target = source.clone();
-        let page = self.routines.get(&id);
-        let mut tree = v_flex().pl_2().flex_none().gap_0p5().child(
-            h_flex()
-                .id("routines")
-                .cursor_pointer()
-                .rounded_sm()
-                .h_7()
-                .gap_1()
-                .hover(|row| row.bg(cx.theme().colors().element_hover))
-                .child(
-                    Icon::new(if page.is_some() {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .size(IconSize::Small),
-                )
-                .child(
-                    Icon::new(IconName::Code)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(Label::new(t("Procedures and functions")).size(LabelSize::Small))
-                .on_click(cx.listener(move |panel, _, window, cx| {
-                    if panel.routines.remove(&id).is_some() {
-                        cx.notify();
-                        return;
-                    }
-                    let Some(connection) = panel.connections.get(&id) else {
-                        return;
-                    };
-                    let revision = connection.revision;
-                    let request = Self::execute(
-                        connection.session.clone(),
-                        panel
-                            .sources
-                            .iter()
-                            .any(|saved| saved.source.id == id && saved.credential),
-                        None,
-                        Operation::Routines,
-                        Actor::User,
-                        false,
-                        window,
-                        cx,
-                    );
-                    panel.routine_job = Some(cx.spawn(async move |panel, cx| {
-                        let result = request.await;
-                        panel
-                            .update(cx, |panel, cx| {
-                                if panel
-                                    .connections
-                                    .get(&id)
-                                    .is_some_and(|c| c.revision == revision)
-                                {
-                                    match result {
-                                        Ok(page) => {
-                                            panel.routines.insert(id, page);
-                                            panel.status = None;
-                                        }
-                                        Err(error) => panel.error(t(&error.to_string())),
-                                    }
-                                }
-                                panel.routine_job = None;
-                                cx.notify();
-                            })
-                            .log_err();
-                    }));
-                })),
+    pub(super) fn clear_children(&mut self, source: &Source) {
+        self.expanded
+            .retain(|(id, database, _), _| *id != source.id || database != &source.database);
+        self.routines.remove(&(source.id, source.database.clone()));
+    }
+
+    fn toggle_routines(&mut self, source: &Source, window: &mut Window, cx: &mut Context<Self>) {
+        let key = (source.id, source.database.clone());
+        if matches!(
+            self.routines.remove(&key),
+            Some(Routines::Loading(_) | Routines::Ready(_))
+        ) {
+            cx.notify();
+            return;
+        }
+        let Ok((session, credential)) = self.tree_session(source) else {
+            return;
+        };
+        let request = Self::execute(
+            session.clone(),
+            credential,
+            None,
+            Operation::Routines,
+            Actor::User,
+            false,
+            window,
+            cx,
         );
-        if let Some(page) = page {
+        let task = cx.spawn({
+            let key = key.clone();
+            async move |panel, cx| {
+                let result = request.await;
+                panel
+                    .update(cx, |panel, cx| {
+                        if !session.active()
+                            || !matches!(panel.routines.get(&key), Some(Routines::Loading(_)))
+                        {
+                            return;
+                        }
+                        let state = match result {
+                            Ok(page) => Routines::Ready(page),
+                            Err(error) => Routines::Failed(t(&error.to_string()).to_owned()),
+                        };
+                        panel.routines.insert(key, state);
+                        cx.notify();
+                    })
+                    .log_err();
+            }
+        });
+        self.routines.insert(key, Routines::Loading(task));
+        cx.notify();
+    }
+
+    fn routine_header(&self, source: &Source, index: usize, cx: &Context<Self>) -> AnyElement {
+        let state = self.routines.get(&(source.id, source.database.clone()));
+        let expanded = state.is_some();
+        let toggle = || {
+            let target = source.clone();
+            cx.listener(move |panel, _: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                panel.toggle_routines(&target, window, cx);
+            })
+        };
+        ListItem::new(("routines", index))
+            .height(rems(1.75))
+            .indent_level(if source.engine == Engine::Postgres {
+                1
+            } else {
+                2
+            })
+            .indent_step_size(px(14.))
+            .toggle(expanded)
+            .always_show_disclosure_icon(true)
+            .on_toggle(toggle())
+            .on_click(toggle())
+            .start_slot(
+                Icon::new(IconName::Code)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Label::new(t("Procedures and functions"))
+                    .size(LabelSize::Small)
+                    .single_line()
+                    .truncate(),
+            )
+            .when_some(state, |row, state| match state {
+                Routines::Loading(_task) => row.end_slot(ui::SpinnerLabel::new()),
+                Routines::Ready(page) => row.end_slot(
+                    Label::new(format!(
+                        "{}{}",
+                        page.rows.len(),
+                        if page.truncated { "+" } else { "" }
+                    ))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+                ),
+                Routines::Failed(error) => row
+                    .end_slot(
+                        Label::new(t("Retry"))
+                            .size(LabelSize::Small)
+                            .color(Color::Error),
+                    )
+                    .tooltip(Tooltip::text(error.clone())),
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn routine_list(&self, source: &Source, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut tree = v_flex()
+            .flex_none()
+            .child(self.routine_header(source, 0, cx));
+        if let Some(Routines::Ready(page)) =
+            self.routines.get(&(source.id, source.database.clone()))
+        {
             if page.rows.is_empty() {
                 tree = tree.child(
                     Label::new(t("No matching objects"))
@@ -380,34 +908,9 @@ impl DatabasePanel {
                 );
             }
             for (index, row) in page.rows.iter().enumerate() {
-                let Some(name) = row.first().and_then(Clone::clone) else {
-                    continue;
-                };
-                let source = target.clone();
-                let panel = cx.entity();
-                let kind = row.get(1).and_then(Clone::clone).unwrap_or_default();
-                tree = tree.child(
-                    ListItem::new(("routine", index))
-                        .indent_level(1)
-                        .indent_step_size(px(16.))
-                        .start_slot(
-                            Icon::new(IconName::Code)
-                                .size(IconSize::Small)
-                                .color(Color::Accent),
-                        )
-                        .child(Label::new(name.clone()).truncate())
-                        .end_slot(Label::new(kind).color(Color::Muted).size(LabelSize::XSmall))
-                        .on_click(move |_, window, cx| {
-                            console::open(
-                                panel.clone(),
-                                source.clone(),
-                                Operation::Routine(name.clone()),
-                                None,
-                                window,
-                                cx,
-                            )
-                        }),
-                );
+                if let Some(row) = routine_row(cx.entity(), source, index, row) {
+                    tree = tree.child(row);
+                }
             }
             if page.truncated {
                 tree = tree.child(Label::new(t("Object list truncated")).color(Color::Warning));
@@ -415,4 +918,201 @@ impl DatabasePanel {
         }
         tree
     }
+}
+
+fn routine_row(
+    panel: Entity<DatabasePanel>,
+    source: &Source,
+    index: usize,
+    row: &[Option<String>],
+) -> Option<AnyElement> {
+    let name = row.first()?.clone()?;
+    let source = source.clone();
+
+    let kind = row.get(1).and_then(Clone::clone).unwrap_or_default();
+    let show = {
+        let (panel, source, name) = (panel.clone(), source.clone(), name.clone());
+        let kind = kind.clone();
+        move |window: &mut Window, cx: &mut App| {
+            console::open_routine(
+                panel.clone(),
+                source.clone(),
+                name.clone(),
+                kind.clone(),
+                window,
+                cx,
+            )
+        }
+    };
+    let label = if kind.eq_ignore_ascii_case("function") {
+        t("Function")
+    } else {
+        t("Procedure")
+    };
+    let row = ListItem::new(("routine", index))
+        .indent_level(if source.engine == Engine::Postgres {
+            1
+        } else {
+            3
+        })
+        .indent_step_size(px(14.))
+        .height(rems(1.75))
+        .start_slot(
+            Icon::new(IconName::Code)
+                .size(IconSize::Small)
+                .color(Color::Accent),
+        )
+        .child(Label::new(name.clone()).truncate())
+        .end_slot(
+            Label::new(label)
+                .color(Color::Muted)
+                .size(LabelSize::XSmall),
+        )
+        .on_click({
+            let show = show.clone();
+            move |_, window, cx| show(window, cx)
+        });
+    Some(
+        right_click_menu(("routine-menu", index))
+            .trigger(move |active, _, _| row.toggle_state(active))
+            .menu(move |window, cx| {
+                ContextMenu::build(window, cx, |menu, _, _| {
+                    menu.entry(t("View definition"), None, show.clone())
+                        .when(!source.production && !source.read_only, |menu| {
+                            let (panel, source, name, kind) =
+                                (panel.clone(), source.clone(), name.clone(), kind.clone());
+                            menu.item(
+                                ContextMenuEntry::new(if kind.eq_ignore_ascii_case("function") {
+                                    t("Run function…")
+                                } else {
+                                    t("Run procedure…")
+                                })
+                                .icon(IconName::PlayFilled)
+                                .handler(move |window, cx| {
+                                    routine::open(
+                                        panel.clone(),
+                                        source.clone(),
+                                        name.clone(),
+                                        kind.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                            )
+                        })
+                        .separator()
+                        .entry(t("Copy name"), None, {
+                            let name = name.clone();
+                            move |_, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+                            }
+                        })
+                })
+            })
+            .into_any_element(),
+    )
+}
+
+#[cfg(test)]
+pub(super) async fn test_inline(
+    panel: &Entity<DatabasePanel>,
+    source: &Source,
+    cx: &mut gpui::VisualTestContext,
+) {
+    let mut other = source.clone();
+    other.database = "luma_secondary".into();
+    let root = panel.read_with(cx, |panel, _| {
+        panel.connections.get(&source.id).expect("root").session.id
+    });
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.toggle_database(other.clone(), window, cx);
+            panel.take_branch_task(&other).expect("parallel database")
+        })
+        .await;
+    panel.update_in(cx, |panel, window, cx| {
+        panel.grant(other.clone(), window, cx);
+        panel.select_branch(source.id, Some(source.database.clone()));
+        panel.select_branch(source.id, Some(other.database.clone()));
+    });
+    cx.simulate_prompt_answer("Include data");
+    cx.run_until_parked();
+    panel.read_with(cx, |state, _| {
+        assert_eq!(
+            state.session(&other).expect("branch").0.grant(),
+            Grant::None
+        )
+    });
+    let key = |target: &Source| {
+        (
+            target.id,
+            target.database.clone(),
+            "target_probe".to_owned(),
+        )
+    };
+    panel.update_in(cx, |panel, window, cx| {
+        for target in [source, &other] {
+            let connection = panel.tree_connection(target).expect("open branch");
+            assert!(
+                connection
+                    .page
+                    .rows
+                    .iter()
+                    .any(|row| row.first().and_then(Option::as_deref) == Some("target_probe"))
+            );
+            panel.expand(target, "target_probe".into(), window, cx);
+            panel.toggle_routines(target, window, cx);
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    loop {
+        cx.run_until_parked();
+        if panel.read_with(cx, |panel, _| {
+            [source, &other].iter().all(|target| {
+                matches!(panel.expanded.get(&key(target)), Some(Columns::Ready(_)))
+                    && matches!(
+                        panel.routines.get(&(target.id, target.database.clone())),
+                        Some(Routines::Ready(_))
+                    )
+            })
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "both database branches must finish"
+        );
+        std::thread::yield_now();
+    }
+    panel
+        .update_in(cx, |panel, window, cx| {
+            for (target, field) in [(source, "primary_field"), (&other, "secondary_field")] {
+                let Some(Columns::Ready(fields)) = panel.expanded.get(&key(target)) else {
+                    panic!("column list missing")
+                };
+                assert!(fields.iter().any(|(name, _)| name == field));
+            }
+            panel.refresh_database(&other, window, cx);
+            panel
+                .take_branch_task(&other)
+                .expect("single database refresh")
+        })
+        .await;
+    panel.update_in(cx, |panel, window, cx| {
+        assert!(panel.expanded.contains_key(&key(source)));
+        assert!(!panel.expanded.contains_key(&key(&other)));
+        panel.toggle_database(other.clone(), window, cx);
+        assert!(panel.tree_connection(&other).is_none());
+        assert!(panel.expanded.contains_key(&key(source)));
+        assert_eq!(
+            panel
+                .connections
+                .get(&source.id)
+                .expect("root stays")
+                .session
+                .id,
+            root
+        );
+        panel.select_branch(source.id, Some(source.database.clone()));
+    });
 }

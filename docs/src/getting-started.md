@@ -41,7 +41,9 @@ If you forget a shortcut, search for the action in the command palette. For exam
 
 ### Panel Layout
 
-Use **Panel Layout > Agentic** from the user menu in the title bar (or the {#action workspace::UseAgenticLayout} action) when you want the [Agent Panel](./ai/agent-panel.md) and Threads Sidebar next to each other on the left. Use **Panel Layout > Classic** (or {#action workspace::UseClassicLayout}) to restore the editor-oriented layout.
+Choose **Agentic** in the title bar to start with a [conversation](./ai/agent-panel.md). The left sidebar lists your projects and threads. Select **Files** at the top right to browse the project tree. Open a file or choose **Review Changes** to bring up the editor alongside your conversation.
+
+Choose **Classic** to return to your editor. You can also use {#action workspace::UseAgenticLayout} and {#action workspace::UseClassicLayout} in the command palette.
 
 ### 3. Configure Your Editor
 
