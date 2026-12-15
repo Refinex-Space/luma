@@ -143,6 +143,9 @@ impl Workspace {
         let Some(targets) = self.layout_targets(layout, cx) else {
             return;
         };
+        if self.is_agent_mode() {
+            self.set_agent_mode(false, window, cx);
+        }
         self.apply_dock_targets(targets, window, cx);
     }
 

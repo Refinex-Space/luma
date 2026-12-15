@@ -53,6 +53,7 @@ pub struct ThreadItem {
     focused: bool,
     hovered: bool,
     rounded: bool,
+    compact: bool,
     is_truncated: bool,
     added: Option<usize>,
     removed: Option<usize>,
@@ -87,6 +88,7 @@ impl ThreadItem {
             focused: false,
             hovered: false,
             rounded: false,
+            compact: false,
             is_truncated: true,
             added: None,
             removed: None,
@@ -213,6 +215,11 @@ impl ThreadItem {
         self
     }
 
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
     pub fn is_truncated(mut self, is_truncated: bool) -> Self {
         self.is_truncated = is_truncated;
         self
@@ -249,8 +256,8 @@ impl RenderOnce for ThreadItem {
         // The fade gradient paints a solid color over the title to blend it into
         // the row background, but a transparent window has no opaque surface to
         // fade into, so it renders as a visible patch; truncate the title instead.
-        let opaque_window = cx.theme().window_background_appearance()
-            == WindowBackgroundAppearance::Opaque
+        let opaque_window = !self.compact
+            && cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque
             && raw_bg.a >= 1.0;
         let apparent_bg = color.background.blend(raw_bg);
 
@@ -348,6 +355,7 @@ impl RenderOnce for ThreadItem {
         };
 
         let title = self.title;
+        let full_title = title.clone();
         let highlight_positions = self.highlight_positions;
 
         let title_label = if let Some(title_slot) = self.title_slot {
@@ -413,6 +421,21 @@ impl RenderOnce for ThreadItem {
             .collect();
 
         let has_worktree = !linked_worktrees.is_empty();
+        let show_inline_details = self.compact && !(self.hovered && self.action_slot.is_some());
+        let compact_tooltip = (self.compact && !show_tooltip).then(|| {
+            let meta = linked_worktrees
+                .iter()
+                .flat_map(|wt| wt.worktree_name.iter().chain(wt.branch_name.iter()))
+                .chain(has_timestamp.then_some(&timestamp))
+                .join(" · ");
+            move |_: &mut Window, cx: &mut App| {
+                if meta.is_empty() {
+                    Tooltip::simple(full_title.clone(), cx)
+                } else {
+                    Tooltip::with_meta(full_title.clone(), None, meta.clone(), cx)
+                }
+            }
+        });
 
         let has_metadata = has_project_name
             || has_project_paths
@@ -429,6 +452,7 @@ impl RenderOnce for ThreadItem {
             .overflow_hidden()
             .w_full()
             .py_1()
+            .when(self.compact, |row| row.py_0p5())
             .px_1p5()
             .when(self.selected, |s| s.bg(color.ghost_element_selected))
             .border_1()
@@ -458,6 +482,32 @@ impl RenderOnce for ThreadItem {
                     .when(self.is_truncated && opaque_window, |this| {
                         this.child(gradient_overlay)
                     })
+                    .when(show_inline_details, |row| {
+                        row.when(has_worktree, |row| {
+                            row.child(
+                                Icon::new(IconName::GitWorktree)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .when(has_diff_stats, |row| {
+                            row.child(DiffStat::new(
+                                diff_stat_id.clone(),
+                                added_count,
+                                removed_count,
+                            ))
+                        })
+                        .when(has_timestamp && !has_diff_stats, |row| {
+                            row.child(
+                                div().max_w(gpui::relative(0.4)).min_w_0().child(
+                                    Label::new(timestamp.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                            )
+                        })
+                    })
                     .when(self.hovered, |this| {
                         this.when_some(self.action_slot, |this, slot| {
                             this.child(
@@ -484,7 +534,7 @@ impl RenderOnce for ThreadItem {
                         })
                     }),
             )
-            .when(has_metadata, |this| {
+            .when(has_metadata && !self.compact, |this| {
                 this.child(
                     h_flex()
                         .gap_1p5()
@@ -607,6 +657,7 @@ impl RenderOnce for ThreadItem {
                         }),
                 )
             })
+            .when_some(compact_tooltip, |row, tooltip| row.tooltip(tooltip))
             .when(show_tooltip, |this| {
                 let status = self.status;
                 this.tooltip(Tooltip::element(move |_, _| match status {

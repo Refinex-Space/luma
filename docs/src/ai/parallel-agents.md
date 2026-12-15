@@ -9,7 +9,16 @@ Parallel Agents lets you run multiple agent threads and Terminal Threads at once
 
 Open the Threads Sidebar with {#kb multi_workspace::ToggleWorkspaceSidebar}.
 
-Use **Panel Layout > Agentic** from the user menu in the title bar (or the {#action workspace::UseAgenticLayout} action) to place the Agent Panel and Threads Sidebar on the left, with the Project Panel, Git Panel, and other panels on the right. Use **Panel Layout > Classic** (or {#action workspace::UseClassicLayout}) to restore the editor-oriented layout. You can still rearrange individual panels by right-clicking any panel icon.
+## Agentic workspace {#agentic-workspace}
+
+Choose **Agentic** in the title bar or run {#action workspace::UseAgenticLayout}. The left sidebar switches between **Threads** and **Files**. Use its **…** menu to reach other panels.
+
+1. Select a thread or choose **New Thread**. The shortcuts below the composer add to your draft. You decide when to send it.
+2. Select the current file in the conversation header or open a file from the tree to show the editor. Drag the divider to resize the two areas. Double-click it to reset the split.
+3. Choose **Review Changes** to inspect edits tracked in the conversation. Changes may include manual edits. **Mark as viewed** records reading progress in the open review without accepting or rejecting edits. Editing a file clears its viewed status.
+4. Use **Focus conversation** to put the editor away. In narrow windows the sidebar collapses first, then the editor takes the full width. Choose **Back to Conversation** to return.
+
+Choose **Classic** or run {#action workspace::UseClassicLayout} to restore the previous editor layout. Both modes share open documents, including unsaved edits. Switching modes keeps your draft and restores the selected tabs that are still open. It does not change your panel placement settings.
 
 ## Threads Sidebar {#threads-sidebar}
 

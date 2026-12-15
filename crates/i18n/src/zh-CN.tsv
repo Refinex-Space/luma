@@ -126,6 +126,8 @@ Add repo to project	将仓库添加到项目
 Add results to Agent	将结果添加到智能体
 Add schema to draft	将表结构添加到草稿
 Add skill content…	添加技能内容…
+Add tests	补充测试
+Add tests for the current changes, including edge cases.	请为当前改动补充测试，并覆盖边界情况。
 Add to .git/info/exclude	添加到 .git/info/exclude
 Add to .gitignore	添加到 .gitignore
 Add to Agent	添加到智能体
@@ -311,6 +313,7 @@ Autoscroll On Clicks	点击时自动滚动
 Available context is added automatically.	可用的上下文会自动补充。
 Awaiting Confirmation	等待确认
 Back	后退
+Back to Conversation	返回会话
 Back to Issues	返回问题列表
 Back to top	返回顶部
 Background	背景
@@ -676,6 +679,7 @@ Connect another SQL data source first	请先连接另一个 SQL 数据源
 Connect or refresh	连接或刷新
 Connect the data source first	请先连接数据源
 Connect to GitHub	连接到 GitHub
+Connect to {agent}	连接 {agent}
 Connected	已连接
 Connecting Server…	正在连接服务器…
 Connecting to GitHub…	正在连接 GitHub…
@@ -706,6 +710,9 @@ Continue	继续
 Continue Iterating	继续迭代
 Continue Program	继续运行程序
 Continue Thread	继续执行线程
+Continue the conversation, @ to include files	继续对话，@ 引用文件
+Continue the conversation, @ to include files, / for commands	继续对话，@ 引用文件，/ 使用命令
+Conversation changes	会话更改
 Copy column name	复制列名
 Copy column values	复制整列数据
 Copy row	复制行
@@ -721,6 +728,8 @@ Default database	默认数据库
 Default value	默认值
 Definition	定义
 Deleting a referenced row will also delete matching rows here.	删除被引用行时，本表中匹配的行也会被删除。
+Describe a task, @ to include files	描述任务，@ 引用文件
+Describe a task, @ to include files, / for commands	描述任务，@ 引用文件，/ 使用命令
 Disabled · Plain TCP	关闭 · 普通 TCP
 Drop column	删除列
 Drop constraint	删除约束
@@ -735,6 +744,8 @@ Enter a Redis password or select No auth	请输入 Redis 密码，或选择无�
 Enter a user name	请输入用户名
 Enter one unqualified table name	请输入单个表名，不含库名或架构名
 Existing rows violate the new SQLite constraints	现有数据不符合新的 SQLite 约束
+Explain current file	解释当前文件
+Explain the purpose and main logic of this file.	请解释这个文件的用途和主要逻辑。
 Export all rows?	导出全部行？
 Export as INSERT	导出为 INSERT
 Export cancelled	已取消导出
@@ -746,7 +757,10 @@ Export writer stopped	导出写入已停止
 Exporting rows	正在导出行
 File saved, but the export audit could not be completed.	文件已保存，但未能完成导出审计。
 Filter databases	筛选数据库
+Focus conversation	专注会话
 Foreign key	外键
+Hide Editor	收起编辑器
+Hide Navigation	收起导航栏
 I accept connecting without certificate verification	我接受不验证服务器证书的风险
 I accept sending credentials and data in plaintext	我接受凭据和数据可能以明文传输的风险
 I accept skipping hostname verification	我接受不验证服务器主机名的风险
@@ -768,9 +782,12 @@ Keys	键
 Kind	种类
 Legacy protection	旧版保护
 Loading parameters…	正在加载参数…
+Mark as viewed	标为已阅
+Maximize Editor	放大编辑器
 Modify column	修改列
 Modify table	修改表
 Modify table…	修改表…
+Navigation	导航栏
 New column name	新列名
 New command	新建命令
 New document…	新建文档…
@@ -779,14 +796,18 @@ New request	新建请求
 New search	新建搜索
 New table name	新表名
 New type	新类型
+Next file	下一个文件
 No auth	无认证
 No parameters	无参数
+No pending changes in this conversation	此会话暂无待审查的更改
 No removable constraints	没有可移除的约束
 Not null	非空
 On delete	删除时
 On update	更新时
+Only changes tracked in this conversation are shown. They may include manual edits.	仅显示此会话跟踪的更改，可能包含手动编辑。
 Only lossless type widening is supported	仅支持可无损扩大的列类型
 Only read-only results can be exported in full	仅只读结果支持全量导出
+Open a file to explain it	请先打开要解释的文件
 Open a local preview or control a shared browser tab	打开本地预览或控制已共享的浏览器标签页
 Control characters are not supported in imports	导入数据不能包含控制字符
 Control when to show the active encoding in the status bar.	选择何时在状态栏中显示当前编码。
@@ -2714,6 +2735,7 @@ Previous Page	上一页
 Previous Problem	上一个问题
 Previous Signature	上一个签名
 Previous columns	上一组列
+Previous file	上一个文件
 Previous match	上一个匹配项
 Previous page	上一页
 Previous request	上一个请求
@@ -2752,6 +2774,7 @@ Project not identified as open source. No data captured.	此项目未被识别�
 Project search buffer contains unsaved edits. Do you want to save it?	项目搜索结果中有未保存的更改。要保存吗？
 Project settings can override user rules	项目设置可能会覆盖用户规则
 Project settings from being applied	应用项目设置
+Projects	项目
 Promote to Admin	提升为管理员
 Promote to Member	升级为成员
 Prompt Format	提示词格式
@@ -2852,6 +2875,7 @@ Redo style change	重做样式更改
 Reduce Motion	减少动态效果
 Reference	引用
 Reference an ordered primary or unique key	请按主键或唯一键的顺序指定引用列
+Reference this file in the original conversation draft.	将此文件引用到原会话的草稿中。
 Referenced table	引用的表
 References	引用
 Refresh	刷新
@@ -2999,6 +3023,7 @@ Restore	还原
 Restore All	全部还原
 Restore All Changes	还原所有更改
 Restore Default	恢复默认
+Restore Editor	恢复分栏
 Restore File	还原文件
 Restore File State	恢复文件状态
 Restore Hunk	还原差异块
@@ -3045,6 +3070,7 @@ Review call…	确认调用…
 Review change…	审查变更…
 Review database change	审查数据库变更
 Review import	审查导入
+Review the uncommitted changes in this workspace for bugs and missing tests.	请审查当前工作区未提交的更改，检查潜在问题和缺失的测试。
 Revoke	撤销授权
 Revoke Access	撤销访问权限
 Revoke access	撤销访问
@@ -3392,6 +3418,7 @@ Show Diagnostics	显示诊断
 Show Edit Predictions	显示编辑预测
 Show Edit Predictions For	显示编辑预测的范围
 Show Edit Predictions in Normal Mode	普通模式下显示编辑预测
+Show Editor	展开编辑器
 Show Error Logs	显示错误日志
 Show File Icons In Tabs	在标签页中显示文件图标
 Show Flat View	显示平铺视图
@@ -3412,6 +3439,7 @@ Show Markdown block commands when typing a slash at the start of a paragraph.	�
 Show Matching Keybindings	显示匹配的快捷键
 Show Menus	显示菜单
 Show Merge Conflict Indicator	显示合并冲突指示器
+Show Navigation	展开导航栏
 Show Navigation History Buttons	显示导航历史按钮
 Show Occupied Channels	显示有人在线的频道
 Show Onboarding Banner	显示新功能横幅
@@ -3590,6 +3618,7 @@ Sort order for entries in the project panel.	项目面板中的条目排序方�
 Sorted export is too large. Narrow the search or browse the index.	排序导出超出限制，请缩小搜索范围或直接浏览索引。
 Source	来源
 Source Branch	源分支
+Source code	源码
 Sources	源文件
 Space Whitespace Indicator	空格标记
 Space-separated arguments passed to the command.	传给命令的参数，以空格分隔。
@@ -3740,6 +3769,7 @@ Switch and Update	切换并更新
 Switch or type to create a branch…	切换分支或输入新分支名…
 Switch organizations or configure another provider to use edit predictions	切换组织或配置其他服务商以使用编辑预测
 Switch to Branch	切换到分支
+Switch to Classic Layout	切换到经典布局
 Symbol	符号
 Symbolic Link	符号链接
 Symbols	符号
@@ -3989,6 +4019,7 @@ Toggle mobile viewport	切换移动端视口
 Toggle relative line numbers in Vim mode.	在 Vim 模式下切换相对行号。
 Toggle resolved	切换解决状态
 Toggles inlay hints (hides or shows) when the user presses the modifiers specified.	按下指定的修饰键时切换内嵌提示的显示状态。
+Toggles reading progress without keeping or rejecting edits.	仅切换已阅状态，不会保留或撤销更改。
 Tokens in the Zed agent	Zed 智能体词元额度
 Too many Redis arguments	Redis 参数过多
 Too many active database requests	正在执行的数据库请求过多
@@ -4242,10 +4273,12 @@ View commit failed	查看提交失败
 View conflicts	查看冲突
 View definition	查看定义
 View docs	查看文档
+View editor	查看编辑器
 View mapping	查看映射
 View structure	查看结构
 View, add, and remove agents connected through the Agent Client Protocol.	查看、添加和移除通过智能体客户端协议（ACP）连接的智能体。
 View, add, configure, and remove Model Context Protocol servers.	查看、添加、配置和移除模型上下文协议（MCP）服务器。
+Viewed	已阅
 Viewport height	视口高度
 Viewport width	视口宽度
 Vim	Vim
@@ -4300,6 +4333,8 @@ What to show for directories in the project panel.	选择如何在项目面板�
 What to show when opening a new window; Readme opens a project's README when no items are open, leaving the pane empty if none is found.	选择新窗口显示的内容。选择 Readme 后，如果没有打开的项目项，则打开项目的 README 文件。找不到该文件时，窗格留空。
 What went wrong? Share your feedback so we can improve.	遇到了什么问题？请分享反馈，帮助我们改进。
 What working directory to use when launching the terminal.	启动终端时使用的工作目录。
+What would you like to do in {project}?	想在 {project} 中完成什么？
+What would you like to work on?	想完成什么？
 When Closing With No Tabs	没有标签页时的关闭行为
 When Hidden	隐藏时
 When auto compaction runs. A percentage string like "90%" is measured against the context window. A positive integer is the number of used tokens to compact after. A negative integer is the number of tokens remaining in the context window before compacting.	指定何时自动压缩。百分比字符串（如 "90%"）表示上下文窗口的已用比例。正整数表示已使用的 Token 数，负整数的绝对值表示剩余的 Token 数。
@@ -4832,3 +4867,5 @@ Regular expressions require Redis	仅 Redis 支持正则表达式
 Object search is only available in the Database panel	对象搜索仅在数据库面板中可用
 Invalid or overly complex Redis regular expression	Redis 正则表达式无效或过于复杂
 Continue search	继续搜索
+{count} files	{count} 个文件
+{viewed}/{total} viewed	{viewed}/{total} 已阅

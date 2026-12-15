@@ -2301,7 +2301,12 @@ impl Render for MessageEditor {
                 EditorElement::new(
                     &self.editor,
                     EditorStyle {
-                        background: if self.in_transcript {
+                        background: if self.in_transcript
+                            || self
+                                .workspace
+                                .upgrade()
+                                .is_some_and(|workspace| workspace.read(cx).is_agent_mode())
+                        {
                             gpui::transparent_black()
                         } else {
                             cx.theme().colors().editor_background

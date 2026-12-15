@@ -169,6 +169,7 @@ pub fn append_browser_context(
     })
 }
 
+mod agent_workspace;
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
@@ -903,6 +904,7 @@ pub struct ConversationView {
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
     created_here: bool,
     server_state: ServerState,
+    local_draft: Option<Entity<MessageEditor>>,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
     pending_selections: Vec<PendingSelection>,
@@ -1069,6 +1071,7 @@ impl ConversationView {
 }
 
 enum ServerState {
+    LocalDraft,
     Loading {
         _loading: Entity<LoadingView>,
         connection: Option<Rc<dyn AgentConnection>>,
@@ -1246,6 +1249,33 @@ impl ConversationView {
 
         let thread_id = thread_id.unwrap_or_else(ThreadId::new);
 
+        // Opening a workspace must not launch the last selected external server.
+        let local_draft = (source == AgentThreadSource::AgentWorkspace
+            && !connection_key.is_native()
+            && resume_session_id.is_none()
+            && initial_content.is_none()
+            && connection_store.read(cx).entry(&connection_key).is_none())
+        .then(|| {
+            cx.new(|cx| {
+                MessageEditor::new(
+                    workspace.clone(),
+                    project.downgrade(),
+                    None,
+                    Default::default(),
+                    connection_key.id(),
+                    ui::t("Describe a task, @ to include files"),
+                    EditorMode::AutoHeight {
+                        min_lines: AgentSettings::get_global(cx).message_editor_min_lines,
+                        max_lines: Some(
+                            AgentSettings::get_global(cx).set_message_editor_max_lines(),
+                        ),
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+
         Self {
             agent: agent.clone(),
             connection_store: connection_store.clone(),
@@ -1257,20 +1287,25 @@ impl ConversationView {
             thread_id,
             root_session_id: resume_session_id.clone(),
             created_here: resume_session_id.is_none(),
-            server_state: Self::initial_state(
-                agent.clone(),
-                connection_store,
-                connection_key,
-                resume_session_id,
-                work_dirs,
-                title,
-                project,
-                initial_content,
-                source,
-                true,
-                window,
-                cx,
-            ),
+            server_state: if local_draft.is_some() {
+                ServerState::LocalDraft
+            } else {
+                Self::initial_state(
+                    agent.clone(),
+                    connection_store,
+                    connection_key,
+                    resume_session_id,
+                    work_dirs,
+                    title,
+                    project,
+                    initial_content,
+                    source,
+                    true,
+                    window,
+                    cx,
+                )
+            },
+            local_draft,
             recovery: None,
             saved_submissions: Vec::new(),
             pending_selections: Vec::new(),
@@ -1364,7 +1399,8 @@ impl ConversationView {
             ServerState::Loading {
                 connection: None, ..
             }
-            | ServerState::LoadError { .. } => None,
+            | ServerState::LoadError { .. }
+            | ServerState::LocalDraft => None,
         }
     }
 
@@ -1622,6 +1658,14 @@ impl ConversationView {
                             conversation
                         });
 
+                        let initial_content = initial_content.or_else(|| {
+                            this.local_draft.take().map(|editor| {
+                                AgentInitialContent::ContentBlock {
+                                    blocks: editor.read(cx).draft_content_blocks_snapshot(cx),
+                                    auto_submit: false,
+                                }
+                            })
+                        });
                         let current = this.new_thread_view(
                             thread,
                             conversation.clone(),
@@ -2103,7 +2147,7 @@ impl ConversationView {
         // when agent.connect() fails during loading), retry loading the thread.
         // This handles the case where a thread is restored before authentication completes.
         let should_retry = match &self.server_state {
-            ServerState::Loading { .. } => false,
+            ServerState::LocalDraft | ServerState::Loading { .. } => false,
             ServerState::LoadError { .. } => true,
             ServerState::Connected(connected) => {
                 connected.auth_state.is_ok() && connected.has_thread_error(cx)
@@ -2138,6 +2182,7 @@ impl ConversationView {
 
     pub fn title(&self, cx: &App) -> SharedString {
         match &self.server_state {
+            ServerState::LocalDraft => ui::t("New Thread").into(),
             ServerState::Connected(view) => view
                 .active_view()
                 .and_then(|v| v.read(cx).thread.read(cx).title())
@@ -2570,6 +2615,10 @@ impl ConversationView {
                             session_capabilities.set_available_skills(available_skills);
                             session_capabilities.has_slash_completions()
                         };
+                        if thread_view.workspace_placeholder.is_some() {
+                            cx.notify();
+                            return;
+                        }
                         let new_placeholder = placeholder_text(
                             &thread_view.agent_id,
                             &agent_display_name,
@@ -4046,7 +4095,12 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(active_thread) = self.active_thread() {
+        if let Some(editor) = self.local_draft.as_ref() {
+            editor.update(cx, |editor, cx| {
+                editor.insert_dragged_files(paths, added_worktrees, window, cx);
+                editor.focus_handle(cx).focus(window, cx);
+            });
+        } else if let Some(active_thread) = self.active_thread() {
             active_thread.update(cx, |thread, cx| {
                 thread.message_editor.update(cx, |editor, cx| {
                     editor.insert_dragged_files(paths, added_worktrees, window, cx);
@@ -4433,6 +4487,11 @@ impl Focusable for ConversationView {
 
 impl ConversationView {
     pub(crate) fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
+        if matches!(self.server_state, ServerState::LocalDraft)
+            && let Some(editor) = self.local_draft.as_ref()
+        {
+            return editor.focus_handle(cx);
+        }
         self.active_thread()
             .map(|thread| thread.read(cx).activation_focus_handle(cx))
             .unwrap_or_else(|| self.focus_handle.clone())
@@ -4472,7 +4531,12 @@ impl Render for ConversationView {
         let request_elicitation_connection = self.request_elicitation_connection();
         let active_thread_renders_request_elicitations =
             self.active_thread_renders_request_elicitations();
+        let agent_workspace = self
+            .workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).is_agent_mode());
         let content = match &self.server_state {
+            ServerState::LocalDraft => self.render_local_draft(cx).into_any_element(),
             ServerState::Loading { .. } => {
                 let label_text = self
                     .loading_status
@@ -4546,6 +4610,9 @@ impl Render for ConversationView {
             })
             .size_full()
             .bg(cx.theme().colors().panel_background)
+            .when(agent_workspace, |this| {
+                this.max_w(px(796.)).mx_auto().px_4().pb_2().bg(cx.theme().colors().editor_background)
+            })
             .child(v_flex().flex_1().min_h_0().child(content))
             .when(self.has_saved_input(), |this| {
                 let unconfirmed = self.saved_submissions.iter()
@@ -9629,6 +9696,7 @@ pub(crate) mod tests {
                 other => panic!(
                     "Expected LoadError::Other, got: {}",
                     match other {
+                        ServerState::LocalDraft => "Local draft",
                         ServerState::Loading { .. } => "Loading (stuck!)",
                         ServerState::LoadError { .. } => "LoadError (wrong variant)",
                         ServerState::Connected(_) => "Connected",

@@ -1,4 +1,5 @@
 pub mod active_file_name;
+mod agent_workspace;
 pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;
@@ -1700,6 +1701,7 @@ struct DispatchingKeystrokes {
 /// The `Workspace` owns everybody's state and serves as a default, "global context",
 /// that can be used to register a global action to be triggered from any place in the window.
 pub struct Workspace {
+    agent_workspace: agent_workspace::AgentWorkspace,
     weak_self: WeakEntity<Self>,
     workspace_actions: Vec<Box<dyn Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div>>,
     zoomed: Option<AnyWeakView>,
@@ -2145,6 +2147,9 @@ impl Workspace {
         let subscriptions = vec![
             cx.observe_window_activation(window, Self::on_window_activation_changed),
             cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
+                if this.is_agent_mode() && !this.agent_mode_available(cx) {
+                    this.apply_agent_mode(false, window, cx);
+                }
                 // Settings can only affect the title through these two values,
                 // so skip the recomputation when they are unchanged.
                 let settings = WorkspaceSettings::get_global(cx);
@@ -2223,6 +2228,7 @@ impl Workspace {
 
         Workspace {
             weak_self: weak_handle.clone(),
+            agent_workspace: Default::default(),
             zoomed: None,
             zoomed_position: None,
             maximized_pane: None,
@@ -3001,6 +3007,11 @@ impl Workspace {
         });
 
         cx.emit(Event::PanelAdded(any_panel));
+        if T::persistent_name() == agent_workspace::AGENT_PANEL {
+            cx.defer_in(window, |workspace, window, cx| {
+                workspace.restore_agent_mode(window, cx)
+            });
+        }
     }
 
     pub fn remove_panel<T: Panel>(
@@ -3009,6 +3020,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if T::persistent_name() == agent_workspace::AGENT_PANEL && self.is_agent_mode() {
+            self.apply_agent_mode(false, window, cx);
+        }
         for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
             dock.update(cx, |dock, cx| dock.remove_panel(panel, window, cx));
         }
@@ -4817,6 +4831,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_agent_mode() && dock_side != DockPosition::Bottom {
+            match dock_side {
+                DockPosition::Left => self.toggle_agent_navigation(window, cx),
+                DockPosition::Right => self.toggle_agent_editor(window, cx),
+                DockPosition::Bottom => {}
+            }
+            return;
+        }
         let mut focus_center = false;
         let mut reveal_dock = false;
 
@@ -4943,6 +4965,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_agent_mode() {
+            self.toggle_agent_navigation(window, cx);
+            return;
+        }
         let open_dock_positions = self.get_open_dock_positions(cx);
 
         if !open_dock_positions.is_empty() {
@@ -5048,6 +5074,26 @@ impl Workspace {
         cx: &mut Context<Self>,
         should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
     ) -> Option<Arc<dyn PanelHandle>> {
+        if self.is_agent_mode()
+            && let Some((panel, dock)) = self.agent_side_panel::<T>(cx)
+        {
+            let focus = dock.update(cx, |_, cx| should_focus(panel.as_ref(), window, cx));
+            if focus {
+                self.route_agent_panel(
+                    T::persistent_name(),
+                    &dock::PanelEvent::Activate,
+                    window,
+                    cx,
+                );
+                panel.activation_focus_handle(cx).focus(window, cx);
+            } else if T::persistent_name() == agent_workspace::AGENT_PANEL {
+                self.show_agent_editor(window, cx);
+                self.active_pane.focus_handle(cx).focus(window, cx);
+            } else {
+                self.fallback_focus_handle(window, cx).focus(window, cx);
+            }
+            return Some(panel);
+        }
         let mut result_panel = None;
         let mut serialize = false;
         for dock in self.all_docks() {
@@ -5089,6 +5135,15 @@ impl Workspace {
 
     /// Open the panel of the given type
     pub fn open_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_agent_mode() && self.agent_side_panel::<T>(cx).is_some() {
+            self.route_agent_panel(
+                T::persistent_name(),
+                &dock::PanelEvent::Activate,
+                window,
+                cx,
+            );
+            return;
+        }
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
                 dock.update(cx, |dock, cx| {
@@ -5102,6 +5157,15 @@ impl Workspace {
     /// Open the panel of the given type, dismissing any zoomed items that
     /// would obscure it (e.g. a zoomed terminal).
     pub fn reveal_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_agent_mode() && self.agent_side_panel::<T>(cx).is_some() {
+            self.route_agent_panel(
+                T::persistent_name(),
+                &dock::PanelEvent::Activate,
+                window,
+                cx,
+            );
+            return;
+        }
         let dock_position = self.all_docks().iter().find_map(|dock| {
             let dock = dock.read(cx);
             dock.panel_index_for_type::<T>().map(|_| dock.position())
@@ -5111,6 +5175,19 @@ impl Workspace {
     }
 
     pub fn close_panel<T: Panel>(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_agent_mode() && self.agent_side_panel::<T>(cx).is_some() {
+            cx.defer_in(window, |workspace, window, cx| {
+                if workspace.is_agent_mode() {
+                    workspace.route_agent_panel(
+                        T::persistent_name(),
+                        &dock::PanelEvent::Close,
+                        window,
+                        cx,
+                    );
+                }
+            });
+            return;
+        }
         for dock in self.all_docks().iter() {
             dock.update(cx, |dock, cx| {
                 if dock.panel::<T>().is_some() {
@@ -5130,6 +5207,11 @@ impl Workspace {
     // Otherwise, focusing the center pane triggers dismiss_zoomed_items_to_reveal
     // which closes the zoomed dock.
     pub fn fallback_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+        if self.agent_conversation_visible()
+            && let Some(agent) = self.agent_panel(cx)
+        {
+            return agent.activation_focus_handle(cx);
+        }
         self.all_docks()
             .into_iter()
             .find_map(|dock| {
@@ -5357,6 +5439,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
+        let reveal_agent_editor = self.is_agent_mode()
+            && activate
+            && (focus_item || allow_preview || self.agent_tool_visible(window));
         let reveal_if_open = pane.is_none() && WorkspaceSettings::get_global(cx).reveal_if_open;
         let requested_pane = pane.unwrap_or_else(|| {
             self.last_active_center_pane.clone().unwrap_or_else(|| {
@@ -5372,6 +5457,11 @@ impl Workspace {
         let task = self.load_path(project_path.clone(), window, cx);
         window.spawn(cx, async move |cx| {
             let (project_entry_id, build_item) = task.await?;
+            if reveal_agent_editor {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.show_agent_editor(window, cx)
+                })?;
+            }
             let pane = if reveal_if_open {
                 workspace
                     .read_with(cx, |workspace, cx| {
@@ -6452,6 +6542,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_agent_mode()
+            && self.panes.contains(pane)
+            && matches!(
+                event,
+                pane::Event::Focus
+                    | pane::Event::ActivateItem {
+                        focus_changed: true,
+                        ..
+                    }
+            )
+        {
+            self.show_agent_editor(window, cx);
+        }
         let mut serialize_workspace = true;
         match event {
             pane::Event::AddItem { item } => {
@@ -9145,7 +9248,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Stateful<Div>> {
-        if self.zoomed_position == Some(position) {
+        if self.zoomed_position == Some(position)
+            || (self.is_agent_mode()
+                && dock
+                    .read(cx)
+                    .active_panel()
+                    .is_some_and(|p| p.persistent_name() == agent_workspace::AGENT_PANEL))
+        {
             return None;
         }
 
@@ -9407,7 +9516,9 @@ impl Workspace {
                 window,
                 cx,
             ))
-            .child(workbench::frame(cx))
+            .when(!self.is_agent_mode(), |this| {
+                this.child(workbench::frame(cx))
+            })
     }
 
     pub fn for_window(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
@@ -10431,7 +10542,9 @@ impl Render for Workspace {
                                             let bounds_changed = this.bounds != bounds;
                                             this.bounds = bounds;
 
-                                            if bounds_changed {
+                                            if bounds_changed && this.is_agent_mode() {
+                                                this.agent_viewport_changed(window, cx);
+                                            } else if bounds_changed {
                                                 this.fit_side_docks(None, window, cx);
                                                 this.left_dock.update(cx, |dock, cx| {
                                                     dock.clamp_panel_size(
@@ -10506,6 +10619,11 @@ impl Render for Workspace {
                             })
                             .child({
                                 match bottom_dock_layout {
+                                    _ if self.is_agent_mode() => self.render_agent_workspace(
+                                        &pane_render_context,
+                                        window,
+                                        cx,
+                                    ),
                                     BottomDockLayout::Full => div()
                                         .flex()
                                         .flex_col()
@@ -10802,20 +10920,23 @@ impl Render for Workspace {
                                     .flex_1()
                                     .min_h_0()
                                     .bg(colors.background)
-                                    .when(self.status_bar_visible(cx), |this| {
-                                        let navigation =
-                                            self.status_bar.read(cx).navigation_items(cx);
-                                        if navigation.len() == 0 {
-                                            return this.child(self.left_dock_buttons.clone());
-                                        }
-                                        this.px(workbench::TOOL_BAR_INSET).pt(dock::DOCK_GAP).child(
-                                            workbench::tool_bar(
-                                                self.left_dock_buttons.clone(),
-                                                navigation.collect(),
-                                                cx,
-                                            ),
-                                        )
-                                    })
+                                    .when(
+                                        !self.is_agent_mode() && self.status_bar_visible(cx),
+                                        |this| {
+                                            let navigation =
+                                                self.status_bar.read(cx).navigation_items(cx);
+                                            if navigation.len() == 0 {
+                                                return this.child(self.left_dock_buttons.clone());
+                                            }
+                                            this.px(workbench::TOOL_BAR_INSET)
+                                                .pt(dock::DOCK_GAP)
+                                                .child(workbench::tool_bar(
+                                                    self.left_dock_buttons.clone(),
+                                                    navigation.collect(),
+                                                    cx,
+                                                ))
+                                        },
+                                    )
                                     .child(content)
                             }),
                     )
@@ -20887,6 +21008,54 @@ mod tests {
             terminal.origin.x + padding,
             settings.right() + dock::DOCK_GAP
         );
+    }
+
+    #[gpui::test]
+    async fn agent_workspace_status_bar_tracks_the_visible_tool_rail(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        // Exclude the thread toggle from the reference position without a tool rail.
+        multi.update(cx, |multi, cx| multi.open_sidebar(cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(panel, window, cx);
+            let agent = cx.new(|cx| crate::dock::test::TestAgentPanel(cx.focus_handle()));
+            workspace.add_panel(agent, window, cx);
+        });
+        cx.run_until_parked();
+        let no_rail = cx
+            .debug_bounds("ICON-Terminal")
+            .expect("terminal without rail")
+            .left();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(|_| crate::active_file_name::ActiveFileName::new());
+            workspace
+                .status_bar()
+                .update(cx, |bar, cx| bar.add_navigation_item(item, window, cx));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let classic = cx
+            .debug_bounds("ICON-Terminal")
+            .expect("classic terminal")
+            .left();
+        assert!(classic > no_rail);
+        for enabled in [true, false] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.set_agent_mode(enabled, window, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds("ICON-Terminal").expect("terminal").left(),
+                if enabled { no_rail } else { classic }
+            );
+        }
     }
 
     #[gpui::test]

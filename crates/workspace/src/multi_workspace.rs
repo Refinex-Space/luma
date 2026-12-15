@@ -372,7 +372,9 @@ impl MultiWorkspace {
 
     pub fn sidebar_render_state(&self, cx: &App) -> SidebarRenderState {
         SidebarRenderState {
-            open: self.sidebar_open() && self.multi_workspace_enabled(cx),
+            open: self.sidebar_open()
+                && self.multi_workspace_enabled(cx)
+                && !self.workspace().read(cx).is_agent_mode(),
             side: self.sidebar_side(cx),
         }
     }
@@ -484,6 +486,12 @@ impl MultiWorkspace {
     }
 
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace().read(cx).is_agent_mode() {
+            self.workspace().update(cx, |workspace, cx| {
+                workspace.toggle_agent_navigation(window, cx)
+            });
+            return;
+        }
         if !self.multi_workspace_enabled(cx) {
             return;
         }
@@ -505,12 +513,22 @@ impl MultiWorkspace {
             return;
         }
 
-        if self.sidebar_open() {
+        if self.sidebar_open() || self.workspace().read(cx).agent_navigation_visible(window) {
             self.close_sidebar(window, cx);
         }
     }
 
     pub fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace().read(cx).is_agent_mode() {
+            self.workspace().update(cx, |workspace, cx| {
+                workspace.select_agent_navigation(None, window, cx)
+            });
+            if let Some(sidebar) = &self.sidebar {
+                sidebar.prepare_for_focus(window, cx);
+                sidebar.focus(window, cx);
+            }
+            return;
+        }
         if !self.multi_workspace_enabled(cx) {
             return;
         }
@@ -569,6 +587,14 @@ impl MultiWorkspace {
     }
 
     pub fn close_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace().read(cx).is_agent_mode() {
+            if self.workspace().read(cx).agent_navigation_visible(window) {
+                self.workspace().update(cx, |workspace, cx| {
+                    workspace.toggle_agent_navigation(window, cx)
+                });
+            }
+            return;
+        }
         let side = match self.sidebar_side(cx) {
             SidebarSide::Left => "left",
             SidebarSide::Right => "right",
@@ -906,7 +932,7 @@ impl MultiWorkspace {
     pub fn restore_project_groups(
         &mut self,
         groups: Vec<SerializedProjectGroupState>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let mut restored: Vec<ProjectGroupState> = Vec::new();
         for SerializedProjectGroupState { key, expanded } in groups {
@@ -924,6 +950,9 @@ impl MultiWorkspace {
             }
         }
         self.project_groups = restored;
+        // Resolving linked worktrees can finish after the sidebar has built its first list.
+        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+        cx.notify();
     }
 
     pub fn replace_project_group(
@@ -1452,6 +1481,7 @@ impl MultiWorkspace {
         }
 
         let old_active_workspace = self.workspace().clone();
+        let agent_mode = old_active_workspace.read(cx).agent_mode_requested();
         let old_active_was_retained = self.active_workspace_is_retained();
         let should_retain_workspaces = self.multi_workspace_enabled(cx);
 
@@ -1488,6 +1518,7 @@ impl MultiWorkspace {
         // reflecting its own state, so re-apply them from the newly-active
         // workspace (which is now the chrome owner per `owns_window_chrome`).
         workspace.update(cx, |workspace, cx| {
+            workspace.apply_agent_mode(agent_mode, window, cx);
             workspace.refresh_window_state(window, cx);
         });
 
@@ -2184,11 +2215,10 @@ impl MultiWorkspace {
 
 impl Render for MultiWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let multi_workspace_enabled = self.multi_workspace_enabled(cx);
         let sidebar_side = self.sidebar_side(cx);
         let sidebar_on_right = sidebar_side == SidebarSide::Right;
 
-        let sidebar: Option<AnyElement> = if multi_workspace_enabled && self.sidebar_open() {
+        let sidebar: Option<AnyElement> = if self.sidebar_render_state(cx).open {
             self.sidebar.as_ref().map(|sidebar_handle| {
                 let weak = cx.weak_entity();
 
@@ -2358,26 +2388,20 @@ impl Render for MultiWorkspace {
                         ))
                     })
                 })
-                .when(
-                    self.sidebar_open() && self.multi_workspace_enabled(cx),
-                    |this| {
-                        this.on_drag_move(cx.listener(
-                            move |this: &mut Self,
-                                  e: &DragMoveEvent<DraggedSidebar>,
-                                  window,
-                                  cx| {
-                                if let Some(sidebar) = &this.sidebar {
-                                    let new_width = if sidebar_on_right {
-                                        window.bounds().size.width - e.event.position.x
-                                    } else {
-                                        e.event.position.x
-                                    };
-                                    sidebar.set_width(Some(new_width), cx);
-                                }
-                            },
-                        ))
-                    },
-                )
+                .when(self.sidebar_render_state(cx).open, |this| {
+                    this.on_drag_move(cx.listener(
+                        move |this: &mut Self, e: &DragMoveEvent<DraggedSidebar>, window, cx| {
+                            if let Some(sidebar) = &this.sidebar {
+                                let new_width = if sidebar_on_right {
+                                    window.bounds().size.width - e.event.position.x
+                                } else {
+                                    e.event.position.x
+                                };
+                                sidebar.set_width(Some(new_width), cx);
+                            }
+                        },
+                    ))
+                })
                 .children(left_sidebar)
                 .child(
                     div()

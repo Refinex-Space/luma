@@ -71,6 +71,7 @@ trait StatusItemViewHandle: Send {
 
 #[derive(Default)]
 struct SidebarStatus {
+    agent_mode: bool,
     open: bool,
     side: SidebarSide,
     has_notifications: bool,
@@ -84,8 +85,10 @@ impl SidebarStatus {
             .and_then(|mw| mw.upgrade())
             .map(|mw| {
                 let mw = mw.read(cx);
-                let enabled = mw.multi_workspace_enabled(cx);
+                let agent_mode = mw.workspace().read(cx).is_agent_mode();
+                let enabled = mw.multi_workspace_enabled(cx) && !agent_mode;
                 Self {
+                    agent_mode,
                     open: mw.sidebar_open() && enabled,
                     side: mw.sidebar_side(cx),
                     has_notifications: mw.sidebar_has_notifications(cx),
@@ -203,7 +206,7 @@ impl StatusBar {
             .min_w_0()
             .overflow_x_hidden()
             .map(|row| {
-                if self.navigation_items.is_empty() {
+                if sidebar.agent_mode || self.navigation_items.is_empty() {
                     return row.children(toggle);
                 }
                 let content_left = workbench::TOOL_BAR_INSET
