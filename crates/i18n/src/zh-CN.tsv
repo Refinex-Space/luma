@@ -4612,3 +4612,40 @@ Cannot launch Chromium. Check Luma logs and retry.	无法启动 Chromium，请�
 LUMA_BROWSER_RUNTIME must be an absolute directory.	LUMA_BROWSER_RUNTIME 必须是目录的绝对路径。
 Wrong Chromium runtime version. Install the matching version and retry.	Chromium 运行时版本不匹配，请安装对应版本后重试。
 Open in Luma Browser and allow this thread to control the new tab	在 Luma 浏览器中打开并允许此会话控制新标签页
+All Authors	所有作者
+Me	我
+Author name or email…	作者姓名或邮箱…
+Clear Author Filter	清除作者筛选
+Could not load authors. Reopen to retry.	无法加载作者，请重新打开筛选器重试。
+No commits match these filters	没有符合筛选条件的提交
+Commit message or hash…	提交信息或哈希…
+Update Branch (Fast-Forward Only)	更新分支（仅快进）
+Branch is already up to date	分支已是最新
+Local branch is ahead. No changes made.	本地分支领先，已保留本地提交。
+Branch is checked out in a worktree.	该分支正由工作树使用。
+Branches have diverged. Switch to the branch to merge or rebase.	本地与上游分支已分叉。请切换到该分支后合并或变基。
+Fetched upstream. Local branch was not updated.	已获取上游更新，本地分支未更新。
+Cannot verify the branch and its remote mapping. Refresh and check the upstream configuration.	无法确认分支与远程分支的对应关系。请刷新并检查上游配置。
+Could not read branches. Refresh and try again.	无法读取分支。请刷新后重试。
+Remote branch not found. Check the upstream configuration.	未找到远程分支。请检查上游配置。
+Git operation failed. Check the branch, remote and access permissions.	Git 操作失败。请检查分支、远程仓库和访问权限。
+Filter by Date	按日期筛选
+Clear Date Filter	清除日期筛选
+Could not load commit details. Clear the filter and retry.	无法加载提交信息，请清除筛选后重试。
+Last 7 days	近 7 天
+Last 30 days	近 30 天
+Start date	开始日期
+End date	结束日期
+Clear start date	清除开始日期
+Clear end date	清除结束日期
+Previous month	上个月
+Next month	下个月
+Previous year	上一年
+Next year	下一年
+Mon	一
+Tue	二
+Wed	三
+Thu	四
+Fri	五
+Sat	六
+Sun	日

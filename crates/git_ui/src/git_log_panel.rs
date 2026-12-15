@@ -283,6 +283,7 @@ impl GitLogPanel {
             GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::TagsChanged, true) => {
                 self.references.tags.clear();
                 if let Some((repository, graph)) = &self.graph {
+                    graph.update(cx, |graph, _| graph.set_log_tags(&[]));
                     let selected_tag = matches!(graph.read(cx).log_filter(), LogSource::Branch(name) if name.starts_with("refs/tags/"));
                     if selected_tag {
                         graph.update(cx, |graph, cx| graph.set_log_filter(LogSource::All, cx));
@@ -348,6 +349,12 @@ impl GitLogPanel {
                         cx,
                     )
                 });
+                cx.subscribe(&graph, |_, _, event, cx| {
+                    if matches!(event, workspace::item::ItemEvent::Edit) {
+                        cx.notify();
+                    }
+                })
+                .detach();
                 (repo, graph)
             });
             self.refresh_tags(cx);
@@ -376,8 +383,8 @@ impl GitLogPanel {
         self.rebuild_references(cx);
     }
 
-    fn refresh_tags(&mut self, cx: &App) {
-        let Some((repository, _)) = &self.graph else {
+    fn refresh_tags(&mut self, cx: &mut App) {
+        let Some((repository, graph)) = &self.graph else {
             return;
         };
         if let Some(data) = repository
@@ -391,6 +398,7 @@ impl GitLogPanel {
                 .flat_map(|commit| commit.tag_names())
                 .map(|name| format!("refs/tags/{name}").into())
                 .collect();
+            graph.update(cx, |graph, _| graph.set_log_tags(&self.references.tags));
         }
     }
 
