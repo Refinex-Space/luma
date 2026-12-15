@@ -473,6 +473,7 @@ Chevron	箭头
 Choose CA certificate	选择 CA 证书
 Choose CSV or JSON	选择 CSV 或 JSON
 Choose File or Folder…	选择文件或文件夹…
+Choose Thread Type	选择会话类型
 Choose Which Changes to Show	选择要显示的更改
 Choose a CSV or JSON file	请选择 CSV 或 JSON 文件
 Choose a Plan	选择套餐
@@ -2549,6 +2550,7 @@ Open Project Settings	打开项目设置
 Open Project Settings File	打开项目设置文件
 Open Project in New Window	在新窗口中打开项目
 Open Project in This Window	在当前窗口打开项目
+Open Project to Choose Thread Type…	打开项目以选择会话类型…
 Open Raw Log File	打开原始日志文件
 Open Recent Project	打开最近的项目
 Open Recent…	打开最近的项目…

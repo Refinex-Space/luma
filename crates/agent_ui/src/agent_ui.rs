@@ -67,7 +67,8 @@ use workspace::Workspace;
 use crate::agent_configuration::ManageProfilesModal;
 pub use crate::agent_connection_store::{ActiveAcpConnection, AgentConnectionStore};
 pub use crate::agent_panel::{
-    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
+    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, NewThreadChoice, TerminalId,
+    ThreadTitleRegenerationResult,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::message_editor::MessageEditorEvent;
@@ -637,6 +638,29 @@ pub(crate) fn humanize_token_count(count: u64) -> String {
     }
 }
 
+fn open_agent_registry(
+    workspace: &mut Workspace,
+    _: &zed_actions::AcpRegistry,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let existing = workspace
+        .active_pane()
+        .read(cx)
+        .items()
+        .find_map(|item| item.downcast::<AgentRegistryPage>());
+
+    if let Some(existing) = existing {
+        existing.update(cx, |_, cx| {
+            project::AgentRegistryStore::global(cx).update(cx, |store, cx| store.refresh(cx));
+        });
+        workspace.activate_item(&existing, true, true, window, cx);
+    } else {
+        let registry_page = AgentRegistryPage::new(workspace, window, cx);
+        workspace.add_item_to_active_pane(Box::new(registry_page), None, true, window, cx);
+    }
+}
+
 /// Initializes the `agent` crate.
 pub fn init(
     fs: Arc<dyn Fs>,
@@ -677,35 +701,7 @@ pub fn init(
     terminal_thread_metadata_store::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
-        workspace.register_action(
-            move |workspace: &mut Workspace,
-                  _: &zed_actions::AcpRegistry,
-                  window: &mut Window,
-                  cx: &mut Context<Workspace>| {
-                let existing = workspace
-                    .active_pane()
-                    .read(cx)
-                    .items()
-                    .find_map(|item| item.downcast::<AgentRegistryPage>());
-
-                if let Some(existing) = existing {
-                    existing.update(cx, |_, cx| {
-                        project::AgentRegistryStore::global(cx)
-                            .update(cx, |store, cx| store.refresh(cx));
-                    });
-                    workspace.activate_item(&existing, true, true, window, cx);
-                } else {
-                    let registry_page = AgentRegistryPage::new(workspace, window, cx);
-                    workspace.add_item_to_active_pane(
-                        Box::new(registry_page),
-                        None,
-                        true,
-                        window,
-                        cx,
-                    );
-                }
-            },
-        );
+        workspace.register_action(open_agent_registry);
     })
     .detach();
     cx.observe_new(ManageProfilesModal::register).detach();

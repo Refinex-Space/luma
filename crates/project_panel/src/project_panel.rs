@@ -2465,6 +2465,17 @@ impl ProjectPanel {
             self.clear_drag_state(cx);
             return;
         }
+        if self.state.edit_state.is_none()
+            && self.context_menu.is_none()
+            && self.marked_entries.len() <= 1
+            && self
+                .workspace
+                .upgrade()
+                .is_some_and(|workspace| workspace.read(cx).agent_tool_is_overlay(window))
+        {
+            cx.emit(PanelEvent::Close);
+            return;
+        }
         self.marked_entries.clear();
         cx.notify();
         self.discard_edit_state(window, cx);

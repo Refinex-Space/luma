@@ -7,9 +7,9 @@ description: "How Zed handles multiple projects in windows, including the thread
 
 Zed lets you work on multiple projects in a single window. Projects appear in the threads sidebar on the left, and you can switch between them while keeping your context intact.
 
-Select **Agentic** in the title bar to give the current conversation the main work area. Use **Threads** and **Files** to switch the left sidebar between projects and the file tree. To return to your editor layout, select **Classic**. [Learn how to review changes alongside a conversation](./ai/parallel-agents.md#agentic-workspace).
+Select **Agentic** in the title bar to give the current conversation the main work area. Switch projects and threads on the left. Open **Files** at the top right to browse the active project next to its editor. To return to your editor layout, select **Classic**. [Learn how to review changes alongside a conversation](./ai/parallel-agents.md#agentic-workspace).
 
-In **Threads**, choose **Add Project** above the project list. Pick a recent project or open a local or remote folder. Select a project name to switch to its last active workspace, or select its folder icon to fold the group without switching projects. With a project header selected, press `Enter` to switch or use the left and right arrow keys to collapse and expand.
+Choose **Add Project** above the project list. Pick a recent project or open a local or remote folder. Select a project name to switch to its last active workspace, or select its folder icon to fold the group without switching projects. With a project header selected, press `Enter` to switch or use the left and right arrow keys to collapse and expand.
 
 ## How Projects Open
 

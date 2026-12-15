@@ -252,6 +252,11 @@ impl Render for TitleBar {
         let navigation_open =
             workspace.is_some_and(|workspace| workspace.agent_navigation_visible(window));
         let editor_open = workspace.is_some_and(Workspace::agent_editor_open);
+        let agent_tools = workspace
+            .filter(|state| state.is_agent_mode())
+            .map(|state| {
+                state.render_agent_tool_controls(width == workbench::TitleBarWidth::Wide, cx)
+            });
 
         let mut project_name = None;
         let mut repository = None;
@@ -411,6 +416,7 @@ impl Render for TitleBar {
                         .children(self.render_layout_controls(width, cx))
                         .when(agent_mode, |row| {
                             row.child(self.agent_editor_button(editor_open))
+                                .children(agent_tools)
                         })
                         .child(self.render_call_controls(window, cx))
                         .children(self.render_connection_status(status, cx))
@@ -1448,9 +1454,13 @@ mod tests {
             let switcher = cx.debug_bounds("titlebar-workspace-modes").expect("modes");
             let layout = cx.debug_bounds("titlebar-layout-controls").expect("layout");
             let editor = cx.debug_bounds("titlebar-agent-editor").expect("editor");
+            let tools = cx
+                .debug_bounds("agent-tool-controls")
+                .expect("file tree and tools");
             let account = cx.debug_bounds("github-button").expect("account");
             assert!(search.right() <= switcher.left() && switcher.right() <= layout.left());
             assert!(layout.right() <= editor.left() && editor.right() <= account.left());
+            assert!(editor.right() <= tools.left() && tools.right() <= account.left());
             assert!(account.right() <= width);
             if width <= px(640.) {
                 assert!(switcher.size.width < modes.size.width);
@@ -1462,6 +1472,7 @@ mod tests {
         assert!(!workspace.read_with(cx, |workspace, _| workspace.is_agent_mode()));
         assert!(cx.debug_bounds("titlebar-agent-navigation").is_none());
         assert!(cx.debug_bounds("titlebar-agent-editor").is_none());
+        assert!(cx.debug_bounds("agent-tool-controls").is_none());
 
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store.update_user_settings(cx, |settings| {

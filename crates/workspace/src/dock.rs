@@ -791,7 +791,7 @@ impl Dock {
                     let focus = panel.clone();
                     window.defer(cx, move |window, cx| {
                         workspace.update(cx, |workspace, cx| {
-                            if workspace.is_agent_mode() {
+                            if workspace.is_agent_mode() && workspace.owns_window_chrome() {
                                 workspace.route_agent_panel(
                                     T::persistent_name(),
                                     &event,

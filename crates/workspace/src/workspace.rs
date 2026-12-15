@@ -5089,6 +5089,8 @@ impl Workspace {
             } else if T::persistent_name() == agent_workspace::AGENT_PANEL {
                 self.show_agent_editor(window, cx);
                 self.active_pane.focus_handle(cx).focus(window, cx);
+            } else if self.agent_tool_is_overlay(window) {
+                self.route_agent_panel(T::persistent_name(), &dock::PanelEvent::Close, window, cx);
             } else {
                 self.fallback_focus_handle(window, cx).focus(window, cx);
             }
@@ -5441,7 +5443,7 @@ impl Workspace {
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
         let reveal_agent_editor = self.is_agent_mode()
             && activate
-            && (focus_item || allow_preview || self.agent_tool_visible(window));
+            && (focus_item || allow_preview || self.agent_tool_visible());
         let reveal_if_open = pane.is_none() && WorkspaceSettings::get_global(cx).reveal_if_open;
         let requested_pane = pane.unwrap_or_else(|| {
             self.last_active_center_pane.clone().unwrap_or_else(|| {

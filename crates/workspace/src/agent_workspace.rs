@@ -18,7 +18,8 @@ pub(super) struct AgentWorkspace {
     classic: Option<EditorState>,
     previous_editor: Option<EditorState>,
     requested: Option<bool>,
-    navigation: Option<&'static str>,
+    tool: Option<&'static str>,
+    tool_width: Option<Pixels>,
     collapsed: bool,
     drawer: bool,
     editor: bool,
@@ -178,37 +179,70 @@ impl EditorState {
 struct Layout {
     drawer: bool,
     navigation: bool,
+    navigation_width: Pixels,
+    tool_overlay: bool,
+    tool_width: Pixels,
     conversation: bool,
     editor: bool,
 }
 
 impl AgentWorkspace {
     fn layout(&self, width: Pixels) -> Layout {
-        let editor = self.editor;
-        let drawer = width < px(604.) || (editor && width < px(1176.));
+        let conversation = !self.editor || (!self.expanded && width >= px(850.));
+        let min_work = if conversation && self.editor {
+            px(850.)
+        } else {
+            px(390.)
+        };
+        let tool_overlay = self.tool.is_some() && width < min_work + px(236.);
+        let reserved = if self.tool.is_some() && !tool_overlay {
+            px(236.)
+        } else {
+            px(0.)
+        };
+        let drawer = width < px(604.)
+            || (self.editor && width < px(1176.))
+            || width < min_work + px(208.) + reserved;
+        let navigation = if drawer {
+            self.drawer
+        } else {
+            !self.collapsed && !self.expanded
+        };
+        let navigation_width = self.navigation_width.unwrap_or(px(236.)).clamp(
+            px(208.),
+            if drawer {
+                px(420.).min((width - px(48.)).max(px(208.)))
+            } else {
+                (width - min_work - reserved).clamp(px(208.), px(420.))
+            },
+        );
+        let left = if navigation && !drawer {
+            navigation_width
+        } else {
+            px(0.)
+        };
+        let tool_width = if self.tool.is_none() {
+            px(0.)
+        } else if tool_overlay {
+            self.tool_width
+                .unwrap_or(px(280.))
+                .clamp(px(236.), px(420.))
+                .min((width - px(48.)).max(px(0.)))
+        } else {
+            self.tool_width.unwrap_or(px(280.)).clamp(
+                px(236.),
+                (width - left - min_work).clamp(px(236.), px(540.)),
+            )
+        };
         Layout {
             drawer,
-            navigation: if drawer {
-                self.drawer
-            } else {
-                !self.collapsed && !self.expanded
-            },
-            conversation: !editor || (!self.expanded && width >= px(850.)),
-            editor,
+            navigation,
+            navigation_width,
+            tool_overlay,
+            tool_width,
+            conversation,
+            editor: self.editor,
         }
-    }
-
-    fn navigation_width(&self, width: Pixels) -> Pixels {
-        let max = (width
-            - if self.editor && width >= px(1176.) {
-                px(850.)
-            } else {
-                px(390.)
-            })
-        .clamp(px(208.), px(420.));
-        self.navigation_width
-            .unwrap_or(px(236.))
-            .clamp(px(208.), max)
     }
 
     fn split_fraction(&self, available: Pixels) -> f32 {
@@ -266,8 +300,16 @@ impl Workspace {
                 .navigation
     }
 
-    pub(super) fn agent_tool_visible(&self, window: &Window) -> bool {
-        self.agent_workspace.navigation.is_some() && self.agent_navigation_visible(window)
+    pub(super) fn agent_tool_visible(&self) -> bool {
+        self.is_agent_mode() && self.agent_workspace.tool.is_some()
+    }
+
+    pub fn agent_tool_is_overlay(&self, window: &Window) -> bool {
+        self.is_agent_mode()
+            && self
+                .agent_workspace
+                .layout(window.viewport_size().width)
+                .tool_overlay
     }
 
     pub fn agent_conversation_visible(&self) -> bool {
@@ -280,8 +322,11 @@ impl Workspace {
 
     fn named_panel(&self, name: &str, cx: &App) -> Option<Arc<dyn PanelHandle>> {
         self.all_docks().into_iter().find_map(|dock| {
-            dock.read(cx)
-                .panels()
+            let dock = dock.read(cx);
+            if dock.position() == DockPosition::Bottom && name != AGENT_PANEL {
+                return None;
+            }
+            dock.panels()
                 .find(|p| p.persistent_name() == name && p.enabled(cx))
                 .cloned()
         })
@@ -352,7 +397,7 @@ impl Workspace {
             panel.set_agent_workspace_active(true, window, cx);
             if let Some(tool) = self
                 .agent_workspace
-                .navigation
+                .tool
                 .and_then(|name| self.named_panel(name, cx))
             {
                 tool.set_active(true, window, cx);
@@ -374,7 +419,7 @@ impl Workspace {
             }
             self.agent_workspace.drawer = false;
             self.agent_workspace.previous_editor = Some(EditorState::capture(self, window, cx));
-            self.deactivate_agent_navigation(window, cx);
+            self.deactivate_agent_tool(window, cx);
             classic.restore(self, window, cx);
             self.fit_side_docks(None, window, cx);
         }
@@ -396,11 +441,21 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn show_agent_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_agent_mode() && (!self.agent_workspace.editor || self.agent_workspace.drawer) {
+    pub fn show_agent_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_agent_mode() {
+            return;
+        }
+        if !self.agent_workspace.editor || self.agent_workspace.drawer {
             self.agent_workspace.editor = true;
             self.agent_workspace.drawer = false;
             cx.notify();
+        }
+        self.dismiss_overlay_tool(window, cx);
+    }
+
+    fn dismiss_overlay_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent_tool_is_overlay(window) {
+            self.select_agent_tool(None, window, cx);
         }
     }
 
@@ -417,6 +472,7 @@ impl Workspace {
     }
 
     fn focus_agent_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_agent_tool(None, window, cx);
         self.agent_workspace.editor = false;
         self.agent_workspace.expanded = false;
         self.agent_workspace.drawer = false;
@@ -432,6 +488,9 @@ impl Workspace {
         }
         let layout = self.agent_workspace.layout(window.viewport_size().width);
         if layout.drawer {
+            if !layout.navigation {
+                self.dismiss_overlay_tool(window, cx);
+            }
             self.agent_workspace.drawer = !layout.navigation;
         } else {
             self.agent_workspace.expanded = false;
@@ -443,10 +502,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn deactivate_agent_navigation(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn deactivate_agent_tool(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(panel) = self
             .agent_workspace
-            .navigation
+            .tool
             .and_then(|name| self.named_panel(name, cx))
             && !self.all_docks().iter().any(|d| {
                 d.read(cx)
@@ -458,23 +517,48 @@ impl Workspace {
         }
     }
 
-    pub(super) fn select_agent_navigation(
+    fn select_agent_tool(
         &mut self,
         name: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_workspace.navigation != name {
-            self.deactivate_agent_navigation(window, cx);
-            self.agent_workspace.navigation = name;
-            if let Some(panel) = name.and_then(|name| self.named_panel(name, cx)) {
-                panel.set_active(true, window, cx);
-            }
+        if name == self.agent_workspace.tool || !self.is_agent_mode() {
+            return;
         }
-        if !self.agent_navigation_visible(window) {
-            self.toggle_agent_navigation(window, cx);
+        let panel = name.and_then(|name| self.named_panel(name, cx));
+        if name.is_some() && panel.is_none() {
+            return;
+        }
+        self.deactivate_agent_tool(window, cx);
+        self.agent_workspace.tool = name;
+        if let Some(panel) = panel {
+            self.agent_workspace.drawer = false;
+            panel.set_active(true, window, cx);
         }
         cx.notify();
+    }
+
+    fn close_agent_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_agent_tool(None, window, cx);
+        self.fallback_focus_handle(window, cx).focus(window, cx);
+    }
+
+    fn toggle_agent_tool(
+        &mut self,
+        name: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_agent_mode() || !self.owns_window_chrome() {
+            return;
+        }
+        if self.agent_workspace.tool == Some(name) {
+            self.close_agent_tool(window, cx);
+        } else if let Some(panel) = self.named_panel(name, cx) {
+            self.select_agent_tool(Some(name), window, cx);
+            panel.activation_focus_handle(cx).focus(window, cx);
+        }
     }
 
     pub(super) fn route_agent_panel(
@@ -488,6 +572,7 @@ impl Workspace {
             match event {
                 PanelEvent::ZoomIn => self.focus_agent_conversation(window, cx),
                 PanelEvent::Activate => {
+                    self.dismiss_overlay_tool(window, cx);
                     self.agent_workspace.drawer = false;
                     if !self.agent_conversation_visible() {
                         self.focus_agent_conversation(window, cx);
@@ -502,11 +587,9 @@ impl Workspace {
                 PanelEvent::ZoomOut => {}
             }
         } else if matches!(event, PanelEvent::Activate | PanelEvent::ZoomIn) {
-            self.select_agent_navigation(Some(name), window, cx);
-        } else if matches!(event, PanelEvent::Close)
-            && self.agent_workspace.navigation == Some(name)
-        {
-            self.select_agent_navigation(None, window, cx);
+            self.select_agent_tool(Some(name), window, cx);
+        } else if matches!(event, PanelEvent::Close) && self.agent_workspace.tool == Some(name) {
+            self.close_agent_tool(window, cx);
         }
     }
 
@@ -529,6 +612,7 @@ impl Workspace {
 enum Splitter {
     Navigation,
     Conversation,
+    Tool,
 }
 
 impl Render for Splitter {
@@ -546,6 +630,7 @@ impl Workspace {
         let id = match splitter {
             Splitter::Navigation => "agent-nav-splitter",
             Splitter::Conversation => "agent-editor-splitter",
+            Splitter::Tool => "agent-tool-splitter",
         };
         deferred(
             div()
@@ -553,10 +638,18 @@ impl Workspace {
                 .absolute()
                 .h_full()
                 .top_0()
-                .right(px(-3.))
-                .w(px(6.))
+                .map(|handle| match splitter {
+                    Splitter::Tool => handle.left(px(-5.)),
+                    _ => handle.right(px(-5.)),
+                })
+                .w(px(10.))
+                .group(id)
+                .flex()
+                .justify_center()
                 .cursor_col_resize()
-                .hover(|style| style.bg(cx.theme().colors().border_focused.opacity(0.55)))
+                .child(div().w_px().h_full().group_hover(id, |line| {
+                    line.bg(cx.theme().colors().icon_accent.opacity(0.72))
+                }))
                 .on_drag(splitter, |dragged, _, _, cx| {
                     cx.stop_propagation();
                     cx.new(|_| *dragged)
@@ -571,6 +664,7 @@ impl Workspace {
                                     this.agent_workspace.navigation_width = None
                                 }
                                 Splitter::Conversation => this.agent_workspace.split = None,
+                                Splitter::Tool => this.agent_workspace.tool_width = None,
                             }
                             cx.notify();
                         }
@@ -581,127 +675,119 @@ impl Workspace {
         )
     }
 
-    fn render_agent_navigation(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let state = &self.agent_workspace;
-        let layout = state.layout(window.viewport_size().width);
+    pub fn render_agent_tool_controls(&self, show_label: bool, cx: &App) -> gpui::Div {
+        let active = self.agent_workspace.tool;
+        let workspace = self.weak_self.clone();
+        let files_open = active == Some(PROJECT_PANEL);
+        let label = ui::t("Files");
+        let files = ui::ButtonLike::new("agent-files")
+            .aria_label(label)
+            .aria_expanded(files_open)
+            .tab_index(0isize)
+            .toggle_state(files_open)
+            .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+            .disabled(self.named_panel(PROJECT_PANEL, cx).is_none())
+            .child(
+                Icon::new(IconName::FileTree)
+                    .size(IconSize::Small)
+                    .color(if files_open {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    }),
+            )
+            .when(show_label, |button| {
+                button.child(Label::new(label).size(LabelSize::Small))
+            })
+            .tooltip(Tooltip::for_action_title(
+                label,
+                &zed_actions::project_panel::ToggleFocus,
+            ))
+            .on_click(move |_, window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.toggle_agent_tool(PROJECT_PANEL, window, cx)
+                    })
+                    .log_err();
+            });
+        let workspace = self.weak_self.clone();
+        let tools = PopoverMenu::new("agent-tools-menu")
+            .trigger_with_tooltip(
+                IconButton::new("agent-more-tools", IconName::Ellipsis)
+                    .tab_index(0isize)
+                    .aria_label(ui::t("Tool Windows"))
+                    .icon_color(if active.is_some() && !files_open {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    }),
+                Tooltip::text(ui::t("Tool Windows")),
+            )
+            .anchor(gpui::Anchor::TopRight)
+            .menu(move |window, cx| {
+                let owner = workspace.upgrade()?;
+                Some(ContextMenu::build(
+                    window,
+                    cx,
+                    move |mut menu, window, cx| {
+                        let state = owner.read(cx);
+                        for dock in state.all_docks() {
+                            let dock = dock.read(cx);
+                            if dock.position() == DockPosition::Bottom {
+                                continue;
+                            }
+                            for panel in dock.panels() {
+                                let name = panel.persistent_name();
+                                if matches!(name, AGENT_PANEL | PROJECT_PANEL) || !panel.enabled(cx)
+                                {
+                                    continue;
+                                }
+                                let handle = owner.downgrade();
+                                menu = menu.toggleable_entry(
+                                    panel.icon_tooltip(window, cx).unwrap_or(name),
+                                    active == Some(name),
+                                    IconPosition::Start,
+                                    Some(panel.toggle_action(window, cx)),
+                                    move |window, cx| {
+                                        handle
+                                            .update(cx, |workspace, cx| {
+                                                workspace.toggle_agent_tool(name, window, cx)
+                                            })
+                                            .log_err();
+                                    },
+                                );
+                            }
+                        }
+                        menu.separator().action(
+                            ui::t("Project Search"),
+                            Box::new(crate::DeploySearch::default()),
+                        )
+                    },
+                ))
+            });
+        h_flex()
+            .debug_selector(|| "agent-tool-controls".into())
+            .flex_none()
+            .gap_0p5()
+            .child(files)
+            .child(tools)
+    }
+
+    fn render_agent_navigation(&self, layout: Layout, cx: &mut Context<Self>) -> gpui::Div {
         let threads = self
             .multi_workspace()
             .and_then(|multi| multi.upgrade())
             .and_then(|multi| multi.read(cx).sidebar().map(|sidebar| sidebar.to_any()));
-        let selected = state
-            .navigation
-            .or_else(|| threads.is_none().then_some(PROJECT_PANEL));
-        let selected_panel = selected.and_then(|name| self.named_panel(name, cx));
-        let content = selected_panel
-            .as_ref()
-            .map(|panel| panel.to_any())
-            .or(threads);
-        let tab = |id: &'static str, name, icon, title: &'static str| {
-            let active = selected == name;
-            v_flex()
-                .h_full()
-                .justify_center()
-                .border_b_2()
-                .border_color(if active {
-                    cx.theme().colors().icon_accent
-                } else {
-                    gpui::transparent_black()
-                })
-                .child(
-                    Button::new(id, title)
-                        .start_icon(Icon::new(icon).size(IconSize::Small))
-                        .tab_index(0isize)
-                        .color(if active { Color::Default } else { Color::Muted })
-                        .on_click(cx.listener(move |workspace, _, window, cx| {
-                            workspace.select_agent_navigation(name, window, cx);
-                        })),
-                )
-        };
-        let menu = {
-            let workspace = cx.weak_entity();
-            PopoverMenu::new("agent-navigation-menu")
-                .trigger_with_tooltip(
-                    IconButton::new("agent-more-tools", IconName::Ellipsis)
-                        .tab_index(0isize)
-                        .aria_label(ui::t("Tool Windows")),
-                    Tooltip::text(ui::t("Tool Windows")),
-                )
-                .menu(move |window, cx| {
-                    let workspace = workspace.upgrade()?;
-                    Some(ContextMenu::build(
-                        window,
-                        cx,
-                        move |mut menu, window, cx| {
-                            for dock in workspace.read(cx).all_docks() {
-                                let dock = dock.read(cx);
-                                if dock.position() == DockPosition::Bottom {
-                                    continue;
-                                }
-                                for panel in dock.panels() {
-                                    if !matches!(
-                                        panel.persistent_name(),
-                                        AGENT_PANEL | PROJECT_PANEL
-                                    ) && panel.enabled(cx)
-                                    {
-                                        let label = panel
-                                            .icon_tooltip(window, cx)
-                                            .unwrap_or_else(|| panel.persistent_name());
-                                        menu = menu.action(label, panel.toggle_action(window, cx));
-                                    }
-                                }
-                            }
-                            menu.separator().action(
-                                ui::t("Project Search"),
-                                Box::new(crate::DeploySearch::default()),
-                            )
-                        },
-                    ))
-                })
-        };
-        let colors = cx.theme().colors();
-        let header = h_flex()
-            .w_full()
-            .h(px(40.))
-            .flex_none()
-            .px_2()
-            .gap_1()
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(tab(
-                "agent-threads",
-                None,
-                IconName::Thread,
-                ui::t("Threads"),
-            ))
-            .child(tab(
-                "agent-files",
-                Some(PROJECT_PANEL),
-                IconName::FileTree,
-                ui::t("Files"),
-            ))
-            .child(div().flex_1())
-            .child(menu);
-        let width = state.navigation_width(window.viewport_size().width);
-        let background = colors.panel_background;
-        let border = colors.border;
         let mut nav = v_flex()
+            .debug_selector(|| "agent-conversation-navigation".into())
             .relative()
             .h_full()
-            .w(width)
+            .w(layout.navigation_width)
             .flex_none()
             .border_r_1()
-            .border_color(border)
-            .bg(background)
-            .child(header)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .children(content),
-            );
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().panel_background)
+            .child(div().size_full().overflow_hidden().children(threads));
         if layout.drawer {
             nav = nav
                 .absolute()
@@ -716,21 +802,63 @@ impl Workspace {
         nav
     }
 
+    fn render_agent_tool(&self, layout: Layout, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let panel = self.named_panel(self.agent_workspace.tool?, cx)?;
+        let area = v_flex()
+            .debug_selector(|| "agent-tools-right".into())
+            .relative()
+            .h_full()
+            .w(layout.tool_width)
+            .flex_none()
+            .border_l_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().panel_background)
+            .child(div().size_full().overflow_hidden().child(panel.to_any()));
+        Some(if layout.tool_overlay {
+            area.absolute()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .occlude()
+                .shadow_lg()
+        } else {
+            area.child(self.agent_splitter(Splitter::Tool, cx))
+        })
+    }
+
     pub(super) fn render_agent_workspace(
         &self,
         render_cx: &PaneRenderContext,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        if let Some(name) = self.agent_workspace.tool
+            && self.named_panel(name, cx).is_none()
+        {
+            // Settings can disable a tool or move its panel to the bottom dock.
+            cx.defer_in(window, move |workspace, window, cx| {
+                if workspace.is_agent_mode()
+                    && workspace.agent_workspace.tool == Some(name)
+                    && workspace.named_panel(name, cx).is_none()
+                {
+                    workspace.select_agent_tool(None, window, cx);
+                }
+            });
+        }
         let state = &self.agent_workspace;
         let width = window.viewport_size().width;
         let layout = state.layout(width);
         let nav_width = if layout.navigation && !layout.drawer {
-            state.navigation_width(width)
+            layout.navigation_width
         } else {
             px(0.)
         };
-        let fraction = state.split_fraction(width - nav_width);
+        let tool_width = if layout.tool_overlay {
+            px(0.)
+        } else {
+            layout.tool_width
+        };
+        let fraction = state.split_fraction(width - nav_width - tool_width);
         let colors = cx.theme().colors();
         let border = colors.border;
         let background = colors.editor_background;
@@ -742,14 +870,25 @@ impl Workspace {
             .w_full()
             .overflow_hidden()
             .bg(background)
-            .when(layout.drawer && layout.navigation, |row| {
-                row.on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                        this.toggle_agent_navigation(window, cx);
-                        cx.stop_propagation();
-                    }
-                }))
-            })
+            .when(
+                layout.tool_overlay || (layout.drawer && layout.navigation),
+                |row| {
+                    row.on_key_down(cx.listener(
+                        move |this, event: &gpui::KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape"
+                                && !event.keystroke.modifiers.modified()
+                            {
+                                if layout.drawer && layout.navigation {
+                                    this.toggle_agent_navigation(window, cx);
+                                } else {
+                                    this.close_agent_tool(window, cx);
+                                }
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                },
+            )
             .on_drag_move(
                 cx.listener(move |workspace, e: &DragMoveEvent<Splitter>, _, cx| {
                     let width = workspace.bounds.size.width;
@@ -759,15 +898,20 @@ impl Workspace {
                             workspace.agent_workspace.navigation_width = Some(position)
                         }
                         Splitter::Conversation => {
-                            workspace.agent_workspace.split =
-                                Some((position - nav_width) / (width - nav_width).max(px(1.)))
+                            workspace.agent_workspace.split = Some(
+                                (position - nav_width)
+                                    / (width - nav_width - tool_width).max(px(1.)),
+                            )
+                        }
+                        Splitter::Tool => {
+                            workspace.agent_workspace.tool_width = Some(width - position)
                         }
                     }
                     cx.notify();
                 }),
             );
         if layout.navigation && !layout.drawer {
-            row = row.child(self.render_agent_navigation(window, cx));
+            row = row.child(self.render_agent_navigation(layout, cx));
         }
         let mut work = h_flex().h_full().flex_1().min_w_0().overflow_hidden();
         if layout.conversation
@@ -852,36 +996,63 @@ impl Workspace {
                         })),
                 );
             work = work.child(
-                v_flex().flex_1().min_w_0().h_full().child(controls).child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(self.render_center(render_cx, window, cx)),
-                ),
+                v_flex()
+                    .debug_selector(|| "agent-editor-region".into())
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(controls)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(self.render_center(render_cx, window, cx)),
+                    ),
             );
         }
         row = row.child(work);
-        if layout.navigation && layout.drawer {
-            row = row
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(gpui::black().opacity(0.22))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
+        let left_overlay = layout.navigation && layout.drawer;
+        if !layout.tool_overlay {
+            row = row.children(self.render_agent_tool(layout, cx));
+        }
+        if left_overlay || layout.tool_overlay {
+            row = row.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(gpui::black().opacity(0.22))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            if left_overlay {
                                 this.toggle_agent_navigation(window, cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
-                )
-                .child(self.render_agent_navigation(window, cx));
+                            } else {
+                                this.close_agent_tool(window, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+            if left_overlay {
+                row = row.child(self.render_agent_navigation(layout, cx));
+            } else {
+                row = row.children(self.render_agent_tool(layout, cx));
+            }
         }
         v_flex()
             .size_full()
+            .when(self.titlebar_item.is_none(), |column| {
+                column.child(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .px_2()
+                        .py_1()
+                        .child(self.render_agent_tool_controls(true, cx)),
+                )
+            })
             .child(row)
             .child(div().w_full().children(self.render_dock(
                 DockPosition::Bottom,
@@ -903,6 +1074,47 @@ mod tests {
     use fs::FakeFs;
     use gpui::{TestAppContext, size};
     use project::Project;
+
+    #[test]
+    fn right_tool_never_squeezes_the_editor_or_overrides_left_preference() {
+        let state = AgentWorkspace {
+            tool: Some(PROJECT_PANEL),
+            editor: true,
+            navigation_width: Some(px(420.)),
+            tool_width: Some(px(520.)),
+            ..Default::default()
+        };
+        for width in [
+            520., 735., 848., 850., 1024., 1086., 1176., 1280., 1360., 1520., 2560.,
+        ] {
+            let layout = state.layout(px(width));
+            let left = if layout.navigation && !layout.drawer {
+                layout.navigation_width
+            } else {
+                px(0.)
+            };
+            let right = if layout.tool_overlay {
+                px(0.)
+            } else {
+                layout.tool_width
+            };
+            let work = px(width) - left - right;
+            assert!(
+                work >= if layout.conversation {
+                    px(850.)
+                } else {
+                    px(390.)
+                }
+            );
+            assert_eq!(
+                layout.tool_overlay,
+                width < 626. || (850. ..1086.).contains(&width)
+            );
+        }
+        let wide = state.layout(px(2000.));
+        assert_eq!(wide.navigation_width, px(420.));
+        assert_eq!(wide.tool_width, px(520.));
+    }
 
     #[test]
     fn responsive_layout_preserves_explicit_choices() {
@@ -1054,6 +1266,47 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(second.read_with(cx, |workspace, _| workspace.is_agent_mode()));
+    }
+
+    #[gpui::test]
+    async fn agent_workspace_tools_are_independent_of_threads_and_docks(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(1520.), px(900.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+            let tool = cx.new(|cx| TestPanel::new(DockPosition::Left, 1, cx));
+            workspace.add_panel(agent, window, cx);
+            workspace.add_panel(tool, window, cx);
+            workspace.set_agent_mode(true, window, cx);
+            workspace.toggle_agent_navigation(window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.agent_navigation_visible(window));
+            assert!(workspace.agent_tool_visible());
+            assert!(!workspace.left_dock.read(cx).is_open());
+            workspace.show_agent_editor(window, cx);
+            workspace.toggle_agent_navigation(window, cx);
+        });
+        cx.run_until_parked();
+        let tool = cx.debug_bounds("agent-tools-right").expect("right tool");
+        let editor = cx.debug_bounds("agent-editor-region").expect("editor");
+        assert!(tool.left() >= editor.right() - px(1.));
+        assert_eq!(tool.right(), px(1520.));
+        cx.simulate_resize(size(px(960.), px(800.)));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.agent_tool_visible());
+            workspace.show_agent_editor(window, cx);
+            assert!(!workspace.agent_tool_visible());
+            assert!(workspace.agent_editor_open());
+            workspace.set_agent_mode(false, window, cx);
+            assert!(!workspace.left_dock.read(cx).is_open());
+        });
     }
 
     #[gpui::test]

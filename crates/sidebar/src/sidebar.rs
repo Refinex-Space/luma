@@ -20,7 +20,7 @@ use agent_ui::threads_archive_view::{
 use agent_ui::{
     AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentThreadSource,
     ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, NewTerminalThread,
-    NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
+    NewThread, NewThreadChoice, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
     ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
@@ -117,10 +117,10 @@ enum SerializedSidebarView {
     History,
 }
 
-#[derive(Clone, Copy)]
 enum NewEntryTarget {
     LastCreatedKind,
     Terminal,
+    ShowMenu,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -970,6 +970,7 @@ pub struct Sidebar {
     view: SidebarView,
     restoring_tasks: HashMap<agent_ui::ThreadId, Task<()>>,
     recent_projects_popover_handle: PopoverMenuHandle<SidebarRecentProjects>,
+    pending_thread_menu: Option<WeakEntity<Workspace>>,
     project_header_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     project_header_new_thread_menu_handles: HashMap<usize, PopoverMenuHandle<ContextMenu>>,
     worktree_default_branches: HashMap<ProjectGroupKey, DefaultBranchCache>,
@@ -1023,6 +1024,7 @@ impl Sidebar {
             window,
             |this, _multi_workspace, event: &MultiWorkspaceEvent, window, cx| match event {
                 MultiWorkspaceEvent::ActiveWorkspaceChanged { .. } => {
+                    this.pending_thread_menu = None;
                     this.sync_active_entry_from_active_workspace(cx);
                     this.replace_archived_panel_thread(window, cx);
                     this.schedule_update_entries(false, cx);
@@ -1147,6 +1149,7 @@ impl Sidebar {
             view: SidebarView::default(),
             restoring_tasks: HashMap::new(),
             recent_projects_popover_handle: PopoverMenuHandle::default(),
+            pending_thread_menu: None,
             project_header_menu_handles: HashMap::new(),
             project_header_new_thread_menu_handles: HashMap::new(),
             worktree_default_branches: HashMap::new(),
@@ -1559,11 +1562,21 @@ impl Sidebar {
             return;
         };
 
+        if matches!(target, NewEntryTarget::ShowMenu)
+            && (!self.in_agent_workspace(cx)
+                || multi_workspace
+                    .read(cx)
+                    .group_state_by_key(project_group_key)
+                    .is_none())
+        {
+            return;
+        }
         let path_list = project_group_key.path_list().clone();
         let host = project_group_key.host().cloned();
         let provisional_key = Some(project_group_key.clone());
         let active_workspace = multi_workspace.read(cx).workspace().clone();
 
+        let modal_workspace = active_workspace.clone();
         let task = multi_workspace.update(cx, |this, cx| {
             this.find_or_create_workspace(
                 path_list,
@@ -1578,11 +1591,22 @@ impl Sidebar {
             )
         });
 
+        let key = project_group_key.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let workspace = task.await?;
+            let result = task.await;
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            let workspace = result?;
             this.update_in(cx, |this, window, cx| match target {
                 NewEntryTarget::LastCreatedKind => this.create_new_entry(&workspace, window, cx),
                 NewEntryTarget::Terminal => this.create_new_terminal(&workspace, window, cx),
+                NewEntryTarget::ShowMenu => {
+                    if this.is_active_workspace(&workspace, cx)
+                        && workspace.read(cx).project_group_key(cx) == key
+                    {
+                        this.pending_thread_menu = Some(workspace.downgrade());
+                        cx.notify();
+                    }
+                }
             })?;
             anyhow::Ok(())
         })
@@ -2697,7 +2721,7 @@ impl Sidebar {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .child(label)
-                                    .tooltip(Tooltip::text(project_name)),
+                                    .tooltip(Tooltip::text(project_name.clone())),
                             )
                         } else {
                             row.child(label)
@@ -2767,13 +2791,19 @@ impl Sidebar {
                         h_flex()
                             .gap_px()
                             .pr_1p5()
-                            .child(self.render_new_thread_button(
-                                ix,
-                                id_prefix,
-                                key,
-                                &group_name,
-                                cx,
-                            ))
+                            .child(
+                                div()
+                                    .debug_selector(|| {
+                                        format!("{id_prefix}project-new-thread-{project_name}")
+                                    })
+                                    .child(self.render_new_thread_button(
+                                        ix,
+                                        id_prefix,
+                                        key,
+                                        &group_name,
+                                        cx,
+                                    )),
+                            )
                             .child(self.render_project_header_ellipsis_menu(
                                 ix,
                                 id_prefix,
@@ -2845,6 +2875,7 @@ impl Sidebar {
         group_name: &SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let embedded = self.in_agent_workspace(cx);
         let focus_handle = self.focus_handle.clone();
 
         let menu_handle = self
@@ -2858,6 +2889,12 @@ impl Sidebar {
             SharedString::from(format!("{id_prefix}project-header-new-thread-{ix}")),
             IconName::Plus,
         )
+        .when(embedded, |button| {
+            button
+                .aria_label(ui::t("Choose Thread Type"))
+                .aria_expanded(is_menu_open)
+                .tab_index(0isize)
+        })
         .when(!is_menu_open && !self.has_filter_query(cx), |button| {
             let color = cx.theme().colors();
             button
@@ -2868,18 +2905,15 @@ impl Sidebar {
         .icon_size(IconSize::Small)
         .when(!is_menu_open, |this| this.visible_on_hover(group_name));
 
-        let open_workspaces = self
-            .multi_workspace
-            .upgrade()
-            .map(|mw| {
-                mw.read(cx)
+        if !embedded
+            && !self.multi_workspace.upgrade().is_some_and(|multi| {
+                multi
+                    .read(cx)
                     .workspaces_for_project_group(key, cx)
-                    .map(Entity::downgrade)
-                    .collect::<Vec<_>>()
+                    .next()
+                    .is_some()
             })
-            .unwrap_or_default();
-
-        if open_workspaces.is_empty() {
+        {
             let key = key.clone();
             return button
                 .tooltip(move |_, cx| {
@@ -2908,43 +2942,112 @@ impl Sidebar {
         }
 
         let this = cx.weak_entity();
-        let key = key.clone();
-
         PopoverMenu::new(SharedString::from(format!(
             "{id_prefix}project-header-new-thread-menu-{ix}"
         )))
         .with_handle(menu_handle)
-        .trigger_with_tooltip(button, move |_, cx| {
-            Tooltip::for_action_in(
-                ui::t("Start New Agent Thread"),
-                &NewThread,
-                &focus_handle,
-                cx,
-            )
-        })
-        .anchor(gpui::Anchor::TopLeft)
-        .on_open(Rc::new({
-            let this = this.clone();
-            move |_window, cx| {
-                this.update(cx, |_sidebar, cx| cx.notify()).ok();
-            }
+        .on_open(Rc::new(move |_window, cx| {
+            this.update(cx, |_sidebar, cx| cx.notify()).ok();
         }))
-        .menu(move |window, cx| {
+        .trigger_with_tooltip(button, move |window, cx| {
+            if embedded {
+                Tooltip::text(ui::t("Choose Thread Type"))(window, cx)
+            } else {
+                Tooltip::for_action_in(
+                    ui::t("Start New Agent Thread"),
+                    &NewThread,
+                    &focus_handle,
+                    cx,
+                )
+            }
+        })
+        .menu(self.new_thread_menu(key.clone(), embedded, cx))
+        .anchor(if embedded {
+            gpui::Anchor::TopCenter
+        } else {
+            gpui::Anchor::TopRight
+        })
+        .offset(gpui::point(px(0.), if embedded { px(2.) } else { px(1.) }))
+        .into_any_element()
+    }
+
+    fn open_thread_choice(
+        &mut self,
+        key: &ProjectGroupKey,
+        workspace: &Entity<Workspace>,
+        choice: NewThreadChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        if !self.in_agent_workspace(cx)
+            || !multi
+                .read(cx)
+                .workspaces_for_project_group(key, cx)
+                .any(|candidate| candidate == workspace)
+            || !choice.available_in(workspace.read(cx), cx)
+        {
+            return;
+        }
+        self.set_group_expanded(key, true, cx);
+        self.selection = None;
+        multi.update(cx, |multi, cx| {
+            multi.activate(workspace.clone(), None, window, cx);
+        });
+        workspace.update(cx, |workspace, cx| {
+            choice.open(workspace, AgentThreadSource::Sidebar, window, cx);
+        });
+    }
+
+    fn thread_type_choices(
+        menu: ContextMenu,
+        sidebar: WeakEntity<Self>,
+        key: ProjectGroupKey,
+        workspace: &Entity<Workspace>,
+        cx: &App,
+    ) -> ContextMenu {
+        let target = workspace.downgrade();
+        NewThreadChoice::menu(
+            menu,
+            workspace.read(cx),
+            AgentThreadSource::Sidebar,
+            cx,
+            move |choice, window, cx| {
+                if let Some(workspace) = target.upgrade() {
+                    sidebar
+                        .update(cx, |sidebar, cx| {
+                            sidebar.open_thread_choice(&key, &workspace, choice, window, cx);
+                        })
+                        .ok();
+                }
+            },
+        )
+    }
+
+    fn new_thread_menu(
+        &self,
+        key: ProjectGroupKey,
+        embedded: bool,
+        cx: &Context<Self>,
+    ) -> impl Fn(&mut Window, &mut App) -> Option<Entity<ContextMenu>> + use<> {
+        let this = cx.weak_entity();
+        let multi = self.multi_workspace.clone();
+        move |window, cx| {
             let this = this.clone();
             let key = key.clone();
-            let open_workspaces = open_workspaces
-                .iter()
-                .filter_map(WeakEntity::upgrade)
+            let multi = multi.upgrade()?;
+            let multi = multi.read(cx);
+            let open_workspaces = multi
+                .workspaces_for_project_group(&key, cx)
+                .cloned()
                 .collect::<Vec<_>>();
-            let active_workspace = this
-                .read_with(cx, |sidebar, cx| {
-                    sidebar
-                        .multi_workspace
-                        .upgrade()
-                        .map(|mw| mw.read(cx).workspace().clone())
-                })
-                .ok()
-                .flatten();
+            let active_workspace = Some(multi.workspace().clone());
+            let target = multi
+                .last_active_workspace_for_group(&key, cx)
+                .filter(|workspace| open_workspaces.contains(workspace))
+                .or_else(|| open_workspaces.first().cloned());
             let workspace_labels: Vec<_> = open_workspaces
                 .iter()
                 .map(|workspace| workspace_menu_worktree_labels(workspace, cx))
@@ -2954,6 +3057,33 @@ impl Sidebar {
                 window,
                 cx,
                 move |mut menu, _window, cx| {
+                    if embedded {
+                        let Some(workspace) = target.as_ref() else {
+                            return menu.item(
+                                ContextMenuEntry::new(ui::t("Open Project to Choose Thread Type…"))
+                                    .icon(IconName::FolderOpen)
+                                    .handler(move |window, cx| {
+                                        this.update(cx, |sidebar, cx| {
+                                            sidebar.open_workspace_and_create_entry(
+                                                &key,
+                                                NewEntryTarget::ShowMenu,
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
+                                    }),
+                            );
+                        };
+                        menu = Self::thread_type_choices(
+                            menu,
+                            this.clone(),
+                            key.clone(),
+                            workspace,
+                            cx,
+                        );
+                        menu = menu.separator();
+                    }
                     menu = menu.header(ui::t("New Thread In…"));
 
                     for (workspace_index, (workspace, labels)) in open_workspaces
@@ -2963,6 +3093,30 @@ impl Sidebar {
                         .enumerate()
                     {
                         let is_active_workspace = active_workspace.as_ref() == Some(&workspace);
+                        if embedded {
+                            let label = labels.iter().map(|label| label.text()).join(" • ");
+                            let icon = if target.as_ref() == Some(&workspace) {
+                                IconName::Check
+                            } else {
+                                IconName::GitWorktree
+                            };
+                            let workspace = workspace.downgrade();
+                            let this = this.clone();
+                            let key = key.clone();
+                            menu = menu.submenu_with_icon(label, icon, move |submenu, _, cx| {
+                                let Some(workspace) = workspace.upgrade() else {
+                                    return submenu;
+                                };
+                                Self::thread_type_choices(
+                                    submenu,
+                                    this.clone(),
+                                    key.clone(),
+                                    &workspace,
+                                    cx,
+                                )
+                            });
+                            continue;
+                        }
                         let tooltip = root_paths_tooltip(&workspace.read(cx).root_paths(cx));
                         menu = menu.custom_entry(
                             move |_window, _cx| {
@@ -3107,13 +3261,7 @@ impl Sidebar {
                     menu
                 },
             ))
-        })
-        .anchor(gpui::Anchor::TopRight)
-        .offset(gpui::Point {
-            x: px(0.),
-            y: px(1.),
-        })
-        .into_any_element()
+        }
     }
 
     // Warms `worktree_default_branches` for every open workspace, so the submenu can read the result synchronously when it opens.
@@ -7951,35 +8099,79 @@ impl Sidebar {
         })
     }
 
-    fn render_agent_new_thread(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_agent_new_thread(
+        &mut self,
+        key: ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let label = ui::t("New Thread");
-        div()
-            .debug_selector(|| "sidebar-agent-new-thread".into())
-            .flex_none()
-            .p_3()
+        let picker_label = ui::t("Choose Thread Type");
+        let primary = ui::ButtonLike::new_rounded_left("new-agent-thread")
+            .aria_label(label)
+            .tab_index(0isize)
+            .style(ButtonStyle::Filled)
+            .size(ButtonSize::Large)
+            .full_width()
             .child(
-                ui::ButtonLike::new("new-agent-thread")
-                    .aria_label(label)
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .pl_2()
+                    .gap_2()
+                    .child(Icon::new(IconName::Plus).size(IconSize::Small))
+                    .child(Label::new(label).truncate()),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(workspace) = this.active_workspace(cx) {
+                    if let Some(key) = this.active_project_group_key(cx) {
+                        this.set_group_expanded(&key, true, cx);
+                    }
+                    this.selection = None;
+                    this.create_new_thread(&workspace, window, cx);
+                }
+            }));
+        let picker = PopoverMenu::new("new-agent-thread-type-menu")
+            .when_some(self.pending_thread_menu.take(), |picker, workspace| {
+                let handle = PopoverMenuHandle::default();
+                let multi = self.multi_workspace.clone();
+                window.on_next_frame({
+                    let handle = handle.clone();
+                    move |window, cx| {
+                        if let Some(multi) = multi.upgrade()
+                            && let Some(workspace) = workspace.upgrade()
+                            && multi.read(cx).workspace() == &workspace
+                            && workspace.read(cx).is_agent_mode()
+                        {
+                            handle.show(window, cx);
+                        }
+                    }
+                });
+                picker.with_handle(handle)
+            })
+            .trigger_with_tooltip(
+                ui::ButtonLike::new_rounded_right("new-agent-thread-type")
+                    .aria_label(picker_label)
                     .tab_index(0isize)
                     .style(ButtonStyle::Filled)
                     .size(ButtonSize::Large)
-                    .full_width()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(Icon::new(IconName::Plus).size(IconSize::Small))
-                            .child(Label::new(label)),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(workspace) = this.active_workspace(cx) {
-                            if let Some(key) = this.active_project_group_key(cx) {
-                                this.set_group_expanded(&key, true, cx);
-                            }
-                            this.selection = None;
-                            this.create_new_thread(&workspace, window, cx);
-                        }
-                    })),
+                    .child(Icon::new(IconName::ChevronDown).size(IconSize::Small)),
+                Tooltip::text(picker_label),
+            )
+            .anchor(gpui::Anchor::TopCenter)
+            .offset(gpui::point(px(0.), px(2.)))
+            .menu(self.new_thread_menu(key, true, cx));
+        h_flex()
+            .debug_selector(|| "sidebar-agent-new-thread".into())
+            .flex_none()
+            .p_3()
+            .gap_px()
+            .child(div().min_w_0().flex_1().child(primary))
+            .child(
+                div()
+                    .debug_selector(|| "sidebar-agent-new-thread-menu".into())
+                    .flex_none()
+                    .child(picker),
             )
     }
 
@@ -8583,9 +8775,10 @@ impl Render for Sidebar {
             self.compact_rows = embedded;
             self.list_state.remeasure();
         }
-        let can_start_thread = agent_workspace.is_some_and(|workspace| {
+        let thread_group = agent_workspace.and_then(|workspace| {
             let project = workspace.read(cx).project().read(cx);
-            project.visible_worktrees(cx).next().is_some()
+            project.visible_worktrees(cx).next()?;
+            self.active_project_group_key(cx)
         });
         let ui_font = theme_settings::setup_ui_font(window, cx);
         let sticky_header = self.render_sticky_header(window, cx);
@@ -8686,8 +8879,8 @@ impl Render for Sidebar {
                     .when(!embedded, |this| {
                         this.child(self.render_sidebar_header(no_open_projects, window, cx))
                     })
-                    .when(can_start_thread, |this| {
-                        this.child(self.render_agent_new_thread(cx))
+                    .when_some(thread_group, |this, key| {
+                        this.child(self.render_agent_new_thread(key, window, cx))
                     })
                     .when(embedded, |this| {
                         this.child(self.render_agent_projects_header(cx))

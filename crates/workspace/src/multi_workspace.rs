@@ -521,7 +521,9 @@ impl MultiWorkspace {
     pub fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace().read(cx).is_agent_mode() {
             self.workspace().update(cx, |workspace, cx| {
-                workspace.select_agent_navigation(None, window, cx)
+                if !workspace.agent_navigation_visible(window) {
+                    workspace.toggle_agent_navigation(window, cx);
+                }
             });
             if let Some(sidebar) = &self.sidebar {
                 sidebar.prepare_for_focus(window, cx);

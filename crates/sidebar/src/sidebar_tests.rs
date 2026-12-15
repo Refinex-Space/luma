@@ -3469,6 +3469,28 @@ async fn agent_workspace_refreshes_groups_restored_after_sidebar_mount(cx: &mut 
         assert!(sidebar.is_group_collapsed(&key, cx));
         assert!(matches!(sidebar.contents.entries.first(), Some(ListEntry::ProjectHeader { key: first, .. }) if first == &key));
     });
+    let plus = cx
+        .debug_bounds("project-new-thread-atlas")
+        .expect("closed project plus");
+    cx.simulate_mouse_move(plus.center(), None, Modifiers::none());
+    cx.simulate_click(plus.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert!(
+        cx.debug_bounds(if ui::is_chinese() {
+            "MENU_ITEM-打开项目以选择会话类型…"
+        } else {
+            "MENU_ITEM-Open Project to Choose Thread Type…"
+        })
+        .is_some()
+    );
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_none());
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert_eq!(
+        multi.read_with(cx, |mw, _| mw.workspace().clone()),
+        workspace
+    );
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspaces().count()), 1);
 }
 
 #[gpui::test]
@@ -3541,6 +3563,74 @@ async fn agent_workspace_project_navigation_separates_switch_from_fold(cx: &mut 
     });
     assert!(cx.debug_bounds("agent-add-project").is_some());
     assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), web);
+}
+
+#[gpui::test]
+async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
+    cx: &mut TestAppContext,
+) {
+    let first = init_test_project_with_agent_panel("/studio", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/web", serde_json::json!({"src": {}}))
+        .await;
+    let second = project::Project::test(fs, ["/web".as_ref()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(first, window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    setup_sidebar_closed(&multi, cx);
+    let studio = multi.read_with(cx, |mw, _| mw.workspace().clone());
+    let studio_panel = add_agent_panel(&studio, cx);
+    studio_panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Studio", true, window, cx)
+        })
+        .expect("active studio terminal");
+    studio.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    let web = multi.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(second, window, cx)
+    });
+    let web_panel = add_agent_panel(&web, cx);
+    cx.run_until_parked();
+    let web_thread = web_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx));
+    let plus = cx
+        .debug_bounds("project-new-thread-studio")
+        .expect("studio plus button");
+    let editor_visible = web.read_with(cx, |workspace, _| workspace.agent_editor_open());
+    cx.simulate_mouse_move(plus.center(), None, Modifiers::none());
+    cx.simulate_click(plus.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert_eq!(
+        web.read_with(cx, |workspace, _| workspace.agent_editor_open()),
+        editor_visible
+    );
+    assert_eq!(
+        studio_panel.read_with(cx, |panel, cx| panel.terminals(cx).len()),
+        1
+    );
+    assert!(web_panel.read_with(cx, |panel, cx| panel.terminals(cx).is_empty()));
+    let entry = cx
+        .debug_bounds("MENU_ITEM-Luma Agent")
+        .expect("native choice on inactive project");
+    assert!(entry.left() > px(12.));
+    assert!(
+        cx.debug_bounds(if ui::is_chinese() {
+            "MENU_ITEM-添加更多智能体"
+        } else {
+            "MENU_ITEM-Add More Agents"
+        })
+        .is_some()
+    );
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), web);
+    assert!(studio_panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
+    cx.dispatch_action(SelectFirst);
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), studio);
+    assert!(studio_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx).is_some()));
+    assert_eq!(
+        web_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx)),
+        web_thread
+    );
 }
 
 #[gpui::test]
@@ -3721,6 +3811,25 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     assert!(new_thread.size.width < px(348.));
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
 
+    let picker = cx
+        .debug_bounds("sidebar-agent-new-thread-menu")
+        .expect("thread type picker");
+    cx.simulate_click(picker.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_some());
+    assert_eq!(
+        cx.debug_bounds(if ui::is_chinese() {
+            "MENU_ITEM-终端"
+        } else {
+            "MENU_ITEM-Terminal"
+        })
+        .is_some(),
+        panel.read_with(cx, |panel, cx| panel.supports_terminal(cx)),
+    );
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
+
     cx.simulate_click(new_thread.center(), Modifiers::none());
     cx.run_until_parked();
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_some()));
@@ -3741,6 +3850,7 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("sidebar-agent-new-thread").is_none());
+    assert!(cx.debug_bounds("sidebar-agent-new-thread-menu").is_none());
     assert!(cx.debug_bounds("sidebar-header").is_some());
     sidebar.read_with(cx, |sidebar, cx| {
         assert_eq!(sidebar.width(cx), px(348.));

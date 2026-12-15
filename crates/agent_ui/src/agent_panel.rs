@@ -437,6 +437,168 @@ pub enum ThreadTitleRegenerationResult {
     AlreadyGenerating,
 }
 
+#[derive(Clone)]
+pub enum NewThreadChoice {
+    Native,
+    Terminal,
+    External(AgentId),
+    AddMoreAgents,
+}
+
+impl NewThreadChoice {
+    pub fn menu(
+        mut menu: ContextMenu,
+        workspace: &Workspace,
+        source: AgentThreadSource,
+        cx: &App,
+        select: impl Fn(Self, &mut Window, &mut App) + Clone + 'static,
+    ) -> ContextMenu {
+        let handler = |choice: Self| {
+            let select = select.clone();
+            move |window: &mut Window, cx: &mut App| select(choice.clone(), window, cx)
+        };
+        // ContextMenu redispatches shortcuts to the focused workspace. A project
+        // header can target a different workspace, so only advertise them in the panel.
+        let panel = workspace.panel::<AgentPanel>(cx);
+        let toolbar = panel
+            .as_ref()
+            .filter(|_| source == AgentThreadSource::AgentPanel)
+            .map(|panel| panel.read(cx));
+        let showing_terminal = toolbar
+            .is_some_and(|panel| matches!(panel.visible_surface(), VisibleSurface::Terminal(_)));
+        let selected = |agent: Agent| {
+            !showing_terminal && toolbar.is_some_and(|panel| panel.selected_agent == agent)
+        };
+        if let Some(panel) = toolbar {
+            menu = menu.context(panel.focus_handle(cx));
+        }
+        menu = menu.item(
+            ContextMenuEntry::new(agent::NATIVE_AGENT_NAME)
+                .when(selected(Agent::NativeAgent), |entry| {
+                    entry.action(Box::new(NewThread))
+                })
+                .icon(IconName::LumaAgent)
+                .icon_color(Color::Muted)
+                .handler(handler(Self::Native)),
+        );
+        if panel
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).supports_terminal(cx))
+        {
+            menu = menu.item(
+                ContextMenuEntry::new(ui::t("Terminal"))
+                    .when(showing_terminal, |entry| entry.action(Box::new(NewThread)))
+                    .when(toolbar.is_some() && !showing_terminal, |entry| {
+                        entry.action(Box::new(NewTerminalThread))
+                    })
+                    .icon(IconName::Terminal)
+                    .icon_color(Color::Muted)
+                    .handler(handler(Self::Terminal)),
+            );
+        }
+
+        let project = workspace.project().read(cx);
+        let store = project.agent_server_store().read(cx);
+        let registry = project::AgentRegistryStore::try_global(cx);
+        let registry = registry.as_ref().map(|registry| registry.read(cx));
+        let agents = store
+            .external_agents()
+            .filter(|_| toolbar.is_some() || !project.is_via_collab())
+            .map(|id| {
+                let registered = registry.and_then(|registry| registry.agent(id));
+                let name = store
+                    .agent_display_name(id)
+                    .or_else(|| registered.map(|agent| agent.name().clone()))
+                    .unwrap_or_else(|| id.0.clone());
+                let icon = store
+                    .agent_icon(id)
+                    .or_else(|| registered.and_then(|agent| agent.icon_path().cloned()));
+                (id, name, icon)
+            })
+            .sorted_unstable_by_key(|(_, name, _)| name.to_lowercase());
+        if agents.len() > 0 {
+            menu = menu.separator().header(ui::t("External Agents"));
+        }
+        for (id, name, icon) in agents {
+            let entry = ContextMenuEntry::new(name);
+            let entry = match icon {
+                Some(path) => entry.custom_icon_svg(path),
+                None => entry.icon(IconName::Sparkle),
+            };
+            menu = menu.item(
+                entry
+                    .when(selected(Agent::Custom { id: id.clone() }), |entry| {
+                        entry.action(Box::new(NewThread))
+                    })
+                    .icon_color(Color::Muted)
+                    .disabled(project.is_via_collab())
+                    .handler(handler(Self::External(id.clone()))),
+            );
+        }
+        menu.separator().item(
+            ContextMenuEntry::new(ui::t("Add More Agents"))
+                .icon(IconName::Plus)
+                .icon_color(Color::Muted)
+                .handler(handler(Self::AddMoreAgents)),
+        )
+    }
+
+    pub fn available_in(&self, workspace: &Workspace, cx: &App) -> bool {
+        let Some(panel) = workspace.panel::<AgentPanel>(cx) else {
+            return false;
+        };
+        let panel = panel.read(cx);
+        if !panel.has_open_project(cx) {
+            return false;
+        }
+        let project = workspace.project().read(cx);
+        match self {
+            Self::Native | Self::AddMoreAgents => true,
+            Self::Terminal => panel.supports_terminal(cx),
+            Self::External(id) => {
+                !project.is_via_collab()
+                    && project
+                        .agent_server_store()
+                        .read(cx)
+                        .external_agents()
+                        .any(|agent| agent == id)
+            }
+        }
+    }
+
+    pub fn open(
+        self,
+        workspace: &mut Workspace,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        if !self.available_in(workspace, cx) {
+            return;
+        }
+        if matches!(self, Self::AddMoreAgents) {
+            crate::open_agent_registry(workspace, &zed_actions::AcpRegistry, window, cx);
+            return;
+        }
+        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+            panel.update(cx, |panel, cx| {
+                panel.selected_agent = match self {
+                    Self::Native => Agent::NativeAgent,
+                    Self::External(id) => Agent::from(id),
+                    Self::Terminal => {
+                        return panel.new_terminal(Some(workspace), source, window, cx);
+                    }
+                    Self::AddMoreAgents => return,
+                };
+                panel.activate_new_thread(true, source, window, cx);
+            });
+            if source == AgentThreadSource::Sidebar {
+                workspace.focus_panel::<AgentPanel>(window, cx);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 enum AgentPanelEntryKind {
     #[default]
@@ -3736,7 +3898,10 @@ impl AgentPanel {
             return;
         }
 
-        self.new_thread_menu_handle.toggle(window, cx);
+        // The menu reads live capabilities from both the panel and the workspace.
+        // An action handler may still be updating both entities here.
+        let handle = self.new_thread_menu_handle.clone();
+        window.defer(cx, move |window, cx| handle.toggle(window, cx));
     }
 
     pub fn increase_font_size(
@@ -6259,7 +6424,6 @@ impl AgentPanel {
         let focus_handle = self.focus_handle(cx);
 
         let can_create_entries = self.has_open_project(cx);
-        let supports_terminal = self.supports_terminal(cx);
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
 
         let (selected_agent_custom_icon, selected_agent_label) = if showing_terminal {
@@ -6276,191 +6440,25 @@ impl AgentPanel {
             (None, self.selected_agent.label())
         };
 
-        let new_thread_menu_builder: Rc<
-            dyn Fn(&mut Window, &mut App) -> Option<Entity<ContextMenu>>,
-        > = {
-            let selected_agent = self.selected_agent.clone();
-            let is_agent_selected = move |agent: Agent| selected_agent == agent;
-
-            let workspace = self.workspace.clone();
-            let is_via_collab = workspace
-                .update(cx, |workspace, cx| {
-                    workspace.project().read(cx).is_via_collab()
-                })
-                .unwrap_or_default();
-
-            let focus_handle = focus_handle.clone();
-            let agent_server_store = agent_server_store;
-
-            Rc::new(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |menu, _window, cx| {
-                    menu.context(focus_handle.clone())
-                        .item(
-                            ContextMenuEntry::new(agent::NATIVE_AGENT_NAME)
-                                .when(
-                                    !showing_terminal && is_agent_selected(Agent::NativeAgent),
-                                    |this| this.action(Box::new(NewThread)),
-                                )
-                                .icon(IconName::LumaAgent)
-                                .icon_color(Color::Muted)
-                                .handler({
-                                    let workspace = workspace.clone();
-                                    move |window, cx| {
-                                        if let Some(workspace) = workspace.upgrade() {
-                                            workspace.update(cx, |workspace, cx| {
-                                                if let Some(panel) =
-                                                    workspace.panel::<AgentPanel>(cx)
-                                                {
-                                                    panel.update(cx, |panel, cx| {
-                                                        panel.selected_agent = Agent::NativeAgent;
-                                                        panel.activate_new_thread(
-                                                            true,
-                                                            AgentThreadSource::AgentPanel,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            });
-                                        }
-                                    }
-                                }),
-                        )
-                        .when(supports_terminal, |menu| {
-                            menu.item(
-                                ContextMenuEntry::new(ui::t("Terminal"))
-                                    .when(showing_terminal, |this| this.action(Box::new(NewThread)))
-                                    .when(!showing_terminal, |this| {
-                                        this.action(Box::new(NewTerminalThread))
-                                    })
-                                    .icon(IconName::Terminal)
-                                    .icon_color(Color::Muted)
-                                    .handler({
-                                        let workspace = workspace.clone();
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                workspace.update(cx, |workspace, cx| {
-                                                    if let Some(panel) =
-                                                        workspace.panel::<AgentPanel>(cx)
-                                                    {
-                                                        panel.update(cx, |panel, cx| {
-                                                            panel.new_terminal(
-                                                                Some(workspace),
-                                                                AgentThreadSource::AgentPanel,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                });
-                                            }
-                                        }
-                                    }),
-                            )
-                        })
-                        .map(|mut menu| {
-                            let agent_server_store = agent_server_store.read(cx);
-                            let registry_store = project::AgentRegistryStore::try_global(cx);
-                            let registry_store_ref = registry_store.as_ref().map(|s| s.read(cx));
-
-                            struct AgentMenuItem {
-                                id: AgentId,
-                                display_name: SharedString,
-                            }
-
-                            let agent_items = agent_server_store
-                                .external_agents()
-                                .map(|agent_id| {
-                                    let display_name = agent_server_store
-                                        .agent_display_name(agent_id)
-                                        .or_else(|| {
-                                            registry_store_ref
-                                                .as_ref()
-                                                .and_then(|store| store.agent(agent_id))
-                                                .map(|a| a.name().clone())
-                                        })
-                                        .unwrap_or_else(|| agent_id.0.clone());
-                                    AgentMenuItem {
-                                        id: agent_id.clone(),
-                                        display_name,
-                                    }
-                                })
-                                .sorted_unstable_by_key(|e| e.display_name.to_lowercase())
-                                .collect::<Vec<_>>();
-
-                            if !agent_items.is_empty() {
-                                menu = menu.separator().header(ui::t("External Agents"));
-                            }
-                            for item in &agent_items {
-                                let mut entry = ContextMenuEntry::new(item.display_name.clone());
-
-                                let icon_path =
-                                    agent_server_store.agent_icon(&item.id).or_else(|| {
-                                        registry_store_ref
-                                            .as_ref()
-                                            .and_then(|store| store.agent(&item.id))
-                                            .and_then(|a| a.icon_path().cloned())
-                                    });
-
-                                if let Some(icon_path) = icon_path {
-                                    entry = entry.custom_icon_svg(icon_path);
-                                } else {
-                                    entry = entry.icon(IconName::Sparkle);
-                                }
-
-                                entry = entry
-                                    .when(
-                                        !showing_terminal
-                                            && is_agent_selected(Agent::Custom {
-                                                id: item.id.clone(),
-                                            }),
-                                        |this| this.action(Box::new(NewThread)),
-                                    )
-                                    .icon_color(Color::Muted)
-                                    .disabled(is_via_collab)
-                                    .handler({
-                                        let workspace = workspace.clone();
-                                        let agent_id = item.id.clone();
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                workspace.update(cx, |workspace, cx| {
-                                                    if let Some(panel) =
-                                                        workspace.panel::<AgentPanel>(cx)
-                                                    {
-                                                        panel.update(cx, |panel, cx| {
-                                                            panel.new_external_agent_thread(
-                                                                &NewExternalAgentThread {
-                                                                    agent: agent_id.clone(),
-                                                                },
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                });
-                                            }
-                                        }
-                                    });
-
-                                menu = menu.item(entry);
-                            }
-
-                            menu
-                        })
-                        .separator()
-                        .item(
-                            ContextMenuEntry::new(ui::t("Add More Agents"))
-                                .icon(IconName::Plus)
-                                .icon_color(Color::Muted)
-                                .handler({
-                                    move |window, cx| {
-                                        window
-                                            .dispatch_action(Box::new(zed_actions::AcpRegistry), cx)
-                                    }
-                                }),
-                        )
-                }))
-            })
+        let workspace = self.workspace.clone();
+        let new_thread_menu_builder = move |window: &mut Window, cx: &mut App| {
+            let workspace = workspace.upgrade()?;
+            Some(ContextMenu::build(window, cx, |menu, _, cx| {
+                let target = workspace.downgrade();
+                NewThreadChoice::menu(
+                    menu,
+                    workspace.read(cx),
+                    AgentThreadSource::AgentPanel,
+                    cx,
+                    move |choice, window, cx| {
+                        if let Some(workspace) = target.upgrade() {
+                            workspace.update(cx, |workspace, cx| {
+                                choice.open(workspace, AgentThreadSource::AgentPanel, window, cx);
+                            });
+                        }
+                    },
+                )
+            }))
         };
 
         let is_thread_loading = self
@@ -6590,7 +6588,7 @@ impl AgentPanel {
                 )
                 .anchor(Anchor::TopRight)
                 .with_handle(self.new_thread_menu_handle.clone())
-                .menu(move |window, cx| new_thread_menu_builder(window, cx));
+                .menu(new_thread_menu_builder);
 
             let sandbox_status = self
                 .active_conversation_view()
@@ -8152,6 +8150,48 @@ mod tests {
             panel.set_agent_workspace_active(true, window, cx);
             assert_eq!(panel.active_terminal_id(), Some(terminal));
             assert_eq!(panel.terminals(cx).len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_workspace_thread_choice_checks_current_agent_availability(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        let id = AgentId::new("test-external");
+        let external = Agent::Custom { id: id.clone() };
+        cx.update(|_, cx| install_custom_agent("test-external", cx));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx);
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+        });
+        cx.run_until_parked();
+        let choice = cx
+            .debug_bounds("MENU_ITEM-test-external")
+            .expect("installed custom agent");
+        panel.read_with(&cx, |panel, cx| {
+            assert!(panel.connection_store.read(cx).entry(&external).is_none());
+        });
+        cx.simulate_click(choice.center(), Modifiers::none());
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.selected_agent(cx), external);
+            assert!(panel.connection_store.read(cx).entry(&external).is_none());
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            NewThreadChoice::Native.open(workspace, AgentThreadSource::Sidebar, window, cx);
+        });
+        cx.update(|_, cx| uninstall_custom_agent("test-external", cx));
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            NewThreadChoice::External(id).open(workspace, AgentThreadSource::Sidebar, window, cx);
+        });
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.selected_agent(cx), Agent::NativeAgent);
+            assert!(panel.connection_store.read(cx).entry(&external).is_none());
         });
     }
 
