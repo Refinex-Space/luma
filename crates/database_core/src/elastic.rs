@@ -1,3 +1,6 @@
+mod export;
+pub(crate) use export::stream_export;
+
 use crate::{MAX_BYTES, MAX_CELL, MAX_ROWS, Operation, Page, Risk, Source};
 use anyhow::{Result, bail, ensure};
 use reqwest::{
@@ -37,6 +40,10 @@ fn safe_segment(input: &str) -> bool {
         && input
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+pub(crate) fn export_path(source: &Source, operation: &Operation) -> Result<String> {
+    Ok(request(source, operation)?.path)
 }
 
 fn valid_index(index: &str) -> bool {
@@ -285,13 +292,16 @@ fn request(source: &Source, op: &Operation) -> Result<Request> {
     );
     match op {
         Operation::Routines
+        | Operation::RoutineSignature { .. }
+        | Operation::TableDesign(_)
+        | Operation::CallRoutine(_)
         | Operation::Routine(_)
         | Operation::RoutineUses(_)
         | Operation::Edit { .. } => {
             bail!("Unsupported row edit")
         }
         Operation::Test => Ok(Request::get("/", Risk::Metadata)),
-        Operation::Catalog { .. } => {
+        Operation::Catalog { .. } | Operation::Search { .. } => {
             let scope = if selected.is_empty() {
                 String::new()
             } else {
@@ -320,7 +330,7 @@ pub(super) fn classify(source: &Source, op: &Operation) -> Result<Risk> {
     Ok(request(source, op)?.risk)
 }
 
-async fn send(source: &Source, secret: &str, request: Request) -> Result<Vec<u8>> {
+async fn client(source: &Source) -> Result<Client> {
     let mut client = Client::builder()
         .no_proxy()
         .redirect_policy(Policy::none())
@@ -331,7 +341,16 @@ async fn send(source: &Source, secret: &str, request: Request) -> Result<Vec<u8>
             client = client.add_root_certificate(certificate);
         }
     }
-    let client = client.build()?;
+    Ok(client.build()?)
+}
+
+async fn send(
+    client: &Client,
+    source: &Source,
+    secret: &str,
+    request: Request,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let scheme = if source.tls == crate::TlsMode::VerifyIdentity {
         "https"
     } else {
@@ -357,10 +376,14 @@ async fn send(source: &Source, secret: &str, request: Request) -> Result<Vec<u8>
     );
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            bytes.len().saturating_add(chunk.len()) <= MAX_BYTES,
-            "Elasticsearch response too large"
-        );
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            if limit > MAX_BYTES {
+                bail!(crate::sql::export::Rejected(
+                    "Elasticsearch export response exceeds 8 MiB"
+                ));
+            }
+            bail!("Elasticsearch response too large");
+        }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
@@ -477,9 +500,12 @@ pub(super) async fn execute(
     ensure!(request.risk == risk, "Elasticsearch operation changed");
     let search = request.path.ends_with("/_search") && request.method == Method::POST;
     let route = crate::transport::open(source).await?;
-    let bytes = send(&route.source, secret, request).await?;
+    let client = client(&route.source).await?;
+    let bytes = send(&client, &route.source, secret, request, MAX_BYTES).await?;
     match op {
-        Operation::Catalog { filter, cursor } => catalog(&bytes, filter, *cursor, &source.database),
+        Operation::Catalog { filter, cursor } | Operation::Search { filter, cursor, .. } => {
+            catalog(&bytes, filter, *cursor, &source.database)
+        }
         Operation::Browse { offset, .. } => documents(&bytes, Some(*offset)),
         Operation::Query(_) if search => {
             let mut page = documents(&bytes, Some(0))?;

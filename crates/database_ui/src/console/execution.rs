@@ -41,14 +41,18 @@ impl Execution {
 
 impl Console {
     pub(super) fn run_script(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.edit.is_some() {
+        if self.running.is_some() || self.exporting.is_some() || self.edit.is_some() {
             return;
         }
-        let Ok((session, _)) = self.panel.read(cx).session(&self.source) else {
+        if !self.check_target(cx) {
+            return;
+        }
+        let Ok((session, _)) = self.panel.read(cx).query_session(&self.source) else {
             self.error = Some(ui::t("Data source changed or disconnected").into());
             cx.notify();
             return;
         };
+        self.export_status = None;
         self.page = None;
         self.selection = None;
         self.detail = None;
@@ -93,6 +97,15 @@ impl Console {
                         )
                     })?;
                     let output = task.await;
+                    if output.is_ok()
+                        && source
+                            .risk(&operation)
+                            .is_ok_and(|risk| risk == database_core::Risk::Schema)
+                    {
+                        cx.update(|window, cx| {
+                            panel.update(cx, |panel, cx| panel.schema_changed(&source, window, cx))
+                        })?;
+                    }
                     let elapsed = started.elapsed().as_millis();
                     this.update(cx, |this, cx| {
                         this.record_history(&operation, output.is_ok(), elapsed, cx);
@@ -144,6 +157,7 @@ impl Console {
         let Some(result) = self.execution.results.get(index) else {
             return;
         };
+        self.export_status = None;
         self.operation = result.operation.clone();
         self.page = Some(result.page.clone());
         self.elapsed = Some(result.elapsed);
@@ -157,36 +171,55 @@ impl Console {
 
     pub(super) fn result_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
         let count = self.execution.results.len();
-        let current = self.execution.current;
         h_flex().when(count > 1, |bar| {
-            bar.gap_1()
+            let mut tabs = h_flex()
+                .id("query-result-tabs")
+                .min_w_0()
+                .flex_1()
+                .gap_1()
+                .overflow_x_scroll();
+            for (index, result) in self.execution.results.iter().enumerate() {
+                let caption = format!("{} {}", ui::t("Results"), index + 1);
+                tabs = tabs.child(
+                    Button::new(("result-set", index), caption)
+                        .label_size(LabelSize::Small)
+                        .toggle_state(index == self.execution.current)
+                        .selected_style(ButtonStyle::Filled)
+                        .tooltip(Tooltip::text(format!(
+                            "{} · {} ms",
+                            row_count_label(&result.page),
+                            result.elapsed
+                        )))
+                        .disabled(self.running.is_some() || self.exporting.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_result(index, cx))),
+                );
+            }
+            bar.w_full()
+                .px_2()
+                .py_0p5()
+                .flex_none()
+                .gap_1()
+                .child(tabs)
                 .child(
-                    tool(
-                        "previous-result",
-                        IconName::ChevronLeft,
-                        ui::t("Previous result"),
-                    )
-                    .disabled(current == 0 || self.running.is_some())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_result(current.saturating_sub(1), cx)
-                    })),
-                )
-                .child(Label::new(format!("{} / {count}", current + 1)).size(LabelSize::Small))
-                .child(
-                    tool("next-result", IconName::ChevronRight, ui::t("Next result"))
-                        .disabled(current + 1 >= count || self.running.is_some())
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.select_result(current + 1, cx)),
-                        ),
+                    Label::new(format!("{} / {count}", self.execution.current + 1))
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
                 )
         })
     }
 
-    fn start_transaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.execution.manual() || self.edit.is_some() {
+    pub(super) fn start_transaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running.is_some()
+            || self.exporting.is_some()
+            || self.execution.manual()
+            || self.edit.is_some()
+        {
             return;
         }
-        let Ok((session, credential)) = self.panel.read(cx).session(&self.source) else {
+        if !self.check_target(cx) {
+            return;
+        }
+        let Ok((session, credential)) = self.panel.read(cx).query_session(&self.source) else {
             self.error = Some(ui::t("Data source changed or disconnected").into());
             cx.notify();
             return;
@@ -231,7 +264,12 @@ impl Console {
         cx.notify();
     }
 
-    fn end_transaction(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_transaction(
+        &mut self,
+        commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.running.is_some() || !self.execution.manual() {
             return;
         }
@@ -276,6 +314,7 @@ impl Console {
         self.error = outcome
             .err()
             .map(|error| ui::t(&error.to_string()).to_owned().into());
+        self.export_status = None;
         self.page = None;
         self.selection = None;
         self.detail = None;
@@ -285,7 +324,10 @@ impl Console {
     }
 
     pub(super) fn transaction_tools(&self, cx: &Context<Self>) -> impl IntoElement {
-        let busy = self.running.is_some() || self.edit.is_some();
+        let busy = self.running.is_some()
+            || self.exporting.is_some()
+            || self.edit.is_some()
+            || self.source.lists_databases();
         let manual = self.execution.manual();
         let interrupted = self.execution.console.interrupted();
         h_flex()
@@ -293,7 +335,7 @@ impl Console {
             .when(!manual, |bar| {
                 bar.child(
                     Button::new("start-transaction", ui::t("Begin"))
-                        .disabled(busy)
+                        .disabled(busy || !self.target_active(cx))
                         .tooltip(Tooltip::text(ui::t("Start a manual transaction")))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.start_transaction(window, cx)),

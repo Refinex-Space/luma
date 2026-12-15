@@ -141,6 +141,41 @@ async fn live_routes_cluster_slots_catalog_and_allowlist() -> Result<()> {
     }
     assert!(visited.len() >= 4);
     assert_eq!(found, expected);
+    for (filter, regex) in [
+        (format!("{prefix}:*"), false),
+        (format!("^{prefix}:"), true),
+    ] {
+        let mut cursor = Some(0);
+        let mut primaries = BTreeSet::new();
+        found.clear();
+        visited.clear();
+        while let Some(current) = cursor {
+            ensure!(
+                visited.len() < 64 && visited.insert(current),
+                "Invalid or repeated search cursor"
+            );
+            primaries.insert(current & 31);
+            let page = cluster
+                .run(Operation::Search {
+                    filter: filter.clone(),
+                    cursor: current,
+                    regex,
+                })
+                .await?;
+            assert!(!page.truncated);
+            for row in page.rows {
+                let [Some(name), Some(kind), Some(ttl)] = row.as_slice() else {
+                    anyhow::bail!("Incomplete Redis row");
+                };
+                assert_eq!(kind, "string");
+                assert_eq!(ttl, "-1");
+                found.insert(name.clone());
+            }
+            cursor = page.next;
+        }
+        assert_eq!(primaries, BTreeSet::from([0, 1, 2]));
+        assert_eq!(found, expected);
+    }
     let missing = Connection::new(
         *seed,
         Route::Cluster {
@@ -148,6 +183,16 @@ async fn live_routes_cluster_slots_catalog_and_allowlist() -> Result<()> {
         },
     )?;
     assert!(missing.run(Operation::Test).await.is_err());
+    assert!(
+        missing
+            .run(Operation::Search {
+                filter: prefix.clone(),
+                cursor: 0,
+                regex: false,
+            })
+            .await
+            .is_err()
+    );
     let mut wrong = cluster.session.source().clone();
     wrong.database = "1".into();
     assert!(wrong.validate().is_err());

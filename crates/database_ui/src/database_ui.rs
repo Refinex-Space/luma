@@ -2,7 +2,10 @@ mod connection;
 mod console;
 mod external;
 mod integration;
+mod routine;
 mod schema;
+mod search;
+mod table_design;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -88,10 +91,16 @@ pub(crate) fn connection_target(source: &Source) -> String {
     format!("{name} · {route}{address} · #{short}")
 }
 
-struct ImportReview {
-    object: String,
-    expected: Page,
-    count: u64,
+enum Review {
+    Import {
+        object: String,
+        expected: Page,
+        count: u64,
+    },
+    Schema {
+        table: String,
+        expected: Page,
+    },
 }
 
 fn credentials(_cx: &App) -> std::sync::Arc<dyn credentials_provider::CredentialsProvider> {
@@ -125,6 +134,11 @@ struct Connection {
     filter: String,
 }
 
+struct QueryTarget {
+    connection: Connection,
+    owners: std::sync::Weak<Uuid>,
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.session.close();
@@ -137,12 +151,17 @@ pub struct DatabasePanel {
     storage_key: String,
     sources: Vec<Saved>,
     connections: HashMap<Uuid, Connection>,
-    routines: HashMap<Uuid, Page>,
-    routine_job: Option<Task<()>>,
+    query_targets: HashMap<Uuid, QueryTarget>,
+    databases: HashMap<Uuid, tree::Databases>,
+    expanded: HashMap<(Uuid, String, String), tree::Columns>,
+    back: HashMap<Uuid, Vec<u64>>,
+    cursors: HashMap<Uuid, u64>,
+    routines: HashMap<(Uuid, String), tree::Routines>,
     catalogs: HashMap<Uuid, (Uuid, CatalogLookup)>,
     results: std::collections::VecDeque<integration::CachedPage>,
     selected: Option<Uuid>,
     search: Option<Entity<Editor>>,
+    search_label: Option<&'static str>,
     source_filter: Option<Entity<Editor>>,
     form: Option<Form>,
     status: Option<(String, Color)>,
@@ -172,12 +191,17 @@ pub fn add_to_workspace(
         storage_key: storage_key.clone(),
         sources: Vec::new(),
         connections: HashMap::new(),
+        query_targets: HashMap::new(),
+        databases: HashMap::new(),
+        expanded: HashMap::new(),
+        back: HashMap::new(),
+        cursors: HashMap::new(),
         routines: HashMap::new(),
-        routine_job: None,
         catalogs: HashMap::new(),
         results: Default::default(),
         selected: None,
         search: None,
+        search_label: None,
         source_filter: None,
         form: None,
         status: None,
@@ -235,9 +259,17 @@ impl DatabasePanel {
     }
 
     fn session(&self, source: &Source) -> Result<(Session, bool)> {
+        ensure!(
+            self.active_connection(source.id)
+                .is_some_and(|connection| connection.session.source() == source),
+            "Database session closed"
+        );
+        self.tree_session(source)
+    }
+
+    fn tree_session(&self, source: &Source) -> Result<(Session, bool)> {
         let connection = self
-            .connections
-            .get(&source.id)
+            .tree_connection(source)
             .context(t("Connect the data source first"))?;
         let saved = self
             .sources
@@ -251,21 +283,158 @@ impl DatabasePanel {
         Ok((connection.session.clone(), saved.credential))
     }
 
+    fn connection_for(&self, source: &Source) -> Option<&Connection> {
+        self.query_targets
+            .values()
+            .map(|target| &target.connection)
+            .find(|connection| connection.session.source() == source)
+            .or_else(|| self.tree_connection(source))
+    }
+
+    fn cache_key(&self, source: &Source) -> Uuid {
+        if matches!(source.engine, Engine::Mysql | Engine::Mariadb) {
+            self.connection_for(source)
+                .map_or(source.id, |target| target.session.id)
+        } else {
+            source.id
+        }
+    }
+
+    fn connection_for_mut(&mut self, source: &Source) -> Option<&mut Connection> {
+        self.query_targets
+            .values_mut()
+            .map(|target| &mut target.connection)
+            .find(|connection| connection.session.source() == source)
+            .or_else(|| self.databases.get_mut(&source.id)?.connection_mut(source))
+            .or_else(|| {
+                self.connections
+                    .get_mut(&source.id)
+                    .filter(|current| current.session.source() == source)
+            })
+    }
+
+    fn query_session(&self, source: &Source) -> Result<(Session, bool)> {
+        let root = self
+            .connections
+            .get(&source.id)
+            .context("Database session closed")?;
+        let (_, credential) = self.tree_session(root.session.source())?;
+        let session = &self
+            .connection_for(source)
+            .context("Database session closed")?
+            .session;
+        ensure!(
+            session.active() && session.configured_source() == root.session.configured_source(),
+            "Database session closed"
+        );
+        Ok((session.clone(), credential))
+    }
+
+    // Native queries must survive navigation in the tree, but never become Agent targets.
+    fn bind_query(&mut self, source: &Source) -> Result<std::sync::Arc<Uuid>> {
+        let root = self
+            .connections
+            .get(&source.id)
+            .context("Database session closed")?;
+        self.tree_session(root.session.source())?;
+        if !matches!(source.engine, Engine::Mysql | Engine::Mariadb) || source.lists_databases() {
+            return Ok(std::sync::Arc::new(self.tree_session(source)?.0.id));
+        }
+        if let Some(existing) = self
+            .query_targets
+            .values()
+            .find(|target| target.connection.session.source() == source)
+            .and_then(|target| target.owners.upgrade())
+        {
+            return Ok(existing);
+        }
+        let session = root.session.select_database(source.database.clone())?;
+        ensure!(
+            session.source() == source,
+            "Data source changed or disconnected"
+        );
+        let page = self
+            .tree_connection(source)
+            .map(|connection| connection.page.clone())
+            .unwrap_or_default();
+        self.query_targets.retain(|id, target| {
+            if target.owners.strong_count() > 0 {
+                return true;
+            }
+            self.catalogs.remove(id);
+            false
+        });
+        let id = session.id;
+        let owner = std::sync::Arc::new(id);
+        self.query_targets.insert(
+            id,
+            QueryTarget {
+                connection: Connection {
+                    columns: Default::default(),
+                    revision: Uuid::new_v4(),
+                    session,
+                    page,
+                    filter: String::new(),
+                },
+                owners: std::sync::Arc::downgrade(&owner),
+            },
+        );
+        Ok(owner)
+    }
+
+    fn clear_targets(&mut self, id: Uuid, database: Option<&str>) {
+        self.query_targets.retain(|key, target| {
+            let source = target.connection.session.source();
+            if source.id != id || database.is_some_and(|name| name != source.database) {
+                return true;
+            }
+            self.catalogs.remove(key);
+            false
+        });
+    }
+
+    fn invalidate_metadata(&mut self, source: &Source) {
+        let key = self.cache_key(source);
+        self.catalogs.remove(&key);
+        if let Some(connection) = self.connection_for_mut(source) {
+            connection.columns.clear();
+            connection.revision = Uuid::new_v4();
+        }
+    }
+
+    fn schema_changed(&mut self, source: &Source, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_metadata(source);
+        self.clear_children(source);
+        if self.database_branch(source).is_some() {
+            self.refresh_database(source, window, cx);
+            return;
+        }
+        if self.selected == Some(source.id) && self.session(source).is_ok() {
+            let filter = self
+                .connections
+                .get(&source.id)
+                .map(|c| c.filter.clone())
+                .unwrap_or_default();
+            self.connect(source.clone(), filter, 0, window, cx);
+        }
+        cx.notify();
+    }
+
     fn catalog(
         panel: Entity<Self>,
         source: Source,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<std::sync::Arc<Page>>> {
-        let Ok((session, credential)) = panel.read(cx).session(&source) else {
+        let Ok((session, credential)) = panel.read(cx).query_session(&source) else {
             return Task::ready(Err(anyhow!("Database session closed")));
         };
-        let id = source.id;
+        let id = panel.read(cx).cache_key(&source);
         if !source.engine.is_sql() {
             return Task::ready(Err(anyhow!("SQL catalog required")));
         }
         let Some((revision, lookup)) = panel.update(cx, |panel, cx| {
-            let connection = panel.connections.get(&id)?;
+            let connection = panel.connection_for(&source)?;
             let revision = connection.revision;
             if let Some((version, lookup)) = panel.catalogs.get(&id)
                 && *version == revision
@@ -339,8 +508,7 @@ impl DatabasePanel {
                 ensure!(
                     session.active()
                         && panel
-                            .connections
-                            .get(&id)
+                            .connection_for(&source)
                             .is_some_and(|c| c.revision == revision),
                     "Stale catalog"
                 );
@@ -353,11 +521,11 @@ impl DatabasePanel {
     }
 
     fn known_objects(&self, source: &Source) -> Option<&Page> {
-        let connection = self.connections.get(&source.id)?;
+        let connection = self.connection_for(source)?;
         if !connection.session.active() || connection.session.source() != source {
             return None;
         }
-        if let Some((revision, task)) = self.catalogs.get(&source.id)
+        if let Some((revision, task)) = self.catalogs.get(&self.cache_key(source))
             && *revision == connection.revision
             && let Some(Ok(page)) = task.peek()
         {
@@ -395,7 +563,7 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<(String, String)>>> {
-        let Ok((session, credential)) = panel.read(cx).session(&source) else {
+        let Ok((session, credential)) = panel.read(cx).query_session(&source) else {
             return Task::ready(Err(anyhow!("Database session closed")));
         };
         if !source.engine.is_sql()
@@ -407,9 +575,8 @@ impl DatabasePanel {
         {
             return Task::ready(Ok(Vec::new()));
         }
-        let id = source.id;
         let Some((revision, lookup)) = panel.update(cx, |panel, cx| {
-            let connection = panel.connections.get_mut(&id)?;
+            let connection = panel.connection_for_mut(&source)?;
             let revision = connection.revision;
             if let Some(cached) = connection.columns.get(&table) {
                 return Some((revision, cached.clone()));
@@ -458,8 +625,7 @@ impl DatabasePanel {
             let result = lookup.await;
             panel.update(cx, |panel, _| {
                 let connection = panel
-                    .connections
-                    .get_mut(&id)
+                    .connection_for_mut(&source)
                     .context("Database session closed")?;
                 ensure!(
                     session.active() && connection.revision == revision,
@@ -480,7 +646,7 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Page>> {
-        let Ok((session, credential)) = panel.read(cx).session(&source) else {
+        let Ok((session, credential)) = panel.read(cx).query_session(&source) else {
             return Task::ready(Err(anyhow!(t("Data source changed or disconnected"))));
         };
         Self::execute(
@@ -518,7 +684,7 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Page>> {
-        let Ok((session, credential)) = panel.read(cx).session(&source) else {
+        let Ok((session, credential)) = panel.read(cx).query_session(&source) else {
             return Task::ready(Err(anyhow!(t("Data source changed or disconnected"))));
         };
         Self::dispatch_request(
@@ -545,10 +711,10 @@ impl DatabasePanel {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Page>> {
-        let Ok((session, credential)) = panel.read(cx).session(&source) else {
+        let Ok((session, credential)) = panel.read(cx).query_session(&source) else {
             return Task::ready(Err(anyhow!(t("Data source changed or disconnected"))));
         };
-        let import = ImportReview {
+        let import = Review::Import {
             object,
             expected,
             count: expected_count,
@@ -567,6 +733,29 @@ impl DatabasePanel {
         )
     }
 
+    fn run_schema_change(
+        session: Session,
+        credential: bool,
+        operation: Operation,
+        table: String,
+        expected: Page,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Page>> {
+        Self::dispatch_request(
+            session,
+            credential,
+            None,
+            operation,
+            Actor::User,
+            false,
+            None,
+            Some(Review::Schema { table, expected }),
+            window,
+            cx,
+        )
+    }
+
     fn dispatch_request(
         session: Session,
         credential: bool,
@@ -575,7 +764,7 @@ impl DatabasePanel {
         actor: Actor,
         change: bool,
         console: Option<database_core::SqlConsole>,
-        import: Option<ImportReview>,
+        review: Option<Review>,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Page>> {
@@ -592,10 +781,16 @@ impl DatabasePanel {
         );
         window.spawn(cx, async move |cx| {
             let request = prepared.await?;
-            let request = if let Some(import) = import {
-                request.with_import(import.object, import.expected, import.count)?
-            } else {
-                request
+            let request = match review {
+                Some(Review::Import {
+                    object,
+                    expected,
+                    count,
+                }) => request.with_import(object, expected, count)?,
+                Some(Review::Schema { table, expected }) => {
+                    request.with_schema_change(table, expected)?
+                }
+                None => request,
             };
             let write = request.risk().changes();
             if actor != Actor::User {
@@ -603,7 +798,9 @@ impl DatabasePanel {
             }
             let approved = if write {
                 let text = match request.operation() {
+                    Operation::TableDesign(plan) => plan.preview().to_owned(),
                     Operation::Query(text) => text.clone(),
+                    Operation::CallRoutine(call) => call.preview()?,
                     Operation::Edit {
                         object,
                         original,
@@ -626,7 +823,9 @@ impl DatabasePanel {
                     }
                     _ => return Err(anyhow!("Invalid change")),
                 };
-                let origin = if actor == Actor::User {
+                let origin = if matches!(request.operation(), Operation::TableDesign(_)) {
+                    t("Modify table")
+                } else if actor == Actor::User {
                     t("Query Console")
                 } else {
                     t("Agent")
@@ -695,44 +894,52 @@ impl DatabasePanel {
     ) {
         let id = source.id;
         let session = if let Some(current) = self.connections.get(&id) {
-            if current.session.source() != &source {
+            if current.session.source() != &source && current.session.configured_source() != &source
+            {
                 return;
             }
             current.session.clone()
         } else {
             Session::new(source, Grant::None)
         };
-        self.load_catalog(session, filter, cursor, window, cx);
+        self.load_catalog(session, filter, cursor, false, window, cx);
     }
 
-    fn switch_database(
-        &mut self,
-        source: &Source,
-        database: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Ok((current, _)) = self.session(source) else {
-            return;
-        };
-        if !database.is_empty()
-            && !self.connections.get(&source.id).is_some_and(|connection| {
-                source.lists_databases()
-                    && connection
-                        .page
-                        .rows
-                        .iter()
-                        .any(|row| row.first().and_then(Option::as_ref) == Some(&database))
-            })
+    fn refresh_source(&mut self, source: &Source, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(current) = self.active_connection(source.id)
+            && current.session.configured_source() == source
+            && let Some(branch) = self.database_branch(current.session.source())
+            && !branch.loading()
         {
-            return;
+            self.refresh_database(&current.session.source().clone(), window, cx);
         }
-        match current.select_database(database) {
-            Ok(session) => self.load_catalog(session, String::new(), 0, window, cx),
-            Err(error) => {
-                self.error(t(&error.to_string()));
-                cx.notify();
-            }
+        let filter = self
+            .connections
+            .get(&source.id)
+            .map(|root| root.filter.clone())
+            .unwrap_or_default();
+        self.connect(source.clone(), filter, 0, window, cx);
+    }
+
+    fn new_query(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session(&source).is_ok() {
+            console::open(
+                cx.entity(),
+                source,
+                Operation::Query(String::new()),
+                None,
+                window,
+                cx,
+            );
+        } else if !self.connections.contains_key(&source.id) && !self.saving {
+            self.load_catalog(
+                Session::new(source, Grant::None),
+                String::new(),
+                0,
+                true,
+                window,
+                cx,
+            );
         }
     }
 
@@ -741,10 +948,25 @@ impl DatabasePanel {
         session: Session,
         filter: String,
         cursor: u64,
+        open_query: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = session.source().id;
+        let session = if matches!(session.source().engine, Engine::Mysql | Engine::Mariadb)
+            && !session.source().lists_databases()
+        {
+            match session.select_database(String::new()) {
+                Ok(instance) => instance,
+                Err(error) => {
+                    self.error(t(&error.to_string()));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            session
+        };
         let Some(saved) = self
             .sources
             .iter()
@@ -767,6 +989,11 @@ impl DatabasePanel {
             cx,
         );
         self.status = Some((t("Loading objects…").into(), Color::Muted));
+        if self.selected != Some(id)
+            && let Some(search) = &self.search
+        {
+            search.update(cx, |editor, cx| editor.set_text(filter.clone(), window, cx));
+        }
         self.selected = Some(id);
         self.refresh = Some(cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
@@ -783,9 +1010,19 @@ impl DatabasePanel {
                 }
                 match result {
                     Ok(page) => {
+                        this.invalidate_metadata(session.source());
+                        this.clear_children(session.source());
+                        let back = this.back.entry(id).or_default();
+                        let old_cursor = this.cursors.insert(id, cursor).unwrap_or_default();
+                        if cursor == 0 {
+                            back.clear();
+                        } else if back.last() == Some(&cursor) {
+                            back.pop();
+                        } else if cursor != old_cursor {
+                            back.push(old_cursor);
+                        }
                         if previous.is_some_and(|old| old != session.id) {
                             this.connections.remove(&id);
-                            this.routines.remove(&id);
                             this.results.retain(|entry| entry.session.active());
                             if let Some(search) = &this.search {
                                 search.update(cx, |editor, cx| editor.set_text("", window, cx));
@@ -807,7 +1044,6 @@ impl DatabasePanel {
                         if let Some(connection) = this.connections.get_mut(&id) {
                             connection.columns.clear();
                             connection.revision = revision;
-                            this.routines.remove(&id);
                             connection.page = page;
                             connection.filter = filter;
                         } else {
@@ -823,6 +1059,17 @@ impl DatabasePanel {
                             );
                         }
                         this.status = None;
+                        this.reconcile_databases(id, previous.is_none(), window, cx);
+                        if open_query && let Some(connection) = this.connections.get(&id) {
+                            console::open(
+                                cx.entity(),
+                                connection.session.configured_source().clone(),
+                                Operation::Query(String::new()),
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
                     }
                     Err(error) => this.error(t(&error.to_string())),
                 }
@@ -835,8 +1082,17 @@ impl DatabasePanel {
     }
 
     fn disconnect(&mut self, id: Uuid) {
+        self.clear_targets(id, None);
+        if let Some(tree) = self.databases.remove(&id) {
+            for session in tree.sessions() {
+                self.catalogs.remove(&session.id);
+            }
+        }
+        self.expanded.retain(|(source, _, _), _| *source != id);
+        self.back.remove(&id);
+        self.cursors.remove(&id);
         self.connections.remove(&id);
-        self.routines.remove(&id);
+        self.routines.retain(|(source, _), _| *source != id);
         self.catalogs.remove(&id);
         self.results.retain(|entry| entry.session.active());
         if self.selected == Some(id) {
@@ -888,7 +1144,7 @@ impl DatabasePanel {
             matched = true;
             let id = saved.source.id;
             let selected = self.selected == Some(id);
-            let connected = self.connections.get(&id);
+            let connected = self.active_connection(id);
             let source = connected
                 .map(|current| current.session.source())
                 .unwrap_or(&saved.source)
@@ -968,6 +1224,12 @@ impl DatabasePanel {
                 connected.is_some() && source.engine.is_sql() && !source.lists_databases();
             let active_source = source.clone();
             let menu_source = saved.clone();
+            let connected_now = connected.is_some();
+            let query_label = match source.engine {
+                Engine::Redis => t("New command"),
+                Engine::Elasticsearch => t("New request"),
+                _ => t("New query"),
+            };
             let menu = move |window: &mut Window, cx: &mut App| {
                 let edit = menu_panel.clone();
                 let duplicate = menu_panel.clone();
@@ -976,7 +1238,58 @@ impl DatabasePanel {
                 let duplicate_source = menu_source.clone();
                 let remove_source = menu_source.clone();
                 ui::ContextMenu::build(window, cx, |menu, _, _| {
-                    menu.entry(t("Edit data source"), None, move |window, cx| {
+                    let query_panel = menu_panel.clone();
+                    let query_source = active_source.clone();
+                    let refresh_panel = menu_panel.clone();
+                    let refresh_source = menu_source.source.clone();
+                    let disconnect_panel = menu_panel.clone();
+                    menu.item(
+                        ui::ContextMenuEntry::new(query_label)
+                            .icon(IconName::Terminal)
+                            .handler(move |window, cx| {
+                                query_panel.update(cx, |panel, cx| {
+                                    panel.new_query(query_source.clone(), window, cx)
+                                });
+                            }),
+                    )
+                    .when(connected_now, |menu| {
+                        let panel = menu_panel.clone();
+                        let target = active_source.clone();
+                        menu.item(
+                            ui::ContextMenuEntry::new(search::label(target.engine))
+                                .icon(IconName::MagnifyingGlass)
+                                .handler(move |window, cx| {
+                                    search::open(panel.clone(), &target, window, cx)
+                                }),
+                        )
+                    })
+                    .item(
+                        ui::ContextMenuEntry::new(if connected_now {
+                            t("Refresh")
+                        } else {
+                            t("Connect")
+                        })
+                        .icon(IconName::RotateCw)
+                        .handler(move |window, cx| {
+                            refresh_panel.update(cx, |panel, cx| {
+                                panel.refresh_source(&refresh_source, window, cx)
+                            })
+                        }),
+                    )
+                    .when(connected_now, |menu| {
+                        menu.item(
+                            ui::ContextMenuEntry::new(t("Disconnect"))
+                                .icon(IconName::Disconnected)
+                                .handler(move |_, cx| {
+                                    disconnect_panel.update(cx, |panel, cx| {
+                                        panel.disconnect(id);
+                                        cx.notify();
+                                    })
+                                }),
+                        )
+                    })
+                    .separator()
+                    .entry(t("Edit data source"), None, move |window, cx| {
                         edit.update(cx, |panel, cx| {
                             panel.edit(Some(edit_source.clone()), false, window, cx)
                         });
@@ -1009,15 +1322,11 @@ impl DatabasePanel {
                         menu
                     })
                     .separator()
-                    .entry(
-                        t("Remove data source"),
-                        None,
-                        move |window, cx| {
-                            remove.update(cx, |panel, cx| {
-                                panel.remove(remove_source.clone(), window, cx)
-                            });
-                        },
-                    )
+                    .entry(t("Remove data source"), None, move |window, cx| {
+                        remove.update(cx, |panel, cx| {
+                            panel.remove(remove_source.clone(), window, cx)
+                        });
+                    })
                 })
             };
             list = list.child(
@@ -1030,12 +1339,24 @@ impl DatabasePanel {
             }
             let mut bar = h_flex().w_full().pl_3().pr_1().gap_1().flex_wrap();
             if let Some(connection) = connected {
-                if !source.lists_databases() {
+                {
                     let target = source.clone();
                     let panel = cx.entity();
+                    let find = cx.entity();
+                    let search_target = source.clone();
                     bar = bar
                         .child(
-                            Button::new("console", t("Console"))
+                            Button::new("console", query_label)
+                                .when(
+                                    matches!(target.engine, Engine::Mysql | Engine::Mariadb)
+                                        && !target.lists_databases(),
+                                    |button| {
+                                        button.tooltip(Tooltip::text(format!(
+                                            "{query_label} · {}",
+                                            target.database
+                                        )))
+                                    },
+                                )
                                 .start_icon(Icon::new(IconName::Terminal).size(IconSize::Small))
                                 .label_size(LabelSize::Small)
                                 .style(ButtonStyle::Filled)
@@ -1050,9 +1371,25 @@ impl DatabasePanel {
                                     );
                                 }),
                         )
+                        .child(
+                            Button::new(
+                                "deep-search",
+                                match source.engine {
+                                    Engine::Mysql | Engine::Mariadb => t("Find across databases"),
+                                    Engine::Redis => t("Search keys"),
+                                    _ => t("Find"),
+                                },
+                            )
+                            .start_icon(Icon::new(IconName::MagnifyingGlass).size(IconSize::Small))
+                            .label_size(LabelSize::Small)
+                            .tooltip(Tooltip::text(search::label(source.engine)))
+                            .on_click(move |_, window, cx| {
+                                search::open(find.clone(), &search_target, window, cx)
+                            }),
+                        )
                         .child(div().flex_1());
-                    if !source.production {
-                        let target = source.clone();
+                    if !source.production && !source.lists_databases() {
+                        let target = source;
                         let (color, access) = match connection.session.grant() {
                             Grant::None => (Color::Muted, t("Database access for Agent")),
                             Grant::Metadata => (Color::Accent, t("Agent access · Metadata only")),
@@ -1068,35 +1405,17 @@ impl DatabasePanel {
                                 })),
                         );
                     }
-                } else {
-                    bar = bar
-                        .child(Label::new(t("Databases")).size(LabelSize::Small))
-                        .child(div().flex_1());
                 }
-                bar = bar.child(
-                    IconButton::new("disconnect", IconName::Disconnected)
-                        .aria_label(t("Disconnect"))
-                        .tooltip(Tooltip::text(t("Disconnect")))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.disconnect(id);
-                            cx.notify();
-                        })),
-                );
             }
-            let target = source.clone();
+            let target = saved.source.clone();
             bar = bar
                 .child(
-                    IconButton::new("refresh", IconName::RefreshTitle)
+                    IconButton::new("refresh", IconName::RotateCw)
                         .aria_label(t("Connect or refresh"))
                         .tooltip(Tooltip::text(t("Connect or refresh")))
                         .disabled(self.refresh.is_some())
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            let filter = this
-                                .connections
-                                .get(&id)
-                                .map(|connection| connection.filter.clone())
-                                .unwrap_or_default();
-                            this.connect(target.clone(), filter, 0, window, cx)
+                            this.refresh_source(&target, window, cx)
                         })),
                 )
                 .child(
@@ -1111,32 +1430,8 @@ impl DatabasePanel {
                 );
             list = list.child(bar);
 
-            if let Some(connection) = connected {
-                if matches!(source.engine, Engine::Mysql | Engine::Mariadb)
-                    && !source.lists_databases()
-                {
-                    let target = source.clone();
-                    list = list.child(
-                        h_flex()
-                            .pl_3()
-                            .pr_1()
-                            .gap_1()
-                            .child(
-                                IconButton::new("all-databases", IconName::ChevronLeft)
-                                    .aria_label(t("All databases"))
-                                    .tooltip(Tooltip::text(t("All databases")))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch_database(&target, String::new(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Icon::new(IconName::Database)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(Label::new(source.database.clone()).truncate()),
-                    );
-                }
+            if let Some(connection) = self.connections.get(&id) {
+                let source = connection.session.source();
                 if let Some(search) = &self.search {
                     let target = source.clone();
                     list = list.child(
@@ -1147,7 +1442,11 @@ impl DatabasePanel {
                             .child(connection::input(search, cx))
                             .child(
                                 IconButton::new("filter", IconName::MagnifyingGlass)
-                                    .tooltip(Tooltip::text(t("Filter objects")))
+                                    .tooltip(Tooltip::text(if source.lists_databases() {
+                                        t("Filter databases")
+                                    } else {
+                                        t("Filter objects")
+                                    }))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let filter = this
                                             .search
@@ -1159,14 +1458,42 @@ impl DatabasePanel {
                             ),
                     );
                 }
-                list = list.child(self.objects(&source, connection, cx));
-                if !source.lists_databases()
-                    && matches!(
-                        source.engine,
-                        Engine::Mysql | Engine::Mariadb | Engine::Postgres
-                    )
-                {
-                    list = list.child(self.routine_list(&source, cx));
+                if source.lists_databases() {
+                    list = list.child(self.database_list(connection, cx));
+                    continue;
+                }
+                let group_label = match source.engine {
+                    Engine::Redis => t("Keys"),
+                    Engine::Elasticsearch => t("Indices"),
+                    _ => t("Tables and views"),
+                };
+                let count = connection.page.rows.len();
+                let suffix = if connection.page.next.is_some() {
+                    "+"
+                } else {
+                    ""
+                };
+                list = list.child(
+                    h_flex()
+                        .pl_4()
+                        .pr_2()
+                        .h_6()
+                        .flex_none()
+                        .child(
+                            Label::new(group_label)
+                                .color(Color::Muted)
+                                .size(LabelSize::Small),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Label::new(format!("{count}{suffix}"))
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                );
+                list = list.child(self.objects(source, connection, cx));
+                if source.engine == Engine::Postgres {
+                    list = list.child(self.routine_list(source, cx));
                 }
             }
         }
@@ -1214,6 +1541,23 @@ impl Render for DatabasePanel {
                 editor.set_placeholder_text(t("Filter objects"), window, cx);
                 editor
             }));
+        }
+        if let Some(search) = &self.search {
+            let label = if self
+                .selected
+                .and_then(|id| self.connections.get(&id))
+                .is_some_and(|connection| connection.session.source().lists_databases())
+            {
+                t("Filter databases")
+            } else {
+                t("Filter objects")
+            };
+            if self.search_label != Some(label) {
+                search.update(cx, |editor, cx| {
+                    editor.set_placeholder_text(label, window, cx)
+                });
+                self.search_label = Some(label);
+            }
         }
         let panel = cx.entity();
         let mut header = h_flex()
@@ -1274,6 +1618,13 @@ impl Render for DatabasePanel {
             .key_context("DatabasePanel")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter"
+                    && !event.keystroke.modifiers.modified()
+                    && this.apply_table_filter(window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "enter"
                     && !event.keystroke.modifiers.modified()
                     && let Some(search) = &this.search

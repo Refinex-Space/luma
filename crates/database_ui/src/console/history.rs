@@ -145,7 +145,7 @@ impl Console {
         if self.source.production || !ok {
             return;
         }
-        let Ok((session, _)) = self.panel.read(cx).session(&self.source) else {
+        let Ok((session, _)) = self.panel.read(cx).query_session(&self.source) else {
             return;
         };
         let key = self.history_key();

@@ -553,6 +553,7 @@ impl Request {
     ) -> Result<Page> {
         if self.actor != Actor::User
             || self.import.is_some()
+            || self.schema_change.is_some()
             || !self.session.source.engine.is_sql()
             || !matches!(self.operation, Operation::Query(_))
         {

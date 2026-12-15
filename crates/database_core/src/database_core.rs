@@ -15,6 +15,8 @@ pub use sql::completion::{
 };
 pub use sql::console::{SqlConsole, sql_statement_ranges};
 pub use sql::language::{SqlAnalysis, SqlDiagnostic, analyze_sql, format_sql, format_sql_script};
+pub use sql::routine::{RoutineCall, RoutineSignature};
+pub use sql::schema_change::{ConstraintKind, Plan as TablePlan, ReferenceAction, TableEdit};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -135,15 +137,26 @@ pub struct Source {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Operation {
+    TableDesign(Box<TablePlan>),
     Test,
     Catalog {
         filter: String,
         cursor: u64,
     },
+    Search {
+        filter: String,
+        cursor: u64,
+        regex: bool,
+    },
     Describe(String),
     Routines,
     Routine(String),
     RoutineUses(String),
+    RoutineSignature {
+        name: String,
+        kind: String,
+    },
+    CallRoutine(RoutineCall),
     Browse {
         object: String,
         offset: u64,
@@ -310,11 +323,29 @@ impl Source {
     pub fn risk(&self, op: &Operation) -> Result<Risk> {
         self.validate()?;
         ensure!(
-            !self.lists_databases() || matches!(op, Operation::Test | Operation::Catalog { .. }),
+            !self.lists_databases()
+                || matches!(
+                    op,
+                    Operation::Test | Operation::Catalog { .. } | Operation::Search { .. }
+                ),
             "Select a database first"
         );
         let text = match op {
+            Operation::TableDesign(plan) => plan.table(),
             Operation::Catalog { filter, .. } => filter,
+            Operation::Search { filter, regex, .. } => {
+                ensure!(
+                    !filter.is_empty() && filter.len() <= 256 && !filter.contains(char::is_control),
+                    "Enter a search pattern up to 256 bytes"
+                );
+                ensure!(
+                    !regex || self.engine == Engine::Redis,
+                    "Regular expressions require Redis"
+                );
+                filter
+            }
+            Operation::RoutineSignature { name, .. } => name,
+            Operation::CallRoutine(call) => call.name(),
             Operation::Routines | Operation::Routine(_) | Operation::RoutineUses(_) => {
                 ensure!(
                     matches!(
@@ -377,6 +408,18 @@ pub struct Page {
     pub result_id: Option<Uuid>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
+    #[serde(skip)]
+    pub numeric_cells: Vec<Vec<bool>>,
+    #[serde(skip)]
+    pub binary_cells: Vec<Vec<bool>>,
+    #[serde(skip)]
+    pub routine: Option<Arc<RoutineSignature>>,
+    #[serde(skip)]
+    pub routine_signatures: Vec<Arc<RoutineSignature>>,
+    #[serde(skip)]
+    pub routine_output: Option<Box<Page>>,
+    #[serde(skip)]
+    pub redis_type: Option<String>,
     pub affected: u64,
     pub editable: bool,
     pub next: Option<u64>,
@@ -478,6 +521,12 @@ impl Page {
     }
 
     pub fn agent_page(&self, include_values: bool, offset: usize) -> serde_json::Value {
+        if self.routine.is_some()
+            || !self.routine_signatures.is_empty()
+            || self.routine_output.is_some()
+        {
+            return serde_json::Value::Null;
+        }
         let mut available = 4096usize;
         let columns: Vec<_> = self
             .columns
@@ -562,6 +611,7 @@ pub struct Session {
     configured: Option<Arc<Source>>,
     grant: Grant,
     active: Arc<AtomicBool>,
+    parent_active: Option<Arc<AtomicBool>>,
 }
 
 impl Session {
@@ -572,6 +622,7 @@ impl Session {
             configured: None,
             grant,
             active: Arc::new(AtomicBool::new(true)),
+            parent_active: None,
         }
     }
 
@@ -580,6 +631,10 @@ impl Session {
     }
     pub fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+            && self
+                .parent_active
+                .as_ref()
+                .is_none_or(|parent| parent.load(Ordering::Acquire))
     }
     pub fn source(&self) -> &Source {
         &self.source
@@ -602,9 +657,16 @@ impl Session {
         Ok(next)
     }
 
+    pub fn database_probe(&self, database: String) -> Result<Self> {
+        let mut probe = self.select_database(database)?;
+        probe.parent_active = Some(self.active.clone());
+        Ok(probe)
+    }
+
     pub fn renew(&self, grant: Grant) -> Self {
         Self {
             configured: self.configured.clone(),
+            parent_active: self.parent_active.clone(),
             ..Self::new(self.source.clone(), grant)
         }
     }
@@ -634,6 +696,7 @@ pub struct Request {
     risk: Risk,
     audit: PathBuf,
     import: Option<sql::import::Plan>,
+    schema_change: Option<sql::schema_change::Plan>,
 }
 
 static CAPACITY: Semaphore = Semaphore::const_new(6);
@@ -645,7 +708,7 @@ async fn audit(
     session: &Session,
     actor: Actor,
     risk: Option<Risk>,
-    status: &'static str,
+    status: &str,
 ) -> Result<()> {
     let _lock = AUDIT_LOCK.lock().await;
     let timestamp = SystemTime::now()
@@ -681,15 +744,35 @@ impl Request {
         operation: Operation,
         path: PathBuf,
     ) -> Result<Self> {
-        ensure!(
-            actor == Actor::User
-                || !matches!(operation, Operation::RoutineUses(_) | Operation::Routine(_)),
-            "Routine source is available only in the local editor"
-        );
         let id = Uuid::new_v4();
         let classified = session.source.risk(&operation);
         let risk = classified.as_ref().ok().copied();
-        let result = classified.and_then(|risk| session.check(actor, risk).map(|()| risk));
+        let result = classified.and_then(|risk| {
+            session.check(actor, risk)?;
+            if let Operation::TableDesign(plan) = &operation {
+                ensure!(actor == Actor::User, "Invalid schema change");
+                plan.check_session(&session)?;
+            }
+            ensure!(
+                actor == Actor::User || !matches!(operation, Operation::Search { .. }),
+                "Object search is only available in the Database panel"
+            );
+            ensure!(
+                actor == Actor::User
+                    || !matches!(
+                        operation,
+                        Operation::RoutineUses(_)
+                            | Operation::Routine(_)
+                            | Operation::RoutineSignature { .. }
+                            | Operation::CallRoutine(_)
+                    ),
+                "Routine source and calls are available only in the local editor"
+            );
+            if let Operation::CallRoutine(call) = &operation {
+                call.check_session(&session)?;
+            }
+            Ok(risk)
+        });
         audit(
             &path,
             id,
@@ -712,6 +795,7 @@ impl Request {
             risk: result?,
             audit: path,
             import: None,
+            schema_change: None,
         })
     }
 
@@ -735,6 +819,20 @@ impl Request {
         Ok(self)
     }
 
+    pub fn with_schema_change(mut self, table: String, expected: Page) -> Result<Self> {
+        ensure!(
+            self.actor == Actor::User && self.risk == Risk::Schema && self.schema_change.is_none(),
+            "Invalid schema change"
+        );
+        self.schema_change = Some(sql::schema_change::Plan::new(
+            self.session.source().engine,
+            &self.operation,
+            table,
+            expected,
+        )?);
+        Ok(self)
+    }
+
     pub fn risk(&self) -> Risk {
         self.risk
     }
@@ -742,7 +840,7 @@ impl Request {
         &self.operation
     }
 
-    async fn record(&self, status: &'static str) -> Result<()> {
+    async fn record(&self, status: &str) -> Result<()> {
         audit(
             &self.audit,
             self.id,
@@ -791,6 +889,18 @@ impl Request {
                     .execute(&self.session, &secret, &self.operation)
                     .await;
             }
+            if let Operation::TableDesign(plan) = &self.operation {
+                return plan.execute(&self.session, &secret, &self.operation).await;
+            }
+            if let Some(plan) = &self.schema_change {
+                return plan.execute(&self.session, &secret, &self.operation).await;
+            }
+            if matches!(
+                self.operation,
+                Operation::RoutineSignature { .. } | Operation::CallRoutine(_)
+            ) {
+                return sql::routine::execute(&self.session, &secret, &self.operation).await;
+            }
             match source.engine {
                 Engine::Redis => {
                     redis_driver::execute(source, &secret, &self.operation, self.risk).await
@@ -803,10 +913,28 @@ impl Request {
         };
         let result = tokio::time::timeout(Duration::from_secs(15), work).await;
         if let Ok(Err(error)) = &result
+            && let Some(reason) = error.downcast_ref::<sql::routine::Rejected>()
+        {
+            self.record("routine-rejected").await?;
+            return Err(anyhow::anyhow!(reason.to_string()));
+        }
+        if let Ok(Err(error)) = &result
             && error.is::<sql::import::Changed>()
         {
             self.record("stale-import").await?;
             return Err(sql::import::Changed.into());
+        }
+        if let Ok(Err(error)) = &result
+            && error.is::<sql::schema_change::Changed>()
+        {
+            self.record("stale-schema").await?;
+            return Err(sql::schema_change::Changed.into());
+        }
+        if let Ok(Err(error)) = &result
+            && let Some(reason) = error.downcast_ref::<sql::schema_change::Rejected>()
+        {
+            self.record("schema-rejected").await?;
+            return Err(anyhow::anyhow!(reason.to_string()));
         }
         self.finish_result(result).await
     }

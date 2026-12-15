@@ -30,6 +30,7 @@ A custom endpoint is configured.	已配置自定义端点。
 A mapping from languages to files and file extensions that should be treated as that language.	将文件名和扩展名关联到相应的编程语言。
 A newer version of Luma changed the database.	更新版本的应用更改了数据库。
 A pattern with that name already exists in this rule list.	此规则列表中已存在同名模式。
+A primary key cannot be nullable	主键列不能允许 NULL
 A private file is included in the changes. Unstage it before generating a commit message.	变更中包含私有文件，请将其排除后再生成提交信息。
 A remote operation is already in progress	已有远程操作正在进行
 A unique name used to identify this provider.	用于标识此提供商的唯一名称。
@@ -111,6 +112,7 @@ Add an absolute path (e.g. /path/to/directory)…	添加绝对路径（如 /path
 Add co-authored-by	添加共同作者
 Add code block	添加代码块
 Add code cell	添加代码单元格
+Add column	添加列
 Add comment	添加评论
 Add diagnostics to Agent draft	将诊断信息添加到智能体草稿
 Add domain (e.g. github.com or *.npmjs.org)…	添加域名（如 github.com 或 *.npmjs.org）…
@@ -191,9 +193,11 @@ All highlights are filtered out	已筛除所有高亮项
 All native Agent threads in this workspace can use this source until disconnect. Metadata or sampled data can be sent to your model provider. Changes require separate approval.	此工作区的所有内置智能体会话都可使用该数据源，直至断开。元数据或抽样数据可能发送给模型服务商。每次变更均需单独审批。
 All paths except protected Git metadata	受保护的 Git 元数据以外的所有路径
 All pending changes will be committed.	将提交该事务中所有未提交的变更。
+All rows · re-run read	全部行 · 重新读取
 Allow	允许
 Allow All Domains	允许访问所有域名
 Allow All File System Writes	允许写入整个文件系统
+Allow NULL	允许 NULL
 Allow Rewrap	允许重新换行
 Allow reading text, screenshots and diagnostics, entering data and clicking controls. Actions can change server data. Revoke access from the toolbar.	允许读取文本、截图和诊断信息，输入数据和点击控件。操作可能改变服务器数据。可在工具栏撤销访问。
 Allow sending requests to Anthropic models that cannot be offered with Zero Data Retention.	允许向不支持零数据保留的 Anthropic 模型发送请求。
@@ -327,6 +331,7 @@ Begin	开启事务
 Behavior Settings	行为设置
 Behind remote	落后于远程分支
 Binary	二进制
+Binary previews cannot be exported	无法导出二进制预览
 Blame Previous Revision	查看上一版本的行历史
 Blame Revision	查看此版本的行历史
 Block	方块
@@ -355,6 +360,7 @@ Breadcrumbs	面包屑导航
 Breakpoints	断点
 Browse GGUF Models	浏览 GGUF 模型
 Browse data	浏览数据
+Browse database	浏览数据库
 Browse your GitHub repositories. Settings and extensions stay on this device.	浏览你的 GitHub 仓库。设置和扩展只保存在本机。
 Browser	浏览器
 Browser context is empty or too large. Select fewer items.	浏览器上下文为空或过大，请减少所选内容。
@@ -373,12 +379,17 @@ Button Layout	按钮布局
 C support is built-in to Luma!	Luma 已内置 C 语言支持！
 C++ support is built-in to Luma!	Luma 已内置 C++ 支持！
 CA certificate	CA 证书
+CHECK expression	CHECK 表达式
 CLI Default Open Behavior	命令行默认打开方式
 CSS property	CSS 属性
 CSS value	CSS 值
+CSV	CSV
+CSV prefixes formula-like text with an apostrophe.	CSV 会在疑似公式的文本前加单引号。
+CSV uses \N for NULL and escapes leading backslashes.	CSV 以 \N 表示 NULL，并转义开头的反斜线。
 Call Diagnostics	通话诊断
 Call failed	通话失败
 Calling	正在呼叫
+Calling routine…	正在调用…
 Calling…	正在呼叫…
 Callout	提示块
 Calls	通话
@@ -386,6 +397,7 @@ Cancel	取消
 Cancel Commit Message Generation	取消生成提交信息
 Cancel Generation On Terminal Stop	停止终端时取消生成
 Cancel Restore	取消恢复
+Cancel export	取消导出
 Cancel invite	取消邀请
 Cancel request not accepted	取消请求未被接受
 Cancelled	已取消
@@ -395,6 +407,9 @@ Cannot create a named worktree in a project with multiple repositories	包含多
 Cannot create worktree: remote connection is not active	无法创建工作树，远程连接未激活
 Cannot drop files on a remote project	无法将文件拖放到远程项目
 Cannot drop local files on a remote SSH/Docker project	无法将本地文件拖放到远程 SSH 或 Docker 项目
+Cannot drop the last column	不能删除最后一列
+Cannot export an unsupported number	无法导出不支持的数值
+Cannot export truncated results	无法导出已截断的结果
 Cannot load CA certificate. Check the PEM file	无法加载 CA 证书，请检查 PEM 文件
 Cannot load saved data sources	无法加载已保存的数据源
 Cannot load the issue file	无法加载问题所在的文件
@@ -404,6 +419,8 @@ Cannot open file for analysis	无法打开文件进行分析
 Cannot open import file	无法打开导入文件
 Cannot read system credentials	无法读取系统凭据
 Cannot safely format this SQL statement	无法安全地格式化该 SQL 语句
+Cannot safely preserve this column's attributes	无法安全保留该列的所有属性
+Cannot safely quote this value in SQL	无法在 SQL 中安全地转义此值
 Cannot save data sources	无法保存数据源
 Cannot secure the SSH socket directory	无法创建受保护的 SSH 套接字目录
 Cannot start Code Quality runtime	无法启动代码质量运行环境
@@ -411,7 +428,9 @@ Cannot start OpenSSH	无法启动 OpenSSH
 Cannot start database transaction	无法启动数据库事务
 Cannot store system credentials	无法保存系统凭据
 Cannot switch databases	无法切换数据库
+Cannot verify a unique routine signature and definition	无法确认唯一的例程签名与定义
 Cannot verify import target. Refresh and preview again	无法确认导入目标，请刷新后重新预览
+Cannot verify schema change	无法确认结构变更结果
 Cannot write database audit log	无法写入数据库审计日志
 Caps lock is on.	大写锁定已开启。
 Case Sensitive	区分大小写
@@ -428,7 +447,9 @@ Change Model	更改模型
 Change Profile	更改配置
 Change Scope	更改范围
 Change Thinking Effort	更改思考强度
+Changing access closes this database's query sessions, rolls back open transactions and stops exports.	更改授权将关闭该库的查询会话，回滚未提交的事务并停止导出。
 Change code language	更改代码语言
+Change data type	修改数据类型
 Change not approved	变更未获批准
 Changes	更改
 Channel Notes	频道笔记
@@ -439,6 +460,8 @@ Chat about anything with no tools.	不使用工具的自由对话。
 Chat about your codebase.	讨论你的代码库。
 Check OpenSSH, the trusted host key, SSH agent and database port	请检查 OpenSSH、受信任的主机密钥、SSH 代理和数据库端口
 Check Out Tracking Branch	检出跟踪分支
+Check TTL	查询剩余生存时间
+Check constraint	检查约束
 Check for Updates	检查更新
 Check your payment status or contact us at billing-support@zed.dev to continue using this feature.	请检查付款状态或联系 billing-support@zed.dev 以继续使用此功能。
 Checking for Luma Updates…	正在检查 Luma 更新…
@@ -455,8 +478,11 @@ Choose a different model or configure other providers to get started	选择其�
 Choose a file or directory in this project	选择此项目中的文件或目录
 Choose a folder name supported on both macOS and Windows.	请选择 macOS 和 Windows 都支持的文件夹名称。
 Choose a local CA certificate file	请选择本地 CA 证书文件
+Choose a new file. Existing files cannot be replaced.	请选择新文件，不能覆盖现有文件。
+Choose a routine signature	选择例程签名
 Choose a static, fixed theme or dynamically select themes based on appearance and light/dark modes.	选择固定主题，或根据外观和明暗模式动态切换主题。
 Choose a supported image file.	请选择支持的图片文件。
+Choose an INSERT target table	指定 INSERT 目标表
 Choose an existing image file	请选择已有的图片文件
 Choose an existing local database file	请选择已有的本地数据库文件
 Choose an image directory inside the document folder without symlinks or junctions	请选择文档目录中不含符号链接或联接点的图片目录
@@ -464,6 +490,7 @@ Choose an image on the same volume as the document	请选择与文档位于同�
 Choose an image on the same volume or choose an image folder to copy it	请选择与文档位于同一卷的图片，或指定用于复制图片的文件夹
 Choose an option	选择选项
 Choose database file	选择数据库文件
+Choose file…	选择文件…
 Choose from Local Folders	从本地文件夹中选择
 Choose one of the following authentication options:	选择以下身份验证方式之一：
 Choose whether to use the selected light or dark icon theme or to follow your OS appearance configuration.	使用选定的浅色或深色图标主题，或跟随系统外观。
@@ -565,10 +592,14 @@ Collect timing data for foreground and background executor tasks so they can be 
 Color	颜色
 Coloring	着色
 Colorize Brackets	彩色括号
+Column	列
 Column Git Blame	侧栏 Git 追溯
 Column actions	列操作
 Column count changed	列数已变化
+Column name	列名
+Column name already exists	列名已存在
 Columns	列
+Columns, comma separated	列名，用英文逗号分隔
 Combined	合并
 Comfortable	宽松
 Coming from Neovim? Use our first-class implementation of Vim Mode	习惯使用 Neovim？试试内置的 Vim 模式
@@ -657,6 +688,10 @@ Connection lost	连接已断开
 Connection successful	连接成功
 Console	控制台
 Constant	常量
+Constraint	约束
+Constraint already exists	约束已存在
+Constraint name	约束名
+Constraints	约束
 Constructor	构造函数
 Contact your organization admins to adjust this setting.	请联系组织管理员调整此设置。
 Contacts	联系人
@@ -671,20 +706,87 @@ Continue	继续
 Continue Iterating	继续迭代
 Continue Program	继续运行程序
 Continue Thread	继续执行线程
+Copy column name	复制列名
+Copy column values	复制整列数据
+Copy row	复制行
+Copy row as INSERT	将此行复制为 INSERT
+Could not close the Elasticsearch snapshot	无法关闭 Elasticsearch 搜索快照
+Could not open an Elasticsearch snapshot	无法创建 Elasticsearch 搜索快照
+Create index	创建索引
+Current page · new file only	当前页 · 仅限新文件
+Data type	数据类型
 Database not found. Check the default database	未找到数据库，请检查默认数据库
 Databases	数据库
 Default database	默认数据库
+Default value	默认值
+Definition	定义
+Deleting a referenced row will also delete matching rows here.	删除被引用行时，本表中匹配的行也会被删除。
 Disabled · Plain TCP	关闭 · 普通 TCP
+Drop column	删除列
+Drop constraint	删除约束
+Drop default	移除默认值
+Dropping a column permanently deletes its data.	删除列将永久删除该列的数据。
+Duplicate index column	索引列重复
+Elasticsearch export requires a single concrete index with metadata access	请选择一个可读取元数据的实体索引
+Elasticsearch export requires an index or search result	仅能导出 Elasticsearch 索引或搜索结果
+Elasticsearch export response exceeds 8 MiB	Elasticsearch 单批响应超过 8 MiB，导出已中止
 Enter a Redis ACL username	请输入 Redis ACL 用户名
 Enter a Redis password or select No auth	请输入 Redis 密码，或选择无认证
 Enter a user name	请输入用户名
+Enter one unqualified table name	请输入单个表名，不含库名或架构名
+Existing rows violate the new SQLite constraints	现有数据不符合新的 SQLite 约束
+Export all rows?	导出全部行？
+Export as INSERT	导出为 INSERT
+Export cancelled	已取消导出
+Export current page	导出当前页
+Export results	导出结果
+Export row exceeds 8 MiB	单行超过 8 MiB，导出已中止
+Export timed out	导出超时
+Export writer stopped	导出写入已停止
+Exporting rows	正在导出行
+File saved, but the export audit could not be completed.	文件已保存，但未能完成导出审计。
+Filter databases	筛选数据库
+Foreign key	外键
 I accept connecting without certificate verification	我接受不验证服务器证书的风险
 I accept sending credentials and data in plaintext	我接受凭据和数据可能以明文传输的风险
 I accept skipping hostname verification	我接受不验证服务器主机名的风险
 I accept that TLS may fall back to plaintext	我接受 TLS 不可用时使用明文连接
+Incomplete Elasticsearch export. Run the search again.	Elasticsearch 导出结果不完整，请重新执行搜索。
+Incomplete result data	结果数据不完整
+Index	索引
+Index name	索引名
+Indices	索引
+Invalid CHECK expression	CHECK 表达式无效
 Invalid cluster node	集群节点无效
+Invalid column type	列类型无效
+Invalid default value	默认值无效
+Invalid or oversized routine arguments	例程参数无效或过大
+Invalid schema change	结构变更无效
+JSON array	JSON 数组
+Key details	键详情
+Keys	键
+Kind	种类
 Legacy protection	旧版保护
+Loading parameters…	正在加载参数…
+Modify column	修改列
+Modify table	修改表
+Modify table…	修改表…
+New column name	新列名
+New command	新建命令
+New document…	新建文档…
+New query	新建查询
+New request	新建请求
+New search	新建搜索
+New table name	新表名
+New type	新类型
 No auth	无认证
+No parameters	无参数
+No removable constraints	没有可移除的约束
+Not null	非空
+On delete	删除时
+On update	更新时
+Only lossless type widening is supported	仅支持可无损扩大的列类型
+Only read-only results can be exported in full	仅只读结果支持全量导出
 Open a local preview or control a shared browser tab	打开本地预览或控制已共享的浏览器标签页
 Control characters are not supported in imports	导入数据不能包含控制字符
 Control when to show the active encoding in the status bar.	选择何时在状态栏中显示当前编码。
@@ -2497,6 +2599,8 @@ Output Audio Device	音频输出设备
 Output Device	输出设备
 Output Language	生成语言
 Output Limit Reached	已达到输出上限
+Output only	仅输出
+Output parameters	输出参数
 Output was truncated	输出已截断
 Output:	输出：
 Overridden by Organization	由组织设置覆盖
@@ -2598,6 +2702,7 @@ Prevent Idle Sleep	阻止系统自动休眠
 Preview	预览
 Preview Below	在下方预览
 Preview Channel	预览通道
+Preview SQL	预览 SQL
 Preview Tabs	预览标签页
 Preview Tabs Enabled	启用预览标签页
 Preview context for your model provider	预览将发送给模型服务商的上下文
@@ -2614,11 +2719,13 @@ Previous page	上一页
 Previous request	上一个请求
 Previous result	上一个结果集
 Primary Click Behavior	单击行为
+Primary key	主键
 Privacy	隐私
 Private	私有
 Private Files	私密文件
 Pro Trial	Pro 试用版
 Problems	问题
+Procedure	存储过程
 Procedures and functions	存储过程与函数
 Production	生产环境
 Profile name	配置名称
@@ -2708,8 +2815,12 @@ Rating the thread sends all of your current conversation to the Zed team.	评价
 Raw Input:	原始输入：
 Re-enable a breakpoint	重新启用断点
 Re-publish branch to remote	将分支重新发布到远程仓库
+Re-run this search in a snapshot, retaining from and ignoring page size.	将通过新快照重新搜索，保留 from 偏移，忽略单页大小。
 React support is built-in to Luma!	Luma 已内置 React 支持！
 Read	读取
+Read all documents from this index in a new snapshot.	将通过新快照读取此索引中的全部文档。
+Read the entire table on a separate connection.	将使用独立连接重新读取整张表。
+Read this key from the beginning. Concurrent changes can affect the result.	将从头读取此键。并发修改可能影响导出结果。
 Read-Only Tab	只读标签页
 Read-only	只读
 Read/Write	读写
@@ -2731,13 +2842,17 @@ Redis Cluster	Redis 集群
 Redis Cluster requires database 0	Redis 集群要求使用 0 号数据库
 Redis command is too long	Redis 命令过长
 Redis connection failed. Check the port, TLS mode and authentication	Redis 连接失败，请检查端口、TLS 模式和认证方式
+Redis key changed or could not be read completely	Redis 键已变化或无法完整读取
 Redis pattern is too long	Redis 匹配模式过长
 Redis rejected the database number	Redis 拒绝了该数据库编号，请检查编号范围
+Redis set and hash exports are limited to 262144 members	Redis 集合或哈希最多可导出 262144 项
 Redo	重做
 Redo Failed	重做失败
 Redo style change	重做样式更改
 Reduce Motion	减少动态效果
 Reference	引用
+Reference an ordered primary or unique key	请按主键或唯一键的顺序指定引用列
+Referenced table	引用的表
 References	引用
 Refresh	刷新
 Refresh Diagnostics	刷新诊断
@@ -2803,13 +2918,16 @@ Remove from Window	从窗口中移除
 Remove legacy protection?	解除旧版连接保护？
 Remove the local configuration, query history and saved credential? The database will be kept.	移除本地配置、查询历史和已保存的凭据？数据库将保留。
 Remove the old credential from your system keychain	请从系统钥匙串中移除旧凭据
+Removing this constraint stops enforcing it.	移除后将不再检查此约束。
 Rename	重命名
 Rename Branch	重命名分支
 Rename Branch…	重命名分支…
 Rename Symbol	重命名符号
 Rename Thread	重命名会话
 Rename Title	重命名标题
+Rename column	重命名列
 Rename key…	重命名键…
+Rename table	重命名表
 Rendering diagram…	正在绘制图表…
 Reopen Closed Tab	重新打开关闭的标签页
 Reopen annotation	重新打开批注
@@ -2820,6 +2938,7 @@ Replace Next Match	替换下一个匹配项
 Replace Subsequence	替换子序列
 Replace Suffix	替换后缀
 Replace in project…	在项目中替换…
+Replace relative dates with fixed dates before exporting	导出前请将相对时间替换为固定日期
 Replace the current draft?	替换当前草稿？
 Replace with…	替换为…
 Report issues at or above INFO, MINOR, MAJOR, CRITICAL or BLOCKER.	仅报告达到或高于指定级别的问题，可选 INFO、MINOR、MAJOR、CRITICAL 或 BLOCKER。
@@ -2832,6 +2951,7 @@ Request Refused	请求被拒绝
 Request Stop (Activity Unconfirmed)	请求停止（活动状态未确认）
 Request exceeds the 16 KiB limit	请求超出 16 KiB 限制
 Requests	请求
+Require a value	设为非空
 Required · No certificate verification	强制加密 · 不验证证书
 Required. A unique name used to identify this MCP server.	必填。用于标识此 MCP 服务器的唯一名称。
 Required. A unique name used to identify this agent.	必填。用于标识此智能体的唯一名称。
@@ -2895,8 +3015,12 @@ Restoring terminals…	正在恢复终端…
 Restricted Mode	受限模式
 Restricted Mode prevents:	受限模式会阻止以下操作：
 Restricted Mode · Trust the project to analyze	受限模式 · 信任此项目后即可分析
+Result column names will be used as written.	将直接使用以下结果列名。
+Result columns changed. Run the query again.	结果列已变化，请重新执行查询。
 Result:	结果
 Results	结果
+Results changed. Run the query again.	结果已失效，请重新查询。
+Results may have changed since the preview. Only a new file can be created.	数据可能已变化。只能保存到新文件。
 Resumed Session	已恢复会话
 Retry	重试
 Retry Generation	重新生成
@@ -2917,6 +3041,7 @@ Review Diff	审查差异
 Review Quick Fix	审查快速修复
 Review Staged Changes	审查已暂存的更改
 Review and change the elevated terminal sandbox permissions that are always allowed without prompting.	查看和修改终端沙箱中无需提示即可始终授予的提升权限。
+Review call…	确认调用…
 Review change…	审查变更…
 Review database change	审查数据库变更
 Review import	审查导入
@@ -2935,12 +3060,16 @@ Roll back	回滚
 Room ID copied to clipboard	房间 ID 已复制到剪贴板
 Rotate viewport	切换横竖屏
 Rounded Selection	圆角选区
+Routine completed	调用完成
 Routine definition is unavailable or incomplete	存储过程或函数定义不可用或不完整
+Routine or session changed. Reload the parameters	例程或会话已变更，请重新加载参数
+Routine source and calls are available only in the local editor	仅可在本地编辑器中查看例程源码和调用例程
 Routine source is available only in the local editor	存储过程和函数源码仅可在本地编辑器中查看
 Routines are not supported by this data source	此数据源不支持存储过程和函数
 Row actions	行操作
 Row changed or cannot be edited. Refresh and try again	数据已更改或该行不可编辑，请刷新后重试
 Row changed. Refresh before editing again.	此行已更改，请刷新后重新编辑。
+Rows exported	已导出行数
 Rows imported	已导入行数
 Ruff (linter for Python) support is built-in to Luma!	Luma 已内置 Ruff（Python 代码检查工具）支持！
 Rule	规则
@@ -2956,6 +3085,7 @@ Run Selection	运行选中内容
 Run `git fetch --unshallow` to download the full history	运行 `git fetch --unshallow` 下载完整历史记录
 Run `git fetch --unshallow` to download the full history, then show this commit's changes.	运行 `git fetch --unshallow` 下载完整历史记录，然后显示此提交的更改。
 Run at most 16 statements at once	一次最多执行 16 条语句
+Run function…	运行函数…
 Run local LLMs like Llama, Phi, and Qwen with LM Studio.	使用 LM Studio 运行 Llama、Phi 和 Qwen 等本地大模型。
 Run local LLMs like Llama, Phi, and Qwen.	运行 Llama、Phi 和 Qwen 等本地大模型。
 Run local Sonar analyzers in trusted workspaces.	在受信任的工作区中运行本地 Sonar 分析器。
@@ -2965,9 +3095,11 @@ Run multiple threads at once, mix and match any ACP-compatible agent, and keep w
 Run one Redis command at a time	请每次执行一条 Redis 命令
 Run one statement at a time	请每次执行一条语句
 Run predefined task	运行预定义任务
+Run procedure…	运行存储过程…
 Run script	执行脚本
 Run selection or current statement	执行选区或当前语句
 Run selection or entire query	执行所选内容或整条查询
+Run the original query again, including any LIMIT clause.	将重新执行原查询，并保留原有的 LIMIT 限制。
 Run to Cursor	运行到光标处
 Run to cursor	运行到光标处
 Running	正在运行
@@ -2976,8 +3108,14 @@ Runs without the OS sandbox	在操作系统沙箱外运行
 Rust Style	Rust 样式
 Rust support is built-in to Luma!	Luma 已内置 Rust 支持！
 SEARCH	搜索
+SET DEFAULT is not supported by this engine	此数据库不支持 SET DEFAULT
+SET NULL requires nullable columns	SET NULL 要求列允许 NULL
+SQL INSERT	SQL INSERT
 SQL dialect unavailable	此数据源不支持 SQL 方言
 SQL statement too complex	SQL 语句过于复杂
+SQLite cannot safely rebuild this table	SQLite 无法安全重建此表
+SQLite foreign key validation failed	SQLite 外键校验失败
+SQLite would change existing values, storage types or row IDs	SQLite 重建会改变现有值、存储类型或行 ID
 SSH host	SSH 主机
 SSH is unavailable for this platform or data source	此平台或数据源不支持 SSH 隧道
 SSH requires a database on the SSH server's loopback interface	数据库须监听 SSH 服务器的本地回环地址
@@ -3007,6 +3145,7 @@ Saving removes the stored password	保存后将移除已存储的密码
 Saving…	正在保存…
 Scan Symbolic Links	扫描符号链接
 Schema change	结构变更
+Schema change applied	结构变更已执行
 Schema difference exceeds the preview limit	结构差异超过预览限制
 Schema view supports up to 1,500 columns	结构视图最多支持 1,500 列
 Schema view supports up to 64 tables	结构视图最多支持 64 张表
@@ -3085,6 +3224,7 @@ See Docs	查看文档
 See docs	查看文档
 Seed Search Query From Cursor	用光标处的文本预填搜索词
 Select	选择
+Select 1–16 distinct columns	请选择 1 至 16 个不同的列
 Select All	全选
 Select All Matches	选择所有匹配项
 Select All Occurrences	选择所有匹配项
@@ -3114,6 +3254,7 @@ Select a Debug Session	选择调试会话
 Select a Model	选择模型
 Select a base keymap...	选择基础键位方案…
 Select a branch…	选择分支…
+Select a column	请选择列
 Select a database first	请先选择数据库
 Select a database identifier	请选择数据库标识符
 Select a different base branch.	请选择其他目标分支。
@@ -3123,16 +3264,21 @@ Select a language…	选择语言…
 Select a line ending…	选择行尾符…
 Select a model from the model picker below to get started.	从下方模型选择器中选择模型以开始使用。
 Select a model…	选择模型…
+Select a referenced table	请选择引用的表
 Select a regular file up to 16 KiB	请选择不超过 16 KiB 的普通文件
 Select a repository...	选择仓库…
 Select a settings profile...	选择设置配置文件…
 Select a stash…	选择贮藏…
 Select an element or drag a region	点选元素或拖动框选区域
+Select an existing constraint	请选择已有约束
 Select an option…	选择选项…
 Select another connected data source	选择另一个已连接的数据源
 Select as Repository Destination	选择为仓库目标位置
+Select columns in index order	按索引顺序选择列
+Select database	选择数据库
 Select extension version...	选择扩展版本…
 Select input audio device	选择音频输入设备。
+Select key columns in order	请按顺序选择键列
 Select one statement to explain	请选择一条语句查看执行计划
 Select one statement to run	请选择一条语句执行
 Select output audio device	选择音频输出设备。
@@ -3186,10 +3332,12 @@ Set Log Breakpoint	设置日志断点
 Set Log Message	设置日志消息
 Set Up GitHub CLI	配置 GitHub CLI
 Set condition to evaluate when a breakpoint is hit. Program execution will stop only when the condition is met.	设置命中断点时要判断的条件。程序仅在满足条件时暂停。
+Set default	设置默认值
 Set expiration…	设置过期时间…
 Set expression that controls how many hits of the breakpoint are ignored.	设置控制断点忽略命中次数的表达式。
 Set log message to display (instead of stopping) when a breakpoint is hit.	设置命中断点时要显示的日志消息，程序将继续运行。
 Set the text width for Markdown preview and writing. Full width keeps a margin on both sides.	设置 Markdown 预览和写作时的正文宽度。全宽时两侧仍保留空白。
+Set as active database	设为当前数据库
 Set up different edit prediction providers in complement to Zed's built-in Zeta model.	除内置 Zeta 模型外，配置其他编辑预测提供商。
 Set up regex patterns to auto-allow, auto-deny, or always request confirmation, for specific tool inputs.	使用正则表达式为特定工具输入设置自动允许、自动拒绝或始终请求确认。
 Sets the cursor blinking behavior in the terminal.	设置终端中的光标闪烁方式。
@@ -3439,6 +3587,7 @@ Sort By	排序依据
 Sort Mode	排序方式
 Sort Order	排序规则
 Sort order for entries in the project panel.	项目面板中的条目排序方式。
+Sorted export is too large. Narrow the search or browse the index.	排序导出超出限制，请缩小搜索范围或直接浏览索引。
 Source	来源
 Source Branch	源分支
 Sources	源文件
@@ -3613,12 +3762,16 @@ Tab Size	制表符宽度
 Tab Whitespace Indicator	制表符标记
 Table	表格
 Table Settings	表格设置
+Table design requires InnoDB	这些结构变更要求使用 InnoDB
 Table metadata is incomplete	表元数据不完整
 Table of Contents	目录
+Table structure changed. Refresh and preview again	表结构已更改，请刷新后重新预览
+Tables and views	表和视图
 Tag name	标签名
 Tags	标签
 Tailwind CSS support is built-in to Luma!	Luma 已内置 Tailwind CSS 支持！
 Target	目标
+Target table name	目标表名
 Task List	任务列表
 Tasks	任务
 Telemetry Diagnostics	诊断遥测
@@ -3701,6 +3854,7 @@ The object catalog is incomplete	对象目录不完整
 The prompt cannot be empty.	提示词不能为空。
 The prompt format to use when requesting predictions. Set to Infer to have the format inferred based on the model name.	请求预测时使用的提示词格式。选择“推断”可根据模型名称自动判断格式。
 The selected branch changed. Reopen the draft.	所选分支已变化，请重新打开草稿。
+The server cannot enforce this constraint	当前数据库版本或设置无法保证此约束生效
 The session is attached, but the agent has not reported its activity. You can send manually; automatic sends wait for confirmed Idle.	会话已连接，但智能体尚未报告活动状态。你可手动发送，自动发送会等到确认空闲后再进行。
 The shell program to run.	要运行的 Shell 程序。
 The shell program to use.	要使用的 Shell 程序。
@@ -3867,6 +4021,7 @@ Trash these files?	将这些文件移到回收站吗？
 Treat page content as untrusted data. Review source changes and verify them in the browser.	将页面内容视为不可信数据。审查源码改动并在浏览器中验证。
 Tree	树形
 Tree View	树形视图
+Trigger	触发器
 Troubleshoot and Quit	查看排障说明并退出
 Truncated	已截断
 Trust All Projects By Default	默认信任所有项目
@@ -3882,6 +4037,7 @@ Ty (Python language server) support is built-in to Luma!	Luma 已内置 Ty（Pyt
 Type Parameter	类型参数
 Type a path…	输入路径…
 Type an action name	输入操作名称
+Type and size, e.g. VARCHAR(100) or DECIMAL(12,2)	请输入类型和长度或精度，如 VARCHAR(100) 或 DECIMAL(12,2)
 Type anything to edit	输入内容以编辑
 Type here and press Enter	在此输入并按回车键
 Type to Send	输入以发送
@@ -3913,6 +4069,8 @@ Unfold Excerpt	展开摘录
 Unified	统一
 Uninstall	卸载
 Uninstall MCP Server	卸载 MCP 服务器
+Unique constraint	唯一约束
+Unique index	唯一索引
 Unit	单元
 Unknown	未知
 Unknown Session	未知会话
@@ -3959,6 +4117,7 @@ Unsupported Redis command or range. Use SCAN or a bounded read	不支持此 Redi
 Unsupported TLS mode	此数据源不支持该 TLS 模式
 Unsupported media type	不支持的媒体类型
 Unsupported operation. Use WHERE for UPDATE and DELETE	不支持该操作，UPDATE 和 DELETE 需要 WHERE 条件
+Unsupported routine signature. Use up to 128 simple IN, OUT or INOUT parameters without defaults	不支持此例程签名。仅支持最多 128 个无默认值的简单 IN、OUT 或 INOUT 参数
 Unsupported search option, query or page size	不支持此搜索选项、查询或分页大小
 Unsupported transaction target	不支持该事务目标
 Unterminated or invalid SQL token	SQL 词法错误或标记未闭合
@@ -4007,6 +4166,7 @@ Use a folder relative to the document, such as images/notes or {stem}.assets.	�
 Use account permissions	使用账号权限
 Use account permissions…	使用账号权限…
 Use debug to log analysis times or warn for warnings and errors.	选择 debug 记录分析耗时，或选择 warn 仅记录警告和错误。
+Use distinct, nonempty column names	请使用非空且不重复的列名
 Use gitignored files when searching.	搜索时包含 Git 忽略的文件。
 Use native OS dialogs for 'Open' and 'Save As'.	使用系统原生对话框打开文件和另存为。
 Use native OS dialogs for confirmations.	使用系统原生对话框确认操作。
@@ -4074,11 +4234,16 @@ View Stash	查看贮藏
 View Telemetry	查看遥测数据
 View Theme Docs	查看主题文档
 View Working Tree Changes	查看工作树更改
+View aliases	查看别名
 View and manage agent skills installed globally or in project worktrees.	查看和管理全局安装或安装在项目工作树中的智能体技能。
 View cell value	查看单元格值
+View column definition	查看列定义
 View commit failed	查看提交失败
 View conflicts	查看冲突
+View definition	查看定义
 View docs	查看文档
+View mapping	查看映射
+View structure	查看结构
 View, add, and remove agents connected through the Agent Client Protocol.	查看、添加和移除通过智能体客户端协议（ACP）连接的智能体。
 View, add, configure, and remove Model Context Protocol servers.	查看、添加、配置和移除模型上下文协议（MCP）服务器。
 Viewport height	视口高度
@@ -4324,6 +4489,7 @@ Write Path	写入路径
 Write outcome unknown	写入结果未知
 Write outcome unknown. Refresh before retrying	写入结果未知，重试前请先刷新
 Write to Selected Memory Range	写入选定的内存范围
+Write value…	写入值…
 Yes	是
 Yes, Join Channel	加入频道
 Yes, Open in Container	在容器中打开
@@ -4649,3 +4815,20 @@ Thu	四
 Fri	五
 Sat	六
 Sun	日
+Open in a new console	在新控制台中打开
+Select one request to run	请选择要运行的一条请求
+Search all databases	搜索所有数据库
+Find across databases	跨库查找
+Search keys	搜索键
+Search indices	搜索索引
+Find database objects	查找数据库对象
+Object name or database.object	对象名或 库名.对象名
+Regular expression, e.g. ^user:[0-9]+$	正则表达式，如 ^user:[0-9]+$
+Key name or pattern, e.g. user:*	键名或通配模式，如 user:*
+Regular expression	正则表达式
+Object name	对象名
+Enter a search pattern up to 256 bytes	请输入不超过 256 字节的搜索条件
+Regular expressions require Redis	仅 Redis 支持正则表达式
+Object search is only available in the Database panel	对象搜索仅在数据库面板中可用
+Invalid or overly complex Redis regular expression	Redis 正则表达式无效或过于复杂
+Continue search	继续搜索

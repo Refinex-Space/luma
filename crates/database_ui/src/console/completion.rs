@@ -17,6 +17,7 @@ pub(super) type Columns = BTreeMap<String, Vec<(String, String)>>;
 pub(super) struct SqlProvider {
     panel: Entity<DatabasePanel>,
     source: Source,
+    session_id: Option<Uuid>,
     object: Option<String>,
 }
 
@@ -31,6 +32,7 @@ impl SqlProvider {
         Self {
             panel: console.panel.clone(),
             source: console.source.clone(),
+            session_id: console.binding.as_deref().copied(),
             object: console.object.clone(),
         }
     }
@@ -131,7 +133,10 @@ impl SqlProvider {
         Ok(columns)
     }
     pub(super) fn revision(&self, cx: &App) -> Option<(Uuid, Uuid)> {
-        let connection = self.panel.read(cx).connections.get(&self.source.id)?;
+        let connection = self.panel.read(cx).connection_for(&self.source)?;
+        if self.session_id != Some(connection.session.id) || self.source.lists_databases() {
+            return None;
+        }
         (connection.session.active() && connection.session.source() == &self.source)
             .then_some((connection.session.id, connection.revision))
     }

@@ -16,6 +16,11 @@ pub(super) struct Search {
 }
 
 pub(super) enum DefinitionAt {
+    RoutineKind(String),
+    SearchHit {
+        origin: database_core::Session,
+        kind: Option<String>,
+    },
     Column(String),
     Call {
         origin: WeakEntity<Console>,
@@ -338,6 +343,9 @@ impl Console {
     }
 
     pub(super) fn go_to_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.check_target(cx) {
+            return;
+        }
         let (operation, field) = match self.cursor_object(cx) {
             Some(SqlObject::Table(table)) => (Operation::Describe(table), None),
             Some(SqlObject::Column { table, name }) => {

@@ -67,7 +67,7 @@ impl Recipient {
         let state = panel.read(cx);
         let workspace = state.workspace.upgrade()?;
         let (session, _) = state.session(source).ok()?;
-        let revision = state.connections.get(&source.id)?.revision;
+        let revision = state.tree_connection(source)?.revision;
         if workspace.read(cx).panel::<DatabasePanel>(cx)?.entity_id() != panel.entity_id() {
             return None;
         }

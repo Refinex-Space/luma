@@ -4,6 +4,12 @@ mod execution;
 pub(super) mod history;
 mod navigation;
 mod sql;
+mod target;
+mod transfer;
+#[cfg(test)]
+pub(super) use target::test_targets;
+#[cfg(test)]
+pub(super) use transfer::test_export;
 
 use super::DatabasePanel;
 use database_core::{Engine, MAX_CELL, MAX_ROWS, Operation, Page, Source};
@@ -17,7 +23,7 @@ use multi_buffer::MultiBufferOffset;
 use std::{ops::Range, sync::Arc, time::Instant};
 use ui::{
     ColumnWidthConfig, ResizableColumnsState, SpinnerLabel, Table, TableInteractionState,
-    TableResizeBehavior, TintColor, Tooltip, prelude::*,
+    TableResizeBehavior, Tooltip, prelude::*,
 };
 use util::ResultExt as _;
 use workspace::item::Item;
@@ -44,6 +50,64 @@ pub(super) fn open(
     open_at(panel, source, initial, result, None, window, cx);
 }
 
+pub(super) fn open_column(
+    panel: Entity<DatabasePanel>,
+    source: Source,
+    table: String,
+    name: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_at(
+        panel,
+        source,
+        Operation::Describe(table),
+        None,
+        Some(navigation::DefinitionAt::Column(name)),
+        window,
+        cx,
+    );
+}
+
+pub(super) fn open_routine(
+    panel: Entity<DatabasePanel>,
+    source: Source,
+    name: String,
+    kind: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_at(
+        panel,
+        source,
+        Operation::Routine(name),
+        None,
+        Some(navigation::DefinitionAt::RoutineKind(kind)),
+        window,
+        cx,
+    );
+}
+
+pub(super) fn open_search_hit(
+    panel: Entity<DatabasePanel>,
+    origin: database_core::Session,
+    source: Source,
+    operation: Operation,
+    kind: Option<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_at(
+        panel,
+        source,
+        operation,
+        None,
+        Some(navigation::DefinitionAt::SearchHit { origin, kind }),
+        window,
+        cx,
+    );
+}
+
 fn open_at(
     panel: Entity<DatabasePanel>,
     source: Source,
@@ -57,7 +121,24 @@ fn open_at(
         let Some(workspace) = panel.read(cx).workspace.upgrade() else {
             return;
         };
+        let mut routine_kind = None;
         let (field, jump) = match target {
+            Some(navigation::DefinitionAt::SearchHit { origin, kind }) => {
+                if !origin.active()
+                    || !panel
+                        .read(cx)
+                        .session(origin.source())
+                        .is_ok_and(|(session, _)| session.id == origin.id)
+                {
+                    return;
+                }
+                routine_kind = kind;
+                (None, None)
+            }
+            Some(navigation::DefinitionAt::RoutineKind(kind)) => {
+                routine_kind = Some(kind);
+                (None, None)
+            }
             Some(navigation::DefinitionAt::Column(name)) => (Some(name), None),
             Some(navigation::DefinitionAt::Call {
                 origin,
@@ -74,7 +155,32 @@ fn open_at(
             }
             None => (None, None),
         };
-        let text = initial_text(source.engine, &initial);
+        let binding = panel.update(cx, |panel, _| panel.bind_query(&source)).ok();
+        let text =
+            if let (Engine::Redis, Operation::Browse { object, .. }) = (source.engine, &initial) {
+                let kind = panel
+                    .read(cx)
+                    .connections
+                    .get(&source.id)
+                    .filter(|connection| connection.session.source() == &source)
+                    .and_then(|connection| {
+                        connection
+                            .page
+                            .rows
+                            .iter()
+                            .find(|row| row.first().and_then(Option::as_ref) == Some(object))
+                    })
+                    .and_then(|row| row.get(1))
+                    .and_then(Option::as_deref)
+                    .unwrap_or_default();
+                crate::tree::redis_read(object, kind)
+            } else if let (Engine::Elasticsearch, Operation::Describe(index)) =
+                (source.engine, &initial)
+            {
+                format!("GET /{index}/_mapping")
+            } else {
+                initial_text(source.engine, &initial)
+            };
         let buffer = cx.new(|cx| Buffer::local(text, cx));
         if source.engine.is_sql() {
             let languages = workspace.read(cx).project().read(cx).languages().clone();
@@ -122,6 +228,16 @@ fn open_at(
                 .is_sql()
                 .then(|| sql::SqlEditor::new(&editor, &panel, window, cx));
             let mut console = Console {
+                binding,
+                routine_kind,
+                editor_ratio: if matches!(
+                    initial,
+                    Operation::Browse { .. } | Operation::Describe(_)
+                ) {
+                    0.20
+                } else {
+                    0.36
+                },
                 sql,
                 execution: Default::default(),
                 navigation: Default::default(),
@@ -142,7 +258,8 @@ fn open_at(
                 running: None,
                 elapsed: None,
                 error: None,
-                exporting: false,
+                exporting: None,
+                export_status: None,
             };
             if !console.is_definition() {
                 console.install_completions(cx);
@@ -151,7 +268,14 @@ fn open_at(
             if let Some(page) = result {
                 console.present(page, window, cx);
             } else {
-                if !matches!(initial, Operation::Query(_)) {
+                if matches!(
+                    initial,
+                    Operation::Describe(_)
+                        | Operation::Browse { .. }
+                        | Operation::Routine(_)
+                        | Operation::Catalog { .. }
+                        | Operation::Routines
+                ) {
                     console.execute(initial, window, cx);
                 }
             }
@@ -217,6 +341,73 @@ fn sqlite_target(name: &str, database: &str) -> String {
     }
 }
 
+fn request_templates(engine: Engine, object: &str) -> Vec<(&'static str, String)> {
+    match engine {
+        Engine::Redis => vec![
+            ("PING", "PING".into()),
+            ("DBSIZE", "DBSIZE".into()),
+            ("INFO server", "INFO server".into()),
+            ("SCAN", "SCAN 0 MATCH * COUNT 100".into()),
+        ],
+        Engine::Elasticsearch => {
+            let index = if object.is_empty() { "index" } else { object };
+            let mut examples = vec![
+                ("GET /_cluster/health", "GET /_cluster/health".into()),
+                ("GET _mapping", format!("GET /{index}/_mapping")),
+                ("GET _alias", format!("GET /{index}/_alias")),
+            ];
+            for (label, query) in [
+                ("match_all", serde_json::json!({"match_all":{}})),
+                ("match", serde_json::json!({"match":{"title":"example"}})),
+                ("term", serde_json::json!({"term":{"status":"active"}})),
+                (
+                    "range",
+                    serde_json::json!({"range":{"price":{"gte":10,"lt":100}}}),
+                ),
+                ("exists", serde_json::json!({"exists":{"field":"title"}})),
+            ] {
+                let body = serde_json::json!({"size":50,"query":query});
+                examples.push((label, format!("POST /{index}/_search\n{body:#}")));
+            }
+            examples
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn request_at(engine: Engine, text: &str, offset: usize) -> Option<&str> {
+    let before = text.get(..offset)?;
+    let after = text.get(offset..)?;
+    let start = before.rfind('\n').map_or(0, |position| position + 1);
+    let end = offset + after.find('\n').unwrap_or(after.len());
+    let line = text.get(start..end)?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    if engine == Engine::Redis {
+        return Some(line);
+    }
+    let is_request = |line: &str| {
+        let mut words = line.split_whitespace();
+        matches!(
+            words.next().map(str::to_ascii_uppercase).as_deref(),
+            Some("GET" | "POST" | "PUT" | "DELETE")
+        ) && words.next().is_some_and(|path| path.starts_with('/'))
+    };
+    let mut position = 0;
+    let mut current = None;
+    for line in text.split_inclusive('\n') {
+        if is_request(line) {
+            if position > offset {
+                return text.get(current?..position).map(str::trim);
+            }
+            current = Some(position);
+        }
+        position += line.len();
+    }
+    text.get(current?..).map(str::trim)
+}
+
 fn current_statement(engine: Engine, text: &str, offset: usize) -> Result<String, &'static str> {
     let ranges = database_core::sql_statement_ranges(engine, text)
         .map_err(|_| ui::t("Invalid SQL syntax"))?;
@@ -231,7 +422,7 @@ fn current_statement(engine: Engine, text: &str, offset: usize) -> Result<String
         .ok_or_else(|| ui::t("Invalid SQL syntax"))
 }
 
-fn initial_text(engine: Engine, operation: &Operation) -> String {
+pub(super) fn initial_text(engine: Engine, operation: &Operation) -> String {
     match operation {
         Operation::Query(text) => text.clone(),
         Operation::Describe(object) | Operation::Browse { object, .. } => match engine {
@@ -257,7 +448,13 @@ fn initial_text(engine: Engine, operation: &Operation) -> String {
 
 const COLUMNS_PER_VIEW: usize = 32;
 
+#[derive(Clone)]
+struct SplitHandle(gpui::EntityId);
+
 struct Console {
+    binding: Option<Arc<uuid::Uuid>>,
+    editor_ratio: f32,
+    routine_kind: Option<String>,
     execution: execution::Execution,
     navigation: navigation::Navigation,
     field: Option<String>,
@@ -278,7 +475,8 @@ struct Console {
     running: Option<Task<()>>,
     elapsed: Option<u128>,
     error: Option<SharedString>,
-    exporting: bool,
+    exporting: Option<transfer::Progress>,
+    export_status: Option<SharedString>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -317,6 +515,29 @@ impl Selection {
 }
 
 impl Console {
+    fn target_active(&self, cx: &App) -> bool {
+        self.binding.as_deref().is_some_and(|id| {
+            self.panel
+                .read(cx)
+                .query_session(&self.source)
+                .is_ok_and(|(session, _)| session.id == *id)
+        })
+    }
+
+    fn check_target(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.target_active(cx) {
+            self.error = Some(ui::t("Data source changed. Reopen the console").into());
+            cx.notify();
+            return false;
+        }
+        if self.source.lists_databases() {
+            self.error = Some(ui::t("Select a database first").into());
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
     fn is_definition(&self) -> bool {
         matches!(self.operation, Operation::Routine(_))
     }
@@ -345,12 +566,27 @@ impl Console {
             if self.source.engine.is_sql() && selection.is_empty() {
                 return current_statement(self.source.engine, &text, selection.head().0);
             }
+            if selection.is_empty() && !self.source.engine.is_sql() {
+                if text.trim().lines().count() == 1 {
+                    return Ok(text);
+                }
+                return request_at(self.source.engine, &text, selection.head().0)
+                    .map(str::to_owned)
+                    .ok_or_else(|| ui::t("Select one request to run"));
+            }
             Ok(text)
         })
     }
 
     fn run(&mut self, explain: bool, script: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.edit.is_some() || self.is_definition() {
+        if self.running.is_some()
+            || self.exporting.is_some()
+            || self.edit.is_some()
+            || self.is_definition()
+        {
+            return;
+        }
+        if !self.check_target(cx) {
             return;
         }
         let input = if script {
@@ -398,7 +634,10 @@ impl Console {
     }
 
     fn execute(&mut self, operation: Operation, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running.is_some() {
+        if self.running.is_some() || self.exporting.is_some() {
+            return;
+        }
+        if !self.check_target(cx) {
             return;
         }
         if self.execution.manual() {
@@ -406,6 +645,7 @@ impl Console {
             cx.notify();
             return;
         }
+        self.export_status = None;
         self.execution.clear_results();
         self.page = None;
         self.selection = None;
@@ -442,6 +682,11 @@ impl Console {
     }
 
     fn stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(progress) = &self.exporting {
+            progress.cancel();
+            cx.notify();
+            return;
+        }
         if self.stop_sql(window, cx) {
             return;
         }
@@ -453,8 +698,15 @@ impl Console {
         }
     }
 
-    fn present(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    fn present(&mut self, mut page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_definition() {
+            if let Some(kind) = self.routine_kind.as_deref() {
+                page.rows.retain(|row| {
+                    row.get(1)
+                        .and_then(Option::as_deref)
+                        .is_some_and(|row_kind| row_kind.eq_ignore_ascii_case(kind))
+                });
+            }
             let definitions = page
                 .rows
                 .iter()
@@ -464,7 +716,19 @@ impl Console {
                 self.error = Some(ui::t("Routine definition is unavailable or incomplete").into());
                 return;
             }
-            let text = definitions.join("\n\n");
+            let text = if self.routine_kind.is_none() && page.rows.len() > 1 {
+                page.rows
+                    .iter()
+                    .zip(definitions)
+                    .map(|(row, body)| {
+                        let kind = row.get(1).and_then(Option::as_deref).unwrap_or_default();
+                        format!("-- {kind}\n{body}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            } else {
+                definitions.join("\n\n")
+            };
             self.editor
                 .update(cx, |editor, cx| editor.set_text(text, window, cx));
             return;
@@ -515,7 +779,7 @@ impl Console {
             return;
         }
         self.widths = Some(cx.new(|_| {
-            let mut widths = vec![rems(3.5)];
+            let mut widths = vec![rems(2.75)];
             let mut behaviors = vec![TableResizeBehavior::None];
             for column in self.column_start..self.column_start + count {
                 let longest = page
@@ -524,10 +788,16 @@ impl Console {
                     .take(20)
                     .filter_map(|row| row.get(column)?.as_ref())
                     .chain(page.columns.get(column))
-                    .map(|value| value.chars().take(64).count())
+                    .map(|value| {
+                        value
+                            .chars()
+                            .take(64)
+                            .map(|ch| if ch.is_ascii() { 1usize } else { 2 })
+                            .sum::<usize>()
+                    })
                     .max()
                     .unwrap_or_default();
-                widths.push(rems((longest as f32 * 0.55 + 2.5).clamp(8.0, 32.)));
+                widths.push(rems((longest as f32 * 0.56 + 1.75).clamp(4.5, 30.)));
                 behaviors.push(TableResizeBehavior::Resizable);
             }
             ResizableColumnsState::new(count + 1, widths, behaviors)
@@ -535,6 +805,9 @@ impl Console {
     }
 
     fn turn_page(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting.is_some() {
+            return;
+        }
         let Operation::Browse { object, offset } = &self.operation else {
             return;
         };
@@ -580,6 +853,9 @@ impl Console {
     }
 
     fn attach(&mut self, with_results: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_attach(cx) {
+            return;
+        }
         if with_results {
             let Some(page) = self.page.as_deref() else {
                 return;
@@ -618,44 +894,6 @@ impl Console {
                 }
             }
         }
-    }
-
-    fn export(&mut self, cx: &mut Context<Self>) {
-        let Some(page) = self.page.clone() else {
-            return;
-        };
-        if self.exporting {
-            return;
-        }
-        self.exporting = true;
-        let path = cx.prompt_for_new_path(
-            &std::env::home_dir().unwrap_or_default(),
-            Some("results.json"),
-        );
-        cx.spawn(async move |this, cx| {
-            let result = async {
-                let Some(path) = path.await?? else {
-                    return anyhow::Ok(());
-                };
-                cx.background_spawn(async move {
-                    let data = serde_json::to_vec_pretty(&*page)?;
-                    std::fs::write(path, data)?;
-                    anyhow::Ok(())
-                })
-                .await
-            }
-            .await;
-            this.update(cx, |this, cx| {
-                this.exporting = false;
-                if result.is_err() {
-                    this.error = Some(ui::t("Could not export query results").into());
-                }
-                cx.notify();
-            })
-            .log_err();
-        })
-        .detach();
-        cx.notify();
     }
 
     fn select(
@@ -701,6 +939,9 @@ impl Console {
     }
 
     fn copy(&self, cx: &mut Context<Self>) {
+        if !self.target_active(cx) || self.running.is_some() {
+            return;
+        }
         let Some(page) = &self.page else {
             return;
         };
@@ -793,6 +1034,26 @@ impl Console {
         cx.stop_propagation();
     }
 
+    fn context_cell(
+        &self,
+        id: (&'static str, usize),
+        selection: Selection,
+        cell: impl IntoElement + 'static,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let view = cx.weak_entity();
+        ui::right_click_menu(id)
+            .trigger(move |_, _, _| cell)
+            .maybe_menu(move |window, cx| {
+                view.update(cx, |this, cx| {
+                    this.select(selection, false, window, cx);
+                    this.result_menu(selection, window, cx)
+                })
+                .ok()
+            })
+            .into_any_element()
+    }
+
     fn grid(&self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
         let Some(widths) = &self.widths else {
             return div().into_any_element();
@@ -803,23 +1064,27 @@ impl Console {
         for column in range.clone() {
             let name = page.columns.get(column).cloned().unwrap_or_default();
             headers.push(
-                div()
-                    .id(("column", column))
-                    .cursor_pointer()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(
-                        Label::new(name.clone())
-                            .truncate()
-                            .when(self.selection == Some(Selection::Column(column)), |label| {
-                                label.color(Color::Accent)
-                            }),
-                    )
-                    .tooltip(Tooltip::text(name))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select(Selection::Column(column), false, window, cx);
-                    }))
-                    .into_any_element(),
+                self.context_cell(
+                    ("column-menu", column),
+                    Selection::Column(column),
+                    div()
+                        .id(("column", column))
+                        .cursor_pointer()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                            Label::new(name.clone())
+                                .truncate()
+                                .when(self.selection == Some(Selection::Column(column)), |label| {
+                                    label.color(Color::Accent)
+                                }),
+                        )
+                        .tooltip(Tooltip::text(name))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select(Selection::Column(column), false, window, cx);
+                        })),
+                    cx,
+                ),
             );
         }
         div()
@@ -859,22 +1124,26 @@ impl Console {
             _ => row as u64 + 1,
         };
         let mut cells = vec![
-            h_flex()
-                .id(("row", row))
-                .h(rems(1.75))
-                .w_full()
-                .justify_end()
-                .px_2()
-                .cursor_pointer()
-                .child(
-                    Label::new(row_number.to_string())
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select(Selection::Row(row), false, window, cx);
-                }))
-                .into_any_element(),
+            self.context_cell(
+                ("row-menu", row),
+                Selection::Row(row),
+                h_flex()
+                    .id(("row", row))
+                    .h(rems(1.75))
+                    .w_full()
+                    .justify_end()
+                    .px_2()
+                    .cursor_pointer()
+                    .child(
+                        Label::new(row_number.to_string())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select(Selection::Row(row), false, window, cx);
+                    })),
+                cx,
+            ),
         ];
         let values = self.page.as_ref().and_then(|page| page.rows.get(row));
         for column in columns {
@@ -895,33 +1164,50 @@ impl Console {
             .any(|selection| self.selection == Some(selection));
             let index = row * COLUMNS_PER_VIEW + column % COLUMNS_PER_VIEW;
             cells.push(
-                h_flex()
-                    .id(("cell", index))
-                    .h(rems(1.75))
-                    .w_full()
-                    .px_2()
-                    .border_r_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .when(selected, |cell| {
-                        cell.bg(cx.theme().colors().element_selected)
-                    })
-                    .child(label.buffer_font(cx).single_line().truncate())
-                    .on_click(
-                        cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                            this.select(
-                                Selection::Cell(row, column),
-                                event.click_count() > 1,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .into_any_element(),
+                self.context_cell(
+                    ("cell-menu", index),
+                    Selection::Cell(row, column),
+                    h_flex()
+                        .id(("cell", index))
+                        .h(rems(1.75))
+                        .w_full()
+                        .px_2()
+                        .border_r_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .when(selected, |cell| {
+                            cell.bg(cx.theme().colors().element_selected)
+                        })
+                        .child(label.buffer_font(cx).single_line().truncate())
+                        .on_click(cx.listener(
+                            move |this, event: &gpui::ClickEvent, window, cx| {
+                                this.select(
+                                    Selection::Cell(row, column),
+                                    event.click_count() > 1,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    cx,
+                ),
             );
         }
         cells
+    }
+
+    fn may_attach(&self, cx: &App) -> bool {
+        !self.source.production
+            && self.target_active(cx)
+            && self.panel.read(cx).session(&self.source).is_ok()
+            && !matches!(
+                self.operation,
+                Operation::CallRoutine(_)
+                    | Operation::RoutineSignature { .. }
+                    | Operation::Routine(_)
+                    | Operation::RoutineUses(_)
+            )
     }
 
     fn target(&self) -> String {
@@ -933,10 +1219,54 @@ impl Console {
         }
     }
 
+    fn request_tools(&self, cx: &Context<Self>) -> impl IntoElement {
+        let panel = self.panel.clone();
+        let source = self.source.clone();
+        let object = self.object.clone();
+        let label = if source.engine == Engine::Redis {
+            ui::t("Commands")
+        } else {
+            ui::t("Requests")
+        };
+        ui::PopoverMenu::new("request-templates")
+            .trigger(
+                Button::new("request-template-menu", label)
+                    .label_size(LabelSize::Small)
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small))
+                    .disabled(!self.target_active(cx)),
+            )
+            .menu(move |window, cx| {
+                Some(ui::ContextMenu::build(window, cx, |mut menu, _, _| {
+                    menu = menu.header(ui::t("Open in a new console"));
+                    for (label, text) in request_templates(
+                        source.engine,
+                        object.as_deref().unwrap_or(&source.database),
+                    ) {
+                        let panel = panel.clone();
+                        let source = source.clone();
+                        menu = menu.entry(label, None, move |window, cx| {
+                            open(
+                                panel.clone(),
+                                source.clone(),
+                                Operation::Query(text.clone()),
+                                None,
+                                window,
+                                cx,
+                            )
+                        });
+                    }
+                    menu
+                }))
+            })
+    }
+
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.running.is_some();
+        let can_run =
+            self.target_active(cx) && self.exporting.is_none() && !self.source.lists_databases();
         let source = &self.source;
         let definition = self.is_definition();
+        let switchable = matches!(source.engine, Engine::Mysql | Engine::Mariadb) && !definition;
         h_flex()
             .w_full()
             .flex_none()
@@ -949,12 +1279,20 @@ impl Console {
             .bg(cx.theme().colors().panel_background)
             .border_b_1()
             .border_color(cx.theme().colors().border)
+            .when(switchable, |bar| {
+                bar.child(self.database_selector(cx))
+                    .child(ui::Divider::vertical())
+            })
             .when(!definition, |bar| {
                 bar.child(if busy {
                     Button::new("stop-database-query", ui::t("Stop"))
                         .disabled(self.execution.controlling())
-                        .style(ButtonStyle::Tinted(TintColor::Error))
-                        .start_icon(Icon::new(IconName::Stop).size(IconSize::Small))
+                        .style(ButtonStyle::Filled)
+                        .start_icon(
+                            Icon::new(IconName::Stop)
+                                .size(IconSize::Small)
+                                .color(Color::Error),
+                        )
                         .tooltip(Tooltip::for_action_title(
                             ui::t("Stop waiting for the server"),
                             &StopQuery,
@@ -962,9 +1300,13 @@ impl Console {
                         .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx)))
                 } else {
                     Button::new("run-database-query", ui::t("Run"))
-                        .disabled(self.edit.is_some())
-                        .style(ButtonStyle::Tinted(TintColor::Success))
-                        .start_icon(Icon::new(IconName::PlayFilled).size(IconSize::Small))
+                        .disabled(self.edit.is_some() || !can_run)
+                        .style(ButtonStyle::Filled)
+                        .start_icon(
+                            Icon::new(IconName::PlayFilled)
+                                .size(IconSize::Small)
+                                .color(Color::Success),
+                        )
                         .tooltip(Tooltip::for_action_title(
                             ui::t("Run selection or current statement"),
                             &RunQuery,
@@ -984,14 +1326,14 @@ impl Console {
             .when(source.engine.is_sql() && !definition, |bar| {
                 bar.child(
                     tool("run-script", IconName::FastForward, ui::t("Run script"))
-                        .disabled(busy || self.edit.is_some())
+                        .disabled(!can_run || busy || self.edit.is_some())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.run(false, true, window, cx)),
                         ),
                 )
                 .child(
                     tool("explain-query", IconName::ListTree, ui::t("Explain query"))
-                        .disabled(busy || self.edit.is_some())
+                        .disabled(!can_run || busy || self.edit.is_some())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.run(true, false, window, cx)),
                         ),
@@ -1002,6 +1344,9 @@ impl Console {
             })
             .when(source.engine.is_sql(), |bar| {
                 bar.child(self.navigation_tools(cx))
+            })
+            .when(!source.engine.is_sql(), |bar| {
+                bar.child(self.request_tools(cx))
             })
             .when(!definition, |bar| bar.child(self.history_button(cx)))
             .when(
@@ -1023,31 +1368,47 @@ impl Console {
                     )
                 },
             )
-            .child(
-                h_flex()
-                    .id("database-target")
-                    .flex_1()
-                    .min_w(rems(11.))
-                    .mx_1()
-                    .gap_2()
-                    .overflow_hidden()
-                    .child(
-                        Label::new(source.engine.label())
-                            .single_line()
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(if source.engine == Engine::Sqlite {
-                        Label::new(sqlite_target(&source.name, &source.database))
-                            .single_line()
-                            .truncate_middle()
-                            .flex_1()
-                    } else {
-                        Label::new(self.target()).single_line().truncate().flex_1()
-                    })
-                    .tooltip(Tooltip::text(self.target())),
-            )
-            .when(!definition && !source.production, |bar| {
+            .when(switchable, |bar| bar.child(div().flex_1()))
+            .when(!switchable, |bar| {
+                bar.child(
+                    h_flex()
+                        .id("database-target")
+                        .flex_1()
+                        .min_w(rems(11.))
+                        .mx_1()
+                        .gap_2()
+                        .overflow_hidden()
+                        .child(
+                            Label::new(source.engine.label())
+                                .single_line()
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(if source.engine == Engine::Sqlite {
+                            Label::new(sqlite_target(&source.name, &source.database))
+                                .single_line()
+                                .truncate_middle()
+                                .flex_1()
+                        } else {
+                            let name = match source.engine {
+                                Engine::Redis => format!(
+                                    "{} · DB {}",
+                                    source.name,
+                                    if source.database.is_empty() {
+                                        "0"
+                                    } else {
+                                        source.database.as_str()
+                                    }
+                                ),
+                                _ if source.database.is_empty() => source.name.clone(),
+                                _ => format!("{} · {}", source.name, source.database),
+                            };
+                            Label::new(name).single_line().truncate().flex_1()
+                        })
+                        .tooltip(Tooltip::text(self.target())),
+                )
+            })
+            .when(!definition && self.may_attach(cx), |bar| {
                 bar.child(
                     tool(
                         "attach-query",
@@ -1061,7 +1422,7 @@ impl Console {
     }
 
     fn results_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.running.is_some();
+        let busy = self.running.is_some() || self.exporting.is_some();
         let page = self.page.as_deref();
         h_flex()
             .w_full()
@@ -1079,7 +1440,8 @@ impl Console {
                 bar.child(
                     tool("browse-object", IconName::Table, ui::t("Browse data"))
                         .toggle_state(matches!(self.operation, Operation::Browse { .. }))
-                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                        .selected_style(ButtonStyle::Filled)
+                        .selected_icon_color(Color::Accent)
                         .disabled(busy)
                         .on_click(
                             cx.listener(|this, _, window, cx| {
@@ -1090,7 +1452,8 @@ impl Console {
                 .child(
                     tool("describe-object", IconName::Info, ui::t("Describe object"))
                         .toggle_state(matches!(self.operation, Operation::Describe(_)))
-                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                        .selected_style(ButtonStyle::Filled)
+                        .selected_icon_color(Color::Accent)
                         .disabled(busy)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.switch_object(true, window, cx)),
@@ -1140,11 +1503,23 @@ impl Console {
                 )
             })
             .child(div().flex_1())
-            .child(self.result_actions(cx))
+            .when_some(self.exporting.as_ref(), |bar, progress| {
+                bar.child(progress.status(cx))
+            })
+            .when_some(self.export_status.clone(), |bar, status| {
+                bar.child(
+                    Label::new(status)
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                )
+            })
+            .when(self.exporting.is_none(), |bar| {
+                bar.child(self.result_actions(cx))
+            })
     }
 
     fn result_actions(&self, cx: &Context<Self>) -> impl IntoElement {
-        let busy = self.running.is_some();
+        let busy = self.running.is_some() || self.exporting.is_some();
         let page = self.page.as_deref();
         h_flex()
             .gap_0p5()
@@ -1181,7 +1556,7 @@ impl Console {
                     )
                     .child(
                         tool("next-page", IconName::ChevronRight, ui::t("Next page"))
-                            .disabled(page.is_none_or(|page| page.next.is_none()))
+                            .disabled(busy || page.is_none_or(|page| page.next.is_none()))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.turn_page(true, window, cx)),
                             ),
@@ -1262,16 +1637,38 @@ impl Console {
                         .disabled(self.selection.is_none())
                         .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
                 )
-                .child(
-                    tool(
-                        "export-results",
-                        IconName::Download,
-                        ui::t("Export this page as JSON"),
-                    )
-                    .disabled(self.exporting)
-                    .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
+                .when(
+                    self.source.engine.is_sql()
+                        && !self.source.production
+                        && !self.source.read_only
+                        && !self.execution.manual(),
+                    |bar| {
+                        bar.child(
+                            tool("import-results", IconName::FolderOpen, ui::t("Import data"))
+                                .disabled(!self.target_active(cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.check_target(cx) {
+                                        crate::schema::open_with_table(
+                                            this.panel.clone(),
+                                            this.source.clone(),
+                                            crate::schema::Mode::Import,
+                                            result_object(&this.operation).cloned().or_else(|| {
+                                                transfer::insert_target(
+                                                    &this.operation,
+                                                    this.source.engine,
+                                                    &this.page.as_ref()?.columns,
+                                                )
+                                            }),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        )
+                    },
                 )
-                .when(!self.source.production, |bar| {
+                .child(self.export_menu(cx))
+                .when(self.may_attach(cx), |bar| {
                     bar.child(
                         tool(
                             "attach-results",
@@ -1326,13 +1723,25 @@ impl Item for Console {
 
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
         if let Operation::Routine(name) = &self.operation {
-            return format!("{} · {name}", self.source.name).into();
+            return if matches!(self.source.engine, Engine::Mysql | Engine::Mariadb)
+                && !self.source.database.is_empty()
+            {
+                format!("{} / {} · {name}", self.source.name, self.source.database).into()
+            } else {
+                format!("{} · {name}", self.source.name).into()
+            };
         }
         let name = self
             .object
             .as_deref()
             .unwrap_or_else(|| ui::t("Query Console"));
-        format!("{} · {name}", self.source.name).into()
+        if matches!(self.source.engine, Engine::Mysql | Engine::Mariadb)
+            && !self.source.database.is_empty()
+        {
+            format!("{} / {} · {name}", self.source.name, self.source.database).into()
+        } else {
+            format!("{} · {name}", self.source.name).into()
+        }
     }
 
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
@@ -1381,16 +1790,55 @@ impl Render for Console {
                     this.find_references(window, cx)
                 }),
             )
+            .on_drag_move(
+                cx.listener(|this, event: &gpui::DragMoveEvent<SplitHandle>, _, cx| {
+                    if event.drag(cx).0 == cx.entity_id() && event.bounds.size.height > px(0.) {
+                        this.editor_ratio = ((event.event.position.y - event.bounds.origin.y)
+                            / event.bounds.size.height)
+                            .clamp(0.12, 0.75);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.toolbar(cx))
+            .when(!self.target_active(cx), |view| {
+                view.child(
+                    div().px_2().py_1().child(
+                        Label::new(ui::t("Data source changed. Reopen the console"))
+                            .color(Color::Warning)
+                            .size(LabelSize::Small),
+                    ),
+                )
+            })
             .child(
                 div()
                     .w_full()
-                    .when(show_results, |editor| editor.h(relative(0.33)))
+                    .when(show_results, |editor| editor.h(relative(self.editor_ratio)))
                     .when(!show_results, |editor| editor.flex_1())
                     .min_h(rems(3.))
                     .overflow_hidden()
                     .child(self.editor.clone()),
             )
+            .when(show_results, |view| {
+                view.child(
+                    div()
+                        .id("resize-database-results")
+                        .h(px(5.))
+                        .w_full()
+                        .flex_none()
+                        .cursor_row_resize()
+                        .hover(|bar| bar.bg(cx.theme().colors().border_focused))
+                        .on_drag(SplitHandle(cx.entity_id()), |_, _, _, cx| {
+                            cx.new(|_| gpui::Empty)
+                        })
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                            if event.click_count() > 1 {
+                                this.editor_ratio = 0.36;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .child(self.navigation_panel(cx))
             .child(self.result_tabs(cx))
             .when(show_results, |view| {
@@ -1587,6 +2035,63 @@ mod tests {
     }
 
     #[test]
+    fn request_boundaries_and_templates_are_engine_specific() {
+        let commands = "GET a\nHSCAN b 0 COUNT 12\nDEL c";
+        assert_eq!(
+            request_at(Engine::Redis, commands, 8),
+            Some("HSCAN b 0 COUNT 12")
+        );
+        let requests =
+            "GET /books/_mapping\n\nPOST /books/_search\n{\n  \"size\": 1\n}\nDELETE /books/_doc/1";
+        assert_eq!(
+            request_at(Engine::Elasticsearch, requests, 13),
+            Some("GET /books/_mapping")
+        );
+        assert_eq!(request_at(Engine::Elasticsearch, requests, 20), None);
+        assert_eq!(
+            request_at(Engine::Elasticsearch, requests, 50),
+            Some("POST /books/_search\n{\n  \"size\": 1\n}")
+        );
+        assert_eq!(
+            request_at(Engine::Elasticsearch, requests, requests.len()),
+            Some("DELETE /books/_doc/1")
+        );
+        for engine in [Engine::Redis, Engine::Elasticsearch] {
+            let source = Source {
+                id: uuid::Uuid::new_v4(),
+                engine,
+                name: "Demo".into(),
+                route: Default::default(),
+                host: "127.0.0.1".into(),
+                port: engine.port(),
+                database: String::new(),
+                user: String::new(),
+                tls: false.into(),
+                ca_cert: String::new(),
+                production: false,
+                read_only: true,
+            };
+            for (_, text) in request_templates(engine, "books") {
+                assert!(
+                    source
+                        .risk(&Operation::Query(text))
+                        .is_ok_and(|risk| !risk.changes())
+                );
+            }
+            if engine == Engine::Redis {
+                for kind in ["hash", "string", "list", "set", "zset", "stream"] {
+                    let command = crate::tree::redis_read("item \"key\"", kind);
+                    assert!(
+                        source
+                            .risk(&Operation::Query(command))
+                            .is_ok_and(|risk| !risk.changes())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn creates_a_quoted_read_template_without_altering_user_input() {
         let request = Operation::Describe("t`\";test".to_owned());
         assert_eq!(
@@ -1670,4 +2175,24 @@ mod tests {
         assert_eq!(clipboard_field(Some("=SUM(1)\t\n")), "'=SUM(1)  ");
         assert_eq!(clipboard_field(Some("-7.0100")), "-7.0100");
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn visual_result(
+    workspace: &Entity<workspace::Workspace>,
+    expected: &str,
+    cx: &App,
+) -> bool {
+    workspace
+        .read(cx)
+        .active_item_as::<Console>(cx)
+        .is_some_and(|view| {
+            view.read(cx).page.as_ref().is_some_and(|page| {
+                page.rows
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .any(|cell| cell == expected)
+            })
+        })
 }

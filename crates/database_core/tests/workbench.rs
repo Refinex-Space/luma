@@ -683,8 +683,58 @@ fn mysql_database_selection_does_not_transfer_agent_grants() -> Result<()> {
     assert_eq!(second.configured_source(), &saved);
     assert_eq!(second.renew(Grant::Metadata).configured_source(), &saved);
     assert!(second.select_database("invalid\0db".into()).is_err());
+    let picker = first.database_probe(String::new())?;
+    let probe = first.database_probe("second".into())?;
+    assert_eq!(probe.grant(), Grant::None);
+    picker.close();
+    assert!(first.active());
     first.close();
+    assert!(!probe.active());
     assert!(first.select_database("another".into()).is_err());
     assert!(second.active());
+    Ok(())
+}
+
+#[tokio::test]
+async fn object_search_is_user_only_even_with_a_data_grant() -> Result<()> {
+    let temporary = tempdir()?;
+    let audit = temporary.path().join("search.log");
+    for engine in [
+        Engine::Mysql,
+        Engine::Mariadb,
+        Engine::Redis,
+        Engine::Elasticsearch,
+        Engine::Postgres,
+    ] {
+        let source = source(engine, String::new());
+        let search = Operation::Search {
+            filter: "isolated_target_name".into(),
+            cursor: 0,
+            regex: false,
+        };
+        assert!(!source.risk(&search)?.changes());
+        for grant in [Grant::Data, Grant::Metadata] {
+            let session = Session::new(source.clone(), grant);
+            assert!(
+                Request::prepare(session, agent(1), search.clone(), audit.clone())
+                    .await
+                    .is_err()
+            );
+        }
+        for filter in ["".to_owned(), "界".repeat(86), "test\0name".to_owned()] {
+            assert!(
+                source
+                    .risk(&Operation::Search {
+                        filter,
+                        cursor: 0,
+                        regex: false
+                    })
+                    .is_err()
+            );
+        }
+    }
+    let log = fs::read_to_string(audit)?;
+    assert!(!log.contains("isolated_target_name"));
+    assert_eq!(log.matches("denied").count(), 10);
     Ok(())
 }
