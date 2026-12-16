@@ -17,6 +17,181 @@ enum TreeRow {
     Field(usize, usize),
 }
 
+pub(super) fn admin_entry(
+    panel: &Entity<DatabasePanel>,
+    source: &Source,
+    label: &'static str,
+    icon: IconName,
+    action: admin::Action,
+) -> ContextMenuEntry {
+    let panel = panel.clone();
+    let mut source = source.clone();
+    if action == admin::Action::CreateDatabase {
+        source.database.clear();
+    }
+    let color = match action {
+        admin::Action::DropDatabase | admin::Action::DropTable(_) => Color::Error,
+        admin::Action::TruncateTable(_) => Color::Warning,
+        _ => Color::Muted,
+    };
+    ContextMenuEntry::new(label)
+        .icon(icon)
+        .icon_color(color)
+        .handler(move |window, cx| {
+            admin::open(panel.clone(), source.clone(), action.clone(), window, cx)
+        })
+}
+
+fn dump_menu(
+    menu: ContextMenu,
+    panel: &Entity<DatabasePanel>,
+    source: &Source,
+    table: Option<String>,
+) -> ContextMenu {
+    let (panel, source) = (panel.clone(), source.clone());
+    menu.submenu_with_icon(
+        t("Dump SQL file"),
+        IconName::Download,
+        move |mut menu, _, _| {
+            for (label, data) in [
+                (t("Structure and data"), true),
+                (t("Structure only"), false),
+            ] {
+                let (panel, source, table) = (panel.clone(), source.clone(), table.clone());
+                menu = menu.entry(label, None, move |window, cx| {
+                    sql_file::dump(
+                        panel.clone(),
+                        source.clone(),
+                        table.clone(),
+                        data,
+                        window,
+                        cx,
+                    )
+                });
+            }
+            menu
+        },
+    )
+}
+
+fn table_actions(
+    mut menu: ContextMenu,
+    panel: &Entity<DatabasePanel>,
+    source: &Source,
+    table: &str,
+    is_view: bool,
+) -> ContextMenu {
+    use admin::Action;
+    let server = matches!(source.engine, Engine::Mysql | Engine::Mariadb)
+        && !database_core::admin::is_system_database(&source.database);
+    let writable = !source.production
+        && !source.read_only
+        && (!matches!(source.engine, Engine::Mysql | Engine::Mariadb) || server);
+    if writable && !is_view {
+        let (design, target, name) = (panel.clone(), source.clone(), table.to_owned());
+        menu = menu.item(
+            ContextMenuEntry::new(t("Design table…"))
+                .icon(IconName::Pencil)
+                .handler(move |window, cx| {
+                    table_design::open(
+                        design.clone(),
+                        target.clone(),
+                        name.clone(),
+                        None,
+                        window,
+                        cx,
+                    );
+                }),
+        );
+    }
+    if server && writable {
+        menu = menu.item(admin_entry(
+            panel,
+            source,
+            t("New table…"),
+            IconName::Plus,
+            Action::CreateTable,
+        ));
+        if !is_view {
+            let (copy, target, name) = (panel.clone(), source.clone(), table.to_owned());
+            menu = menu
+                .item(admin_entry(
+                    panel,
+                    source,
+                    t("Rename table…"),
+                    IconName::Pencil,
+                    Action::RenameTable(table.into()),
+                ))
+                .submenu_with_icon(t("Duplicate table"), IconName::Copy, move |menu, _, _| {
+                    menu.item(admin_entry(
+                        &copy,
+                        &target,
+                        t("Structure and data"),
+                        IconName::Table,
+                        Action::CopyTable(name.clone(), true),
+                    ))
+                    .item(admin_entry(
+                        &copy,
+                        &target,
+                        t("Structure only"),
+                        IconName::Code,
+                        Action::CopyTable(name.clone(), false),
+                    ))
+                });
+        }
+    }
+    menu = menu.separator();
+    if writable && !is_view {
+        let (import, target, name) = (panel.clone(), source.clone(), table.to_owned());
+        menu = menu.item(
+            ContextMenuEntry::new(t("Import wizard…"))
+                .icon(IconName::FolderOpen)
+                .handler(move |window, cx| {
+                    schema::open_with_table(
+                        import.clone(),
+                        target.clone(),
+                        schema::Mode::Import,
+                        Some(name.clone()),
+                        window,
+                        cx,
+                    )
+                }),
+        );
+    }
+    let (export, destination, name) = (panel.clone(), source.clone(), table.to_owned());
+    menu = menu.item(
+        ContextMenuEntry::new(t("Export wizard…"))
+            .icon(IconName::Download)
+            .handler(move |window, cx| {
+                DatabasePanel::export_table(
+                    export.clone(),
+                    destination.clone(),
+                    name.clone(),
+                    window,
+                    cx,
+                )
+            }),
+    );
+    if server && !is_view {
+        menu = dump_menu(menu, panel, source, Some(table.into()));
+    }
+    let (refresh, target, name) = (panel.clone(), source.clone(), table.to_owned());
+    menu = menu.separator().item(
+        ContextMenuEntry::new(t("Refresh"))
+            .icon(IconName::RotateCw)
+            .handler(move |window, cx| {
+                refresh.update(cx, |panel, cx| {
+                    panel.invalidate_metadata(&target);
+                    panel
+                        .expanded
+                        .remove(&(target.id, target.database.clone(), name.clone()));
+                    panel.expand(&target, name.clone(), window, cx);
+                })
+            }),
+    );
+    menu
+}
+
 fn draft(
     panel: Entity<DatabasePanel>,
     source: Source,
@@ -360,7 +535,7 @@ impl DatabasePanel {
         let next = connection.page.next;
         let target = source.clone();
         let revision = connection.revision;
-        let mut tree = v_flex().w_full().flex_none();
+        let mut tree = v_flex().w_full().flex_1().min_h(rems(3.5));
         if count == 0 {
             tree = tree.child(
                 div().pl_6().py_1().child(
@@ -393,7 +568,8 @@ impl DatabasePanel {
                             .collect()
                     }),
                 )
-                .h(rems(1.75 * count.min(20) as f32))
+                .flex_1()
+                .min_h_0()
                 .w_full(),
             );
         }
@@ -406,7 +582,13 @@ impl DatabasePanel {
                 ),
             );
         }
-        tree.children(self.page_controls(connection, cx))
+        let pages = self.page_controls(connection, cx);
+        let height = rems(
+            1.75 * (count.max(1)
+                + usize::from(pages.is_some())
+                + usize::from(connection.page.truncated)) as f32,
+        );
+        tree.max_h(height).children(pages)
     }
 
     fn page_controls(
@@ -575,20 +757,28 @@ fn object_row(
                         Engine::Elasticsearch => t("New search"),
                         _ => t("New query"),
                     };
-                    menu.item(query_action(&panel, &source, label, template))
-                        .item(
-                            ContextMenuEntry::new(t("Browse data"))
-                                .icon(IconName::Table)
-                                .handler(browse.clone()),
-                        )
-                        .entry(
-                            match source.engine {
-                                Engine::Redis => t("Key details"),
-                                Engine::Elasticsearch => t("View mapping"),
-                                _ => t("View structure"),
-                            },
-                            None,
-                            {
+                    let open = ContextMenuEntry::new(if source.engine.is_sql() && !is_view {
+                        t("Open table")
+                    } else {
+                        t("Browse data")
+                    })
+                    .icon(IconName::Table)
+                    .handler(browse.clone());
+                    let query = query_action(&panel, &source, label, template);
+                    let menu = if source.engine.is_sql() {
+                        menu.item(open).item(query)
+                    } else {
+                        menu.item(query).item(open)
+                    };
+                    let details = match source.engine {
+                        Engine::Redis => t("Key details"),
+                        Engine::Elasticsearch => t("View mapping"),
+                        _ => t("View structure"),
+                    };
+                    menu.item(
+                        ContextMenuEntry::new(details)
+                            .icon(IconName::Info)
+                            .handler({
                                 let panel = panel.clone();
                                 let source = source.clone();
                                 let describe = describe.clone();
@@ -602,152 +792,103 @@ fn object_row(
                                         cx,
                                     )
                                 }
-                            },
-                        )
+                            }),
+                    )
+                    .when(source.engine.is_sql(), |menu| {
+                        table_actions(menu, &panel, &source, &name, is_view)
+                    })
+                    .when(source.engine == Engine::Elasticsearch, |menu| {
+                        menu.item(query_action(
+                            &panel,
+                            &source,
+                            t("View aliases"),
+                            format!("GET /{name}/_alias"),
+                        ))
                         .when(
-                            source.engine.is_sql()
-                                && !is_view
-                                && !source.production
-                                && !source.read_only,
+                            !source.production && !source.read_only,
                             |menu| {
-                                let (edit, table, target) =
-                                    (panel.clone(), name.clone(), source.clone());
-                                let (import, object, destination) =
-                                    (panel.clone(), name.clone(), source.clone());
-                                menu.item(
-                                    ContextMenuEntry::new(t("Modify table…"))
-                                        .icon(IconName::Pencil)
-                                        .handler(move |window, cx| {
-                                            table_design::open(
-                                                edit.clone(),
-                                                target.clone(),
-                                                table.clone(),
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                )
-                                .item(
-                                    ContextMenuEntry::new(t("Import data"))
-                                        .icon(IconName::FolderOpen)
-                                        .handler(move |window, cx| {
-                                            schema::open_with_table(
-                                                import.clone(),
-                                                destination.clone(),
-                                                schema::Mode::Import,
-                                                Some(object.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                )
-                            },
-                        )
-                        .when(source.engine == Engine::Elasticsearch, |menu| {
-                            menu.item(query_action(
-                                &panel,
-                                &source,
-                                t("View aliases"),
-                                format!("GET /{name}/_alias"),
-                            ))
-                            .when(
-                                !source.production && !source.read_only,
-                                |menu| {
-                                    menu.item(query_action(
-                                        &panel,
-                                        &source,
-                                        t("New document…"),
-                                        format!(
-                                            "PUT /{name}/_doc/\n{{\n  \"field\": \"value\"\n}}"
-                                        ),
-                                    ))
-                                },
-                            )
-                        })
-                        .when(source.engine == Engine::Redis, |menu| {
-                            let key = serde_json::to_string(&name).unwrap_or_default();
-                            menu.item(query_action(
-                                &panel,
-                                &source,
-                                t("Check TTL"),
-                                format!("TTL {key}"),
-                            ))
-                        })
-                        .when_some(redis_key.as_ref(), |menu, key| {
-                            let mut menu = menu.separator();
-                            let edit = match kind.as_str() {
-                                "string" => Some(format!("SET {key} ")),
-                                "hash" => Some(format!("HSET {key} ")),
-                                "list" => Some(format!("RPUSH {key} ")),
-                                "set" => Some(format!("SADD {key} ")),
-                                "zset" => Some(format!("ZADD {key} ")),
-                                "stream" => Some(format!("XADD {key} * ")),
-                                _ => None,
-                            };
-                            if let Some(text) = edit {
-                                menu = menu.item(query_action(
+                                menu.item(query_action(
                                     &panel,
                                     &source,
-                                    t("Write value…"),
-                                    text,
-                                ));
-                            }
-                            for (label, text) in [
-                                (t("Set expiration…"), format!("EXPIRE {key} 3600")),
-                                (t("Remove expiration…"), format!("PERSIST {key}")),
-                                (t("Rename key…"), format!("RENAMENX {key} ")),
-                                (t("Delete key…"), format!("DEL {key}")),
-                            ] {
-                                let panel = panel.clone();
-                                let source = source.clone();
-                                menu = menu.entry(label, None, move |window, cx| {
-                                    console::open(
-                                        panel.clone(),
-                                        source.clone(),
-                                        Operation::Query(text.clone()),
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                            menu
-                        })
-                        .separator()
-                        .entry(t("Copy name"), None, {
-                            let name = name.clone();
-                            move |_, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
-                            }
-                        })
-                        .when_some(qualified_name(&source, &name), |menu, qualified| {
-                            menu.entry(t("Copy qualified name"), None, move |_, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(qualified.clone()));
-                            })
-                        })
-                        .when(shareable && source.engine.is_sql(), |menu| {
+                                    t("New document…"),
+                                    format!("PUT /{name}/_doc/\n{{\n  \"field\": \"value\"\n}}"),
+                                ))
+                            },
+                        )
+                    })
+                    .when(source.engine == Engine::Redis, |menu| {
+                        let key = serde_json::to_string(&name).unwrap_or_default();
+                        menu.item(query_action(
+                            &panel,
+                            &source,
+                            t("Check TTL"),
+                            format!("TTL {key}"),
+                        ))
+                    })
+                    .when_some(redis_key.as_ref(), |menu, key| {
+                        let mut menu = menu.separator();
+                        let edit = match kind.as_str() {
+                            "string" => Some(format!("SET {key} ")),
+                            "hash" => Some(format!("HSET {key} ")),
+                            "list" => Some(format!("RPUSH {key} ")),
+                            "set" => Some(format!("SADD {key} ")),
+                            "zset" => Some(format!("ZADD {key} ")),
+                            "stream" => Some(format!("XADD {key} * ")),
+                            _ => None,
+                        };
+                        if let Some(text) = edit {
+                            menu =
+                                menu.item(query_action(&panel, &source, t("Write value…"), text));
+                        }
+                        for (label, text) in [
+                            (t("Set expiration…"), format!("EXPIRE {key} 3600")),
+                            (t("Remove expiration…"), format!("PERSIST {key}")),
+                            (t("Rename key…"), format!("RENAMENX {key} ")),
+                            (t("Delete key…"), format!("DEL {key}")),
+                        ] {
                             let panel = panel.clone();
                             let source = source.clone();
-                            let name = name.clone();
-                            menu.entry(
-                                t("Preview schema for external Agent"),
-                                None,
-                                move |window, cx| {
-                                    external::preview(
-                                        panel.clone(),
-                                        source.clone(),
-                                        name.clone(),
-                                        window,
-                                        cx,
-                                    )
-                                },
-                            )
-                        })
-                        .when(shareable, |menu| {
+                            menu = menu.entry(label, None, move |window, cx| {
+                                console::open(
+                                    panel.clone(),
+                                    source.clone(),
+                                    Operation::Query(text.clone()),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                        menu
+                    })
+                    .separator()
+                    .item(
+                        ContextMenuEntry::new(t("Copy name"))
+                            .icon(IconName::Copy)
+                            .handler({
+                                let name = name.clone();
+                                move |_, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+                                }
+                            }),
+                    )
+                    .when_some(qualified_name(&source, &name), |menu, qualified| {
+                        menu.item(
+                            ContextMenuEntry::new(t("Copy qualified name"))
+                                .icon(IconName::Code)
+                                .handler(move |_, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        qualified.clone(),
+                                    ));
+                                }),
+                        )
+                    })
+                    .when(shareable, |menu| {
+                        let (panel, source, name) = (panel.clone(), source.clone(), name.clone());
+                        menu.submenu_with_icon(t("Agent"), IconName::Sparkle, move |menu, _, _| {
                             menu.entry(t("Add object to Agent"), None, {
-                                let panel = panel.clone();
-                                let source = source.clone();
+                                let (panel, source, describe) =
+                                    (panel.clone(), source.clone(), describe.clone());
                                 move |window, cx| {
                                     DatabasePanel::attach(
                                         panel.clone(),
@@ -759,7 +900,49 @@ fn object_row(
                                     )
                                 }
                             })
+                            .when(source.engine.is_sql(), |menu| {
+                                let (panel, source, name) =
+                                    (panel.clone(), source.clone(), name.clone());
+                                menu.entry(
+                                    t("Preview schema for external Agent"),
+                                    None,
+                                    move |window, cx| {
+                                        external::preview(
+                                            panel.clone(),
+                                            source.clone(),
+                                            name.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )
+                            })
                         })
+                    })
+                    .when(
+                        matches!(source.engine, Engine::Mysql | Engine::Mariadb)
+                            && !is_view
+                            && !source.production
+                            && !source.read_only
+                            && !database_core::admin::is_system_database(&source.database),
+                        |menu| {
+                            menu.separator()
+                                .item(admin_entry(
+                                    &panel,
+                                    &source,
+                                    t("Truncate table…"),
+                                    IconName::Eraser,
+                                    admin::Action::TruncateTable(name.clone()),
+                                ))
+                                .item(admin_entry(
+                                    &panel,
+                                    &source,
+                                    t("Delete table…"),
+                                    IconName::Trash,
+                                    admin::Action::DropTable(name.clone()),
+                                ))
+                        },
+                    )
                 })
             })
             .into_any_element(),

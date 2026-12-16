@@ -149,6 +149,7 @@ impl Render for Databases {
             .p_1()
             .gap_1()
             .elevation_3(cx)
+            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => cx.emit(DismissEvent),
@@ -339,7 +340,7 @@ impl Console {
                         this.execution = Default::default();
                         this.navigation = Default::default();
                         this.page = None;
-                        this.widths = None;
+                        this.grid_columns = None;
                         this.previous.clear();
                         this.selection = None;
                         this.detail = None;
@@ -359,6 +360,60 @@ impl Console {
         }));
         cx.notify();
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn database_picker_dismisses_only_on_outside_click_or_escape(cx: &mut gpui::TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+    cx.update(|cx| {
+        let settings = settings::SettingsStore::test(cx);
+        cx.set_global(settings);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        editor::init(cx);
+    });
+    let source = Source {
+        id: uuid::Uuid::new_v4(),
+        name: "Picker".into(),
+        engine: Engine::Mysql,
+        host: String::new(),
+        port: 0,
+        user: String::new(),
+        database: String::new(),
+        tls: false.into(),
+        route: Default::default(),
+        ca_cert: String::new(),
+        read_only: true,
+        production: false,
+    };
+    let dismissed = Rc::new(Cell::new(0));
+    let (picker, cx) = cx.add_window_view(|window, cx| {
+        let dismissed = dismissed.clone();
+        Databases {
+            console: WeakEntity::new_invalid(),
+            session: Session::new(source, database_core::Grant::None),
+            credential: false,
+            current: String::new(),
+            selected: 0,
+            scroll: Default::default(),
+            search: cx.new(|cx| Editor::single_line(window, cx)),
+            rows: vec![],
+            next: None,
+            error: None,
+            pending: None,
+            _subscription: cx.subscribe(&cx.entity(), move |_, _, _: &DismissEvent, _| {
+                dismissed.set(dismissed.get() + 1);
+            }),
+        }
+    });
+    cx.focus(&picker);
+    cx.run_until_parked();
+    cx.simulate_click(point(px(16.), px(16.)), gpui::Modifiers::none());
+    assert_eq!(dismissed.get(), 0);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(dismissed.get(), 1);
+    cx.simulate_click(point(px(600.), px(400.)), gpui::Modifiers::none());
+    assert_eq!(dismissed.get(), 2);
 }
 
 #[cfg(test)]

@@ -9,11 +9,13 @@ pub use transport::Route;
 mod elastic;
 mod redis_driver;
 mod sql;
+pub use sql::admin;
 pub use sql::completion::{
     SqlCompletionContext, SqlCompletionPosition, SqlObject, SqlOccurrence, SqlProblem, SqlRelation,
     SqlSymbols, check_sql_symbols, sql_completion_context, sql_symbols,
 };
 pub use sql::console::{SqlConsole, sql_statement_ranges};
+pub use sql::dump;
 pub use sql::language::{SqlAnalysis, SqlDiagnostic, analyze_sql, format_sql, format_sql_script};
 pub use sql::routine::{RoutineCall, RoutineSignature};
 pub use sql::schema_change::{ConstraintKind, Plan as TablePlan, ReferenceAction, TableEdit};

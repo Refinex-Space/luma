@@ -1,5 +1,7 @@
+pub mod admin;
 pub mod completion;
 pub(crate) mod console;
+pub mod dump;
 mod edit;
 pub(crate) mod export;
 pub(crate) mod import;
@@ -421,16 +423,36 @@ async fn mysql_can_inspect_triggers(
     connection: &mut sqlx::MySqlConnection,
     object: &str,
 ) -> Result<bool> {
-    Ok(sqlx::query("SELECT 1 FROM (
-                      SELECT GRANTEE FROM information_schema.USER_PRIVILEGES WHERE PRIVILEGE_TYPE='TRIGGER'
-                      UNION ALL SELECT GRANTEE FROM information_schema.SCHEMA_PRIVILEGES
-                        WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=DATABASE()
-                      UNION ALL SELECT GRANTEE FROM information_schema.TABLE_PRIVILEGES
-                        WHERE PRIVILEGE_TYPE='TRIGGER' AND TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?
-                    ) trigger_grants
-                    WHERE GRANTEE=CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1)))
-                    LIMIT 1")
-                    .bind(object).fetch_optional(connection).await?.is_some())
+    let grant = sqlx::query_scalar::<_,i64>(
+        "SELECT CAST(direct_grant AS SIGNED) FROM (
+            SELECT GRANTEE, 0 AS direct_grant FROM information_schema.USER_PRIVILEGES
+              WHERE PRIVILEGE_TYPE='TRIGGER'
+            UNION ALL SELECT GRANTEE, 1 FROM information_schema.SCHEMA_PRIVILEGES
+              WHERE PRIVILEGE_TYPE='TRIGGER' AND BINARY TABLE_SCHEMA=BINARY DATABASE()
+            UNION ALL SELECT GRANTEE, 1 FROM information_schema.TABLE_PRIVILEGES
+              WHERE PRIVILEGE_TYPE='TRIGGER' AND BINARY TABLE_SCHEMA=BINARY DATABASE()
+              AND BINARY TABLE_NAME=BINARY ?
+         ) trigger_grants
+         WHERE BINARY GRANTEE=BINARY CONCAT(QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(),'@',-1)))
+         ORDER BY direct_grant DESC LIMIT 1",
+    )
+    .bind(object)
+    .fetch_optional(&mut *connection)
+    .await?;
+    match grant {
+        Some(1) => Ok(true),
+        Some(0) => {
+            // Global TRIGGER can be withheld from a particular schema on MySQL 8.
+            let mode = connection
+                .fetch_optional("SHOW GLOBAL VARIABLES LIKE 'partial_revokes'")
+                .await?;
+            Ok(mode.is_none_or(|row| {
+                row.try_get_unchecked::<&str, _>(1)
+                    .is_ok_and(|value| value.eq_ignore_ascii_case("OFF"))
+            }))
+        }
+        _ => Ok(false),
+    }
 }
 
 async fn mysql_description(

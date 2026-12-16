@@ -135,7 +135,10 @@ impl Target {
     }
 }
 
-async fn transactional_mysql(connection: &mut sqlx::MySqlConnection, sql: &str) -> Result<()> {
+pub(super) async fn transactional_mysql(
+    connection: &mut sqlx::MySqlConnection,
+    sql: &str,
+) -> Result<String> {
     let statements = Parser::new(&MySqlDialect {})
         .with_recursion_limit(32)
         .try_with_sql(sql)?
@@ -160,6 +163,7 @@ async fn transactional_mysql(connection: &mut sqlx::MySqlConnection, sql: &str) 
         },
         _ => None,
     }
+    .filter(|name| name.0.len() == 1)
     .and_then(|name| name.0.first())
     .and_then(|part| part.as_ident())
     .ok_or_else(|| anyhow!("Unsupported transaction target"))?;
@@ -177,12 +181,12 @@ async fn transactional_mysql(connection: &mut sqlx::MySqlConnection, sql: &str) 
         super::mysql_can_inspect_triggers(connection, &table.value).await?,
         "Unsupported transaction target"
     );
-    sqlx::query("SELECT 1 FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME=?
+    sqlx::query("SELECT 1 FROM information_schema.TABLES t WHERE BINARY t.TABLE_SCHEMA=BINARY DATABASE() AND BINARY t.TABLE_NAME=BINARY ?
         AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB'
         AND NOT EXISTS (SELECT 1 FROM information_schema.TRIGGERS tr
-          WHERE tr.TRIGGER_SCHEMA=t.TABLE_SCHEMA AND tr.EVENT_OBJECT_TABLE=t.TABLE_NAME)")
+          WHERE BINARY tr.TRIGGER_SCHEMA=BINARY t.TABLE_SCHEMA AND BINARY tr.EVENT_OBJECT_TABLE=BINARY t.TABLE_NAME)")
         .bind(&table.value).fetch_one(&mut *connection).await?;
-    Ok(())
+    Ok(table.value.clone())
 }
 
 impl Driver {

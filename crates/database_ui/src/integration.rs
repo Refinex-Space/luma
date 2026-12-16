@@ -3,6 +3,8 @@ use agent::{DatabaseAction as Action, DatabaseInput, DatabaseTask};
 use agent_ui::AgentPanel;
 use serde_json::json;
 
+pub(super) const MAX_AGENT_QUERY_CHARS: usize = 2048;
+
 pub(super) struct CachedPage {
     pub(super) session: Session,
     thread: EntityId,
@@ -332,6 +334,15 @@ impl DatabasePanel {
             return;
         };
         let Ok((session, _)) = state.session(source) else {
+            if page.is_none() && matches!(op, Operation::Query(_)) {
+                drop(window.prompt(
+                    PromptLevel::Info,
+                    t("Select this database in the Database panel and share data access with Agent first"),
+                    Some(&connection_target(source)),
+                    &[t("OK")],
+                    cx,
+                ));
+            }
             return;
         };
         if source.production
@@ -356,7 +367,20 @@ impl DatabasePanel {
                 reference["object"] = json!(name)
             }
             Operation::Query(query) if page.is_none() => {
-                reference["draft"] = json!(query.chars().take(2048).collect::<String>())
+                if query.chars().nth(MAX_AGENT_QUERY_CHARS).is_some() {
+                    drop(window.prompt(
+                        PromptLevel::Info,
+                        t("Select up to 2048 characters to add to Agent"),
+                        None,
+                        &[t("OK")],
+                        cx,
+                    ));
+                    return;
+                }
+                if query.trim().is_empty() {
+                    return;
+                }
+                reference["draft"] = json!(query)
             }
             _ => {}
         }
@@ -377,6 +401,13 @@ impl DatabasePanel {
                     return;
                 }
                 cx.update(|window, cx| {
+                    if !panel
+                        .read(cx)
+                        .session(session.source())
+                        .is_ok_and(|(current, _)| current.id == session.id)
+                    {
+                        return;
+                    }
                     let conversation = workspace
                         .read(cx)
                         .panel::<AgentPanel>(cx)

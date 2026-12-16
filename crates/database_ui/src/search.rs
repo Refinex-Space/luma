@@ -1,27 +1,15 @@
 use super::*;
-use gpui::{
-    DismissEvent, KeyDownEvent, ScrollStrategy, Subscription, UniformListScrollHandle, uniform_list,
-};
+use gpui::{KeyDownEvent, ScrollStrategy, Subscription, UniformListScrollHandle, uniform_list};
 use std::{collections::HashSet, ops::Range, time::Duration};
 use ui::{ListItem, SpinnerLabel};
-use workspace::ModalView;
 
 const MAX_RESULTS: usize = 4_000;
 const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
 const REDIS_BATCHES: usize = 8;
 
-pub(super) fn label(engine: Engine) -> &'static str {
-    match engine {
-        Engine::Mysql | Engine::Mariadb => t("Search all databases"),
-        Engine::Redis => t("Search keys"),
-        Engine::Elasticsearch => t("Search indices"),
-        _ => t("Find database objects"),
-    }
-}
-
 fn placeholder(engine: Engine, regex: bool) -> &'static str {
     match engine {
-        Engine::Mysql | Engine::Mariadb => t("Object name or database.object"),
+        Engine::Mysql | Engine::Mariadb => t("Search databases, tables, views and routines"),
         Engine::Redis if regex => t("Regular expression, e.g. ^user:[0-9]+$"),
         Engine::Redis => t("Key name or pattern, e.g. user:*"),
         Engine::Elasticsearch => t("Index name"),
@@ -105,8 +93,8 @@ impl Hit {
     }
 }
 
-struct Search {
-    panel: Entity<DatabasePanel>,
+pub(super) struct Search {
+    panel: WeakEntity<DatabasePanel>,
     session: Session,
     credential: bool,
     input: Entity<Editor>,
@@ -121,80 +109,75 @@ struct Search {
     task: Option<Task<()>>,
     error: Option<String>,
     scroll: UniformListScrollHandle,
-    _subscriptions: [Subscription; 2],
+    _subscription: Subscription,
 }
 
-pub(super) fn open(
-    panel: Entity<DatabasePanel>,
-    source: &Source,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let state = panel.read(cx);
-    let Ok((session, credential)) = state.session(source) else {
-        return;
-    };
-    let workspace = state.workspace.clone();
-    window.defer(cx, move |window, cx| {
-        if !session.active() {
+impl DatabasePanel {
+    pub(super) fn sync_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((session, credential)) = self
+            .selected
+            .and_then(|id| self.connections.get(&id))
+            .and_then(|connection| self.tree_session(connection.session.source()).ok())
+        else {
+            self.search = None;
+            return;
+        };
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|search| search.read(cx).session.id == session.id)
+        {
             return;
         }
-        workspace
-            .update(cx, |workspace, cx| {
-                workspace.toggle_modal(window, cx, |window, cx| {
-                    let input = cx.new(|cx| {
-                        let mut input = Editor::single_line(window, cx);
-                        input.set_show_edit_predictions(Some(false), window, cx);
-                        input.set_placeholder_text(
-                            placeholder(session.source().engine, false),
-                            window,
-                            cx,
-                        );
-                        input
-                    });
-                    let changed = cx.subscribe_in(
-                        &input,
-                        window,
-                        |this: &mut Search, _, event, window, cx| {
-                            if matches!(event, EditorEvent::BufferEdited) {
-                                this.restart(window, cx);
-                            }
-                        },
-                    );
-                    let observed = cx.observe(&panel, |this: &mut Search, _, cx| {
-                        if !this.session.active() {
-                            this.task = None;
-                            this.hits.clear();
-                            cx.emit(DismissEvent);
-                        }
-                    });
-                    let mut search = Search {
-                        panel,
-                        session,
-                        credential,
-                        input,
-                        regex: false,
-                        query: String::new(),
-                        hits: vec![],
-                        keys: HashSet::new(),
-                        bytes: 0,
-                        selected: 0,
-                        next: None,
-                        truncated: false,
-                        task: None,
-                        error: None,
-                        scroll: UniformListScrollHandle::new(),
-                        _subscriptions: [changed, observed],
-                    };
-                    search.restart(window, cx);
-                    search
+        let panel = cx.weak_entity();
+        let input = cx.new(|cx| {
+            let mut input = Editor::single_line(window, cx);
+            input.set_show_edit_predictions(Some(false), window, cx);
+            input.set_placeholder_text(placeholder(session.source().engine, false), window, cx);
+            input
+        });
+        let search = cx.new(|cx| {
+            let subscription =
+                cx.subscribe_in(&input, window, |this: &mut Search, _, event, window, cx| {
+                    if matches!(event, EditorEvent::BufferEdited) {
+                        this.restart(window, cx);
+                    }
                 });
-            })
-            .log_err();
-    });
+            Search {
+                panel,
+                session,
+                credential,
+                input,
+                regex: false,
+                query: String::new(),
+                hits: Vec::new(),
+                keys: HashSet::new(),
+                bytes: 0,
+                selected: 0,
+                next: None,
+                truncated: false,
+                task: None,
+                error: None,
+                scroll: UniformListScrollHandle::new(),
+                _subscription: subscription,
+            }
+        });
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        self.search = Some(search);
+    }
 }
 
 impl Search {
+    pub(super) fn filtering(&self) -> bool {
+        !self.query.is_empty() || self.error.is_some()
+    }
+
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |editor, cx| editor.set_text("", window, cx));
+        self.restart(window, cx);
+    }
+
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.task = None;
         self.error = None;
@@ -360,10 +343,16 @@ impl Search {
                 None,
             ),
         };
-        self.task = None;
-        cx.emit(DismissEvent);
+        let Some(panel) = self.panel.upgrade() else {
+            return;
+        };
+        self.clear(window, cx);
+        if matches!(operation, Operation::Query(_)) && source.engine.is_sql() {
+            panel.update(cx, |panel, cx| panel.reveal_database(source, window, cx));
+            return;
+        }
         console::open_search_hit(
-            self.panel.clone(),
+            panel,
             self.session.clone(),
             source,
             operation,
@@ -375,7 +364,7 @@ impl Search {
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
-            "escape" => cx.emit(DismissEvent),
+            "escape" => self.clear(window, cx),
             "up" | "down" if !self.hits.is_empty() => {
                 self.selected = if event.keystroke.key == "up" {
                     self.selected.saturating_sub(1)
@@ -394,42 +383,33 @@ impl Search {
     }
 }
 
-impl ModalView for Search {
-    fn fade_out_background(&self) -> bool {
-        true
-    }
-}
-impl EventEmitter<DismissEvent> for Search {}
-impl Focusable for Search {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.input.focus_handle(cx)
-    }
-}
-
 impl Render for Search {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let source = self.session.source();
-        let engine = source.engine;
-        let busy = self.task.is_some();
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let engine = self.session.source().engine;
         let count = self.hits.len();
+        let busy = self.task.is_some();
         let scroll = uniform_list(
             "object-results",
             count,
-            cx.processor(|this, range: Range<usize>, window, cx| {
+            cx.processor(|this, range: Range<usize>, _, cx| {
                 range
                     .filter_map(|index| {
                         let hit = this.hits.get(index)?;
-                        let selected = index == this.selected;
+                        let selected = this.selected == index;
                         let title = match &hit.database {
-                            Some(database) => format!("{database} · {}", hit.name),
-                            None => hit.name.clone(),
+                            Some(database) => format!("{database} · {} · {}", hit.name, hit.detail),
+                            None => format!("{} · {}", hit.name, hit.detail),
                         };
-                        let narrow = window.viewport_size().width < px(545.);
+                        let database = hit.database.as_ref().filter(|_| hit.kind != "DATABASE");
                         Some(
                             ListItem::new(("search-hit", index))
-                                .height(rems(2.))
+                                .height(if hit.database.is_some() {
+                                    rems(2.95)
+                                } else {
+                                    rems(2.)
+                                })
                                 .toggle_state(selected)
-                                .aria_label(SharedString::from(format!("{title} · {}", hit.detail)))
+                                .aria_label(SharedString::from(title.clone()))
                                 .start_slot(
                                     Icon::new(hit.icon(this.session.source().engine))
                                         .size(IconSize::Small)
@@ -439,58 +419,37 @@ impl Render for Search {
                                             Color::Muted
                                         }),
                                 )
-                                .child(Label::new(hit.name.clone()).single_line().truncate_middle())
-                                .end_slot(
-                                    h_flex()
-                                        .gap_2()
-                                        .when_some(
-                                            hit.database.clone().filter(|_| hit.kind != "DATABASE"),
-                                            |row, database| {
-                                                row.child(
-                                                    h_flex()
-                                                        .gap_1()
-                                                        .max_w(if narrow {
-                                                            rems(7.)
-                                                        } else {
-                                                            rems(12.)
-                                                        })
-                                                        .overflow_hidden()
-                                                        .child(
-                                                            Icon::new(IconName::Database)
-                                                                .size(IconSize::XSmall)
-                                                                .color(Color::Muted),
-                                                        )
-                                                        .child(
-                                                            Label::new(database)
-                                                                .truncate_middle()
-                                                                .color(if selected {
-                                                                    Color::Accent
-                                                                } else {
-                                                                    Color::Default
-                                                                })
-                                                                .size(LabelSize::Small),
-                                                        ),
-                                                )
-                                            },
-                                        )
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .flex_1()
                                         .child(
-                                            h_flex()
-                                                .justify_end()
-                                                .when(
-                                                    this.session.source().engine.is_sql()
-                                                        && !narrow,
-                                                    |cell| cell.w(rems(5.)),
-                                                )
-                                                .child(
-                                                    Label::new(hit.detail.clone())
-                                                        .size(LabelSize::Small)
-                                                        .color(if selected {
-                                                            Color::Default
-                                                        } else {
-                                                            Color::Muted
-                                                        }),
-                                                ),
-                                        ),
+                                            Label::new(hit.name.clone())
+                                                .single_line()
+                                                .truncate_middle(),
+                                        )
+                                        .when_some(database, |cell, name| {
+                                            cell.child(
+                                                Label::new(name.clone())
+                                                    .size(LabelSize::XSmall)
+                                                    .color(if selected {
+                                                        Color::Accent
+                                                    } else {
+                                                        Color::Muted
+                                                    })
+                                                    .single_line()
+                                                    .truncate_middle(),
+                                            )
+                                        }),
+                                )
+                                .end_slot(
+                                    Label::new(hit.detail.clone()).size(LabelSize::Small).color(
+                                        if selected {
+                                            Color::Default
+                                        } else {
+                                            Color::Muted
+                                        },
+                                    ),
                                 )
                                 .tooltip(Tooltip::text(title))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -503,58 +462,69 @@ impl Render for Search {
         )
         .track_scroll(&self.scroll)
         .w_full()
-        .h((window.viewport_size().height * 0.45)
-            .min(rems(2. * count.min(12) as f32).to_pixels(window.rem_size())));
+        .min_h_0()
+        .flex_1();
+        let filtering = self.filtering();
         v_flex()
-            .elevation_2(cx)
-            .w((window.viewport_size().width - px(48.)).clamp(px(285.), px(570.)))
-            .gap_2()
-            .p_2()
+            .w_full()
+            .gap_1()
+            .when_else(
+                filtering,
+                |this| this.flex_1().min_h(rems(7.)),
+                |this| this.flex_none(),
+            )
             .capture_key_down(cx.listener(Self::key))
             .child(
-                h_flex()
-                    .px_1()
-                    .gap_2()
-                    .child(connection::engine_icon(engine, cx))
-                    .child(Label::new(label(engine)).weight(gpui::FontWeight::MEDIUM))
-                    .child(
-                        Label::new(source.name.clone())
-                            .truncate()
-                            .single_line()
-                            .color(Color::Muted)
-                            .size(LabelSize::Small),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        IconButton::new("close-search", IconName::Close)
-                            .aria_label(t("Close"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(connection::input(&self.input, cx))
-                    .when(engine == Engine::Redis, |row| {
-                        row.child(
-                            IconButton::new("key-regex", IconName::Regex)
-                                .toggle_state(self.regex)
-                                .aria_label(t("Regular expression"))
-                                .tooltip(Tooltip::text(t("Regular expression")))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.regex = !this.regex;
-                                    this.input.update(cx, |editor, cx| {
-                                        editor.set_placeholder_text(
-                                            placeholder(Engine::Redis, this.regex),
-                                            window,
-                                            cx,
-                                        )
-                                    });
-                                    this.input.focus_handle(cx).focus(window, cx);
-                                    this.restart(window, cx);
-                                })),
+                h_flex().w_full().flex_none().px_1().gap_1().child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .px_1p5()
+                        .py_1()
+                        .gap_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().colors().border)
+                        .bg(cx.theme().colors().editor_background)
+                        .child(
+                            Icon::new(IconName::MagnifyingGlass)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
                         )
-                    }),
+                        .child(div().flex_1().min_w_0().child(self.input.clone()))
+                        .when(engine == Engine::Redis, |row| {
+                            row.child(
+                                IconButton::new("key-regex", IconName::Regex)
+                                    .toggle_state(self.regex)
+                                    .aria_label(t("Regular expression"))
+                                    .tooltip(Tooltip::text(t("Regular expression")))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.regex = !this.regex;
+                                        this.input.update(cx, |editor, cx| {
+                                            editor.set_placeholder_text(
+                                                placeholder(Engine::Redis, this.regex),
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                        this.input.focus_handle(cx).focus(window, cx);
+                                        this.restart(window, cx);
+                                    })),
+                            )
+                        })
+                        .when(filtering, |row| {
+                            row.child(
+                                IconButton::new("clear-search", IconName::Close)
+                                    .icon_size(IconSize::Small)
+                                    .aria_label(t("Clear search"))
+                                    .tooltip(Tooltip::text(t("Clear search")))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear(window, cx);
+                                        this.input.focus_handle(cx).focus(window, cx);
+                                    })),
+                            )
+                        }),
+                ),
             )
             .when(count > 0, |view| view.child(scroll))
             .when_some(self.error.clone(), |view, error| {
@@ -616,6 +586,21 @@ impl Render for Search {
 }
 
 #[cfg(test)]
+fn inline_search(
+    panel: &Entity<DatabasePanel>,
+    source: &Source,
+    cx: &mut gpui::VisualTestContext,
+) -> Entity<Search> {
+    let view = panel.update_in(cx, |panel, window, cx| {
+        panel.selected = Some(source.id);
+        panel.sync_search(window, cx);
+        panel.search.clone().expect("inline search")
+    });
+    cx.run_until_parked();
+    view
+}
+
+#[cfg(test)]
 pub(super) async fn test_search(
     panel: &Entity<DatabasePanel>,
     source: &Source,
@@ -624,18 +609,7 @@ pub(super) async fn test_search(
     let workspace = panel
         .read_with(cx, |panel, _| panel.workspace.upgrade())
         .expect("workspace");
-    panel.update_in(cx, |panel, window, cx| {
-        panel.search = Some(cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_text("previous-source-filter", window, cx);
-            editor
-        }));
-    });
-    cx.update(|window, cx| open(panel.clone(), source, window, cx));
-    cx.run_until_parked();
-    let view = workspace
-        .read_with(cx, |workspace, cx| workspace.active_modal::<Search>(cx))
-        .expect("search");
+    let view = inline_search(panel, source, cx);
     let input = view.read_with(cx, |view, cx| {
         assert!(view.input.read(cx).text(cx).is_empty());
         assert!(view.task.is_none());
@@ -681,11 +655,7 @@ pub(super) async fn test_key_search(
     let workspace = panel
         .read_with(cx, |panel, _| panel.workspace.upgrade())
         .expect("workspace");
-    cx.update(|window, cx| open(panel.clone(), source, window, cx));
-    cx.run_until_parked();
-    let view = workspace
-        .read_with(cx, |workspace, cx| workspace.active_modal::<Search>(cx))
-        .expect("key finder");
+    let view = inline_search(panel, source, cx);
     for (regex, pattern, invalid) in [
         (false, format!("{key}*"), false),
         (true, "[invalid".to_owned(), true),
@@ -733,4 +703,4 @@ pub(super) async fn test_key_search(
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod visual;
+pub(crate) mod visual;

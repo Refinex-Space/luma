@@ -25,6 +25,7 @@ $5 of tokens in Zed agent	Zed 智能体中价值 5 美元的词元额度
 <no commit message>	<无提交信息>
 <no name>	<无姓名>
 A SQL query is required	请输入 SQL 查询
+A SQL statement exceeds 16 KiB. No SQL file was created.	单条 SQL 超过 16 KiB，未生成文件。
 A client secret is required to connect this server	连接此服务器需要客户端密钥
 A custom endpoint is configured.	已配置自定义端点。
 A mapping from languages to files and file extensions that should be treated as that language.	将文件名和扩展名关联到相应的编程语言。
@@ -109,6 +110,7 @@ Add a Contact	添加联系人
 Add a nickname for this server	为此服务器添加别名
 Add a review comment...	添加审查评论…
 Add an absolute path (e.g. /path/to/directory)…	添加绝对路径（如 /path/to/directory）…
+Add between 1 and 128 columns	请添加 1 到 128 列
 Add co-authored-by	添加共同作者
 Add code block	添加代码块
 Add code cell	添加代码单元格
@@ -125,6 +127,7 @@ Add regex pattern…	添加正则表达式…
 Add repo to project	将仓库添加到项目
 Add results to Agent	将结果添加到智能体
 Add schema to draft	将表结构添加到草稿
+Add selection to Agent	将所选内容添加到智能体
 Add skill content…	添加技能内容…
 Add tests	补充测试
 Add tests for the current changes, including edge cases.	请为当前改动补充测试，并覆盖边界情况。
@@ -196,6 +199,7 @@ All native Agent threads in this workspace can use this source until disconnect.
 All paths except protected Git metadata	受保护的 Git 元数据以外的所有路径
 All pending changes will be committed.	将提交该事务中所有未提交的变更。
 All rows · re-run read	全部行 · 重新读取
+All visible InnoDB base tables	当前账号可见的所有 InnoDB 基表
 Allow	允许
 Allow All Domains	允许访问所有域名
 Allow All File System Writes	允许写入整个文件系统
@@ -239,6 +243,7 @@ Analyzer Log Level	分析器日志级别
 Analyzing	正在分析
 Analyzing…	正在分析…
 Annotations	批注
+Another table references this table	其他表正在引用此表
 Anthropic Data Retention	Anthropic 数据保留
 Anthropic will retain inference logs.	Anthropic 将保留推理日志。
 Any number of settings profiles that are temporarily applied on top of your existing user settings.	可创建多个配置文件，临时覆盖现有用户设置。
@@ -250,6 +255,7 @@ Apply	应用
 Apply Quick Fix	应用快速修复
 Apply once	仅执行本次
 Apply viewport size	应用视口尺寸
+Applying change…	正在应用更改…
 Archive Thread	归档会话
 Are you sure you want to quit?	确定要退出吗？
 Are you sure you want to restart?	确定要重启吗？
@@ -265,6 +271,7 @@ Attach the debugger to a running process	将调试器附加到运行中的进程
 Attach the necessary Bedrock permissions to	将所需的 Bedrock 权限授予
 Audible Bell	响铃
 Audio Test	音频测试
+Audit failed after dispatch. Refresh before retrying	操作已发出，但审计记录失败。请刷新后再试
 Authenticate	验证身份
 Authenticate To Use	验证身份后使用
 Authenticate to connect this server	连接此服务器需要身份验证
@@ -294,6 +301,8 @@ Auto Signature Help	自动签名帮助
 Auto Update	自动更新
 Auto Watch Screens	自动观看屏幕
 Auto Watch Screens (paused while sharing)	自动观看屏幕（共享期间暂停）
+Auto increment	自增
+Auto increment requires the first primary key column to be an integer	只有主键的第一列可自增，且该列必须为整数类型
 Auto-Generate Thread Titles	自动生成会话标题
 Auto-detect	自动检测
 Autoclose	自动闭合
@@ -406,6 +415,8 @@ Cancel request not accepted	取消请求未被接受
 Cancelled	已取消
 Cancelling…	正在取消…
 Cannot clear query history	无法清除查询历史
+Cannot connect to database	无法连接数据库
+Cannot connect to the selected database	无法连接到所选数据库
 Cannot create a named worktree in a project with multiple repositories	包含多个仓库的项目无法创建命名工作树
 Cannot create worktree: remote connection is not active	无法创建工作树，远程连接未激活
 Cannot drop files on a remote project	无法将文件拖放到远程项目
@@ -420,7 +431,9 @@ Cannot open Dev Container from remote project	无法从远程项目打开开发�
 Cannot open database. Check the database name or file	无法打开数据库，请检查数据库名或文件
 Cannot open file for analysis	无法打开文件进行分析
 Cannot open import file	无法打开导入文件
+Cannot read database metadata. Check the connection and permissions	无法读取数据库元数据。请检查连接和权限
 Cannot read system credentials	无法读取系统凭据
+Cannot rule out cascading changes to other rows. This statement was not run.	无法排除对其他行的级联更改，未执行此语句。
 Cannot safely format this SQL statement	无法安全地格式化该 SQL 语句
 Cannot safely preserve this column's attributes	无法安全保留该列的所有属性
 Cannot safely quote this value in SQL	无法在 SQL 中安全地转义此值
@@ -459,6 +472,7 @@ Channel Notes	频道笔记
 Channels	频道
 Character counts at which to show wrap guides in the editor.	指定在编辑器的哪些字符列显示换行参考线。
 Character counts at which to show wrap guides.	指定在哪些字符列显示换行参考线。
+Character set	字符集
 Chat about anything with no tools.	不使用工具的自由对话。
 Chat about your codebase.	讨论你的代码库。
 Check OpenSSH, the trusted host key, SSH agent and database port	请检查 OpenSSH、受信任的主机密钥、SSH 代理和数据库端口
@@ -467,6 +481,7 @@ Check TTL	查询剩余生存时间
 Check constraint	检查约束
 Check for Updates	检查更新
 Check your payment status or contact us at billing-support@zed.dev to continue using this feature.	请检查付款状态或联系 billing-support@zed.dev 以继续使用此功能。
+Checking SQL file…	正在检查 SQL 文件…
 Checking for Luma Updates…	正在检查 Luma 更新…
 Cherry-Pick	拣选
 Chevron	箭头
@@ -477,12 +492,16 @@ Choose Thread Type	选择会话类型
 Choose Which Changes to Show	选择要显示的更改
 Choose a CSV or JSON file	请选择 CSV 或 JSON 文件
 Choose a Plan	选择套餐
+Choose a SQL file	选择 SQL 文件
+Choose a UTF-8 SQL file up to 64 MiB	请选择不超过 64 MiB 的 UTF-8 SQL 文件
 Choose a base branch	选择目标分支
 Choose a different model or configure other providers to get started	选择其他模型或配置其他服务商以开始使用
+Choose a different table name	请输入与原表不同的名称
 Choose a file or directory in this project	选择此项目中的文件或目录
 Choose a folder name supported on both macOS and Windows.	请选择 macOS 和 Windows 都支持的文件夹名称。
 Choose a local CA certificate file	请选择本地 CA 证书文件
 Choose a new file. Existing files cannot be replaced.	请选择新文件，不能覆盖现有文件。
+Choose a regular UTF-8 file up to 1 MiB	请选择不超过 1 MiB 的 UTF-8 普通文件
 Choose a routine signature	选择例程签名
 Choose a static, fixed theme or dynamically select themes based on appearance and light/dark modes.	选择固定主题，或根据外观和明暗模式动态切换主题。
 Choose a supported image file.	请选择支持的图片文件。
@@ -494,7 +513,10 @@ Choose an image on the same volume as the document	请选择与文档位于同�
 Choose an image on the same volume or choose an image folder to copy it	请选择与文档位于同一卷的图片，或指定用于复制图片的文件夹
 Choose an option	选择选项
 Choose database file	选择数据库文件
+Choose destination…	选择保存位置…
+Choose different database defaults	请选择新的字符集或排序规则
 Choose file…	选择文件…
+Choose format	选择格式
 Choose from Local Folders	从本地文件夹中选择
 Choose one of the following authentication options:	选择以下身份验证方式之一：
 Choose whether to use the selected light or dark icon theme or to follow your OS appearance configuration.	使用选定的浅色或深色图标主题，或跟随系统外观。
@@ -520,6 +542,7 @@ Clear Search and Filters	清空搜索和筛选条件
 Clear all	全部清除
 Clear all outputs	清空所有输出
 Clear query history	清除查询历史
+Clear search	清除搜索
 Click 'Connect' below to start using Ollama in Luma	点击下方的“连接”，在 Luma 中使用 Ollama
 Click 'Connect' below to start using llama.cpp in Luma	点击下方的“连接”，在 Luma 中使用 llama.cpp
 Click to Close	点击关闭
@@ -560,6 +583,7 @@ Close on File Delete	删除文件时关闭
 Close output area	关闭输出区域
 Close value viewer	关闭值查看器
 Close window and hang up	关闭窗口并挂断
+Closed	已关闭
 Cluster	集群
 Cmd Or Ctrl	Cmd 或 Ctrl
 Code Actions	代码操作
@@ -592,6 +616,7 @@ Collapse Commit Editor	折叠提交编辑器
 Collapse Subchannels	折叠子频道
 Collapse Untracked Diff	折叠未跟踪文件的差异
 Collapsed	折叠
+Collation	排序规则
 Collect timing data for foreground and background executor tasks so they can be inspected via `zed: open performance profiler`. May lead to increased memory usage.	收集前台和后台执行器的任务耗时，可通过 `zed: open performance profiler` 查看。这可能会增加内存占用。
 Color	颜色
 Coloring	着色
@@ -714,29 +739,60 @@ Continue Thread	继续执行线程
 Continue the conversation, @ to include files	继续对话，@ 引用文件
 Continue the conversation, @ to include files, / for commands	继续对话，@ 引用文件，/ 使用命令
 Conversation changes	会话更改
+Copies all rows without foreign keys or triggers. If copying fails the new table may remain.	复制全部数据，不含外键和触发器。若复制失败，已创建的新表可能保留。
 Copy column name	复制列名
 Copy column values	复制整列数据
 Copy row	复制行
 Copy row as INSERT	将此行复制为 INSERT
+Copy table structure	复制表结构
+Copy table structure and data	复制表结构和数据
+Copying data requires permission to inspect destination triggers	复制数据需要查看目标表触发器的权限
 Could not close the Elasticsearch snapshot	无法关闭 Elasticsearch 搜索快照
 Could not open an Elasticsearch snapshot	无法创建 Elasticsearch 搜索快照
+Could not write the SQL file. Check the connection, permissions and disk space.	无法写入 SQL 文件。请检查连接、权限和磁盘空间。
 Create index	创建索引
+Creates a new SQL file for an existing database. Excludes views, routines, triggers and events. For external restores, use UTC and utf8mb4. Enable STRICT_ALL_TABLES and NO_AUTO_VALUE_ON_ZERO to preserve zero IDs.	生成新文件，恢复到已有数据库。不含视图、存储过程、函数、触发器和事件。使用外部客户端恢复时，请设置 UTC 时区和 utf8mb4 字符集，并启用 STRICT_ALL_TABLES 和 NO_AUTO_VALUE_ON_ZERO，以保留值为 0 的自增主键。
+Creates an empty InnoDB table in this database.	在此数据库中新建 InnoDB 空表。
+Creates an empty database with the selected defaults.	按所选默认设置创建空数据库。
+Creates an empty table. Foreign keys and triggers are excluded.	创建空表，不复制外键和触发器。
+Current defaults	当前默认设置
 Current page · new file only	当前页 · 仅限新文件
 Data type	数据类型
+Database change failed. Refresh before retrying	数据库更改失败。请刷新后再试
+Database is busy. Refresh before retrying	数据库正忙。请刷新后再试
+Database management requires a writable local user session	需要本地用户的可写会话才能管理数据库
+Database metadata changed. Reopen the dialog	数据库元数据已变化。请重新打开对话框
+Database name	数据库名
 Database not found. Check the default database	未找到数据库，请检查默认数据库
 Databases	数据库
+Decimal places	小数位
 Default database	默认数据库
 Default value	默认值
 Definition	定义
+Delete database…	删除数据库…
+Delete query window	删除查询窗口
+Delete query window?	删除查询窗口？
+Delete table…	删除表…
 Deleting a referenced row will also delete matching rows here.	删除被引用行时，本表中匹配的行也会被删除。
 Describe a task, @ to include files	描述任务，@ 引用文件
 Describe a task, @ to include files, / for commands	描述任务，@ 引用文件，/ 使用命令
+Deselect all	取消全选
+Design table…	设计表…
 Disabled · Plain TCP	关闭 · 普通 TCP
 Drop column	删除列
 Drop constraint	删除约束
+Drop database	删除数据库
 Drop default	移除默认值
+Drop table	删除表
 Dropping a column permanently deletes its data.	删除列将永久删除该列的数据。
+Dump SQL file	转储 SQL 文件
+Dump structure and data	转储结构和数据
+Dump structure only	仅转储结构
+Duplicate column name	列名重复
 Duplicate index column	索引列重复
+Duplicate table	复制表
+Edit database	编辑数据库
+Edit database…	编辑数据库…
 Elasticsearch export requires a single concrete index with metadata access	请选择一个可读取元数据的实体索引
 Elasticsearch export requires an index or search result	仅能导出 Elasticsearch 索引或搜索结果
 Elasticsearch export response exceeds 8 MiB	Elasticsearch 单批响应超过 8 MiB，导出已中止
@@ -744,7 +800,9 @@ Enter a Redis ACL username	请输入 Redis ACL 用户名
 Enter a Redis password or select No auth	请输入 Redis 密码，或选择无认证
 Enter a user name	请输入用户名
 Enter one unqualified table name	请输入单个表名，不含库名或架构名
+Enter the exact target	请输入完整目标名称
 Existing rows violate the new SQLite constraints	现有数据不符合新的 SQLite 约束
+Existing tables and stored routines keep their character sets.	已有表和存储例程的字符集保持不变。
 Explain current file	解释当前文件
 Explain the purpose and main logic of this file.	请解释这个文件的用途和主要逻辑。
 Export all rows?	导出全部行？
@@ -753,27 +811,35 @@ Export cancelled	已取消导出
 Export current page	导出当前页
 Export results	导出结果
 Export row exceeds 8 MiB	单行超过 8 MiB，导出已中止
+Export table	导出表
 Export timed out	导出超时
+Export wizard…	导出向导…
 Export writer stopped	导出写入已停止
 Exporting rows	正在导出行
+File column	文件列
 File saved, but the export audit could not be completed.	文件已保存，但未能完成导出审计。
 Filter databases	筛选数据库
 Focus conversation	专注会话
 Foreign key	外键
+Foreign keys require other tables or form a cycle. No SQL file was created.	外键依赖未包含的表或存在循环依赖，未生成 SQL 文件。
 Hide Editor	收起编辑器
 Hide Navigation	收起导航栏
 I accept connecting without certificate verification	我接受不验证服务器证书的风险
 I accept sending credentials and data in plaintext	我接受凭据和数据可能以明文传输的风险
 I accept skipping hostname verification	我接受不验证服务器主机名的风险
 I accept that TLS may fall back to plaintext	我接受 TLS 不可用时使用明文连接
+Import up to 10000 rows with 64 columns	请选择 1 至 10,000 行且不超过 64 列的数据
+Import wizard…	导入向导…
 Incomplete Elasticsearch export. Run the search again.	Elasticsearch 导出结果不完整，请重新执行搜索。
 Incomplete result data	结果数据不完整
 Index	索引
 Index name	索引名
 Indices	索引
 Invalid CHECK expression	CHECK 表达式无效
+Invalid VARCHAR length for this character set	VARCHAR 长度不符合当前字符集限制
 Invalid cluster node	集群节点无效
 Invalid column type	列类型无效
+Invalid database metadata	数据库元数据无效
 Invalid default value	默认值无效
 Invalid or oversized routine arguments	例程参数无效或过大
 Invalid schema change	结构变更无效
@@ -782,7 +848,10 @@ Key details	键详情
 Keys	键
 Kind	种类
 Legacy protection	旧版保护
+Length	长度
+Loading metadata…	正在加载元数据…
 Loading parameters…	正在加载参数…
+Map or skip each source column	请为每个源字段选择目标列或跳过
 Mark as viewed	标为已阅
 Maximize Editor	放大编辑器
 Modify column	修改列
@@ -791,20 +860,26 @@ Modify table…	修改表…
 Navigation	导航栏
 New column name	新列名
 New command	新建命令
+New database	新建数据库
+New database…	新建数据库…
 New document…	新建文档…
 New query	新建查询
 New request	新建请求
 New search	新建搜索
+New table	新建表
 New table name	新表名
+New table…	新建表…
 New type	新类型
 Next file	下一个文件
 No auth	无认证
 No parameters	无参数
 No pending changes in this conversation	此会话暂无待审查的更改
 No removable constraints	没有可移除的约束
+No writable columns to copy	没有可复制的可写列
 Not null	非空
 On delete	删除时
 On update	更新时
+Only InnoDB tables can be dumped consistently	仅支持对 InnoDB 表进行一致性转储
 Only changes tracked in this conversation are shown. They may include manual edits.	仅显示此会话跟踪的更改，可能包含手动编辑。
 Only lossless type widening is supported	仅支持可无损扩大的列类型
 Only read-only results can be exported in full	仅只读结果支持全量导出
@@ -2593,7 +2668,9 @@ Open in external browser	在外部浏览器中打开
 Open in new tab	在新标签页中打开
 Open link	打开链接
 Open multiple	打开多个文件
+Open query window	打开查询窗口
 Open repo in new project	在新项目中打开仓库
+Open table	打开表
 Open the Markdown preview in writing mode so you can edit blocks in place.	在写作模式下打开 Markdown 预览，可直接编辑文档块。
 Open the pull request page?	打开拉取请求页面？
 Open the settings to configure providers	打开设置以配置服务商
@@ -2602,6 +2679,7 @@ Open threads sidebar	打开会话侧栏
 OpenAI Compatible API	兼容 OpenAI 的 API
 OpenCode Console	OpenCode 控制台
 Open…	打开…
+Operation cancelled	操作已取消
 Operator	运算符
 Optimize Luma's interface for assistive technology such as screen readers. When enabled, otherwise-collapsed controls stay expanded and keyboard-reachable.	针对屏幕阅读器等辅助技术优化界面。开启后，通常会折叠的控件将保持展开，可通过键盘访问。
 Option As Meta	将 Option 用作 Meta
@@ -2679,6 +2757,9 @@ Paused in shared or remote projects	共享或远程项目中的分析已暂停
 Pending Keystrokes Indicator	待完成按键指示器
 Performance Profiler	性能分析器
 Performance metrics:	性能指标
+Permanently deletes the database and all objects, including hidden objects.	将永久删除数据库及其中的全部对象，包括当前账号不可见的对象。
+Permanently deletes this table, its data and triggers.	将永久删除此表及其全部数据和触发器。
+Permanently removes every row and resets auto increment.	将永久清空全部数据并重置自增计数器。
 Permission Denied	权限不足
 Permission required	需要授权
 Pick which remote to fetch	选择要获取的远程仓库
@@ -2705,6 +2786,7 @@ Positive Feedback	正面反馈
 Powered by Codestral	由 Codestral 提供支持
 Powered by Mercury	由 Mercury 提供支持
 Powered by Zeta	由 Zeta 提供支持
+Precision	精度
 Predict Edit at Cursor	预测光标处的编辑
 Predicted Patch	预测补丁
 Prediction Debounce	预测防抖时间
@@ -2811,10 +2893,14 @@ Push rejected: fetch and integrate remote changes before pushing again	推送被
 Push: Everything is up-to-date	推送完成，已是最新版本
 Python Environments	Python 环境
 Python support is built-in to Luma!	Luma 已内置 Python 支持！
+Query	查询
 Query Console	查询控制台
 Query cancelled before execution	查询在执行前已取消
+Query deleted. Rollback could not be confirmed. Check the database.	窗口已删除，未能确认回滚结果，请核对数据库。
 Query history	查询历史
 Query history · literals omitted	查询历史 · 已隐去字面量
+Query results will not be displayed.	执行后不显示查询结果。
+Query windows	查询窗口
 Querying features...	正在查询功能…
 Querying template registry...	正在查询模板仓库…
 Queue and Send	加入队列并发送
@@ -2880,6 +2966,7 @@ Reference an ordered primary or unique key	请按主键或唯一键的顺序指�
 Reference this file in the original conversation draft.	将此文件引用到原会话的草稿中。
 Referenced table	引用的表
 References	引用
+References in views, routines and queries may need updating.	可能需要更新视图、存储例程和查询中的表引用。
 Refresh	刷新
 Refresh Diagnostics	刷新诊断
 Refresh Models	刷新模型
@@ -2932,6 +3019,7 @@ Remove Watch	移除监视
 Remove Worktree from Window	从窗口中移除工作树
 Remove breakpoint from a breakpoint list	从断点列表中移除断点
 Remove co-authored-by	移除共同作者
+Remove column	移除列
 Remove data breakpoint from a breakpoint list	从断点列表中移除数据断点
 Remove data source	移除数据源
 Remove expiration…	移除过期时间…
@@ -2954,6 +3042,7 @@ Rename Title	重命名标题
 Rename column	重命名列
 Rename key…	重命名键…
 Rename table	重命名表
+Rename table…	重命名表…
 Rendering diagram…	正在绘制图表…
 Reopen Closed Tab	重新打开关闭的标签页
 Reopen annotation	重新打开批注
@@ -3068,9 +3157,11 @@ Review Diff	审查差异
 Review Quick Fix	审查快速修复
 Review Staged Changes	审查已暂存的更改
 Review and change the elevated terminal sandbox permissions that are always allowed without prompting.	查看和修改终端沙箱中无需提示即可始终授予的提升权限。
+Review and run…	确认并运行…
 Review call…	确认调用…
 Review change…	审查变更…
 Review database change	审查数据库变更
+Review each batch separately. Completed batches remain committed.	请逐批审查。已经提交的批次不会随下一批回滚。
 Review import	审查导入
 Review the uncommitted changes in this workspace for bugs and missing tests.	请审查当前工作区未提交的更改，检查潜在问题和缺失的测试。
 Revoke	撤销授权
@@ -3109,10 +3200,13 @@ Rules-to-skills migration rerun. Please double-check AGENTS.md and Skills for mi
 Run	运行
 Run Command	运行命令
 Run Line	运行当前行
+Run SQL file	运行 SQL 文件
+Run SQL file…	运行 SQL 文件…
 Run Selection	运行选中内容
 Run `git fetch --unshallow` to download the full history	运行 `git fetch --unshallow` 下载完整历史记录
 Run `git fetch --unshallow` to download the full history, then show this commit's changes.	运行 `git fetch --unshallow` 下载完整历史记录，然后显示此提交的更改。
 Run at most 16 statements at once	一次最多执行 16 条语句
+Run at most 250,000 SQL statements per file	每个文件最多可运行 250,000 条 SQL 语句
 Run function…	运行函数…
 Run local LLMs like Llama, Phi, and Qwen with LM Studio.	使用 LM Studio 运行 Llama、Phi 和 Qwen 等本地大模型。
 Run local LLMs like Llama, Phi, and Qwen.	运行 Llama、Phi 和 Qwen 等本地大模型。
@@ -3140,7 +3234,14 @@ SET DEFAULT is not supported by this engine	此数据库不支持 SET DEFAULT
 SET NULL requires nullable columns	SET NULL 要求列允许 NULL
 SQL INSERT	SQL INSERT
 SQL dialect unavailable	此数据源不支持 SQL 方言
+SQL file saved	SQL 文件已保存
+SQL file saved, but the final audit record could not be written	SQL 文件已保存，但未能写入最终审计记录
+SQL file timed out	SQL 文件执行超时
+SQL file writes require an InnoDB base table without triggers and permission to inspect them	SQL 文件仅可写入无触发器的 InnoDB 基表，且账号须能检查触发器
+SQL preview	SQL 预览
+SQL statement failed or timed out. Verify its outcome before retrying.	SQL 语句执行失败或超时。请先核实执行结果，再决定是否重试。
 SQL statement too complex	SQL 语句过于复杂
+SQL statements completed	已完成的 SQL 语句
 SQLite cannot safely rebuild this table	SQLite 无法安全重建此表
 SQLite foreign key validation failed	SQLite 外键校验失败
 SQLite would change existing values, storage types or row IDs	SQLite 重建会改变现有值、存储类型或行 ID
@@ -3150,6 +3251,7 @@ SSH requires a database on the SSH server's loopback interface	数据库须监�
 SSH tunnel	SSH 隧道
 SSH user	SSH 用户
 Same	相同
+Sample value	示例值
 Sandbox	沙箱
 Sandboxing	沙箱
 Sandboxing is disabled for this thread	本次会话已禁用沙箱
@@ -3219,6 +3321,7 @@ Search case-sensitively by default.	搜索时默认区分大小写。
 Search channels…	搜索频道…
 Search collaborator by username...	按用户名搜索协作者…
 Search commits…	搜索提交…
+Search databases, tables, views and routines	搜索库、表、视图、过程和函数
 Search extensions...	搜索扩展…
 Search fonts…	搜索字体…
 Search for Dev Container Templates	搜索开发容器模板
@@ -3281,6 +3384,7 @@ Select Toolchain Path	选择工具链路径
 Select a Debug Session	选择调试会话
 Select a Model	选择模型
 Select a base keymap...	选择基础键位方案…
+Select a base table	请选择实体表
 Select a branch…	选择分支…
 Select a column	请选择列
 Select a database first	请先选择数据库
@@ -3290,18 +3394,24 @@ Select a kernel...	选择内核…
 Select a language server command…	选择语言服务器命令…
 Select a language…	选择语言…
 Select a line ending…	选择行尾符…
+Select a matching character set and collation	请选择匹配的字符集和排序规则
 Select a model from the model picker below to get started.	从下方模型选择器中选择模型以开始使用。
 Select a model…	选择模型…
+Select a non-system MySQL or MariaDB database	请选择 MySQL 或 MariaDB 的非系统数据库
 Select a referenced table	请选择引用的表
 Select a regular file up to 16 KiB	请选择不超过 16 KiB 的普通文件
 Select a repository...	选择仓库…
 Select a settings profile...	选择设置配置文件…
 Select a stash…	选择贮藏…
+Select all	全选
 Select an element or drag a region	点选元素或拖动框选区域
 Select an existing constraint	请选择已有约束
 Select an option…	选择选项…
 Select another connected data source	选择另一个已连接的数据源
 Select as Repository Destination	选择为仓库目标位置
+Select at least one column	请至少选择一列
+Select between 1 and 4096 visible InnoDB tables	请选择 1 到 4096 张可见的 InnoDB 表
+Select column	选择目标列
 Select columns in index order	按索引顺序选择列
 Select database	选择数据库
 Select extension version...	选择扩展版本…
@@ -3314,6 +3424,8 @@ Select snippet scope...	选择代码片段范围…
 Select table	选择表
 Select the models you would like access to:	选择要访问的模型：
 Select the process you want to attach the debugger to	选择要附加调试器的进程
+Select this database in the Database panel and share data access with Agent first	请先在数据库面板中选中此数据库，并授权智能体访问数据
+Select up to 2048 characters to add to Agent	添加到智能体的内容不能超过 2048 个字符，请缩小选区
 Select which provider to use for edit predictions.	选择提供编辑预测的服务商。
 Selected Agent	选中的智能体
 Selected Branch	所选分支
@@ -3602,6 +3714,7 @@ Skills	技能
 Skip	跳过
 Skip Focus For Active In Search	跳过当前文件
 Skip Hooks	跳过钩子
+Skip column	跳过此列
 Skip files larger than this size (1–8,192 KiB).	跳过大于此值的文件，范围为 1–8,192 KiB。
 Slash Commands	斜杠命令
 Smart	智能
@@ -3691,6 +3804,7 @@ Stash has changed, pop aborted	贮藏已变化，已取消弹出
 Stashes	贮藏
 State Diagram	状态图
 Statement	语句
+Statements commit individually. DDL commits implicitly. Stopping or failing will not undo previous changes.	语句逐条提交，DDL 会隐式提交。停止或出错不会撤销之前的更改。
 Static	固定
 Static Credentials	静态凭据
 Status	状态
@@ -3721,6 +3835,7 @@ Stop Tool Call	停止工具调用
 Stop loading	停止加载
 Stop on Entry	在入口处暂停
 Stop selecting	取消选取
+Stop the running operation before deleting this query.	请先停止该窗口正在执行的操作，再删除查询窗口。
 Stop waiting for the server	停止等待服务端
 Stopped	已停止
 Stopped waiting. The server may still finish this operation.	已停止等待，服务端仍可能完成此操作。
@@ -3728,6 +3843,8 @@ Stored in the system keychain, not in settings.json.	保存在系统钥匙串中
 Strikethrough	删除线
 String substituted for `${separator}` in the window title format. Include any surrounding whitespace in the value.	替换窗口标题格式中 `${separator}` 的字符串。需要的前后空格也应写入此值。
 Struct	结构体
+Structure and data	结构和数据
+Structure only	仅结构
 Student	学生版
 Subagent	子智能体
 Subagent Canceled	子智能体已取消
@@ -3792,10 +3909,14 @@ Tab Settings	标签页设置
 Tab Show Diagnostics	在标签页中显示诊断
 Tab Size	制表符宽度
 Tab Whitespace Indicator	制表符标记
+Tab open	已打开
 Table	表格
 Table Settings	表格设置
+Table column	表字段
+Table copy requires InnoDB	复制表需要 InnoDB 存储引擎
 Table design requires InnoDB	这些结构变更要求使用 InnoDB
 Table metadata is incomplete	表元数据不完整
+Table name	表名
 Table of Contents	目录
 Table structure changed. Refresh and preview again	表结构已更改，请刷新后重新预览
 Tables and views	表和视图
@@ -3803,6 +3924,7 @@ Tag name	标签名
 Tags	标签
 Tailwind CSS support is built-in to Luma!	Luma 已内置 Tailwind CSS 支持！
 Target	目标
+Target table created. Data copy not confirmed. Refresh before retrying	已创建目标表，数据复制结果尚未确认。请刷新后再试
 Target table name	目标表名
 Task List	任务列表
 Tasks	任务
@@ -3836,6 +3958,7 @@ The GitHub CLI account changed. Connect again to continue.	GitHub CLI 账户已�
 The Ollama model to use for edit predictions.	用于编辑预测的 Ollama 模型。
 The OpenType features to enable for rendering in UI elements.	渲染界面元素时启用的 OpenType 特性。
 The OpenType features to enable for rendering in text buffers.	渲染文本缓冲区时启用的 OpenType 特性。
+The SQL draft and results will be discarded. Any open transaction will be rolled back. This cannot be undone.	将丢弃 SQL 草稿和查询结果，并回滚该窗口未提交的事务。此操作不可撤销。
 The URL of the Zed server to connect to. Restart Luma to apply changes.	要连接的 Zed 服务器地址。更改后需重启 Luma 才能生效。
 The URL of your OpenAI-compatible server's completions API.	兼容 OpenAI 的服务器上补全 API 的 URL。
 The agent accepted this message but hasn't shown it yet.	智能体已接收此消息，但尚未显示。
@@ -3848,6 +3971,7 @@ The arguments to pass to the shell program.	传给 Shell 程序的参数。
 The base URL for the compatible API.	兼容 API 的基础 URL。
 The base URL of your Ollama server.	Ollama 服务器的基础 URL。
 The column at which to soft-wrap lines, for buffers where soft-wrap is enabled.	启用软换行的缓冲区在此列换行。
+The connected database or engine does not match the selected target	实际连接的数据库或引擎与所选目标不符
 The custom set of icons Luma will associate with files and directories.	用于显示文件和目录的自定义图标集。
 The data source or external draft changed. Preview again.	数据源或外部会话草稿已更改，请重新预览。
 The debounce delay before querying highlights from the language.	向语言服务器查询高亮信息前的防抖延迟。
@@ -3855,11 +3979,13 @@ The debug session is no longer paused here	调试会话已不在此处暂停
 The default mode when Vim starts.	启动 Vim 时使用的默认模式。
 The delay after which the inline blame information is shown.	显示行内追溯信息前的延迟。
 The delay in milliseconds to show inline diagnostics after the last diagnostic update.	诊断上次更新后，延迟多少毫秒显示行内诊断。
+The destination already exists	目标名称已存在
 The device code expired. Start again to get a new code.	设备码已过期，请重新登录获取新码。
 The directory path to use (will be shell expanded).	要使用的目录路径，将由 Shell 展开。
 The dock position of the debug panel.	调试器面板的停靠位置。
 The draft will be replaced only after generation succeeds.	生成成功后才会替换当前草稿。
 The editor has no text, syntax, or semantic token highlights	编辑器没有文本、语法或语义标记高亮
+The file may contain sensitive data. Store it securely.	文件可能包含敏感数据，请妥善保管。
 The font fallbacks to use for rendering in text buffers.	渲染文本缓冲区时使用的备用字体。
 The font fallbacks to use for rendering in the UI.	渲染界面时使用的备用字体。
 The icon theme to use when mode is set to dark, or when mode is set to system and it is in dark mode.	深色模式下使用的图标主题，包括跟随系统且系统为深色时。
@@ -3887,6 +4013,7 @@ The prompt cannot be empty.	提示词不能为空。
 The prompt format to use when requesting predictions. Set to Infer to have the format inferred based on the model name.	请求预测时使用的提示词格式。选择“推断”可根据模型名称自动判断格式。
 The selected branch changed. Reopen the draft.	所选分支已变化，请重新打开草稿。
 The server cannot enforce this constraint	当前数据库版本或设置无法保证此约束生效
+The server must enforce foreign keys and unique constraints	服务器必须启用外键检查和唯一性检查
 The session is attached, but the agent has not reported its activity. You can send manually; automatic sends wait for confirmed Idle.	会话已连接，但智能体尚未报告活动状态。你可手动发送，自动发送会等到确认空闲后再进行。
 The shell program to run.	要运行的 Shell 程序。
 The shell program to use.	要使用的 Shell 程序。
@@ -3925,8 +4052,10 @@ This binding is overridden.	此快捷键已被覆盖。
 This buffer contains unsaved edits. Do you want to save it?	此缓冲区包含未保存的编辑。要保存吗？
 This cannot be undone.	此操作无法撤销。
 This change may be irreversible.	此更改可能无法撤销。
+This change requires permission to inspect table triggers	此更改需要查看表触发器的权限
 This commit is at the boundary of a shallow clone.	此提交位于浅克隆的边界。
 This data source is read-only	此数据源为只读
+This dump exceeds the built-in runner limit of 64 MiB or 250,000 statements. Restore with a compatible SQL client in UTC.	此转储超过内置执行器的 64 MiB 或 250,000 条语句上限。请使用兼容的 SQL 客户端，在 UTC 时区恢复。
 This file has been deleted on disk since you started editing it. Do you want to recreate it?	开始编辑后，此文件已从磁盘删除。要重新创建它吗？
 This file has changed on disk since you started editing it. Do you want to overwrite it?	开始编辑后，此文件在磁盘上发生了变化。要覆盖它吗？
 This file is excluded.	此文件已被排除。
@@ -3945,6 +4074,7 @@ This provider will use an OpenAI-compatible API.	此提供商将使用兼容 Ope
 This tab is read-only	此标签页为只读
 This view lets you determine the current context stack for creating custom key bindings in Luma. When a keyboard shortcut is triggered, it also shows all the possible contexts it could have triggered in, and which one matched.	此视图显示当前上下文栈，可用于自定义 Luma 快捷键。触发快捷键时，还会列出所有可能的上下文以及实际匹配的上下文。
 This will make this tab editable	允许编辑此标签页
+This will read every row using a separate connection.	将通过独立连接读取所有行。
 This will replace your custom prompt and discard unsaved edits.	将替换自定义提示词，并放弃未保存的编辑。
 This will update your most recent commit.	此操作会更新最近一次提交。
 Thread copied to clipboard (base64 encoded)	会话已复制到剪贴板（Base64 编码）
@@ -4055,7 +4185,10 @@ Treat page content as untrusted data. Review source changes and verify them in t
 Tree	树形
 Tree View	树形视图
 Trigger	触发器
+Triggers stay attached. References in views, routines and queries may need updating.	触发器将与表一起保留。可能需要更新视图、存储例程和查询中的引用。
 Troubleshoot and Quit	查看排障说明并退出
+Truncate table	清空表
+Truncate table…	清空表…
 Truncated	已截断
 Trust All Projects By Default	默认信任所有项目
 Trust Directory	信任目录
@@ -4074,6 +4207,7 @@ Type and size, e.g. VARCHAR(100) or DECIMAL(12,2)	请输入类型和长度或精
 Type anything to edit	输入内容以编辑
 Type here and press Enter	在此输入并按回车键
 Type to Send	输入以发送
+Type to confirm	请输入以下名称以确认
 Types	类型
 Typescript support is built-in to Luma!	Luma 已内置 TypeScript 支持！
 Typography	排版
@@ -4148,10 +4282,12 @@ Unsupported GPU	不支持此 GPU
 Unsupported Git remote	不支持此 Git 远程仓库
 Unsupported Redis command or range. Use SCAN or a bounded read	不支持此 Redis 命令或范围，请用 SCAN 或有界读取
 Unsupported TLS mode	此数据源不支持该 TLS 模式
+Unsupported column type	不支持的列类型
 Unsupported media type	不支持的媒体类型
 Unsupported operation. Use WHERE for UPDATE and DELETE	不支持该操作，UPDATE 和 DELETE 需要 WHERE 条件
 Unsupported routine signature. Use up to 128 simple IN, OUT or INOUT parameters without defaults	不支持此例程签名。仅支持最多 128 个无默认值的简单 IN、OUT 或 INOUT 参数
 Unsupported search option, query or page size	不支持此搜索选项、查询或分页大小
+Unsupported table definition or column type. No SQL file was created.	表定义或列类型不受支持，未生成 SQL 文件。
 Unsupported transaction target	不支持该事务目标
 Unterminated or invalid SQL token	SQL 词法错误或标记未闭合
 Untitled	未命名
@@ -4195,6 +4331,7 @@ Use System Path Prompts	使用系统文件对话框
 Use System Prompts	使用系统确认对话框
 Use System Window Tabs	使用系统窗口标签页
 Use Zed-hosted models. Other providers and external agents work without a Zed account.	使用 Zed 托管模型时登录。自选模型和外部智能体无需登录 Zed。
+Use a CHAR length from 1 to 255	CHAR 长度应为 1 到 255
 Use a folder relative to the document, such as images/notes or {stem}.assets.	请使用相对于文档的文件夹，例如 images/notes 或 {stem}.assets。
 Use account permissions	使用账号权限
 Use account permissions…	使用账号权限…
@@ -4204,11 +4341,15 @@ Use gitignored files when searching.	搜索时包含 Git 忽略的文件。
 Use native OS dialogs for 'Open' and 'Save As'.	使用系统原生对话框打开文件和另存为。
 Use native OS dialogs for confirmations.	使用系统原生对话框确认操作。
 Use one SQL statement without comments or escape sequences	请使用一条不带注释或转义序列的 SQL 语句
+Use ordinary SQL comments only. Executable comments, hints and nested comments are blocked.	仅支持普通 SQL 注释。可执行注释、优化器提示和嵌套注释已阻止。
+Use precision 1–65 and scale 0–30, up to the precision	精度应为 1 到 65，小数位应为 0 到 30 且不超过精度
 Use regex search by default in Vim search.	在 Vim 中默认使用正则表达式搜索。
 Use regex search by default.	默认使用正则表达式搜索。
 Use separate connection fields without URLs	请分别填写连接信息，不要粘贴完整 URL
 Use simple table and column names for imports	导入仅支持简单表名和列名
+Use supported SQL without database qualifiers, escapes or DROP	请使用支持的 SQL，不含库名限定、转义或 DROP 操作
 Use the active github.com account from gh auth login for this session.	先用 gh auth login 登录。本次会话将使用当前的 github.com 账户。
+Use whole numbers for length, precision and scale	长度、精度和小数位只允许输入数字
 Use your Zed account for shared editing and calls. Turning this off ends calls and stops sharing.	使用 Zed 账户共同编辑和通话。关闭后将结束通话并停止共享。
 User	用户
 User menu	用户菜单
@@ -4290,6 +4431,7 @@ Vim/Emacs Modeline Support	支持 Vim 和 Emacs 模式行
 Visibility	可见性
 Visible character used to render space characters when show_whitespaces is enabled (default: "•")	启用 show_whitespaces 时表示空格的可见字符（默认为“•”）。
 Visible character used to render tab characters when show_whitespaces is enabled (default: "→")	启用 show_whitespaces 时表示制表符的可见字符（默认为“→”）。
+Visible objects	可见对象数
 Visit Agent Repository	访问智能体仓库
 Visit Agent Website	访问智能体网站
 Visit Extension Repository	访问扩展仓库
@@ -4611,6 +4753,8 @@ row	行
 row affected	行受影响
 rows	行
 rows affected	行受影响
+statements	条语句
+tables	张表
 the kernel is restarting	内核正在重启
 the kernel is shut down	内核已关闭
 the kernel is still starting	内核仍在启动

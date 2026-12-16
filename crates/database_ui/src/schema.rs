@@ -1,5 +1,7 @@
 mod diagram;
 mod import;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use import::visual_import;
 
 use super::{DatabasePanel, console};
 use anyhow::{Context as _, Result, ensure};
@@ -621,6 +623,7 @@ impl Render for SchemaView {
                         .child(Label::new(t("No tables found")).color(Color::Muted)),
                 )
             })
+            .children(self.mapping(cx))
             .when_some(self.preview.clone(), |view, preview| {
                 view.child(div().flex_1().min_h_0().w_full().child(preview))
             })
@@ -801,6 +804,34 @@ mod tests {
                 .expect("check imported rows");
             assert_eq!(rows.rows.len(), expected);
         }
+        let mut contents = String::from("id,name\n");
+        for id in 100..203 {
+            contents.push_str(&format!("{id},row{id}\n"));
+        }
+        std::fs::write(&file, contents).expect("multi-batch file");
+        import.update_in(cx, |view, window, cx| view.choose_file(window, cx));
+        cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+        finish(&import, cx).await;
+        for (pass, expected) in [102, 105].into_iter().enumerate() {
+            let text = import.read_with(cx, |view, cx| {
+                view.preview
+                    .as_ref()
+                    .expect("SQL preview")
+                    .read(cx)
+                    .text(cx)
+            });
+            assert_eq!(text.contains("row202"), pass == 1);
+            import.update_in(cx, |view, window, cx| view.submit(window, cx));
+            approve(cx, &text, "Apply once");
+            finish(&import, cx).await;
+            assert_eq!(
+                query(&left, "SELECT COUNT(*) FROM author", cx)
+                    .await
+                    .expect("read total")
+                    .rows,
+                vec![vec![Some(expected.to_string())]]
+            );
+        }
         let json = directory.path().join("authors.json");
         std::fs::write(&json, r#"[{"id":3,"name":"third"}]"#).expect("JSON fixture");
         import.update_in(cx, |view, window, cx| view.choose_file(window, cx));
@@ -821,7 +852,7 @@ mod tests {
         let rows = query(&left, "SELECT id FROM author", cx)
             .await
             .expect("closed preview");
-        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.rows.len(), 105);
 
         std::fs::write(&file, "id,name\n4,fourth").expect("new CSV");
         import.update_in(cx, |view, window, cx| view.choose_file(window, cx));

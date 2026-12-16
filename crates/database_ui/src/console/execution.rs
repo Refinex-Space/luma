@@ -26,6 +26,10 @@ impl Drop for Execution {
 }
 
 impl Execution {
+    pub(super) fn controller(&self) -> SqlConsole {
+        self.console.clone()
+    }
+
     pub(super) fn controlling(&self) -> bool {
         self.control
     }
@@ -375,14 +379,18 @@ impl Console {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use database_core::{Grant, Session};
     use gpui::{TestAppContext, VisualTestContext};
     use std::time::Duration;
     use uuid::Uuid;
 
-    fn wait(console: &Entity<Console>, cx: &mut VisualTestContext, question: Option<(&str, &str)>) {
+    pub(in crate::console) fn wait(
+        console: &Entity<Console>,
+        cx: &mut VisualTestContext,
+        question: Option<(&str, &str)>,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             cx.run_until_parked();
@@ -404,9 +412,11 @@ mod tests {
         assert!(Instant::now() < deadline, "Database console did not finish");
     }
 
-    #[gpui::test]
-    async fn sqlite_script_results_and_transaction_approval(cx: &mut TestAppContext) {
-        let directory = tempfile::tempdir().expect("Temporary database fixture");
+    pub(in crate::console) async fn sqlite_console<'a>(
+        cx: &'a mut TestAppContext,
+        directory: &tempfile::TempDir,
+        grant: Grant,
+    ) -> (Entity<Console>, &'a mut VisualTestContext) {
         let db_path = directory.path().join("grid.sqlite");
         std::fs::File::create_new(&db_path).expect("Create isolated SQLite file");
         let source = Source {
@@ -453,7 +463,7 @@ mod tests {
                 crate::Connection {
                     columns: Default::default(),
                     revision: Uuid::new_v4(),
-                    session: Session::new(source.clone(), Grant::None),
+                    session: Session::new(source.clone(), grant),
                     page: Page::default(),
                     filter: String::new(),
                 },
@@ -471,6 +481,13 @@ mod tests {
         let console = workspace
             .read_with(cx, |workspace, cx| workspace.active_item_as::<Console>(cx))
             .expect("SQL workbench");
+        (console, cx)
+    }
+
+    #[gpui::test]
+    async fn sqlite_script_results_and_transaction_approval(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("Temporary database fixture");
+        let (console, cx) = sqlite_console(cx, &directory, Grant::None).await;
         let run = |input: &str, cx: &mut VisualTestContext| {
             console.update_in(cx, |view, window, cx| {
                 view.run_script(input.into(), window, cx)
@@ -527,5 +544,137 @@ mod tests {
                 Some(&vec![vec![Some("0".into())]])
             );
         });
+    }
+
+    #[gpui::test]
+    async fn grid_keeps_raw_copy_values_and_column_identity(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("Temporary database fixture");
+        let (console, cx) = sqlite_console(cx, &directory, Grant::None).await;
+        let mut page = Page {
+            columns: vec!["id".into(), "code".into(), "note".into()],
+            rows: vec![
+                vec![
+                    Some("-7".into()),
+                    Some("0012".into()),
+                    Some("a\nb\tc".into()),
+                ],
+                vec![None, Some("0013".into()), Some(String::new())],
+            ],
+            numeric_cells: vec![vec![true, false, false], vec![false; 3]],
+            ..Default::default()
+        };
+        assert!(numeric_column(&page, 0));
+        assert!(!numeric_column(&page, 1));
+        let layout = |page, cx: &mut VisualTestContext| {
+            console.update(cx, |view, cx| {
+                view.load(page, cx);
+                view.grid_columns
+                    .as_ref()
+                    .expect("columns")
+                    .widths
+                    .entity_id()
+            })
+        };
+        let initial = layout(page.clone(), cx);
+        for (selection, expected) in [
+            (Selection::Cell(0, 2), "a\nb\tc"),
+            (Selection::Cell(1, 0), "NULL"),
+            (Selection::Cell(1, 2), ""),
+            (Selection::Column(1), "0012\n0013"),
+            (Selection::Row(0), "-7\t0012\ta b c"),
+        ] {
+            console.update_in(cx, |view, window, cx| {
+                view.select(selection, false, window, cx)
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(editor::actions::Copy);
+            assert_eq!(
+                cx.read_from_clipboard(),
+                Some(ClipboardItem::new_string(expected.into()))
+            );
+        }
+        assert_eq!(initial, layout(page.clone(), cx));
+        page.columns.reverse();
+        assert_ne!(initial, layout(page, cx));
+    }
+
+    #[gpui::test]
+    async fn selection_menu_previews_only_selected_text_and_enforces_the_limit(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().expect("Temporary database fixture");
+        let (console, cx) = sqlite_console(cx, &directory, Grant::Data).await;
+        let editor = console.read_with(cx, |view, _| view.editor.clone());
+        let open_menu = |selection: &str, cx: &mut VisualTestContext| {
+            let prefix = "SELECT 'private';\n";
+            cx.focus(&editor);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_text(format!("{prefix}{selection}\nSELECT 'hidden';"), window, cx);
+                let start = MultiBufferOffset(prefix.len());
+                let end = MultiBufferOffset(prefix.len() + selection.len());
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([start..end])
+                });
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(editor::actions::OpenContextMenu);
+            cx.run_until_parked();
+        };
+        open_menu("", cx);
+        assert!(!editor.read_with(cx, |editor, _| editor.has_mouse_context_menu()));
+        assert!(!cx.has_pending_prompt());
+        let add = |cx: &mut VisualTestContext| {
+            assert!(editor.read_with(cx, |editor, _| editor.has_mouse_context_menu()));
+            for _ in 0..3 {
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+            }
+            cx.dispatch_action(menu::SelectFirst);
+            cx.dispatch_action(menu::Confirm);
+            cx.run_until_parked();
+        };
+        let selection = "SELECT '李尧';";
+        open_menu(selection, cx);
+        add(cx);
+        let (prompt, preview) = cx.pending_prompt().expect("approval preview");
+        assert_eq!(prompt, ui::t("Preview context for your model provider"));
+        assert!(preview.contains(selection));
+        assert!(!preview.contains("private") && !preview.contains("hidden"));
+        cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        open_menu(&"字".repeat(2049), cx);
+        add(cx);
+        let (prompt, _) = cx.pending_prompt().expect("selection too large");
+        assert_eq!(
+            prompt,
+            ui::t("Select up to 2048 characters to add to Agent")
+        );
+        cx.simulate_prompt_answer(ui::t("OK"));
+    }
+
+    #[gpui::test]
+    async fn metadata_access_does_not_expose_selection_text(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("Temporary database fixture");
+        let (console, cx) = sqlite_console(cx, &directory, Grant::Metadata).await;
+        console.update_in(cx, |view, window, cx| {
+            let (range, revision) = view.editor.update(cx, |editor, cx| {
+                let display = editor.display_snapshot(cx);
+                let buffer = display.buffer_snapshot();
+                let range = MultiBufferOffset(0)..buffer.len();
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([range.clone()])
+                });
+                (range, buffer.edit_count())
+            });
+            view.attach_selection(range, revision, window, cx);
+        });
+        let (prompt, detail) = cx.pending_prompt().expect("permission required");
+        assert_eq!(prompt, ui::t("Share access in the Database panel first"));
+        assert!(!detail.contains("SELECT 1"));
+        cx.simulate_prompt_answer(ui::t("OK"));
     }
 }
