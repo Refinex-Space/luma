@@ -76,7 +76,10 @@ pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;
 pub use conversation_view::{ConversationView, ExternalDatabaseDraft, StateChange};
-pub use conversation_view::{append_browser_context, browser_thread_id, share_browser_tab};
+pub use conversation_view::{
+    SshContextMenu, append_browser_context, append_ssh_server, browser_thread_id,
+    share_browser_tab, ssh_thread_id,
+};
 pub use external_source_prompt::ExternalSourcePrompt;
 pub(crate) use mode_selector::ModeSelector;
 pub(crate) use model_selector::ModelSelector;

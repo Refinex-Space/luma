@@ -785,6 +785,7 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
     cx.spawn_in(window, async move |workspace_handle, cx| {
         workspace_handle.update_in(cx, git_ui::add_git_log_panel)?;
         workspace_handle.update_in(cx, database_ui::add_to_workspace)?;
+        workspace_handle.update_in(cx, server_ui::add_to_workspace)?;
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
@@ -6896,6 +6897,7 @@ mod tests {
         multi_workspace.read_with(cx, |multi, cx| {
             let workspace = multi.workspace().read(cx);
             assert!(workspace.panel::<database_ui::DatabasePanel>(cx).is_some());
+            assert!(workspace.panel::<server_ui::ServerPanel>(cx).is_some());
             assert!(workspace.panel::<OutlinePanel>(cx).is_some());
         });
     }

@@ -2552,6 +2552,10 @@ impl Thread {
                 self.project.clone(),
                 cx.weak_entity(),
             ));
+            self.add_tool(crate::SshTool {
+                project: self.project.clone(),
+                thread: cx.entity_id(),
+            });
             self.add_tool(crate::DatabaseTool {
                 project: self.project.clone(),
                 thread: cx.entity_id(),

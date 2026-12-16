@@ -132,6 +132,68 @@ fn native_browser_thread(workspace: &Entity<Workspace>, cx: &App) -> Result<Enti
         .context(ui::t("Open a native Agent conversation to share this tab."))
 }
 
+pub struct SshContextMenu(
+    pub fn(ContextMenu, &Entity<Workspace>, gpui::EntityId, &App) -> ContextMenu,
+);
+impl gpui::Global for SshContextMenu {}
+
+pub fn ssh_thread_id(workspace: &Entity<Workspace>, cx: &App) -> Result<gpui::EntityId> {
+    let thread = native_browser_thread(workspace, cx).context(ui::t(
+        "Open a built-in Agent conversation in a trusted local workspace.",
+    ))?;
+    anyhow::ensure!(
+        agent::ssh_enabled(thread.read(cx), cx),
+        ui::t("Enable SSH in the current Agent profile and leave read-only mode.")
+    );
+    Ok(thread.entity_id())
+}
+
+pub fn append_ssh_server(
+    workspace: &Entity<Workspace>,
+    target: &str,
+    grant: uuid::Uuid,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    use editor::MultiBufferOffset;
+
+    let thread = ssh_thread_id(workspace, cx)?;
+    let reference = format!("SSH · {target} · server_id={grant}");
+    append_browser_context(workspace, &reference, window, cx)?;
+    anyhow::ensure!(
+        ssh_thread_id(workspace, cx)? == thread,
+        ui::t("The SSH connection or conversation changed. Reopen the menu.")
+    );
+    let conversation = browser_conversation(workspace, cx)?;
+    let view = conversation.read(cx).browser_thread(workspace, cx)?;
+    let editor = view.read(cx).message_editor.read(cx).editor().clone();
+    // The fold is only a display hint. Restored or copied text cannot recreate a grant.
+    editor.update(cx, |editor, cx| {
+        let text = editor.text(cx);
+        let Some(prefix) = text
+            .strip_suffix('\n')
+            .and_then(|text| text.strip_suffix(&reference))
+        else {
+            return;
+        };
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let start = snapshot.anchor_after(MultiBufferOffset(prefix.len()));
+        let end = snapshot.anchor_before(MultiBufferOffset(prefix.len() + reference.len()));
+        let crease = crate::mention_set::crease_for_mention(
+            target.to_owned().into(),
+            IconName::Server.path().into(),
+            Some(format!("SSH · {target}").into()),
+            None,
+            Some(workspace.downgrade()),
+            start..end,
+            cx.weak_entity(),
+        );
+        editor.insert_creases(vec![crease.clone()], cx);
+        editor.fold_creases(vec![crease], false, window, cx);
+    });
+    Ok(())
+}
+
 pub fn browser_thread_id(workspace: &Entity<Workspace>, cx: &App) -> Result<gpui::EntityId> {
     Ok(native_browser_thread(workspace, cx)?.entity_id())
 }

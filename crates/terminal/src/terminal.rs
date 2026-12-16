@@ -937,6 +937,7 @@ pub enum MouseInputMode {
 
 enum TerminalModeKind {
     Interactive,
+    Server,
     InteractiveWithCompletion(Sender<Option<ExitStatus>>),
     Task {
         state: TaskState,
@@ -945,6 +946,11 @@ enum TerminalModeKind {
 }
 
 impl TerminalMode {
+    /// Remote servers must not read or replace the local clipboard via OSC 52.
+    pub fn server() -> Self {
+        Self(TerminalModeKind::Server)
+    }
+
     /// Creates a terminal for an interactive shell.
     pub fn interactive() -> Self {
         Self(TerminalModeKind::Interactive)
@@ -1047,6 +1053,7 @@ impl TerminalBuilder {
             hyperlink_regex_searches: RegexSearches::default(),
             vi_mode_enabled: false,
             is_remote_terminal: false,
+            is_server: false,
             last_mouse_move_time: Instant::now(),
             last_hyperlink_search_position: None,
             mouse_down_hyperlink: None,
@@ -1116,8 +1123,9 @@ impl TerminalBuilder {
             Err(error) => return Task::ready(Err(error)),
         };
         let fut = async move {
+            let server = matches!(mode.0, TerminalModeKind::Server);
             let (task, completion_tx) = match mode.0 {
-                TerminalModeKind::Interactive => (None, None),
+                TerminalModeKind::Interactive | TerminalModeKind::Server => (None, None),
                 TerminalModeKind::InteractiveWithCompletion(completion_tx) => {
                     (None, Some(completion_tx))
                 }
@@ -1212,7 +1220,11 @@ impl TerminalBuilder {
                     .unwrap_or(DEFAULT_SCROLL_HISTORY_LINES)
                     .min(MAX_SCROLL_HISTORY_LINES)
             };
-            let config = pty_term_config(scrolling_history, cursor_shape);
+            let config = if server {
+                display_only_term_config(scrolling_history, cursor_shape)
+            } else {
+                pty_term_config(scrolling_history, cursor_shape)
+            };
 
             //Spawn a task so the Alacritty EventLoop (or the subprocess reader) can communicate with us
             //TODO: Remove with a bounded sender which can be dispatched on &self
@@ -1337,6 +1349,7 @@ impl TerminalBuilder {
                 ),
                 vi_mode_enabled: false,
                 is_remote_terminal,
+                is_server: server,
                 last_mouse_move_time: Instant::now(),
                 last_hyperlink_search_position: None,
                 mouse_down_hyperlink: None,
@@ -1543,6 +1556,7 @@ pub struct Terminal {
     task: Option<TaskState>,
     vi_mode_enabled: bool,
     is_remote_terminal: bool,
+    is_server: bool,
     last_mouse_move_time: Instant,
     last_hyperlink_search_position: Option<GpuiPoint<Pixels>>,
     mouse_down_hyperlink: Option<HyperlinkMatch>,
@@ -3238,7 +3252,9 @@ impl Terminal {
                 //    even if the shell exits with a non-zero code (e.g. after `false`).
                 // 2. Shell spawn failures (bad $SHELL) - don't close, so the user sees
                 //    the error. Spawn failures never receive keyboard input.
-                let should_close = if self.keyboard_input_sent {
+                // The SSH tab keeps its own scrollback and needs the exit event to offer
+                // reconnect even if authentication failed before any keyboard input.
+                let should_close = if self.is_server || self.keyboard_input_sent {
                     true
                 } else {
                     self.child_exited.is_none_or(|e| e.code() == Some(0))
@@ -4483,6 +4499,53 @@ mod tests {
         assert!(
             all_events.contains(&Event::CloseTerminal),
             "Shell exiting after `false && exit` should close terminal, but got events: {all_events:?}",
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_server_terminal_reports_failure_before_input(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut builder = cx
+            .update(|cx| {
+                cx.set_global(HeadlessTerminal(true));
+                TerminalBuilder::new(
+                    None,
+                    TerminalMode::server(),
+                    task::Shell::WithArguments {
+                        program: "/bin/sh".into(),
+                        args: vec!["-c".into(), "exit 255".into()],
+                        title_override: None,
+                    },
+                    HashMap::default(),
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    vec![],
+                    Duration::ZERO,
+                    true,
+                    0,
+                    cx,
+                    vec![],
+                    PathStyle::Unix,
+                )
+            })
+            .await
+            .expect("test shell");
+        let (completion, exit) = async_channel::unbounded();
+        builder.terminal.completion_tx = Some(completion);
+        let terminal = cx.new(|cx| builder.subscribe(cx));
+        let (sender, events) = async_channel::unbounded();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&terminal, move |_, event, _| {
+                sender.try_send(event.clone()).expect("test observer");
+            })
+        });
+        let status = exit.recv().await.expect("completion").expect("exit status");
+        assert_eq!(status.code(), Some(255));
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| event == Event::CloseTerminal)
         );
     }
 

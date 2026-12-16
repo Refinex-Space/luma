@@ -181,6 +181,8 @@ members = [
     "crates/sandbox_linux",
     "crates/schema_generator",
     "crates/search",
+    "crates/server_core",
+    "crates/server_ui",
     "crates/session",
     "crates/settings",
     "crates/settings_content",
@@ -453,6 +455,8 @@ rpc = { path = "crates/rpc" }
 sandbox = { path = "crates/sandbox" }
 sandbox_linux = { path = "crates/sandbox_linux" }
 search = { path = "crates/search" }
+server_core = { path = "crates/server_core" }
+server_ui = { path = "crates/server_ui" }
 session = { path = "crates/session" }
 settings = { path = "crates/settings" }
 settings_content = { path = "crates/settings_content" }
@@ -758,6 +762,7 @@ jupyter-zmq-client = { version = "3.0.0", default-features = false, features = [
 rust-embed = { version = "8.11", features = ["include-exclude", "compression"] }
 rustc-hash = "2.1.0"
 rustix = { version = "1.1", features = ["fs"] }
+russh-sftp = { version = "4.0.0", features = ["raw-string"] }
 rustls = "0.23.26"
 rustls-platform-verifier = "0.7"
 # WARNING: If you change this, you must also publish a new version of zed-scap to crates.io
@@ -842,6 +847,8 @@ unicode-segmentation = "1.10"
 unicode-width = "0.2"
 unindent = "0.2.0"
 url = "2.2"
+unicode-normalization = "0.1"
+windows-sys = "0.61.2"
 urlencoding = "2.1.2"
 usvg = { version = "0.49", default-features = false, features = ["svgz"] }
 uuid = { version = "1.1", features = ["serde"] }

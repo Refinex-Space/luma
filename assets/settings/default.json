@@ -1288,7 +1288,10 @@
       // "deny" - Auto-reject
       // "confirm" - Prompt for approval (default). The edit_file and
       //   write_file tools don't prompt for files inside the project unless
-      //   an "always_confirm" pattern matches.
+      //   an "always_confirm" pattern matches. On explicitly shared servers,
+      //   ssh runs routine diagnostics directly. Its own "confirm" default
+      //   or "always_confirm" rules request approval. Risky operations
+      //   require one-time approval even with "allow".
       "default": "confirm",
       // Per-tool permission rules. Regex patterns match against tool input text.
       // The per-tool "default" also applies to MCP tools.
@@ -1364,6 +1367,7 @@
           "search_web": true,
           "skill": true,
           "spawn_agent": true,
+          "ssh": true,
           "terminal": true,
           "write_file": true,
         },
@@ -1389,6 +1393,7 @@
           "search_web": true,
           "skill": true,
           "spawn_agent": true,
+          "ssh": true,
         },
       },
       "minimal": {

@@ -1,0 +1,41 @@
+[package]
+name = "server_core"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/server_core.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+base64.workspace = true
+dirs.workspace = true
+futures.workspace = true
+hex.workspace = true
+libc.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+russh-sftp.workspace = true
+rustix = { workspace = true, features = ["process"] }
+serde_json.workspace = true
+sha2.workspace = true
+shlex.workspace = true
+tempfile.workspace = true
+which.workspace = true
+unicode-normalization.workspace = true
+zeroize.workspace = true
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+uuid = { workspace = true, features = ["v4", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+

@@ -183,6 +183,7 @@ project_symbols.workspace = true
 project_bookmarks.workspace = true
 proto.workspace = true
 recent_projects.workspace = true
+server_ui.workspace = true
 release_channel.workspace = true
 remote.workspace = true
 repl.workspace = true
