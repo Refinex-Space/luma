@@ -96,7 +96,7 @@ impl Progress {
     }
 }
 
-pub(super) fn new_file(path: &Path) -> TransferResult<NamedTempFile> {
+pub(in crate::console) fn new_file(path: &Path) -> TransferResult<NamedTempFile> {
     if path.symlink_metadata().is_ok() {
         return Err(t("Choose a new file. Existing files cannot be replaced."));
     }
@@ -113,7 +113,7 @@ fn publish(
     persist_new(file, path)
 }
 
-pub(super) fn persist_new(file: NamedTempFile, path: &Path) -> TransferResult<()> {
+pub(in crate::console) fn persist_new(file: NamedTempFile, path: &Path) -> TransferResult<()> {
     file.persist_noclobber(path).map_err(|error| {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
             t("Choose a new file. Existing files cannot be replaced.")
@@ -365,6 +365,10 @@ impl Console {
                 .lines()
                 .next()
                 .is_some_and(|line| line.trim().ends_with("/_search")),
+            (_, Operation::Browse { .. }) if self.source.engine.is_sql() => self
+                .page
+                .as_ref()
+                .is_some_and(|page| page.table_origin.is_some()),
             _ => self.sql_result(),
         }
     }
@@ -401,17 +405,27 @@ impl Console {
                 t("Re-run this search in a snapshot, retaining from and ignoring page size."),
                 text,
             ),
-            Operation::Browse { object, .. } => {
-                (t("Read the entire table on a separate connection."), object)
-            }
+            Operation::Browse { object, .. } => (
+                if page
+                    .table_view
+                    .as_ref()
+                    .is_some_and(|view| !view.filters.is_empty())
+                {
+                    t("Read all matching rows on a separate connection.")
+                } else {
+                    t("Read the entire table on a separate connection.")
+                },
+                object,
+            ),
             Operation::Query(text) => (
                 t("Run the original query again, including any LIMIT clause."),
                 text,
             ),
             _ => return,
         };
+        let applied = super::super::browse::summary(&page);
         let message = format!(
-            "{}\n{label}\n{}\n\n{query}",
+            "{}\n{label}\n{}\n\n{query}\n{applied}",
             self.target(),
             t("Results may have changed since the preview. Only a new file can be created.")
         );
@@ -663,6 +677,10 @@ mod tests {
         let workspace = panel
             .read_with(cx, |panel, _| panel.workspace.upgrade())
             .expect("workspace");
+        // Match open_at: the preview and its subsequent export belong to one native session.
+        let _binding = panel
+            .update(cx, |panel, _| panel.bind_query(source))
+            .expect("native target");
         let page = cx
             .update(|window, cx| {
                 DatabasePanel::run(panel.clone(), source.clone(), op.clone(), window, cx)

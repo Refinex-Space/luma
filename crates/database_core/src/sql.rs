@@ -10,6 +10,7 @@ mod policy;
 pub(crate) mod routine;
 pub(crate) mod schema_change;
 mod search;
+pub(crate) mod table_view;
 
 use std::{
     sync::Arc,
@@ -326,10 +327,24 @@ fn headers<C: Column>(columns: &[C]) -> Result<Vec<String>> {
 }
 
 async fn collect<R: Row>(
+    stream: BoxStream<'_, sqlx::Result<R>>,
+    operation: &Operation,
+    columns: Vec<String>,
+    cell: fn(&R, usize) -> Result<String>,
+) -> Result<Page>
+where
+    usize: sqlx::ColumnIndex<R>,
+{
+    collect_page(stream, operation, columns, cell, MAX_ROWS, false).await
+}
+
+async fn collect_page<R: Row>(
     mut stream: BoxStream<'_, sqlx::Result<R>>,
     operation: &Operation,
     columns: Vec<String>,
     cell: fn(&R, usize) -> Result<String>,
+    page_size: usize,
+    console_page: bool,
 ) -> Result<Page>
 where
     usize: sqlx::ColumnIndex<R>,
@@ -339,6 +354,18 @@ where
         ..Page::default()
     };
     while let Some(row) = stream.try_next().await? {
+        if page.rows.len() == page_size {
+            match operation {
+                Operation::Browse { offset, .. } => {
+                    page.next = offset.checked_add(page.rows.len() as u64)
+                }
+                Operation::Query(_) if console_page => page.next = Some(page.rows.len() as u64),
+                _ => {}
+            }
+            if page.next.is_some() {
+                break;
+            }
+        }
         if page.rows.is_empty() {
             page.columns = headers(row.columns())?;
         }
@@ -368,6 +395,7 @@ where
         if !page.push(values) {
             let offset = match operation {
                 Operation::Browse { offset, .. } => Some(*offset),
+                Operation::Query(_) if console_page => Some(0),
                 Operation::Catalog { cursor, .. } | Operation::Search { cursor, .. } => {
                     Some(*cursor)
                 }
@@ -488,12 +516,13 @@ async fn mysql_description(
     Ok(page)
 }
 
-// SQLx uses a different arguments type for each driver. Only metadata and editor operations bind values.
+// SQLx uses a different arguments type for each driver.
 // Prepare reads first to verify a single statement and get empty-result headers. Fetch in text
 // format to preserve exact DECIMAL, date/time, JSON and database-specific representations.
 macro_rules! run_sql {
-    ($connection:ident, $source:ident, $operation:ident, $risk:ident, $cell:ident, $metadata:ident,
+    ($connection:ident, $source:ident, $operation:ident, $risk:ident, $view:ident, $cell:ident, $metadata:ident,
       $test:literal, $catalog:ident, $description:ident, $keys:ident, $schema:ident, $edit:ident) => {{
+        let mut plan = None;
         let sql = match $operation {
             Operation::Test => $test.to_string(),
             Operation::TableDesign(_) => bail!("Invalid schema change"),
@@ -532,6 +561,17 @@ macro_rules! run_sql {
             Operation::Describe(object) => {
                 return $description(&mut $connection, $operation, object).await;
             }
+            Operation::Browse { object, offset } if let Some((request, view)) = $view => {
+                let mut selection =
+                    table_view::Plan::$schema(&mut $connection, $source.engine, object, view)
+                        .await?;
+                selection
+                    .sql
+                    .push_str(&format!(" LIMIT {} OFFSET {offset}", view.page_size + 1));
+                let sql = selection.sql.clone();
+                plan = Some((request, object, view, selection));
+                sql
+            }
             Operation::Browse { object, offset } => {
                 let keys = sqlx::query_scalar($keys)
                     .bind(object)
@@ -556,8 +596,16 @@ macro_rules! run_sql {
             Operation::Query(sql) => sql.clone(),
         };
         let columns = headers($connection.prepare(&sql).await?.columns())?;
-        let rows = $connection.fetch(sql.as_str());
-        let mut page = collect(rows, $operation, columns, $cell).await?;
+        let mut page = if let Some((request, object, view, selection)) = plan {
+            ensure!(columns == selection.columns, table_view::CHANGED);
+            let rows = table_view::fetch!($connection, selection);
+            let mut page =
+                collect_page(rows, $operation, columns, $cell, view.page_size, false).await?;
+            selection.attach(&mut page, object, request, view)?;
+            page
+        } else {
+            collect($connection.fetch(sql.as_str()), $operation, columns, $cell).await?
+        };
         if !$source.read_only
             && !$source.production
             && !page.truncated
@@ -730,6 +778,16 @@ pub(super) async fn execute(
     operation: &Operation,
     risk: Risk,
 ) -> Result<Page> {
+    execute_with_view(source, secret, operation, risk, None).await
+}
+
+pub(super) async fn execute_with_view(
+    source: &Source,
+    secret: &str,
+    operation: &Operation,
+    risk: Risk,
+    view: Option<(&crate::Request, &crate::TableView)>,
+) -> Result<Page> {
     ensure!(
         source.risk(operation)? == risk,
         "Operation authorization changed"
@@ -739,6 +797,9 @@ pub(super) async fn execute(
     match source.engine {
         Engine::Sqlite => {
             let mut connection = open_sqlite(source, risk.changes()).await?;
+            if view.is_some() {
+                connection.execute("BEGIN").await?;
+            }
             // The worker can outlive the waiting future. Dropping the owner interrupts SQLite.
             let owner = Arc::new(());
             let running = Arc::downgrade(&owner);
@@ -754,6 +815,7 @@ pub(super) async fn execute(
                 source,
                 operation,
                 risk,
+                view,
                 sqlite_cell,
                 sqlite_cell,
                 "SELECT sqlite_version() AS version, count(*) AS objects FROM main.sqlite_schema",
@@ -780,6 +842,7 @@ pub(super) async fn execute(
                 source,
                 operation,
                 risk,
+                view,
                 postgres_cell,
                 postgres_cell,
                 "SELECT version() AS version, current_schema() AS schema",
@@ -818,6 +881,7 @@ pub(super) async fn execute(
                 source,
                 operation,
                 risk,
+                view,
                 mysql_cell,
                 mysql_metadata_cell,
                 "SELECT VERSION() AS version, DATABASE() AS current_database",
@@ -1333,6 +1397,7 @@ mod tests {
         console::tests::exercise(&source, &secret).await?;
         console::tests::routines(&source, &secret).await?;
         routine::tests::exercise(&source, &secret).await?;
+        table_view::tests::exercise(&source, &secret).await?;
         verify_edits(&source, &secret).await?;
         let table = format!("driver_{}", source.id.simple());
         let version = execute(&source, &secret, &Operation::Test, Risk::Metadata).await?;

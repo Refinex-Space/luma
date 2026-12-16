@@ -17,16 +17,16 @@ struct Entry {
 
 pub(super) fn title(view: &Console, _: &App) -> Option<SharedString> {
     let number = view.query_number?;
-    let label = t("Query");
+    let label = view.query_name.as_deref().unwrap_or_else(|| t("Query"));
     let source = &view.source;
     let target = if matches!(source.engine, Engine::Mysql | Engine::Mariadb)
         && !source.database.is_empty()
     {
-        format!("{} / {}", source.name, source.database)
+        format!("{} / {}", source.database, source.name)
     } else {
         source.name.clone()
     };
-    Some(format!("{target} · {label} {number}").into())
+    Some(format!("{label} {number} · {target}").into())
 }
 
 pub(super) fn register(view: &Entity<Console>, initial: &Operation, _: &mut Window, cx: &mut App) {
@@ -49,10 +49,15 @@ pub(super) fn register(view: &Entity<Console>, initial: &Operation, _: &mut Wind
         windows.folded.remove(&source.id);
         view.update(cx, |view, _| view.query_number = Some(number));
         let mut old = source;
+        let mut old_name = view.read(cx).query_name.clone();
         let mut transaction = false;
         let changes = cx.observe(view, move |this, view, cx| {
             let view = view.read(cx);
-            if old != view.source || transaction != view.execution.manual() {
+            if old != view.source
+                || transaction != view.execution.manual()
+                || old_name != view.query_name
+            {
+                old_name.clone_from(&view.query_name);
                 old = view.source.clone();
                 transaction = view.execution.manual();
                 this.folded.remove(&old.id);
@@ -339,10 +344,11 @@ impl DatabasePanel {
                 } else {
                     &view.source.database
                 };
+                let caption = view.query_name.as_deref().unwrap_or_else(|| t("Query"));
                 let label = if matches!(source.engine, Engine::Mysql | Engine::Mariadb) {
-                    format!("{name} · {} {number}", t("Query"))
+                    format!("{name} · {caption} {number}")
                 } else {
-                    format!("{} {number}", t("Query"))
+                    format!("{caption} {number}")
                 };
                 let title = format!("{label} · {state}");
                 let show = self.queries.clone();
@@ -397,6 +403,7 @@ impl DatabasePanel {
                     .tooltip(Tooltip::text(title))
                     .on_click(move |_, window, cx| QueryWindows::show(id, &show, window, cx));
                 let registry = self.queries.clone();
+                let draft = entry.view.downgrade();
                 rows = rows.child(
                     ui::right_click_menu(("query-actions", id))
                         .trigger(move |_, _, _| row)
@@ -405,31 +412,32 @@ impl DatabasePanel {
                             let delete = registry.clone();
                             let close = registry.clone();
                             ui::ContextMenu::build(window, cx, |menu, _, _| {
-                                menu.item(
+                                let menu = menu.item(
                                     ui::ContextMenuEntry::new(t("Open query window"))
                                         .icon(IconName::Terminal)
                                         .handler(move |window, cx| {
                                             QueryWindows::show(id, &show, window, cx)
                                         }),
-                                )
-                                .when(opened, |menu| {
-                                    menu.item(
-                                        ui::ContextMenuEntry::new(t("Close Tab"))
-                                            .icon(IconName::Close)
+                                );
+                                drafts::window_entries(menu, draft.clone())
+                                    .when(opened, |menu| {
+                                        menu.item(
+                                            ui::ContextMenuEntry::new(t("Close Tab"))
+                                                .icon(IconName::Close)
+                                                .handler(move |window, cx| {
+                                                    QueryWindows::close(id, &close, window, cx)
+                                                }),
+                                        )
+                                    })
+                                    .separator()
+                                    .item(
+                                        ui::ContextMenuEntry::new(t("Delete query window"))
+                                            .icon(IconName::Trash)
+                                            .icon_color(Color::Error)
                                             .handler(move |window, cx| {
-                                                QueryWindows::close(id, &close, window, cx)
+                                                QueryWindows::delete(id, &delete, window, cx)
                                             }),
                                     )
-                                })
-                                .separator()
-                                .item(
-                                    ui::ContextMenuEntry::new(t("Delete query window"))
-                                        .icon(IconName::Trash)
-                                        .icon_color(Color::Error)
-                                        .handler(move |window, cx| {
-                                            QueryWindows::delete(id, &delete, window, cx)
-                                        }),
-                                )
                             })
                         }),
                 );
@@ -610,7 +618,18 @@ impl DatabasePanel {
         capture(cx, handle, output, "query-reopened")?;
         click(cx, handle, 141., 153., MouseButton::Right)?;
         capture(cx, handle, output, "query-menu")?;
-        click(cx, handle, 755., 125., MouseButton::Left)?;
+        click(cx, handle, 216., 226., MouseButton::Left)?;
+        super::drafts::visual_rename(workspace, cx, handle, output)?;
+        ensure!(
+            workspace.read_with(&*cx, |workspace, cx| workspace
+                .active_item_as::<Console>(cx)
+                .is_some_and(|view| view.entity_id() == id
+                    && view.read(cx).query_name.as_deref() == Some("客户核对")
+                    && view.read(cx).editor.read(cx).text(cx) == statement
+                    && view.read(cx).page.is_some())),
+            "Query identity or SQL changed during rename"
+        );
+        capture(cx, handle, output, "query-renamed")?;
         Ok(())
     }
 }

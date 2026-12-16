@@ -1,6 +1,8 @@
 use super::*;
 
 pub(super) struct Draft {
+    page: Arc<Page>,
+    row: usize,
     column: String,
     value: Entity<Editor>,
     null: bool,
@@ -25,6 +27,27 @@ fn original_row(page: &Page, row: usize) -> Option<Vec<(String, Option<String>)>
 }
 
 impl Console {
+    pub(super) fn read_only_reason(&self, page: &Page) -> Option<&'static str> {
+        if !self.source.engine.is_sql()
+            || !matches!(self.operation, Operation::Browse { .. })
+            || page.rows.is_empty()
+            || self.can_edit()
+            || self.exporting.is_some()
+            || self.execution.manual()
+        {
+            return None;
+        }
+        Some(if self.source.production || self.source.read_only {
+            ui::t("This data source is read-only")
+        } else if page.truncated {
+            ui::t("Clipped values cannot be used to verify edits.")
+        } else {
+            ui::t(
+                "Grid editing requires a base table with a primary key, supported columns and verifiable original values.",
+            )
+        })
+    }
+
     pub(super) fn can_edit(&self) -> bool {
         self.source.engine.is_sql()
             && self.exporting.is_none()
@@ -36,7 +59,11 @@ impl Console {
     }
 
     pub(super) fn edit_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_edit() || !self.check_target(cx) || self.running.is_some() {
+        if !self.can_edit()
+            || !self.check_target(cx)
+            || self.running.is_some()
+            || self.edit.is_some()
+        {
             return;
         }
         let (Some(page), Some(Selection::Cell(row, column))) = (&self.page, self.selection) else {
@@ -60,11 +87,14 @@ impl Console {
         if cell.is_some() {
             value.focus_handle(cx).focus(window, cx);
         } else {
-            self.editor.focus_handle(cx).focus(window, cx);
+            self.focus_handle(cx).focus(window, cx);
         }
         self.detail = None;
+        self.finder = None;
         self.error = None;
         self.edit = Some(Draft {
+            page: page.clone(),
+            row,
             column: name.clone(),
             value,
             null: cell.is_none(),
@@ -93,6 +123,15 @@ impl Console {
         else {
             return;
         };
+        if let Some(edit) = &self.edit
+            && (!Arc::ptr_eq(page, &edit.page)
+                || row != edit.row
+                || !matches!(self.selection, Some(Selection::Cell(_, index)) if page.columns.get(index) == Some(&edit.column)))
+        {
+            self.error = Some(ui::t("Row changed. Refresh before editing again.").into());
+            cx.notify();
+            return;
+        }
         let Some(original) = original_row(page, row) else {
             return;
         };
@@ -136,8 +175,8 @@ impl Console {
                 match result {
                     Ok(page) if page.affected == 1 => {
                         this.edit = None;
-                        this.editor.focus_handle(cx).focus(window, cx);
-                        this.execute(this.operation.clone(), window, cx);
+                        this.focus_handle(cx).focus(window, cx);
+                        this.refresh_rows(window, cx);
                     }
                     Ok(_) => {
                         this.error =
@@ -154,6 +193,14 @@ impl Console {
 
     pub(super) fn edit_bar(&self, draft: &Draft, cx: &Context<Self>) -> impl IntoElement {
         let busy = self.running.is_some();
+        let position = match &self.operation {
+            Operation::Browse { object, offset } => format!(
+                "#{}  ·  {object}.{}",
+                offset.saturating_add(draft.row as u64 + 1),
+                draft.column
+            ),
+            _ => draft.column.clone(),
+        };
         h_flex()
             .w_full()
             .flex_none()
@@ -168,7 +215,7 @@ impl Console {
                     .color(Color::Muted)
                     .size(IconSize::Small),
             )
-            .child(Label::new(draft.column.clone()).truncate().flex_1())
+            .child(Label::new(position).buffer_font(cx).truncate().flex_1())
             .child(
                 ui::Checkbox::new("make-null", draft.null.into())
                     .label("NULL")
@@ -189,7 +236,7 @@ impl Console {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.edit = None;
                         this.error = None;
-                        this.editor.focus_handle(cx).focus(window, cx);
+                        this.focus_handle(cx).focus(window, cx);
                         cx.notify();
                     })),
             )
@@ -203,11 +250,26 @@ impl Console {
             )
     }
 
-    pub(super) fn edit_body(&self, draft: &Draft) -> impl IntoElement {
-        div()
-            .flex_1()
-            .min_h_0()
+    pub(super) fn edit_body(&self, draft: &Draft, cx: &App) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let fields = draft
+            .page
+            .columns
+            .iter()
+            .zip(draft.page.rows.get(draft.row).into_iter().flatten());
+        let input = div()
+            .w_full()
+            .h(if draft.null { rems(2.25) } else { rems(5.5) })
+            .max_h(relative(0.50))
+            .min_h(rems(2.25))
             .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(if draft.null {
+                colors.border
+            } else {
+                colors.border_focused
+            })
             .p_2()
             .when(self.running.is_some(), |view| {
                 view.child(SpinnerLabel::new())
@@ -217,7 +279,82 @@ impl Console {
             })
             .when(self.running.is_none() && !draft.null, |view| {
                 view.child(draft.value.clone())
-            })
+            });
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .p_2()
+            .gap_2()
+            .child(input)
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .child(
+                        div().w(relative(0.33)).child(
+                            Label::new(ui::t("Column"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                    )
+                    .child(
+                        Label::new(ui::t("Value"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("original-row")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(fields.map(|(name, cell)| {
+                        let selected = *name == draft.column;
+                        let text = match cell.as_deref() {
+                            Some("") => "\"\"".to_owned(),
+                            Some(value) => value
+                                .replace('\n', "↵")
+                                .replace('\r', "␍")
+                                .replace('\t', "⇥"),
+                            None => "NULL".to_owned(),
+                        };
+                        h_flex()
+                            .w_full()
+                            .flex_none()
+                            .h(rems(1.9))
+                            .px_2()
+                            .border_t_1()
+                            .border_color(colors.border_variant)
+                            .when(selected, |row| row.bg(colors.text_accent.opacity(0.12)))
+                            .child(
+                                div()
+                                    .w(relative(0.33))
+                                    .flex_none()
+                                    .pr_2()
+                                    .overflow_hidden()
+                                    .child(
+                                        Label::new(name.clone()).buffer_font(cx).truncate().color(
+                                            if selected {
+                                                Color::Accent
+                                            } else {
+                                                Color::Muted
+                                            },
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                Label::new(text)
+                                    .buffer_font(cx)
+                                    .single_line()
+                                    .truncate()
+                                    .when(cell.is_none(), |label| {
+                                        label.italic().color(Color::Muted)
+                                    }),
+                            )
+                    })),
+            )
     }
 }
 

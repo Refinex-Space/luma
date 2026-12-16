@@ -73,7 +73,7 @@ const fixtures = [
     },
 ].filter(({ engine }) => {
     if (privileges) return engine === "MYSQL" || engine === "MARIADB";
-    return !visual || engine === "MYSQL" || engine === "REDIS";
+    return !visual || ["MYSQL", "REDIS", "ELASTICSEARCH"].includes(engine);
 });
 
 const containers = [];
@@ -187,6 +187,23 @@ try {
                  ${visual ? "" : exportFixture}`,
             ]);
         }
+        const elastic = containers[fixtures.findIndex(({ engine }) => engine === "ELASTICSEARCH")];
+        const documents = Array.from({ length: 257 }, (_, serial) =>
+            JSON.stringify({ index: { _id: String(serial) } }) + "\n" + JSON.stringify({
+                serial,
+                title: "Order " + String(serial).padStart(3, "0"),
+                amount: (serial * 121 + 99) / 100,
+                active: serial % 2 === 0,
+                customer: {
+                    id: serial % 20,
+                    city: serial % 7 === 0 ? undefined : ["Shanghai", "Chengdu", "Tokyo"][serial % 3],
+                },
+            })
+        ).join("\n") + "\n";
+        const uploaded = await docker(["exec", elastic, "sh", "-c",
+            'echo "user = elastic:$ELASTIC_PASSWORD" | curl -K - -fsS --max-time 15 -H "Content-Type: application/x-ndjson" --data-binary "$1" "http://127.0.0.1:9200/export_docs/_bulk?refresh=true&filter_path=errors"',
+            "seed", documents]);
+        if (JSON.parse(uploaded).errors !== false) throw new Error("Failed to prepare export fixture");
         if (visual) {
             testEnv.VISUAL_TEST_OUTPUT_DIR ||= fileURLToPath(new URL("../target/database-visual/", import.meta.url));
             if (process.platform !== "darwin") throw new Error("Search captures require macOS and Metal");
@@ -200,9 +217,12 @@ try {
                  CREATE TABLE warehouse.def_user (id INT PRIMARY KEY, NATIVE_NAME VARCHAR(64), city VARCHAR(64)) CHARACTER SET utf8mb4;
                  INSERT INTO warehouse.def_user VALUES (101, CONVERT(0xE69D8EE5B0A7 USING utf8mb4), 'Chengdu');
                  ${Array.from({length: 80}, (_, index) => "CREATE TABLE warehouse.inventory_" + String(index).padStart(3, "0") + " (id INT PRIMARY KEY);").join("\n")}
+                 INSERT INTO warehouse.inventory_000 VALUES (7);
                  CREATE TABLE luma.customers (id INT PRIMARY KEY, name VARCHAR(100));
                  CREATE TABLE luma.orders (id INT PRIMARY KEY, customer_id INT, total DECIMAL(10,2));
                  INSERT INTO luma.orders VALUES (1, 100, 42.25);
+                 INSERT INTO luma.orders VALUES ${Array.from({length: 254}, (_, i) =>
+                    "(" + (i + 2) + "," + (i % 7 === 0 ? "NULL" : String(101 + (i % 8))) + "," + ((i * 131 + 99) / 100).toFixed(2) + ")").join(",")};
                  CREATE DEFINER='luma'@'%' PROCEDURE luma.adjust_order(IN delta INT, INOUT amount INT, OUT doubled INT)
                      SET amount = amount + delta, doubled = amount * 2;
                  CREATE TABLE luma_secondary.orders (id INT PRIMARY KEY, region TEXT);
@@ -223,14 +243,6 @@ try {
             const redis = containers[fixtures.findIndex(({ engine }) => engine === "REDIS")];
             await docker(["exec", redis, "redis-cli", "-e", "RPUSH", "export_queue",
                 ...Array.from({ length: 257 }, (_, index) => `item-${index}`)]);
-            const elastic = containers[fixtures.findIndex(({ engine }) => engine === "ELASTICSEARCH")];
-            const documents = Array.from({ length: 257 }, (_, serial) =>
-                JSON.stringify({ index: { _id: String(serial) } }) + "\n" + JSON.stringify({ serial })
-            ).join("\n") + "\n";
-            const uploaded = await docker(["exec", elastic, "sh", "-c",
-                'echo "user = elastic:$ELASTIC_PASSWORD" | curl -K - -fsS --max-time 15 -H "Content-Type: application/x-ndjson" --data-binary "$1" "http://127.0.0.1:9200/export_docs/_bulk?refresh=true&filter_path=errors"',
-                "seed", documents]);
-            if (JSON.parse(uploaded).errors !== false) throw new Error("Failed to prepare export fixture");
             const postgres = containers[fixtures.findIndex(({ engine }) => engine === "POSTGRES")];
             await docker([
                 "exec", postgres, "psql", "-U", "luma", "-d", "luma", "-v", "ON_ERROR_STOP=1", "-c",

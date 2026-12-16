@@ -107,12 +107,7 @@ impl TableExport {
             return;
         }
         let engine = self.session.source().engine;
-        let operation = if columns.len() == self.columns.len() {
-            Operation::Browse {
-                object: self.table.clone(),
-                offset: 0,
-            }
-        } else {
+        let operation = {
             let query = || -> TransferResult<_> {
                 let names = columns
                     .iter()

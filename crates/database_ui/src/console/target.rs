@@ -339,9 +339,11 @@ impl Console {
                         this.operation = Operation::Query(String::new());
                         this.execution = Default::default();
                         this.navigation = Default::default();
+                        this.finder = None;
                         this.page = None;
                         this.grid_columns = None;
                         this.previous.clear();
+                        this.browse_location = None;
                         this.selection = None;
                         this.detail = None;
                         this.column_start = 0;

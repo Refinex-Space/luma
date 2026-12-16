@@ -178,7 +178,7 @@ impl Search {
         self.restart(window, cx);
     }
 
-    fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.task = None;
         self.error = None;
         self.hits.clear();
@@ -347,6 +347,12 @@ impl Search {
             return;
         };
         self.clear(window, cx);
+        if source.engine == Engine::Elasticsearch
+            && let Operation::Browse { object, .. } = &operation
+        {
+            elastic_view::open(panel, source, object.clone(), window, cx);
+            return;
+        }
         if matches!(operation, Operation::Query(_)) && source.engine.is_sql() {
             panel.update(cx, |panel, cx| panel.reveal_database(source, window, cx));
             return;

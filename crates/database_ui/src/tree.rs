@@ -734,10 +734,15 @@ fn object_row(
             )
         })
         .on_click({
-            let browse = browse.clone();
+            let (panel, source, name, browse) =
+                (panel.clone(), source.clone(), name.clone(), browse.clone());
             move |event, window, cx| {
                 if event.click_count() < 2 {
-                    browse(window, cx);
+                    if source.engine == Engine::Elasticsearch {
+                        elastic_view::open(panel.clone(), source.clone(), name.clone(), window, cx);
+                    } else {
+                        browse(window, cx);
+                    }
                 }
             }
         });
@@ -768,7 +773,37 @@ fn object_row(
                     let menu = if source.engine.is_sql() {
                         menu.item(open).item(query)
                     } else {
-                        menu.item(query).item(open)
+                        let (panel, source, name) = (panel.clone(), source.clone(), name.clone());
+                        let inspect = if source.engine == Engine::Redis {
+                            t("Manage key…")
+                        } else {
+                            t("Explore documents")
+                        };
+                        menu.item(
+                            ContextMenuEntry::new(inspect)
+                                .icon(IconName::ListTree)
+                                .handler(move |window, cx| {
+                                    if source.engine == Engine::Redis {
+                                        redis_key::open(
+                                            panel.clone(),
+                                            source.clone(),
+                                            name.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        elastic_view::open(
+                                            panel.clone(),
+                                            source.clone(),
+                                            name.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                        )
+                        .item(query)
+                        .item(open)
                     };
                     let details = match source.engine {
                         Engine::Redis => t("Key details"),

@@ -1,8 +1,10 @@
 mod admin;
 mod connection;
 mod console;
+mod elastic_view;
 mod external;
 mod integration;
+mod redis_key;
 mod routine;
 mod schema;
 mod search;
@@ -1320,6 +1322,21 @@ impl DatabasePanel {
                                 });
                             }),
                     )
+                    .when(connected_now && active_source.engine.is_sql(), |menu| {
+                        let (panel, target) = (menu_panel.clone(), active_source.clone());
+                        menu.item(
+                            ui::ContextMenuEntry::new(t("Open SQL as draft…"))
+                                .icon(IconName::FolderOpen)
+                                .handler(move |window, cx| {
+                                    DatabasePanel::open_draft(
+                                        panel.clone(),
+                                        target.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                        )
+                    })
                     .when(
                         connected_now
                             && matches!(active_source.engine, Engine::Mysql | Engine::Mariadb)

@@ -8,6 +8,8 @@ struct ResultSet {
     operation: Operation,
     page: Arc<Page>,
     elapsed: u128,
+    offset: u64,
+    previous: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -57,6 +59,7 @@ impl Console {
             return;
         };
         self.export_status = None;
+        self.finder = None;
         self.page = None;
         self.selection = None;
         self.detail = None;
@@ -120,6 +123,8 @@ impl Console {
                                 operation,
                                 page: Arc::new(page),
                                 elapsed,
+                                offset: 0,
+                                previous: Vec::new(),
                             });
                             this.select_result(this.execution.current, cx);
                             Ok(())
@@ -157,12 +162,13 @@ impl Console {
         true
     }
 
-    fn select_result(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn select_result(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(result) = self.execution.results.get(index) else {
             return;
         };
         self.export_status = None;
         self.operation = result.operation.clone();
+        self.finder = None;
         self.page = Some(result.page.clone());
         self.elapsed = Some(result.elapsed);
         self.execution.current = index;
@@ -170,6 +176,131 @@ impl Console {
         self.selection = None;
         self.detail = None;
         self.prepare_columns(cx);
+        cx.notify();
+    }
+
+    pub(super) fn query_offset(&self) -> u64 {
+        self.execution
+            .results
+            .get(self.execution.current)
+            .map_or(0, |result| result.offset)
+    }
+
+    pub(super) fn has_previous_query_page(&self) -> bool {
+        self.execution
+            .results
+            .get(self.execution.current)
+            .is_some_and(|result| !result.previous.is_empty())
+    }
+
+    pub(super) fn has_query_pages(&self) -> bool {
+        self.source.engine.is_sql()
+            && matches!(self.operation, Operation::Query(_))
+            && self
+                .execution
+                .results
+                .get(self.execution.current)
+                .is_some_and(|result| result.page.next.is_some() || result.offset > 0)
+    }
+
+    pub(super) fn turn_query_page(
+        &mut self,
+        next: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_query_pages()
+            || self.execution.manual()
+            || self.running.is_some()
+            || self.exporting.is_some()
+            || !self.check_target(cx)
+        {
+            return;
+        }
+        let index = self.execution.current;
+        let Some(result) = self.execution.results.get(index) else {
+            return;
+        };
+        let Operation::Query(sql) = &result.operation else {
+            return;
+        };
+        let offset = if next {
+            result
+                .page
+                .next
+                .and_then(|count| result.offset.checked_add(count))
+        } else {
+            result.previous.last().copied()
+        };
+        let Some(offset) = offset else { return };
+        let Some(operation) = self.source.query_page(sql, offset) else {
+            self.error =
+                Some(ui::t("Cannot page this query. Use an explicit LIMIT and OFFSET.").into());
+            cx.notify();
+            return;
+        };
+        let original = result.page.clone();
+        let controller = self.execution.console.clone();
+        controller.reset_cancel();
+        self.execution.script = true;
+        self.error = None;
+        self.export_status = None;
+        let started = Instant::now();
+        let read = DatabasePanel::run_console(
+            self.panel.clone(),
+            self.source.clone(),
+            operation,
+            controller,
+            window,
+            cx,
+        );
+        self.running = Some(cx.spawn(async move |view, cx| {
+            let outcome = read.await;
+            view.update(cx, |view, cx| {
+                view.running = None;
+                view.execution.script = false;
+                if !view.target_active(cx) || view.execution.current != index {
+                    view.error = Some(ui::t("Data source changed or disconnected").into());
+                    cx.notify();
+                    return;
+                }
+                if view.execution.console.cancelled() {
+                    view.error =
+                        Some(ui::t("Page change cancelled. Showing the previous result.").into());
+                    cx.notify();
+                    return;
+                }
+                let Some(result) = view
+                    .execution
+                    .results
+                    .get_mut(index)
+                    .filter(|result| Arc::ptr_eq(&result.page, &original))
+                else {
+                    cx.notify();
+                    return;
+                };
+                match outcome {
+                    Ok(page) if page.columns == original.columns => {
+                        if next {
+                            result.previous.push(result.offset);
+                        } else {
+                            result.previous.pop();
+                        }
+                        result.offset = offset;
+                        result.page = Arc::new(page);
+                        result.elapsed = started.elapsed().as_millis();
+                        view.select_result(index, cx);
+                    }
+                    Ok(_) => {
+                        view.error =
+                            Some(ui::t("Result columns changed. Run the query again.").into())
+                    }
+                    Err(error) => view.error = Some(ui::t(&error.to_string()).to_owned().into()),
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
         cx.notify();
     }
 
@@ -319,6 +450,7 @@ impl Console {
             .err()
             .map(|error| ui::t(&error.to_string()).to_owned().into());
         self.export_status = None;
+        self.finder = None;
         self.page = None;
         self.selection = None;
         self.detail = None;

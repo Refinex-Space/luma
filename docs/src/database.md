@@ -57,7 +57,11 @@ Right-click a source or database and choose **New query**. Each invocation opens
 - **Close Tab** hides the tab and keeps the console in the workspace, including any open transaction. The transaction idle timeout still applies.
 - **Delete query window** discards the draft and results and attempts to roll back an open transaction. Stop a running query or export first. Other consoles remain available.
 
-The directory lives in memory. Save important SQL separately before disconnecting, editing the connection, changing its grant or closing the workspace. A saved query history template is separate from a live console.
+Right-click a query to rename it or create a duplicate. The duplicate opens on the same database with an independent editor, empty results and no open transaction. Clear the name to return to the numbered title.
+
+The directory lives in memory. Before disconnecting, editing the connection, changing its grant or closing the workspace, use **SQL drafts → Save SQL draft as…** to keep your work. This writes the entire editor, including literal values and comments, as plain text to a new file. Check it for secrets. Luma leaves existing files untouched.
+
+Choose **Open SQL as draft…** from the connection or SQL drafts menu to open a regular UTF-8 `.sql` file up to 1 MiB in a new console. Opening a draft never runs it. If prompted, review the effect of converting line endings to LF on multiline strings. The normal execution limits still apply.
 
 In MySQL and MariaDB, the selector next to **Run** changes the current tab's database. Type to filter the list and use the arrow keys and Enter to choose. Click outside the selector or press Escape to dismiss it. Check the database in the tab before running SQL. Switching preserves the draft and clears its previous results. If the new database cannot be opened, the original target stays selected. Finish any active transaction or row edit before switching. Disconnecting or changing the connection invalidates its tabs.
 
@@ -94,12 +98,21 @@ The clock opens up to 50 recent successful query templates per target. Opening a
 
 ### Results {#results}
 
-Use **Explain query** for a read plan. Browse a table for server-side paging. A query returns one bounded page. Right-click a value, row number or column heading for copy options. **Copy row as INSERT** quotes identifiers for the active SQL dialect and preserves SQL NULL and numeric values. For joins, aliases and other ambiguous projections, specify a target table and check the output column names before using the SQL. Copying does not run it.
+Click a SQL table or view to open the data grid. Choose **SQL** to show or hide its editor. The grid and the editor keep separate conditions. Use **Explain query** in the editor for a read plan.
+
+- **Filter and sort** queries the whole table on the server. Combine up to four conditions with AND and choose up to three sort columns in priority order. Right-click a cell to filter by its value, including NULL. Column headings show active filters and sort directions. Use the clear button to remove the filter and sort together.
+- Use the page size menu to choose 25, 50, 100 or 200 rows. The byte limit can shorten a page. Use the arrows to change pages or return to the first page. Refresh keeps the current offset and conditions.
+- **Find in this page** searches the loaded cells only. With focus in the grid use Cmd+F on macOS or Ctrl+F elsewhere, then Enter or Shift+Enter to move between matching cells. Escape returns focus to the grid.
+- For an eligible read-only SELECT in autocommit mode, use the arrows beside the result range to continue reading. Each result in a script keeps its own position. Luma reissues the original statement, preserving a simple numeric LIMIT and OFFSET. Subsequent edits to the SQL do not affect that result. For other queries, specify the desired range yourself.
+
+Each page is a new read. Use an ORDER BY that uniquely orders the rows. If data changes between reads, you may see the same row twice or miss a row.
+
+Right-click a value, row number or column heading for copy options. **Copy row as INSERT** quotes identifiers for the active SQL dialect and preserves SQL NULL and numeric values. For joins, aliases and other ambiguous projections, specify a target table and check the output column names before using the SQL. Copying does not run it.
 
 Choose **Export results** in the grid toolbar or the right-click menu, then select a scope and format.
 
 - **Current page · new file only** saves the displayed result. Check the row count and truncation indicator. Incomplete cells and binary previews cannot be saved.
-- **All rows · re-run read** opens a new read for the selected result. Check the original query and target in the prompt. Editing the console does not change the export. A SQL query keeps its own LIMIT and OFFSET. Browsing a table starts at the first row. Finish any manual transaction first. The new read may see changes since the preview.
+- **All rows · re-run read** opens a new read for the selected result. Check the original query and target in the prompt. Editing the console does not change the export. A SQL query keeps its own LIMIT and OFFSET. Browsing a table starts at the first row. For filtered tables, **All matching rows · re-run read** keeps the applied conditions and sort order across all pages. Finish any manual transaction first. The new read may see changes since the preview.
 
 Use JSON for an array of records that distinguishes NULL from empty strings. CSV includes headers, represents NULL as `\N`, doubles an initial backslash and adds an apostrophe to text that might be treated as a spreadsheet formula. The CSV importer keeps these protections as text. SQL results can also be saved as INSERT statements. Check the target table and column names before executing the file. Duplicate column names can prevent export.
 
@@ -109,7 +122,13 @@ For Redis, browse a single key to export its contents from the beginning. Hashes
 
 For Elasticsearch, use a single concrete index with metadata access. A full search opens a new snapshot, keeps the filter, sort, projection and `from`, and ignores the preview `size`. Use fixed dates in place of `now`. Narrow the search if a response exceeds 8 MiB or the sorted search exceeds the duplicate detection budget.
 
-For Redis, right-click a key for a type-specific read, TTL, or an editable change. **Commands** opens common reads in a new console. Put one command per line and run the line at the cursor or select a single command.
+### Inspect a Redis key {#redis-key}
+
+Right-click a key and choose **Manage key…** to inspect its type, length, remaining lifetime and values. You can edit a string, add or edit hash fields, update or append list values, change set membership and sorted set scores, or append and remove stream entries. Review an entry before removal. Removing the last member of some collections deletes the key.
+
+Set an expiry in seconds, remove the expiry or rename a key without replacing an existing key. Cluster renames must stay in the same hash slot. String edits preserve the remaining expiry. Review the command and approve each change once. Deletion also requires the exact key name. If another client changes the key or it expires, reload before trying again. Binary or incomplete previews and connections without WATCH support are read-only.
+
+**Commands** opens common reads in a new console. Put one command per line and run the line at the cursor or select a single command.
 
 ```text
 SCAN 0 MATCH cache:* COUNT 100
@@ -117,7 +136,13 @@ TTL cache:example
 LRANGE recent 0 19
 ```
 
-For Elasticsearch, right-click an index to see its mapping or open a search. **Requests** offers common Query DSL examples. Check the index and field names in the draft. Start each request with a method and path on one line and an optional JSON object below. Run one request at the cursor or select it explicitly. Substitute your index for books.
+### Explore Elasticsearch documents {#explore-documents}
+
+Click a concrete index to open its document grid. Use **Fields** to search the loaded mapping and choose up to 16 columns. Select a field and condition to filter, then add more conditions to narrow the results. Up to 20 conditions are combined with AND. Available comparisons and sorting depend on the mapping. Fields under a nested mapping are display-only.
+
+Open a row to inspect its document. Copy is available only for a complete original JSON document. The grid reads live pages within a 10,000-hit window. Narrow the search to go further. **Open DSL in console** carries the request into an editable draft. Check the offset before exporting a full search.
+
+Right-click an index to see its mapping or open a search. **Requests** offers common Query DSL examples. Check the index and field names in the draft. Start each request with a method and path on one line and an optional JSON object below. Run one request at the cursor or select it explicitly. Substitute your index for books.
 
 ```text
 POST /books/_search
@@ -128,7 +153,7 @@ POST /books/_search
 
 New connections use the database account’s permissions for supported operations. To remove protection on a connection saved by an older version, edit it, choose **Use account permissions…**, confirm and save. Reconnect after editing the configuration. Review the target and exact request before choosing **Apply once**. The decision applies to a single request.
 
-- SQL changes execute one statement at a time. UPDATE and DELETE require a WHERE clause. Use an INSERT statement to add a row. Cell editing and row deletion are restricted to eligible base tables with verifiable primary keys and original values. Refresh on a conflict.
+- SQL changes execute one statement at a time. UPDATE and DELETE require a WHERE clause. Use an INSERT statement to add a row. Cell editing and row deletion are restricted to eligible base tables with verifiable primary keys and original values. The editor shows the original row alongside the new value. For supported DECIMAL and NUMERIC columns on MySQL, MariaDB and PostgreSQL, use a decimal point and stay within the declared precision and scale. Values that require rounding are rejected. Refresh on a conflict.
 - Redis accepts selected key, value and expiry operations. SET can replace a value and its expiry.
 - Elasticsearch creates documents without overwriting an existing ID. Update and delete require the original sequence number and primary term. Index deletion and bulk operations are unavailable.
 

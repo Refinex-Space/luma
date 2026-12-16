@@ -1,6 +1,9 @@
+mod browse;
 mod completion;
+mod drafts;
 mod edit;
 mod execution;
+mod find;
 pub(super) mod history;
 mod navigation;
 mod sql;
@@ -124,7 +127,12 @@ fn open_at(
             return;
         };
         let mut routine_kind = None;
+        let mut query_name = None;
         let (field, jump) = match target {
+            Some(navigation::DefinitionAt::DraftName(name)) => {
+                query_name = Some(name);
+                (None, None)
+            }
             Some(navigation::DefinitionAt::SearchHit { origin, kind }) => {
                 if !origin.active()
                     || !panel
@@ -231,6 +239,8 @@ fn open_at(
                 .then(|| sql::SqlEditor::new(&editor, &panel, window, cx));
             let mut console = Console {
                 query_number: None,
+                query_name,
+                grid_only: object.is_some() && source.engine.is_sql(),
                 binding,
                 routine_kind,
                 editor_ratio: if matches!(
@@ -254,8 +264,10 @@ fn open_at(
                 interaction: cx.new(|cx| TableInteractionState::new(cx)),
                 grid_columns: None,
                 previous: Vec::new(),
+                browse_location: None,
                 column_start: 0,
                 selection: None,
+                finder: None,
                 detail: None,
                 edit: None,
                 running: None,
@@ -295,11 +307,12 @@ fn open_at(
     });
 }
 
-fn tool(id: &'static str, icon: IconName, label: &'static str) -> IconButton {
+fn tool(id: &'static str, icon: IconName, label: impl Into<SharedString>) -> IconButton {
+    let label = label.into();
     IconButton::new(id, icon)
         .shape(ui::IconButtonShape::Square)
         .icon_size(IconSize::Small)
-        .aria_label(label)
+        .aria_label(label.clone())
         .tooltip(Tooltip::text(label))
 }
 
@@ -477,6 +490,8 @@ struct SplitHandle(gpui::EntityId);
 
 struct Console {
     pub(super) query_number: Option<u64>,
+    query_name: Option<String>,
+    grid_only: bool,
     binding: Option<Arc<uuid::Uuid>>,
     editor_ratio: f32,
     routine_kind: Option<String>,
@@ -492,9 +507,11 @@ struct Console {
     page: Option<Arc<Page>>,
     interaction: Entity<TableInteractionState>,
     grid_columns: Option<GridColumns>,
+    browse_location: Option<browse::Location>,
     previous: Vec<u64>,
     column_start: usize,
     selection: Option<Selection>,
+    finder: Option<find::Find>,
     detail: Option<Entity<Editor>>,
     edit: Option<edit::Draft>,
     running: Option<Task<()>>,
@@ -545,6 +562,16 @@ impl Selection {
 }
 
 impl Console {
+    fn grid_only(&self) -> bool {
+        self.grid_only
+            && self.object.is_some()
+            && matches!(
+                self.operation,
+                Operation::Browse { .. } | Operation::Describe(_)
+            )
+            && !self.execution.manual()
+    }
+
     fn target_active(&self, cx: &App) -> bool {
         self.binding.as_deref().is_some_and(|id| {
             self.panel
@@ -655,6 +682,11 @@ impl Console {
             };
             text.insert_str(0, prefix);
         }
+        if self.source.engine.is_sql()
+            && let Some(location) = self.location()
+        {
+            self.browse_location = Some(location);
+        }
         self.previous.clear();
         if self.source.engine.is_sql() {
             self.run_script(text, window, cx);
@@ -676,18 +708,22 @@ impl Console {
             return;
         }
         self.export_status = None;
-        self.execution.clear_results();
-        self.page = None;
-        self.selection = None;
-        self.detail = None;
-        self.operation = operation.clone();
+        let preserve = matches!(operation, Operation::Describe(_) | Operation::Browse { .. })
+            && self.page.is_some();
+        if !preserve {
+            self.execution.clear_results();
+            self.page = None;
+            self.selection = None;
+            self.detail = None;
+            self.operation = operation.clone();
+            self.elapsed = None;
+        }
         self.error = None;
-        self.elapsed = None;
         let started = Instant::now();
         let task = DatabasePanel::run(
             self.panel.clone(),
             self.source.clone(),
-            operation,
+            operation.clone(),
             window,
             cx,
         );
@@ -696,12 +732,23 @@ impl Console {
             this.update_in(cx, |this, window, cx| {
                 this.running = None;
                 let elapsed = started.elapsed().as_millis();
-                this.elapsed = Some(elapsed);
-                if matches!(this.operation, Operation::Query(_)) {
-                    this.record_history(&this.operation.clone(), result.is_ok(), elapsed, cx);
+                if !this.target_active(cx) {
+                    this.error = Some(ui::t("Data source changed. Reopen the console").into());
+                    cx.notify();
+                    return;
+                }
+                if matches!(operation, Operation::Query(_)) {
+                    this.record_history(&operation, result.is_ok(), elapsed, cx);
                 }
                 match result {
-                    Ok(page) => this.present(page, window, cx),
+                    Ok(page) => {
+                        this.operation = operation;
+                        this.elapsed = Some(elapsed);
+                        this.selection = None;
+                        this.detail = None;
+                        this.execution.clear_results();
+                        this.present(page, window, cx);
+                    }
                     Err(error) => this.error = Some(ui::t(&error.to_string()).to_owned().into()),
                 }
                 cx.notify();
@@ -723,7 +770,7 @@ impl Console {
         if self.running.take().is_some() {
             self.error =
                 Some(ui::t("Stopped waiting. The server may still finish this operation.").into());
-            self.editor.focus_handle(cx).focus(window, cx);
+            self.focus_handle(cx).focus(window, cx);
             cx.notify();
         }
     }
@@ -780,6 +827,7 @@ impl Console {
     }
 
     fn load(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.finder = None;
         self.page = Some(Arc::new(page));
         self.column_start = 0;
         self.prepare_columns(cx);
@@ -828,7 +876,14 @@ impl Console {
                     })
                     .max()
                     .unwrap_or_default();
-                widths.push(rems((longest as f32 * 0.56 + 2.).clamp(6., 30.)));
+                let padding = if self.source.engine.is_sql()
+                    && matches!(self.operation, Operation::Browse { .. })
+                {
+                    3.5
+                } else {
+                    2.
+                };
+                widths.push(rems((longest as f32 * 0.56 + padding).clamp(6., 30.)));
                 behaviors.push(TableResizeBehavior::Resizable);
             }
             ResizableColumnsState::new(names.len() + 1, widths, behaviors)
@@ -837,54 +892,6 @@ impl Console {
             names: names.to_vec(),
             widths,
         });
-    }
-
-    fn turn_page(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exporting.is_some() {
-            return;
-        }
-        let Operation::Browse { object, offset } = &self.operation else {
-            return;
-        };
-        let cursor = if next {
-            let Some(cursor) = self.page.as_ref().and_then(|page| page.next) else {
-                return;
-            };
-            if self.previous.len() == 256 {
-                self.previous.remove(0);
-            }
-            self.previous.push(*offset);
-            cursor
-        } else {
-            let Some(cursor) = self.previous.pop() else {
-                return;
-            };
-            cursor
-        };
-        self.execute(
-            Operation::Browse {
-                object: object.clone(),
-                offset: cursor,
-            },
-            window,
-            cx,
-        );
-    }
-
-    fn switch_object(&mut self, describe: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(object) = self.object.clone() else {
-            return;
-        };
-        self.previous.clear();
-        self.execute(
-            if describe {
-                Operation::Describe(object)
-            } else {
-                Operation::Browse { object, offset: 0 }
-            },
-            window,
-            cx,
-        );
     }
 
     fn install_selection_menu(&self, cx: &mut Context<Self>) {
@@ -1098,9 +1105,15 @@ impl Console {
             cx.stop_propagation();
             return;
         }
-        let (Some(page), Some(columns)) = (&self.page, &self.grid_columns) else {
+        if event.keystroke.key == "f"
+            && modifiers.number_of_modifiers() == 1
+            && modifiers.secondary(cx)
+        {
+            self.open_find(window, cx);
+            cx.stop_propagation();
             return;
-        };
+        }
+        let Some(page) = &self.page else { return };
         if page.rows.is_empty() || page.columns.is_empty() || event.keystroke.modifiers.modified() {
             return;
         }
@@ -1122,11 +1135,24 @@ impl Console {
             }
             _ => return,
         };
+        self.reveal_cell(row, column, window, cx);
+        self.select(Selection::Cell(row, column), false, window, cx);
+        cx.stop_propagation();
+    }
+
+    fn reveal_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let index = column % COLUMNS_PER_VIEW;
         if column - index != self.column_start {
             self.column_start = column - index;
             self.prepare_columns(cx);
-        } else {
+        }
+        if let Some(columns) = &self.grid_columns {
             let handle = &self.interaction.read(cx).horizontal_scroll_handle;
             let widths = columns.widths.read(cx);
             let left = widths.pinned_width(index + 1, window.rem_size())
@@ -1145,8 +1171,6 @@ impl Console {
             .read(cx)
             .scroll_handle
             .scroll_to_item(row, ScrollStrategy::Nearest);
-        self.select(Selection::Cell(row, column), false, window, cx);
-        cx.stop_propagation();
     }
 
     fn context_cell(
@@ -1200,6 +1224,7 @@ impl Console {
                         .rounded_sm()
                         .overflow_hidden()
                         .when(numeric, |header| header.justify_end())
+                        .gap_0p5()
                         .when(active, |header| header.bg(colors.text_accent.opacity(0.12)))
                         .hover(|header| header.bg(colors.element_hover))
                         .child(
@@ -1209,6 +1234,7 @@ impl Console {
                                 .truncate()
                                 .when(active, |label| label.color(Color::Accent)),
                         )
+                        .children(self.header_decorations(&name, page))
                         .tooltip(Tooltip::text(name))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select(Selection::Column(column), false, window, cx);
@@ -1258,6 +1284,7 @@ impl Console {
             Operation::Browse { offset, .. } if self.source.engine != Engine::Redis => {
                 offset.saturating_add(row as u64 + 1)
             }
+            Operation::Query(_) => self.query_offset().saturating_add(row as u64 + 1),
             _ => row as u64 + 1,
         };
         let colors = cx.theme().colors();
@@ -1343,6 +1370,9 @@ impl Console {
                         .overflow_hidden()
                         .cursor_pointer()
                         .when(numeric, |cell| cell.justify_end())
+                        .when(self.find_matches(row, column), |cell| {
+                            cell.bg(colors.text_accent.opacity(0.09))
+                        })
                         .when(selected, |cell| cell.bg(colors.text_accent.opacity(0.14)))
                         .when(selected_cell, |cell| {
                             cell.bg(colors.text_accent.opacity(0.16))
@@ -1522,6 +1552,9 @@ impl Console {
                 bar.child(self.request_tools(cx))
             })
             .when(!definition, |bar| bar.child(self.history_button(cx)))
+            .when(!definition && source.engine.is_sql(), |bar| {
+                bar.child(self.draft_menu(cx))
+            })
             .when(
                 !definition && (source.production || source.read_only),
                 |bar| {
@@ -1636,8 +1669,55 @@ impl Console {
                         .tooltip(Tooltip::text(object.clone())),
                 )
             })
+            .when(
+                self.object.is_some()
+                    && self.source.engine.is_sql()
+                    && result_object(&self.operation).is_some(),
+                |bar| {
+                    let label = if self.grid_only() {
+                        ui::t("Show SQL editor")
+                    } else {
+                        ui::t("Hide SQL editor")
+                    };
+                    bar.child(
+                        Button::new("toggle-table-sql", "SQL")
+                            .label_size(LabelSize::Small)
+                            .disabled(busy || self.execution.manual())
+                            .tooltip(Tooltip::text(label))
+                            .toggle_state(!self.grid_only())
+                            .selected_style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.grid_only = !this.grid_only;
+                                this.focus_handle(cx).focus(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+            .when(self.grid_only() && self.running.is_some(), |bar| {
+                bar.child(
+                    tool("stop-table-read", IconName::Stop, ui::t("Stop"))
+                        .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx))),
+                )
+            })
             .when(result_object(&self.operation).is_none(), |bar| {
-                bar.child(Label::new(ui::t("Results")).size(LabelSize::Small))
+                bar.when_some(
+                    self.object.as_ref().filter(|_| self.source.engine.is_sql()),
+                    |bar, object| {
+                        bar.child(
+                            tool(
+                                "return-to-table",
+                                IconName::Table,
+                                format!("{} · {object}", ui::t("Browse data")),
+                            )
+                            .disabled(busy || self.execution.manual())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.switch_object(false, window, cx),
+                            )),
+                        )
+                    },
+                )
+                .child(Label::new(ui::t("Results")).size(LabelSize::Small))
             })
             .when(busy, |bar| bar.child(SpinnerLabel::new()))
             .when_some(page, |bar, page| {
@@ -1648,6 +1728,18 @@ impl Console {
                         .color(Color::Muted)
                         .size(LabelSize::Small),
                 )
+                .when_some(self.read_only_reason(page), |bar, reason| {
+                    bar.child(
+                        div()
+                            .id("read-only-grid")
+                            .child(
+                                Label::new(ui::t("Read-only"))
+                                    .color(Color::Muted)
+                                    .size(LabelSize::Small),
+                            )
+                            .tooltip(Tooltip::text(reason)),
+                    )
+                })
                 .when(page.truncated, |bar| {
                     bar.child(
                         Label::new(ui::t("Truncated"))
@@ -1687,6 +1779,76 @@ impl Console {
             .gap_0p5()
             .flex_none()
             .flex_wrap()
+            .when(
+                !self.source.engine.is_sql() && self.detail.is_none(),
+                |bar| {
+                    let Some(object) = result_object(&self.operation).cloned() else {
+                        return bar;
+                    };
+                    let redis = self.source.engine == Engine::Redis;
+                    bar.child(
+                        tool(
+                            "inspect-object",
+                            IconName::ListTree,
+                            if redis {
+                                ui::t("Manage key…")
+                            } else {
+                                ui::t("Explore documents")
+                            },
+                        )
+                        .disabled(busy || !self.target_active(cx))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if redis {
+                                    crate::redis_key::open(
+                                        this.panel.clone(),
+                                        this.source.clone(),
+                                        object.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    crate::elastic_view::open(
+                                        this.panel.clone(),
+                                        this.source.clone(),
+                                        object.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
+                    )
+                },
+            )
+            .when(self.detail.is_none() && self.has_query_pages(), |bar| {
+                let offset = self.query_offset();
+                let count = page.map_or(0, |page| page.rows.len() as u64);
+                let range = if count == 0 {
+                    ui::t("No rows").to_owned()
+                } else {
+                    format!("{}–{}", offset + 1, offset.saturating_add(count))
+                };
+                let disabled = busy || self.execution.manual() || !self.target_active(cx);
+                bar.child(
+                    tool("previous-query-page", IconName::ChevronLeft, ui::t("Previous page"))
+                        .disabled(disabled || !self.has_previous_query_page())
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_query_page(false, window, cx))),
+                )
+                .child(
+                    div().id("query-range")
+                        .child(Label::new(range).size(LabelSize::Small).buffer_font(cx))
+                        .tooltip(Tooltip::text(ui::t(
+                            "Re-runs the original query. Use a unique ORDER BY for consistent pages.",
+                        ))),
+                )
+                .child(
+                    tool("next-query-page", IconName::ChevronRight, ui::t("Next page"))
+                        .disabled(disabled || page.is_none_or(|page| page.next.is_none()))
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_query_page(true, window, cx))),
+                )
+                .child(ui::Divider::vertical())
+            })
             .when(self.detail.is_some(), |bar| {
                 bar.child(
                     tool("close-value", IconName::Close, ui::t("Close value viewer")).on_click(
@@ -1703,7 +1865,9 @@ impl Console {
                 )
             })
             .when(
-                self.detail.is_none() && matches!(self.operation, Operation::Browse { .. }),
+                self.detail.is_none()
+                    && !self.source.engine.is_sql()
+                    && matches!(self.operation, Operation::Browse { .. }),
                 |bar| {
                     bar.child(
                         tool(
@@ -1732,6 +1896,10 @@ impl Console {
                 )
                 .when(self.detail.is_none(), |bar| {
                     bar.child(
+                        tool("find-in-data", IconName::MagnifyingGlass, ui::t("Find in this page"))
+                            .disabled(busy || page.is_none_or(|page| page.rows.is_empty()))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+                    ).child(
                         tool("inspect-cell", IconName::Eye, ui::t("View cell value"))
                             .disabled(!matches!(self.selection, Some(Selection::Cell(..))))
                             .on_click(cx.listener(|this, _, window, cx| this.inspect(window, cx))),
@@ -1876,7 +2044,11 @@ impl Console {
 
 impl Focusable for Console {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
+        if self.grid_only() {
+            self.interaction.read(cx).focus_handle.clone()
+        } else {
+            self.editor.focus_handle(cx)
+        }
     }
 }
 
@@ -1889,30 +2061,24 @@ impl Item for Console {
         if let Some(title) = windows::title(self, cx) {
             return title;
         }
-        if let Operation::Routine(name) = &self.operation {
-            return if matches!(self.source.engine, Engine::Mysql | Engine::Mariadb)
-                && !self.source.database.is_empty()
-            {
-                format!("{} / {} · {name}", self.source.name, self.source.database).into()
-            } else {
-                format!("{} · {name}", self.source.name).into()
-            };
-        }
-        let name = self
-            .object
-            .as_deref()
-            .unwrap_or_else(|| ui::t("Query Console"));
+        let name = match &self.operation {
+            Operation::Routine(name) => name.as_str(),
+            _ => self
+                .object
+                .as_deref()
+                .unwrap_or_else(|| ui::t("Query Console")),
+        };
         if matches!(self.source.engine, Engine::Mysql | Engine::Mariadb)
             && !self.source.database.is_empty()
         {
-            format!("{} / {} · {name}", self.source.name, self.source.database).into()
+            format!("{name} · {} / {}", self.source.database, self.source.name).into()
         } else {
-            format!("{} · {name}", self.source.name).into()
+            format!("{name} · {}", self.source.name).into()
         }
     }
 
-    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
-        Some(self.target().into())
+    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
+        Some(format!("{}\n{}", self.tab_content_text(0, cx), self.target()).into())
     }
 
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
@@ -1967,7 +2133,7 @@ impl Render for Console {
                     }
                 }),
             )
-            .child(self.toolbar(cx))
+            .when(!self.grid_only(), |view| view.child(self.toolbar(cx)))
             .when(!self.target_active(cx), |view| {
                 view.child(
                     div().px_2().py_1().child(
@@ -1977,16 +2143,18 @@ impl Render for Console {
                     ),
                 )
             })
-            .child(
-                div()
-                    .w_full()
-                    .when(show_results, |editor| editor.h(relative(self.editor_ratio)))
-                    .when(!show_results, |editor| editor.flex_1())
-                    .min_h(rems(3.))
-                    .overflow_hidden()
-                    .child(self.editor.clone()),
-            )
-            .when(show_results, |view| {
+            .when(!self.grid_only(), |view| {
+                view.child(
+                    div()
+                        .w_full()
+                        .when(show_results, |editor| editor.h(relative(self.editor_ratio)))
+                        .when(!show_results, |editor| editor.flex_1())
+                        .min_h(rems(3.))
+                        .overflow_hidden()
+                        .child(self.editor.clone()),
+                )
+            })
+            .when(show_results && !self.grid_only(), |view| {
                 view.child(
                     div()
                         .id("resize-database-results")
@@ -2006,17 +2174,21 @@ impl Render for Console {
                         })),
                 )
             })
-            .child(self.navigation_panel(cx))
+            .when(!self.grid_only(), |view| {
+                view.child(self.navigation_panel(cx))
+            })
             .child(self.result_tabs(cx))
             .when(show_results, |view| {
                 if let Some(edit) = &self.edit {
                     view.child(self.edit_bar(edit, cx))
-                } else if self.running.is_some() && self.page.is_some() {
+                } else if !self.grid_only() && self.running.is_some() && self.page.is_some() {
                     view.child(h_flex().p_2().child(SpinnerLabel::new()))
                 } else {
                     view.child(self.results_bar(cx))
                 }
             })
+            .children(self.browse_controls(cx))
+            .children(self.find_bar(cx))
             .when_some(self.error.clone(), |view, error| {
                 view.child(
                     h_flex()
@@ -2034,8 +2206,8 @@ impl Render for Console {
             })
             .when_some(self.page.as_deref(), |view, page| {
                 if let Some(edit) = &self.edit {
-                    view.child(self.edit_body(edit))
-                } else if self.running.is_some() {
+                    view.child(self.edit_body(edit, cx))
+                } else if self.running.is_some() && !self.grid_only() {
                     view
                 } else if let Some(detail) = &self.detail {
                     view.child(

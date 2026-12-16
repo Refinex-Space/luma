@@ -44,6 +44,18 @@ The workspace retains query consoles through a release listener. The panel has a
 
 [DataGrip data editor settings](https://www.jetbrains.com/help/datagrip/settings-tools-database-data-views.html) informed alternating rows and value presentation. Selection, clipboard and export operate on the actual cells. SQL editor diagnostics are cleared when input changes and rebuilt only for the current text and metadata revision.
 
+Query names belong to the live console. Duplicate and open-file operations create new drafts without executing them. Save writes to a temporary file beside the destination, checks the editor snapshot and publishes without overwriting. The file contains the editor text and no generated connection metadata.
+
+### Browsing and pagination
+
+The [DataGrip data editor](https://www.jetbrains.com/help/datagrip/explore-data-in-data-editor.html) informed the separation of server filters and local result search. The server validates table and column names against metadata, binds typed values, and appends available primary-key columns to the sort order. A native browse page carries a private origin tied to its session, result ID, object, schema and view options. Full export validates that origin, starts at offset zero and applies the same conditions. A missing or changed origin blocks the export. The projection wizard uses its own explicit read.
+
+The console revalidates the original SELECT and each translated page as read-only statements. Only plain numeric terminal limits are rewritten. Manual transactions cannot request these fresh reads. Each result retains its executed SQL and previous offsets independently. The client installs a new page only after verifying its target, active result, cancellation state and column names.
+
+[Redis Insight](https://redis.io/docs/latest/develop/connect/insight/) informed the typed key editor. A private connection holds [WATCH](https://redis.io/docs/latest/develop/using-commands/transactions/) from inspection through approval and MULTI/EXEC. The mutation plan checks the database, hash slot, value type, expiry and command restrictions. A cancelled inspection releases its connection. The raw console and Agent do not inherit this write interface.
+
+[Discover](https://www.elastic.co/docs/explore-analyze/discover/document-explorer) informed the Elasticsearch document grid. It derives operators from the mapping and generates restricted single-index search requests. Missing fields, explicit nulls and unavailable source are distinct. The page window uses live reads. Only the separate full export uses a point in time.
+
 ## Native management and transfer {#native-management}
 
 [Navicat's import workflow](https://www.navicat.com/manual/online_manual/en/navicat_18/win_manual/import_wizard.html) separates mapping from execution. A file snapshot is mapped before the first batch. Each approval uses the existing checked import path. The [export workflow](https://www.navicat.com/manual/online_manual/en/navicat_18/win_manual/export_wizard.html) led to a separate table wizard that reuses the result stream and file publication checks.
@@ -98,7 +110,7 @@ cargo test --locked -p zed --bin zed test_database_panel_coexists_with_outline
 
 The separate `--privileges` suite starts only disposable MySQL and MariaDB containers. Within those fixtures the test account receives global SELECT and a table-specific TRIGGER grant. The suite checks case-sensitive database and table names and compares an ordinary write with a cascading change. The main suite runs without global SELECT.
 
-On macOS with Metal, `--visual` renders the native GPUI workspace in Chinese against the local MySQL and Redis fixtures. It exercises two simultaneously expanded MySQL databases, same-name tables with different columns, the database context menu, search and query results. It writes screenshots to `target/database-visual/` or `VISUAL_TEST_OUTPUT_DIR`. Use `LUMA_DATABASE_VISUAL_TALL=1` to check the 920-pixel viewport with 80 inventory tables and a Unicode query fixture. The visual check uses an offscreen window. It does not exercise system focus, native dialogs or OS-level input.
+On macOS with Metal, `--visual` renders the native GPUI workspace in Chinese against local MySQL, Redis and Elasticsearch fixtures. It exercises simultaneous database branches, same-name tables, menus, saved query identities, filters, paging, key management and document details. It writes screenshots to `target/database-visual/` or `VISUAL_TEST_OUTPUT_DIR`. Use `LUMA_DATABASE_VISUAL_TALL=1` to check the 920-pixel viewport with 80 inventory tables and a Unicode query fixture. The visual check uses an offscreen window. It does not exercise system focus, native dialogs or OS-level input.
 
 Set `LUMA_DATABASE_MILLION_ROWS=1` for the SQLite export test to write and check 1,000,003 rows instead of 100,003. Allow about 300 MiB of scratch space in addition to build artifacts. The test also cancels a second export and verifies competing-file and session revocation behavior.
 

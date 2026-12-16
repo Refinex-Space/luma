@@ -9,6 +9,8 @@ pub use transport::Route;
 mod elastic;
 mod redis_driver;
 mod sql;
+pub use elastic::discover as elastic_discover;
+pub use redis_driver::key as redis_key;
 pub use sql::admin;
 pub use sql::completion::{
     SqlCompletionContext, SqlCompletionPosition, SqlObject, SqlOccurrence, SqlProblem, SqlRelation,
@@ -19,6 +21,7 @@ pub use sql::dump;
 pub use sql::language::{SqlAnalysis, SqlDiagnostic, analyze_sql, format_sql, format_sql_script};
 pub use sql::routine::{RoutineCall, RoutineSignature};
 pub use sql::schema_change::{ConstraintKind, Plan as TablePlan, ReferenceAction, TableEdit};
+pub use sql::table_view::{FilterOperator, TableFilter, TableSort, TableView};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -422,6 +425,13 @@ pub struct Page {
     pub routine_output: Option<Box<Page>>,
     #[serde(skip)]
     pub redis_type: Option<String>,
+    #[serde(skip)]
+    pub elastic: Option<elastic_discover::Summary>,
+    #[serde(skip)]
+    pub table_view: Option<TableView>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub table_origin: Option<sql::table_view::Origin>,
     pub affected: u64,
     pub editable: bool,
     pub next: Option<u64>,
@@ -855,22 +865,46 @@ impl Request {
         .map_err(|_| anyhow::anyhow!("Cannot write database audit log"))
     }
 
+    pub async fn browse_table(self, secret: Zeroizing<String>, options: TableView) -> Result<Page> {
+        if self.actor != Actor::User
+            || self.risk != Risk::Read
+            || !self.session.source().engine.is_sql()
+            || !matches!(self.operation, Operation::Browse { .. })
+        {
+            self.record("browse-denied").await?;
+            bail!("Invalid table view");
+        }
+        if let Operation::Browse { offset, .. } = &self.operation
+            && let Err(error) = options.validate(*offset)
+        {
+            self.record("browse-denied").await?;
+            return Err(error);
+        }
+        self.dispatch(secret, Some(options)).await
+    }
+
     pub async fn execute(self, secret: Zeroizing<String>, approved: bool) -> Result<Page> {
+        if self.actor == Actor::User
+            && self.session.source().engine.is_sql()
+            && matches!(self.operation, Operation::Browse { .. })
+        {
+            return self.browse_table(secret, TableView::default()).await;
+        }
         if self.risk.changes() && !approved {
             self.record("declined").await?;
             bail!("Change not approved");
         }
         if self.risk.changes() {
             // Once a write can reach the server, losing the UI waiter must not lose its audit.
-            tokio::spawn(self.dispatch(secret))
+            tokio::spawn(self.dispatch(secret, None))
                 .await
                 .map_err(|_| anyhow::anyhow!("Write outcome unknown"))?
         } else {
-            self.dispatch(secret).await
+            self.dispatch(secret, None).await
         }
     }
 
-    async fn dispatch(self, secret: Zeroizing<String>) -> Result<Page> {
+    async fn dispatch(self, secret: Zeroizing<String>, view: Option<TableView>) -> Result<Page> {
         let _permit = CAPACITY
             .try_acquire()
             .map_err(|_| anyhow::anyhow!("Too many active database requests"))?;
@@ -886,6 +920,16 @@ impl Request {
         }
         let source = &self.session.source;
         let work = async {
+            if let Some(view) = &view {
+                return sql::execute_with_view(
+                    source,
+                    &secret,
+                    &self.operation,
+                    self.risk,
+                    Some((&self, view)),
+                )
+                .await;
+            }
             if let Some(import) = &self.import {
                 return import
                     .execute(&self.session, &secret, &self.operation)
@@ -914,6 +958,13 @@ impl Request {
             }
         };
         let result = tokio::time::timeout(Duration::from_secs(15), work).await;
+        if view.is_some()
+            && let Ok(Err(error)) = &result
+            && let Some(reason) = error.downcast_ref::<sql::export::Rejected>()
+        {
+            self.record("browse-denied").await?;
+            return Err(anyhow::anyhow!(reason.to_string()));
+        }
         if let Ok(Err(error)) = &result
             && let Some(reason) = error.downcast_ref::<sql::routine::Rejected>()
         {

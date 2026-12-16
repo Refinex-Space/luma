@@ -93,6 +93,13 @@ fn database_search_visual() -> Result<()> {
                 (r"^store:customer:\d+$", true, "redis-regex"),
             ],
         ),
+        (
+            Engine::Elasticsearch,
+            "ELASTICSEARCH",
+            "Metrics",
+            "export_docs",
+            vec![],
+        ),
     ] {
         let source = Source {
             id: Uuid::new_v4(),
@@ -100,10 +107,10 @@ fn database_search_visual() -> Result<()> {
             engine,
             host: "127.0.0.1".into(),
             port: env::var(format!("LUMA_DATABASE_TEST_{variable}_PORT"))?.parse()?,
-            user: if engine == Engine::Mysql {
-                "luma".into()
-            } else {
-                String::new()
+            user: match engine {
+                Engine::Mysql => "luma".into(),
+                Engine::Elasticsearch => "elastic".into(),
+                _ => String::new(),
             },
             database: database.into(),
             tls: false.into(),
@@ -134,6 +141,10 @@ fn database_search_visual() -> Result<()> {
             let state = panel.read(cx);
             state.refresh.is_none() && state.session(&source).is_ok()
         })?;
+        if engine == Engine::Elasticsearch {
+            elastic_view::visual(&panel, &source, &workspace, &mut cx, window.into(), &output)?;
+            continue;
+        }
         capture(
             &mut cx,
             window.into(),
@@ -263,21 +274,14 @@ fn database_search_visual() -> Result<()> {
                 "redis-opened"
             },
         )?;
+        if engine == Engine::Redis {
+            redis_key::visual(&panel, &source, &workspace, &mut cx, window.into(), &output)?;
+        }
         if engine == Engine::Mysql {
             // The test viewport is fixed at 960 x 640 logical pixels.
             for (x, y, button, name) in [
-                (
-                    945.,
-                    190. + (height - 640.) * 0.20,
-                    MouseButton::Left,
-                    "export-menu",
-                ),
-                (
-                    489.,
-                    245. + (height - 640.) * 0.20,
-                    MouseButton::Right,
-                    "result-menu",
-                ),
+                (945., 40., MouseButton::Left, "export-menu"),
+                (489., 118., MouseButton::Right, "result-menu"),
                 (112., 128., MouseButton::Right, "database-menu"),
                 (136., 226., MouseButton::Right, "table-menu"),
             ] {
@@ -370,6 +374,14 @@ fn database_search_visual() -> Result<()> {
             cx.run_until_parked();
             capture(&mut cx, window.into(), &output, "query-windows")?;
             DatabasePanel::visual_queries(&workspace, &mut cx, window.into(), &output)?;
+            DatabasePanel::visual_browse(
+                &panel,
+                &source,
+                &workspace,
+                &mut cx,
+                window.into(),
+                &output,
+            )?;
             DatabasePanel::visual_export(
                 &panel,
                 &source,

@@ -2,6 +2,7 @@ mod stream;
 pub(super) use stream::Progress;
 #[cfg(test)]
 pub(crate) use stream::test_export;
+pub(super) use stream::{new_file, persist_new};
 
 use super::*;
 use gpui::{DismissEvent, WeakEntity};
@@ -409,7 +410,7 @@ fn entry(
 }
 
 impl Console {
-    fn current_page(&self, page: &Arc<Page>, cx: &App) -> bool {
+    pub(super) fn current_page(&self, page: &Arc<Page>, cx: &App) -> bool {
         self.running.is_none()
             && self.edit.is_none()
             && self.target_active(cx)
@@ -456,6 +457,7 @@ impl Console {
                     menu = menu.item(action(t("Edit cell"), Command::Edit));
                 }
             }
+            menu = self.browse_menu(menu, selection, page, &console);
             let page = page.clone();
             let sql = self.sql_result();
             let full = self.can_export_all();
@@ -484,13 +486,23 @@ impl Console {
     ) -> ContextMenu {
         let action = |label, command| entry(console, page, label, command, None);
         menu.when(full, |menu| {
-            menu.header(t("All rows · re-run read"))
-                .item(action(t("JSON array"), Command::AllJson))
-                .item(action(t("CSV"), Command::AllCsv))
-                .when(sql, |menu| {
-                    menu.item(action(t("SQL INSERT"), Command::AllInsert))
-                })
-                .separator()
+            menu.header(
+                if page
+                    .table_view
+                    .as_ref()
+                    .is_some_and(|view| !view.filters.is_empty())
+                {
+                    t("All matching rows · re-run read")
+                } else {
+                    t("All rows · re-run read")
+                },
+            )
+            .item(action(t("JSON array"), Command::AllJson))
+            .item(action(t("CSV"), Command::AllCsv))
+            .when(sql, |menu| {
+                menu.item(action(t("SQL INSERT"), Command::AllInsert))
+            })
+            .separator()
         })
         .header(t("Current page · new file only"))
         .item(action(t("JSON array"), Command::Json))
@@ -1010,5 +1022,12 @@ mod tests {
         cx.simulate_new_path_selection(|_| Some(stale.clone()));
         cx.run_until_parked();
         assert!(!stale.exists());
+    }
+}
+
+#[cfg(test)]
+impl Console {
+    pub(super) fn test_matching_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_all(Format::Csv, window, cx);
     }
 }
