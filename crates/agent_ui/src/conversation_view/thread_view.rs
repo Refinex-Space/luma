@@ -5932,6 +5932,7 @@ impl ThreadView {
                                                 this.toggle_details(cx)
                                             })),
                                     )
+                                    .children(self.render_full_access_control(cx))
                                     .map(|this| match &self.config_options_view {
                                         Some(config_view) => this
                                             .children(config_view.read(cx).response_controls(cx)),
@@ -7274,6 +7275,16 @@ impl ThreadView {
 
         let has_selection = has_editor_selection || has_terminal_selection;
 
+        let ssh_menu = cx.try_global::<SshContextMenu>().and_then(|builder| {
+            let thread = self.as_native_thread(cx)?;
+            let owner = workspace.upgrade()?;
+            let conversation = browser_conversation(&owner, cx).ok()?;
+            let connected = conversation.read(cx).as_connected()?;
+            let is_current = connected.active_view()?.entity_id() == cx.entity_id();
+            (is_current && !self.is_subagent() && agent::ssh_enabled(thread.read(cx), cx))
+                .then_some((builder.0, thread.entity_id()))
+        });
+
         ContextMenu::build(window, cx, move |menu, _window, _cx| {
             menu.key_context("AddContextMenu")
                 .item(
@@ -7321,6 +7332,19 @@ impl ThreadView {
                             }
                         }),
                 )
+                .when_some(ssh_menu, |menu, (builder, thread)| {
+                    menu.submenu_with_colored_icon(
+                        ui::t("SSH Servers"),
+                        IconName::Server,
+                        Color::Muted,
+                        move |menu, _, cx| {
+                            let Some(workspace) = workspace.upgrade() else {
+                                return menu;
+                            };
+                            builder(menu, &workspace, thread, cx)
+                        },
+                    )
+                })
                 .when(!available_skills.is_empty(), |this| {
                     this.submenu_with_colored_icon(
                         ui::t("Skills"),

@@ -1,3 +1,4 @@
+mod wizard;
 use super::*;
 use database_core::{Actor, Request, Risk, Session};
 use futures::{StreamExt as _, channel::mpsc};
@@ -8,7 +9,6 @@ use std::{
     time::Duration,
 };
 use tempfile::NamedTempFile;
-use zeroize::Zeroizing;
 
 const FAILED: &str = "Could not export query results";
 const CANCELLED: &str = "Export cancelled";
@@ -44,7 +44,7 @@ impl Drop for Progress {
 }
 
 impl Progress {
-    fn start(cx: &mut Context<Console>) -> Self {
+    fn start<T: 'static>(cx: &mut Context<T>) -> Self {
         let pulse = cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor()
@@ -96,7 +96,7 @@ impl Progress {
     }
 }
 
-pub(super) fn new_file(path: &Path) -> TransferResult<NamedTempFile> {
+pub(in crate::console) fn new_file(path: &Path) -> TransferResult<NamedTempFile> {
     if path.symlink_metadata().is_ok() {
         return Err(t("Choose a new file. Existing files cannot be replaced."));
     }
@@ -113,7 +113,7 @@ fn publish(
     persist_new(file, path)
 }
 
-pub(super) fn persist_new(file: NamedTempFile, path: &Path) -> TransferResult<()> {
+pub(in crate::console) fn persist_new(file: NamedTempFile, path: &Path) -> TransferResult<()> {
     file.persist_noclobber(path).map_err(|error| {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
             t("Choose a new file. Existing files cannot be replaced.")
@@ -240,6 +240,115 @@ async fn stage(
     Ok(file)
 }
 
+struct FileExport {
+    session: Session,
+    operation: Operation,
+    page: Arc<Page>,
+    format: Format,
+    signal: Signal,
+    audit: std::path::PathBuf,
+    credential: bool,
+}
+
+impl FileExport {
+    async fn save(
+        self,
+        path: std::path::PathBuf,
+        check: impl Fn(&gpui::AsyncApp) -> TransferResult<()>,
+        cx: &mut gpui::AsyncApp,
+    ) -> TransferResult<u64> {
+        let Self {
+            session,
+            operation,
+            page,
+            format,
+            signal,
+            audit,
+            credential,
+        } = self;
+        check(cx)?;
+        let file = cx
+            .background_spawn({
+                let path = path.clone();
+                async move { new_file(&path) }
+            })
+            .await?;
+        let secret = cx
+            .update(|cx| crate::read_secret(&session, credential, cx))
+            .await
+            .map_err(|error| {
+                for message in [
+                    t("Saved credential missing. Edit the data source"),
+                    t("Invalid credential encoding"),
+                    t("Cannot read system credentials"),
+                ] {
+                    if message == error.to_string() {
+                        return message;
+                    }
+                }
+                t(STALE)
+            })?;
+        check(cx)?;
+        let (sender, receiver) = mpsc::channel(1);
+        let database = Tokio::spawn_result(cx, {
+            let session = session.clone();
+            let original = page.clone();
+            let operation = operation.clone();
+            let cancelled = signal.cancelled.clone();
+            async move {
+                Request::prepare(session, Actor::User, operation, audit)
+                    .await?
+                    .stream_export(secret, &original, cancelled, sender)
+                    .await
+            }
+        });
+        let writer = cx.background_spawn(stage(
+            file,
+            session.clone(),
+            page.export_columns(session.source().engine),
+            format,
+            signal.clone(),
+            receiver,
+        ));
+        let (read, written) = futures::join!(database, writer);
+        let receipt = match read {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                written?;
+                return Err(export_message(&error));
+            }
+        };
+        let count = receipt.rows();
+        let publication = async {
+            let file = written?;
+            check(cx)?;
+            if signal.rows.load(Ordering::Acquire) != count {
+                return Err(t("Incomplete result data"));
+            }
+            cx.background_spawn({
+                let session = session.clone();
+                let signal = signal.clone();
+                async move { publish(file, &path, &signal, &session) }
+            })
+            .await
+        }
+        .await;
+        let published = publication.is_ok();
+        if Tokio::spawn_result(cx, receipt.finish(published))
+            .await
+            .is_err()
+        {
+            return Err(if published {
+                t("File saved, but the export audit could not be completed.")
+            } else {
+                t("Cannot write database audit log")
+            });
+        }
+        publication?;
+        Ok(count)
+    }
+}
+
 impl Console {
     pub(super) fn can_export_all(&self) -> bool {
         if self.execution.manual() {
@@ -256,6 +365,10 @@ impl Console {
                 .lines()
                 .next()
                 .is_some_and(|line| line.trim().ends_with("/_search")),
+            (_, Operation::Browse { .. }) if self.source.engine.is_sql() => self
+                .page
+                .as_ref()
+                .is_some_and(|page| page.table_origin.is_some()),
             _ => self.sql_result(),
         }
     }
@@ -292,17 +405,27 @@ impl Console {
                 t("Re-run this search in a snapshot, retaining from and ignoring page size."),
                 text,
             ),
-            Operation::Browse { object, .. } => {
-                (t("Read the entire table on a separate connection."), object)
-            }
+            Operation::Browse { object, .. } => (
+                if page
+                    .table_view
+                    .as_ref()
+                    .is_some_and(|view| !view.filters.is_empty())
+                {
+                    t("Read all matching rows on a separate connection.")
+                } else {
+                    t("Read the entire table on a separate connection.")
+                },
+                object,
+            ),
             Operation::Query(text) => (
                 t("Run the original query again, including any LIMIT clause."),
                 text,
             ),
             _ => return,
         };
+        let applied = super::super::browse::summary(&page);
         let message = format!(
-            "{}\n{label}\n{}\n\n{query}",
+            "{}\n{label}\n{}\n\n{query}\n{applied}",
             self.target(),
             t("Results may have changed since the preview. Only a new file can be created.")
         );
@@ -313,8 +436,6 @@ impl Console {
             &[t("Cancel"), t("Choose file…")],
             cx,
         );
-        let provider = crate::credentials(cx);
-        let app = cx.to_async();
         #[cfg(test)]
         let audit = cx.global::<crate::tests::Audit>().0.clone();
         #[cfg(not(test))]
@@ -356,83 +477,18 @@ impl Console {
                     return Ok(None);
                 };
                 check(cx)?;
-                let file = cx
-                    .background_spawn({
-                        let path = path.clone();
-                        async move { new_file(&path) }
-                    })
-                    .await?;
-                let secret = if credential {
-                    let stored = provider
-                        .read_credentials(&session.configured_source().credential_key(), &app)
-                        .await
-                        .map_err(|_| t("Cannot read system credentials"))?
-                        .ok_or_else(|| t("Saved credential missing. Edit the data source"))?;
-                    Zeroizing::new(
-                        String::from_utf8(stored.1)
-                            .map_err(|_| t("Invalid credential encoding"))?,
-                    )
-                } else {
-                    Zeroizing::default()
-                };
-                check(cx)?;
-                let (sender, receiver) = mpsc::channel(1);
-                let database = Tokio::spawn_result(cx, {
-                    let session = session.clone();
-                    let original = page.clone();
-                    let operation = operation.clone();
-                    let cancelled = signal.cancelled.clone();
-                    async move {
-                        Request::prepare(session, Actor::User, operation, audit)
-                            .await?
-                            .stream_export(secret, &original, cancelled, sender)
-                            .await
-                    }
-                });
-                let writer = cx.background_spawn(stage(
-                    file,
-                    session.clone(),
-                    page.export_columns(session.source().engine),
+                FileExport {
+                    session: session.clone(),
+                    operation: operation.clone(),
+                    page: page.clone(),
                     format,
-                    signal.clone(),
-                    receiver,
-                ));
-                let (read, written) = futures::join!(database, writer);
-                let receipt = match read {
-                    Ok(receipt) => receipt,
-                    Err(error) => {
-                        written?;
-                        return Err(export_message(&error));
-                    }
-                };
-                let count = receipt.rows();
-                let publication = async {
-                    let file = written?;
-                    check(cx)?;
-                    if signal.rows.load(Ordering::Acquire) != count {
-                        return Err(t("Incomplete result data"));
-                    }
-                    cx.background_spawn({
-                        let session = session.clone();
-                        let signal = signal.clone();
-                        async move { publish(file, &path, &signal, &session) }
-                    })
-                    .await
+                    signal: signal.clone(),
+                    audit,
+                    credential,
                 }
-                .await;
-                let published = publication.is_ok();
-                if Tokio::spawn_result(cx, receipt.finish(published))
-                    .await
-                    .is_err()
-                {
-                    return Err(if published {
-                        t("File saved, but the export audit could not be completed.")
-                    } else {
-                        t("Cannot write database audit log")
-                    });
-                }
-                publication?;
-                Ok(Some(count))
+                .save(path, check, cx)
+                .await
+                .map(Some)
             }
             .await;
             view.update(cx, |view, cx| view.finish_export(result, cx))
@@ -621,6 +677,10 @@ mod tests {
         let workspace = panel
             .read_with(cx, |panel, _| panel.workspace.upgrade())
             .expect("workspace");
+        // Match open_at: the preview and its subsequent export belong to one native session.
+        let _binding = panel
+            .update(cx, |panel, _| panel.bind_query(source))
+            .expect("native target");
         let page = cx
             .update(|window, cx| {
                 DatabasePanel::run(panel.clone(), source.clone(), op.clone(), window, cx)

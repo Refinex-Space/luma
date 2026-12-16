@@ -10,6 +10,92 @@ pub(super) struct SessionDetails {
 }
 
 impl ThreadView {
+    pub(super) fn render_full_access_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let thread = self.as_native_thread(cx)?.read(cx);
+        let enabled = thread.full_access_enabled(cx);
+        let available = thread.can_enable_full_access(cx);
+        let (label, icon, color, tooltip) = if enabled {
+            (
+                ui::t("Full Access"),
+                IconName::LockOff,
+                Color::Warning,
+                ui::t("Restore default permissions for this thread"),
+            )
+        } else {
+            (
+                ui::t("Default Permissions"),
+                IconName::UserCheck,
+                Color::Muted,
+                if available {
+                    ui::t("Enable full access for this thread")
+                } else {
+                    ui::t("Full access requires a trusted local project that is not shared.")
+                },
+            )
+        };
+        Some(
+            Button::new("thread-full-access", label)
+                .label_size(LabelSize::Small)
+                .start_icon(Icon::new(icon).size(IconSize::Small).color(color))
+                .color(color)
+                .when(enabled, |button| {
+                    button.style(ButtonStyle::Tinted(TintColor::Warning))
+                })
+                .aria_label(label)
+                .aria_description(tooltip)
+                .tooltip(Tooltip::text(tooltip))
+                .tab_index(0isize)
+                .disabled(!available)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_full_access(window, cx)))
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn toggle_full_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.as_native_thread(cx) else {
+            return;
+        };
+        if thread.read(cx).full_access_enabled(cx) {
+            thread.update(cx, |thread, cx| thread.revoke_full_access(cx));
+            self.message_editor.focus_handle(cx).focus(window, cx);
+            return;
+        }
+        if !self.owns_composer(cx) {
+            return;
+        }
+        let Some(request) = thread.update(cx, |thread, cx| thread.request_full_access(cx)) else {
+            return;
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            ui::t("Enable full access for this thread?"),
+            Some(ui::t("Luma Agent can run commands, change or delete files, and use MCP tools to send data or change external systems. It can access specific hosts and write to selected folders outside the project, including their contents. Without a sandbox, commands can have wider access.\n\nOnly new tool calls in this thread are affected. Deny rules, required confirmations and requests to remove sandbox limits still apply.")),
+            &[
+                gpui::PromptButton::cancel(ui::t("Cancel")),
+                gpui::PromptButton::new(ui::t("Enable Full Access")),
+            ],
+            cx,
+        );
+        let thread = thread.downgrade();
+        cx.spawn(async move |this, cx| {
+            let approved = matches!(answer.await, Ok(1))
+                && this
+                    .update(cx, |this, cx| {
+                        this.owns_composer(cx)
+                            && this
+                                .as_native_thread(cx)
+                                .is_some_and(|current| current.entity_id() == thread.entity_id())
+                    })
+                    .unwrap_or(false);
+            if let Some(thread) = thread.upgrade() {
+                thread.update(cx, |thread, cx| {
+                    thread.resolve_full_access(request, approved, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn toggle_details(&mut self, cx: &mut Context<Self>) {
         if self.details.take().is_none() {
             self.checks.visible = None;

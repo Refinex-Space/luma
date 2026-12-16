@@ -70,9 +70,9 @@ async function waitFor(label, probe) {
     throw new Error(`${label} did not become ready`);
 }
 
-async function test(name) {
+async function test(name, filter = `route_tests::live_routes_${name}`) {
     cargo = spawn("cargo", [
-        "test", "--locked", "-p", "database_core", "--lib", `route_tests::live_routes_${name}`,
+        "test", "--locked", "-p", "database_core", "--lib", filter,
         "--", "--ignored",
     ], { cwd: root, env, stdio: ["ignore", "pipe", "inherit"] });
     let result = "";
@@ -119,6 +119,7 @@ async function cluster() {
     });
     env.LUMA_DATABASE_TEST_CLUSTER_PORTS = ports.join(",");
     await test("cluster");
+    await test("cluster key workflow", "redis_driver::key::tests::live_routes_cluster_key_workbench");
 }
 
 async function mappedPort(id, port) {

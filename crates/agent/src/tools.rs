@@ -24,6 +24,7 @@ mod read_file_tool;
 mod rename_tool;
 mod skill_tool;
 mod spawn_agent_tool;
+mod ssh_tool;
 mod symbol_locator;
 mod terminal_tool;
 mod tool_permissions;
@@ -93,6 +94,7 @@ pub use read_file_tool::*;
 pub use rename_tool::*;
 pub use skill_tool::*;
 pub use spawn_agent_tool::*;
+pub use ssh_tool::*;
 pub use symbol_locator::*;
 
 pub use terminal_tool::*;
@@ -221,6 +223,7 @@ tools! {
     RenameTool,
     SkillTool,
     SpawnAgentTool,
+    SshTool,
     TerminalTool,
     WebSearchTool,
     WriteFileTool,
@@ -276,6 +279,7 @@ mod tests {
         let forbidden = [
             BrowserTool::NAME,
             DatabaseTool::NAME,
+            SshTool::NAME,
             FetchTool::NAME,
             TerminalTool::NAME,
             DiagnosticsTool::NAME,

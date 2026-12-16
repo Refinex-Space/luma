@@ -16,6 +16,7 @@ pub(super) struct Search {
 }
 
 pub(super) enum DefinitionAt {
+    DraftName(String),
     RoutineKind(String),
     SearchHit {
         origin: database_core::Session,

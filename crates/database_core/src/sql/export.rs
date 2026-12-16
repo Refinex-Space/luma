@@ -1,4 +1,4 @@
-use super::{headers, is_binary, is_numeric, open_mysql, open_postgres, open_sqlite, quote};
+use super::{headers, is_binary, is_numeric, open_mysql, open_postgres, open_sqlite, table_view};
 use crate::{Actor, CAPACITY, Engine, Operation, Page, Request, Risk, Session};
 use anyhow::{Result, anyhow, bail, ensure};
 use futures::{SinkExt as _, TryStreamExt as _, channel::mpsc, stream::BoxStream};
@@ -135,21 +135,45 @@ impl Stream {
         Ok(())
     }
 
-    async fn run(&mut self, sql: &str, secret: &str) -> Result<u64> {
+    async fn run(
+        &mut self,
+        operation: &Operation,
+        secret: &str,
+        origin: Option<&table_view::Origin>,
+    ) -> Result<u64> {
         self.check()?;
         let endpoint = crate::transport::open(self.session.source()).await?;
         self.check()?;
         macro_rules! read {
-            ($connection:ident, $decode:expr) => {{
+            ($connection:ident, $driver:ident, $decode:expr) => {{
                 self.check()?;
-                let columns = headers($connection.prepare(sql).await?.columns())?;
+                let plan = if let Some(origin) = origin {
+                    let plan = table_view::Plan::$driver(
+                        &mut $connection, endpoint.source.engine, &origin.object, &origin.view,
+                    ).await?;
+                    origin.check_schema(&plan)?;
+                    Some(plan)
+                } else {
+                    None
+                };
+                let statement = match (operation, &plan) {
+                    (Operation::Query(sql), None) => sql.as_str(),
+                    (Operation::Browse { .. }, Some(plan)) => plan.sql.as_str(),
+                    _ => bail!(table_view::CHANGED),
+                };
+                let columns = headers($connection.prepare(statement).await?.columns())?;
                 ensure!(
                     columns == self.expected,
                     Rejected("Result columns changed. Run the query again.")
                 );
                 self.check()?;
                 // Fetch in text protocol so DECIMAL, date/time and JSON values keep their precision.
-                self.read($connection.fetch(sql), $decode).await
+                let rows = if let Some(plan) = &plan {
+                    table_view::fetch!($connection, plan)
+                } else {
+                    $connection.fetch(statement)
+                };
+                self.read(rows, $decode).await
             }};
         }
         match endpoint.source.engine {
@@ -167,7 +191,7 @@ impl Stream {
                                 .is_some_and(|cancel| !cancel.load(Ordering::Acquire))
                     });
                 connection.execute("BEGIN").await?;
-                read!(connection, |row, index| {
+                read!(connection, sqlite, |row, index| {
                     let raw = row.try_get_raw(index)?;
                     match raw.type_info().name() {
                         "INTEGER" => Ok(row.try_get::<i64, _>(index)?.to_string()),
@@ -182,7 +206,7 @@ impl Stream {
                 connection
                     .execute("SET LOCAL statement_timeout = 900000")
                     .await?;
-                read!(connection, |row, index| utf8(
+                read!(connection, postgres, |row, index| utf8(
                     row.try_get_raw(index)?
                         .as_bytes()
                         .map_err(sqlx::Error::Decode)?
@@ -198,7 +222,7 @@ impl Stream {
                     })
                     .await?;
                 connection.execute("START TRANSACTION READ ONLY").await?;
-                read!(connection, |row, index| utf8(
+                read!(connection, mysql, |row, index| utf8(
                     row.try_get_unchecked::<&[u8], _>(index)?
                 ))
             }
@@ -261,20 +285,15 @@ impl Request {
                 .await
             }
             _ => {
-                let sql = match &self.operation {
-                    Operation::Query(sql) => sql.clone(),
-                    Operation::Browse { object, .. } => {
-                        format!("SELECT * FROM {}", quote(source.engine, object)?)
-                    }
-                    _ => bail!(Rejected("Only read-only results can be exported in full")),
-                };
                 let mut stream = Stream {
                     session: self.session.clone(),
                     cancel: cancel.clone(),
                     expected,
                     output,
                 };
-                stream.run(&sql, secret).await
+                stream
+                    .run(&self.operation, secret, original.table_origin.as_ref())
+                    .await
             }
         }
     }
@@ -287,6 +306,10 @@ impl Request {
         output: mpsc::Sender<Page>,
     ) -> Result<ExportReceipt> {
         let source = self.session.source();
+        if let Err(error) = table_view::Origin::check(&self.session, &self.operation, original) {
+            self.record("export-denied").await?;
+            return Err(error);
+        }
         if self.actor != Actor::User
             || self.risk != Risk::Read
             || (source.engine == Engine::Redis
@@ -401,7 +424,13 @@ mod tests {
             object: "ledger".into(),
             offset: 200,
         };
-        let names = Page::new(&["id", "note"]);
+        let names = prepare(browse.clone())
+            .await?
+            .execute(Zeroizing::default(), false)
+            .await?;
+        assert_eq!(names.columns, ["id", "note"]);
+        assert_eq!(names.table_view, Some(crate::TableView::default()));
+        assert!(names.table_origin.is_some());
         let (sender, mut receiver) = mpsc::channel(1);
         let job = prepare(browse.clone()).await?.stream_export(
             Zeroizing::default(),

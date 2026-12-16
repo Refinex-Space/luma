@@ -1146,3 +1146,8 @@ ToggleFileFinder	切换文件查找器
 ToggleSplitDiff	切换并排差异视图
 context_menu_preview	上下文菜单预览
 icon_theme_selector	图标主题选择器
+servers	服务器
+NewServer	新建服务器
+QuickConnect	快速连接
+OpenTransfers	打开传输队列
+NewGroup	新建分组

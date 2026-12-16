@@ -17,7 +17,21 @@ use std::{
 use ui::{ContextMenu, PopoverMenu, prelude::*, t};
 use util::ResultExt as _;
 
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+const MAX_FILE_ROWS: usize = 10_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Destination {
+    Unmapped,
+    Skip,
+    Column(String),
+}
+
 pub(super) struct Batch {
+    data: Rows,
+    table: Table,
+    mapping: Vec<Destination>,
+    offset: usize,
     target: BoundSource,
     statement: String,
     object: String,
@@ -91,6 +105,10 @@ fn parse_json(text: &str) -> Result<Rows> {
         .keys()
         .cloned()
         .collect();
+    ensure!(
+        records.len() <= MAX_FILE_ROWS && columns.len() <= 64,
+        "Import up to 10000 rows with 64 columns"
+    );
     let mut values = Vec::new();
     for JsonRow(row) in records {
         ensure!(
@@ -128,7 +146,15 @@ fn parse_csv(text: &str) -> Result<Rows> {
         .collect();
     let mut values = Vec::new();
     for record in reader.records() {
+        ensure!(
+            values.len() < MAX_FILE_ROWS,
+            "Import up to 10000 rows with 64 columns"
+        );
         let record = record.map_err(|_| anyhow::anyhow!("Invalid CSV row"))?;
+        ensure!(
+            record.len() <= 64,
+            "Import up to 10000 rows with 64 columns"
+        );
         values.push(record.iter().map(quoted).collect::<Result<Vec<_>>>()?);
     }
     Ok(Rows { columns, values })
@@ -200,31 +226,266 @@ fn prepare(source: &Source, table: &Table, rows: Rows) -> Result<(String, usize)
     Ok((statement, values.len()))
 }
 
-fn from_file(source: &Source, table: &Table, path: &Path) -> Result<(String, usize)> {
-    ensure!(path.is_file(), "Select a regular file up to 16 KiB");
+fn from_file(path: &Path) -> Result<Rows> {
+    ensure!(path.is_file(), "Choose a regular UTF-8 file up to 1 MiB");
     let file = File::open(path).map_err(|_| anyhow::anyhow!("Cannot open import file"))?;
     let info = file
         .metadata()
         .map_err(|_| anyhow::anyhow!("Cannot open import file"))?;
     ensure!(
-        info.is_file() && info.len() <= MAX_CELL as u64,
-        "Select a regular file up to 16 KiB"
+        info.is_file() && info.len() <= MAX_FILE_BYTES as u64,
+        "Choose a regular UTF-8 file up to 1 MiB"
     );
     let mut text = String::new();
-    file.take(MAX_CELL as u64 + 1)
+    file.take(MAX_FILE_BYTES as u64 + 1)
         .read_to_string(&mut text)
         .map_err(|_| anyhow::anyhow!("Expected a UTF-8 file"))?;
-    ensure!(text.len() <= MAX_CELL, "Select a regular file up to 16 KiB");
+    ensure!(
+        text.len() <= MAX_FILE_BYTES,
+        "Choose a regular UTF-8 file up to 1 MiB"
+    );
     let text = text.trim_start_matches('\u{feff}');
     let rows = match path.extension().and_then(|part| part.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("csv") => parse_csv(text)?,
         Some(ext) if ext.eq_ignore_ascii_case("json") => parse_json(text)?,
         _ => bail!("Choose a CSV or JSON file"),
     };
-    prepare(source, table, rows)
+    let mut seen = BTreeSet::new();
+    ensure!(
+        !rows.values.is_empty() && !rows.columns.is_empty() && rows.columns.len() <= 64,
+        "Import up to 10000 rows with 64 columns"
+    );
+    ensure!(
+        rows.columns.iter().all(|key| !key.trim().is_empty()
+            && key.len() <= 512
+            && !key.chars().any(char::is_control)
+            && seen.insert(key)),
+        "Unknown or duplicate import column"
+    );
+    Ok(rows)
+}
+
+impl Batch {
+    fn map_by_name(rows: &Rows, table: &Table) -> Vec<Destination> {
+        rows.columns
+            .iter()
+            .map(|name| {
+                if table.columns.iter().any(|(column, _)| column == name) {
+                    Destination::Column(name.clone())
+                } else {
+                    Destination::Unmapped
+                }
+            })
+            .collect()
+    }
+
+    fn rebuild(&mut self) -> Result<()> {
+        self.count = 0;
+        self.statement.clear();
+        let (statement, count) =
+            self.data
+                .statement(&self.target.source, &self.table, &self.mapping, self.offset)?;
+        self.statement = statement;
+        self.count = count;
+        Ok(())
+    }
+}
+
+impl Rows {
+    fn statement(
+        &self,
+        source: &Source,
+        table: &Table,
+        mapping: &[Destination],
+        offset: usize,
+    ) -> Result<(String, usize)> {
+        ensure!(
+            mapping.len() == self.columns.len() && !mapping.contains(&Destination::Unmapped),
+            "Map or skip each source column"
+        );
+        let selected = mapping
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| match d {
+                Destination::Column(name) => Some((i, name)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        ensure!(!selected.is_empty(), "Select at least one column");
+        let columns = selected
+            .iter()
+            .map(|(_, name)| (*name).clone())
+            .collect::<Vec<_>>();
+        let mut values = Vec::new();
+        let mut bytes =
+            32 + table.name.len() + columns.iter().map(|name| name.len() + 4).sum::<usize>();
+        for row in self.values.iter().skip(offset).take(100) {
+            let fields = selected
+                .iter()
+                .map(|(index, _)| row.get(*index).cloned().context("Invalid CSV row"))
+                .collect::<Result<Vec<_>>>()?;
+            bytes += fields.iter().map(|field| field.len() + 2).sum::<usize>() + 4;
+            if bytes > MAX_CELL && !values.is_empty() {
+                break;
+            }
+            values.push(fields);
+        }
+        prepare(source, table, Rows { columns, values })
+    }
 }
 
 impl SchemaView {
+    fn review_mapping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview = None;
+        self.status = None;
+        let Some(batch) = &mut self.batch else { return };
+        match batch.rebuild() {
+            Ok(()) => {
+                self.error = None;
+                let total = batch.data.values.len();
+                self.status = Some(format!(
+                    "{} · {}–{} / {} {}",
+                    t("Import preview"),
+                    batch.offset + 1,
+                    batch.offset + batch.count,
+                    total,
+                    t("rows")
+                ));
+                self.preview = Some(preview(batch.statement.clone(), window, cx));
+            }
+            Err(error) => self.error = Some(t(&error.to_string()).to_owned()),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn mapping(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let batch = self.batch.as_ref()?;
+        let mut names = v_flex()
+            .id("import-fields")
+            .max_h(rems(10.))
+            .overflow_y_scroll()
+            .gap_1();
+        let disabled = batch.offset > 0;
+        for (index, (name, target)) in batch.data.columns.iter().zip(&batch.mapping).enumerate() {
+            let label = match target {
+                Destination::Column(name) => name.clone(),
+                Destination::Skip => t("Skip column").to_owned(),
+                Destination::Unmapped => t("Select column").to_owned(),
+            };
+            let view = cx.weak_entity();
+            let choices = batch.table.columns.clone();
+            let sample = batch
+                .data
+                .values
+                .get(batch.offset)
+                .and_then(|row| row.get(index))
+                .cloned()
+                .unwrap_or_default();
+            names = names.child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(name.clone()).single_line().truncate()),
+                    )
+                    .child(
+                        Icon::new(IconName::ArrowRight)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            PopoverMenu::new(("column-destination", index))
+                                .trigger(
+                                    Button::new(("column-choice", index), label)
+                                        .disabled(disabled)
+                                        .label_size(LabelSize::Small)
+                                        .end_icon(Icon::new(IconName::ChevronDown)),
+                                )
+                                .menu(move |window, cx| {
+                                    Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                                        let change = |target: Destination| {
+                                            let view = view.clone();
+                                            move |window: &mut Window, cx: &mut App| {
+                                                view.update(cx, |this, cx| {
+                                                    if let Some(batch) = &mut this.batch
+                                                        && batch.offset == 0
+                                                        && let Some(mapping) =
+                                                            batch.mapping.get_mut(index)
+                                                    {
+                                                        *mapping = target.clone();
+                                                        this.review_mapping(window, cx);
+                                                    }
+                                                })
+                                                .log_err();
+                                            }
+                                        };
+                                        menu = menu
+                                            .entry(
+                                                t("Skip column"),
+                                                None,
+                                                change(Destination::Skip),
+                                            )
+                                            .separator();
+                                        for (name, kind) in &choices {
+                                            menu = menu.entry(
+                                                format!("{name} · {kind}"),
+                                                None,
+                                                change(Destination::Column(name.clone())),
+                                            );
+                                        }
+                                        menu
+                                    }))
+                                }),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(sample)
+                                .single_line()
+                                .truncate()
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                    ),
+            );
+        }
+        Some(
+            v_flex()
+                .flex_none()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .border_b_1()
+                .border_color(cx.theme().colors().border)
+                .child(
+                    h_flex().w_full().gap_2().children(
+                        [t("File column"), t("Table column"), t("Sample value")]
+                            .into_iter()
+                            .map(|label| {
+                                div().flex_1().child(
+                                    Label::new(label).size(LabelSize::Small).color(Color::Muted),
+                                )
+                            }),
+                    ),
+                )
+                .child(names)
+                .when(batch.data.values.len() > batch.count, |view| {
+                    view.child(
+                        Label::new(t(
+                            "Review each batch separately. Completed batches remain committed.",
+                        ))
+                        .size(LabelSize::Small)
+                        .color(Color::Warning),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.selected.clone() else {
             return;
@@ -243,28 +504,44 @@ impl SchemaView {
             multiple: false,
             prompt: Some(t("Choose a CSV or JSON file").into()),
         });
+        self.read_import(
+            target,
+            name,
+            async move { Ok(dialog.await??.and_then(|paths| paths.into_iter().next())) },
+            window,
+            cx,
+        );
+    }
+
+    fn read_import(
+        &mut self,
+        target: Result<BoundSource>,
+        name: String,
+        file: impl std::future::Future<Output = Result<Option<std::path::PathBuf>>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result: Result<Option<Batch>> = async {
-                let Some(paths) = dialog.await?? else {
-                    return Ok(None);
-                };
-                let Some(file) = paths.into_iter().next() else {
+                let Some(file) = file.await? else {
                     return Ok(None);
                 };
                 let target = target?;
                 let expected = target.describe(name.clone(), cx).await?;
                 let table = Table::parse(name.clone(), expected.clone())?;
-                let source = target.source.clone();
-                let (statement, count) = cx
-                    .background_spawn(async move { from_file(&source, &table, &file) })
-                    .await?;
+                let data = cx.background_spawn(async move { from_file(&file) }).await?;
                 cx.update(|_, cx| target.check(cx))??;
+                let mapping = Batch::map_by_name(&data, &table);
                 Ok(Some(Batch {
                     target,
+                    data,
+                    table,
+                    mapping,
+                    offset: 0,
                     object: name,
                     expected,
-                    statement,
-                    count,
+                    statement: String::new(),
+                    count: 0,
                 }))
             }
             .await;
@@ -272,14 +549,8 @@ impl SchemaView {
                 this.task = None;
                 match result {
                     Ok(Some(batch)) => {
-                        this.status = Some(format!(
-                            "{} · {} {}",
-                            t("Import preview"),
-                            batch.count,
-                            t("rows")
-                        ));
-                        this.preview = Some(preview(batch.statement.clone(), window, cx));
                         this.batch = Some(batch);
+                        this.review_mapping(window, cx);
                     }
                     Ok(None) => {}
                     Err(error) => this.error = Some(t(&error.to_string()).to_owned()),
@@ -295,7 +566,14 @@ impl SchemaView {
         if self.task.is_some() {
             return;
         }
-        let Some(batch) = self.batch.take() else {
+        if self
+            .batch
+            .as_ref()
+            .is_none_or(|batch| batch.statement.is_empty())
+        {
+            return;
+        }
+        let Some(mut batch) = self.batch.take() else {
             return;
         };
         self.error = None;
@@ -308,22 +586,30 @@ impl SchemaView {
         let task = DatabasePanel::run_import(
             self.panel.clone(),
             self.source.clone(),
-            batch.statement,
-            batch.object,
-            batch.expected,
+            batch.statement.clone(),
+            batch.object.clone(),
+            batch.expected.clone(),
             count,
             window,
             cx,
         );
-        self.task = Some(cx.spawn(async move |this, cx| {
+        self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.task = None;
-                this.status = None;
+                this.status = (batch.offset > 0)
+                    .then(|| format!("{} · {}", t("Rows imported"), batch.offset));
                 match result {
                     Ok(page) if page.affected == count => {
-                        this.status = Some(format!("{} · {count}", t("Rows imported")));
+                        batch.offset += batch.count;
                         this.preview = None;
+                        if batch.offset < batch.data.values.len() {
+                            this.batch = Some(batch);
+                            this.review_mapping(window, cx);
+                        } else {
+                            this.status =
+                                Some(format!("{} · {}", t("Rows imported"), batch.offset));
+                        }
                     }
                     Ok(page) => {
                         this.error = Some(format!(
@@ -391,13 +677,18 @@ impl SchemaView {
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.choose_file(window, cx))),
             )
-            .when(self.batch.is_some(), |bar| {
-                bar.child(
-                    Button::new("apply-import", t("Review import"))
-                        .style(ButtonStyle::Filled)
-                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                )
-            })
+            .when(
+                self.batch
+                    .as_ref()
+                    .is_some_and(|batch| !batch.statement.is_empty()),
+                |bar| {
+                    bar.child(
+                        Button::new("apply-import", t("Review import"))
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    )
+                },
+            )
     }
 }
 
@@ -422,6 +713,60 @@ fn table_choices(
         });
     }
     menu
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn visual_import(
+    panel: &gpui::Entity<DatabasePanel>,
+    source: &Source,
+    workspace: &gpui::Entity<workspace::Workspace>,
+    cx: &mut gpui::HeadlessAppContext,
+    handle: gpui::AnyWindowHandle,
+    output: &Path,
+) -> Result<()> {
+    use crate::search::visual::{capture, pump};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("orders.csv");
+    std::fs::write(&file, "id,customer_id,total\n101,25,39.90\n102,26,90.00")?;
+    cx.update_window(handle, |_, window, cx| {
+        super::open_with_table(
+            panel.clone(),
+            source.clone(),
+            super::Mode::Import,
+            Some("orders".into()),
+            window,
+            cx,
+        );
+    })?;
+    pump(cx, |cx| {
+        workspace
+            .read(cx)
+            .active_item_as::<SchemaView>(cx)
+            .is_some_and(|view| view.read(cx).task.is_none())
+    })?;
+    let view = workspace
+        .read_with(&*cx, |workspace, cx| {
+            workspace.active_item_as::<SchemaView>(cx)
+        })
+        .context("Missing import wizard")?;
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            let target = BoundSource::new(panel.clone(), source.clone(), cx);
+            view.read_import(
+                target,
+                "orders".into(),
+                async move { Ok(Some(file)) },
+                window,
+                cx,
+            );
+        })
+    })?;
+    pump(cx, |cx| view.read(cx).task.is_none())?;
+    ensure!(
+        view.read_with(&*cx, |view, _| view.preview.is_some()),
+        "Missing import preview"
+    );
+    capture(cx, handle, output, "import-wizard")
 }
 
 #[cfg(test)]
@@ -473,6 +818,25 @@ mod tests {
         ] {
             assert!(prepare(&source, &table, parse_csv(text)?).is_err());
         }
+        let renamed = parse_csv("code,unused,book\n1,secret,one")?;
+        assert!(
+            renamed
+                .statement(&source, &table, &Batch::map_by_name(&renamed, &table), 0)
+                .is_err()
+        );
+        let mapping = vec![
+            Destination::Column("id".into()),
+            Destination::Skip,
+            Destination::Column("title".into()),
+        ];
+        let (sql, _) = renamed.statement(&source, &table, &mapping, 0)?;
+        assert!(!sql.contains("secret") && sql.contains("one"));
+        let many = Rows {
+            columns: renamed.columns,
+            values: vec![vec!["1".into(), "2".into(), "3".into()]; 103],
+        };
+        assert_eq!(many.statement(&source, &table, &mapping, 0)?.1, 100);
+        assert_eq!(many.statement(&source, &table, &mapping, 100)?.1, 3);
         table.has_trigger = true;
         assert!(prepare(&source, &table, parse_csv("title\nbook")?).is_err());
         Ok(())

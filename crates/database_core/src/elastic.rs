@@ -1,3 +1,4 @@
+pub mod discover;
 mod export;
 pub(crate) use export::stream_export;
 
@@ -423,6 +424,8 @@ fn catalog(bytes: &[u8], filter: &str, cursor: u64, selected: &str) -> Result<Pa
 
 #[derive(Deserialize)]
 struct Document {
+    #[serde(rename = "_index")]
+    index: Option<String>,
     #[serde(rename = "_id")]
     id: String,
     #[serde(rename = "_seq_no")]
@@ -444,14 +447,20 @@ fn documents(bytes: &[u8], offset: Option<u64>) -> Result<Page> {
         hits: Hits,
         took: u64,
         timed_out: bool,
+        terminated_early: Option<bool>,
         #[serde(rename = "_shards")]
         shards: Value,
     }
     let mut page = Page::new(&["_id", "_seq_no", "_primary_term", "_source"]);
     let documents = if let Some(start) = offset {
         let result: SearchResult = serde_json::from_slice(bytes)?;
+        let shards = result.shards.get("total").and_then(Value::as_u64);
         ensure!(
-            !result.timed_out && result.shards.get("failed").and_then(Value::as_u64) == Some(0),
+            !result.timed_out
+                && result.terminated_early != Some(true)
+                && shards.is_some_and(|count| count > 0)
+                && shards == result.shards.get("successful").and_then(Value::as_u64)
+                && result.shards.get("failed").and_then(Value::as_u64) == Some(0),
             "Incomplete search results"
         );
         let total = result
@@ -459,12 +468,24 @@ fn documents(bytes: &[u8], offset: Option<u64>) -> Result<Page> {
             .total
             .get("value")
             .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let relation = if result.hits.total.get("relation").and_then(Value::as_str) == Some("gte") {
-            "≥"
-        } else {
-            ""
+            .ok_or_else(|| anyhow::anyhow!("Incomplete search results"))?;
+        let lower_bound = match result.hits.total.get("relation").and_then(Value::as_str) {
+            Some("gte") => true,
+            Some("eq") => false,
+            _ => bail!("Incomplete search results"),
         };
+        let relation = if lower_bound { "≥" } else { "" };
+        let hits = &result.hits.hits;
+        let index = hits
+            .first()
+            .and_then(|hit| hit.index.clone())
+            .filter(|index| hits.iter().all(|hit| hit.index.as_ref() == Some(index)));
+        page.elastic = Some(discover::Summary::Search {
+            index,
+            total,
+            lower_bound,
+            took_ms: result.took,
+        });
         if let Some(label) = page.columns.last_mut() {
             *label = format!("_source · {} ms · {relation}{total} hits", result.took);
         }
@@ -517,6 +538,9 @@ pub(super) async fn execute(
         _ => {
             let object = serde_json::from_slice::<Value>(&bytes)?;
             let mut page = Page::new(&["Property", "JSON"]);
+            if let Operation::Describe(index) = op {
+                page.elastic = discover::mapping(index, &object);
+            }
             for (name, value) in object
                 .as_object()
                 .ok_or_else(|| anyhow::anyhow!("Invalid Elasticsearch response"))?
@@ -580,6 +604,26 @@ mod tests {
             Risk::Write
         );
         Ok(())
+    }
+
+    #[test]
+    fn rejects_incomplete_search_metadata() {
+        for mut result in [
+            json!({"terminated_early":true}),
+            json!({"_shards":{"total":2,"successful":1,"failed":0}}),
+            json!({"hits":{"total":{"relation":"eq"},"hits":[]}}),
+            json!({"hits":{"total":{"value":1,"relation":"unknown"},"hits":[]}}),
+        ] {
+            result["took"] = json!(2);
+            result["timed_out"] = json!(false);
+            if result.get("_shards").is_none() {
+                result["_shards"] = json!({"total":1,"successful":1,"failed":0});
+            }
+            if result.get("hits").is_none() {
+                result["hits"] = json!({"total":{"value":0,"relation":"eq"},"hits":[]});
+            }
+            assert!(documents(result.to_string().as_bytes(), Some(0)).is_err());
+        }
     }
 
     #[test]

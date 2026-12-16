@@ -145,6 +145,10 @@ impl Console {
         let provider = SqlProvider::new(self);
         let revision = provider.revision(cx);
         let definition = self.is_definition();
+        // Old diagnostic anchors expand into new text while the next analysis is debounced.
+        if !self.navigation.issues.is_empty() {
+            self.issues(Vec::new(), true, cx);
+        }
         let Some(sql) = &mut self.sql else {
             return;
         };
@@ -153,8 +157,6 @@ impl Console {
         sql.diagnostic = None;
         self.navigation.symbols = SqlSymbols::default();
         self.navigation.clear_references();
-        self.navigation.issues.clear();
-        self.navigation.fix_input = None;
         let engine = self.source.engine;
         let Some(input) = Input::new(self.editor.read(cx), cx) else {
             self.editor.update(cx, clear);
@@ -172,7 +174,7 @@ impl Console {
         };
         if input.text.trim().is_empty() {
             self.editor.update(cx, clear);
-            self.issues(Vec::new(), true, cx);
+            cx.notify();
             return;
         }
         let delay = cx.background_executor().timer(Duration::from_millis(140));
@@ -329,6 +331,38 @@ mod tests {
         assert_eq!(marker("数据", 0..0), Some(0..3));
         assert_eq!(marker("数据", 1..4), None);
         assert_eq!(marker("", 0..0), None);
+    }
+
+    #[test]
+    fn literal_values_are_never_column_references() {
+        let sql = "SELECT * FROM def_user WHERE NATIVE_NAME = '李尧'; -- missing";
+        let columns = BTreeMap::from([(
+            "def_user".into(),
+            vec![("native_name".into(), "TEXT".into())],
+        )]);
+        for engine in [
+            Engine::Mysql,
+            Engine::Mariadb,
+            Engine::Sqlite,
+            Engine::Postgres,
+        ] {
+            for (name, expected) in [("NATIVE_NAME", None), ("NATIVE_NAM", Some("NATIVE_NAM"))] {
+                let text = sql.replace("NATIVE_NAME", name);
+                assert_eq!(analyze_sql(engine, &text).diagnostic, None, "{engine:?}");
+                let mut symbols = sql_symbols(engine, &text);
+                let problems =
+                    check_sql_symbols(engine, &mut symbols, &["def_user".into()], true, &columns);
+                let ranges = problems
+                    .iter()
+                    .filter_map(|issue| text.get(issue.range.clone()))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    ranges,
+                    expected.into_iter().collect::<Vec<_>>(),
+                    "{engine:?}"
+                );
+            }
+        }
     }
 }
 
@@ -684,6 +718,30 @@ mod window_tests {
             console.source.read_only = original;
         });
         exercise_quick_fix(&console, &editor, cx).await;
+        let issue_count = |cx: &gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                editor
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
+                    .expect("SQL buffer")
+                    .read(cx)
+                    .buffer_diagnostics(None)
+                    .len()
+            })
+        };
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("SELECT * FROM books WHERE title = '李尧", window, cx);
+        });
+        finish_analysis(&console, cx).await;
+        assert_eq!(issue_count(cx), 1);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("SELECT * FROM books WHERE title = '李尧';", window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(issue_count(cx), 0, "an old diagnostic survived the edit");
+        finish_analysis(&console, cx).await;
+        assert_eq!(issue_count(cx), 0);
         for (query, expected) in [
             (
                 "SELECT id, b.titel FROM books b JOIN shops s ON b.id=s.id",
@@ -750,6 +808,185 @@ mod window_tests {
             == Operation::Describe("books".into())
             && matches!(console.selection, Some(Selection::Cell(_, 1)))));
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires macOS Metal and VISUAL_TEST_OUTPUT_DIR"]
+    fn database_search_visual_editor() -> anyhow::Result<()> {
+        use crate::search::visual::{capture, click, pump};
+        use anyhow::{Context as _, ensure};
+        use assets::Assets;
+        use gpui::{HeadlessAppContext, MouseButton, size};
+
+        let output = std::path::PathBuf::from(std::env::var("VISUAL_TEST_OUTPUT_DIR")?);
+        std::fs::create_dir_all(&output)?;
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("team.sqlite");
+        std::fs::File::create_new(&file)?;
+        let source = Source {
+            id: Uuid::new_v4(),
+            name: "Team".into(),
+            engine: Engine::Sqlite,
+            database: file.to_string_lossy().into_owned(),
+            port: 0,
+            host: String::new(),
+            user: String::new(),
+            tls: false.into(),
+            ca_cert: String::new(),
+            production: false,
+            read_only: false,
+            route: Default::default(),
+        };
+        ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_apple::AppleTextSystem::new()),
+            Arc::new(Assets),
+            || {
+                Ok(Some(Box::new(
+                    gpui_apple::metal_renderer::MetalHeadlessRenderer::new()?,
+                )))
+            },
+        );
+        cx.allow_parking();
+        let audit = directory.path().join("audit.log");
+        let app = cx.update(|cx| {
+            Assets.load_fonts(cx)?;
+            cx.set_global(db::AppDatabase::test_new());
+            cx.set_global(Audit(audit.clone()));
+            let app = workspace::AppState::test(cx);
+            gpui_tokio::init(cx);
+            editor::init(cx);
+            anyhow::Ok(app)
+        })?;
+        let session = Session::new(source.clone(), Grant::None);
+        let seed = session.clone();
+        let setup = cx.update(|cx| Tokio::spawn_result(cx, async move {
+            for statement in [
+                "CREATE TABLE def_user (id INTEGER PRIMARY KEY, native_name TEXT, department TEXT, code TEXT, credits INTEGER, city TEXT, note TEXT)",
+                "INSERT INTO def_user VALUES
+                    (101, '李尧', 'Engineering', '0012', 7290, 'Shanghai', NULL),
+                    (102, 'Lin', 'Design', '0035', 100, 'Tokyo', 'Design systems'),
+                    (103, 'Mina', 'Operations', '1012', 12399, 'Singapore', ''),
+                    (104, '祁雨', 'Data', '0010', -90, 'Beijing', 'Risk analysis'),
+                    (105, 'Sam', 'Marketing', '2037', 25, 'Paris', NULL),
+                    (106, 'James', 'Engineering', '2064', 721, 'London', 'Developer tools'),
+                    (107, '汪明', 'Support', '0109', 0, 'Wuhan', NULL)",
+            ] {
+                Request::prepare(seed.clone(), Actor::User, Operation::Query(statement.into()), audit.clone())
+                    .await?.execute(Zeroizing::default(), true).await?;
+            }
+            Ok(())
+        }));
+        cx.foreground_executor().block_test(setup)?;
+        let window = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+            let project = project::Project::local(
+                app.client.clone(),
+                app.managed_resources.clone(),
+                app.user_store.clone(),
+                app.languages.clone(),
+                app.fs.clone(),
+                None,
+                project::LocalProjectFlags {
+                    init_worktree_trust: false,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let workspace = cx.new(|cx| workspace::Workspace::new(None, project, app, window, cx));
+            cx.new(|cx| workspace::MultiWorkspace::new(workspace, window, cx))
+        })?;
+        let query = "SELECT * FROM def_user WHERE NATIVE_NAME = '李尧';";
+        let workspace = window.update(&mut cx, |multi, window, cx| {
+            let workspace = multi.workspace().clone();
+            workspace.update(cx, |workspace, cx| add_to_workspace(workspace, window, cx));
+            workspace
+        })?;
+        cx.run_until_parked();
+        let panel = workspace
+            .read_with(&cx, |workspace, cx| workspace.panel::<DatabasePanel>(cx))
+            .context("Missing database panel")?;
+        cx.update_window(window.into(), |_, window, cx| {
+            panel.update(cx, |state, _| {
+                state.sources.push(Saved {
+                    source: source.clone(),
+                    credential: false,
+                    group: String::new(),
+                });
+                state.connections.insert(
+                    source.id,
+                    Connection {
+                        columns: Default::default(),
+                        revision: Uuid::new_v4(),
+                        session,
+                        page: Page::default(),
+                        filter: String::new(),
+                    },
+                );
+            });
+            open(
+                panel,
+                source,
+                Operation::Query(format!("{query}\n\nSELECT * FROM def_user ORDER BY id;")),
+                None,
+                window,
+                cx,
+            );
+        })?;
+        cx.run_until_parked();
+        let console = workspace
+            .read_with(&cx, |workspace, cx| workspace.active_item_as::<Console>(cx))
+            .context("Missing console")?;
+        cx.update_window(window.into(), |_, window, cx| {
+            console.update(cx, |view, cx| {
+                view.run_script("SELECT * FROM def_user ORDER BY id;".into(), window, cx)
+            });
+        })?;
+        cx.advance_clock(Duration::from_millis(200));
+        pump(&mut cx, |cx| {
+            let view = console.read(cx);
+            view.running.is_none() && !view.navigation.symbols.tables.is_empty()
+        })?;
+        let editor = console.read_with(&cx, |view, _| view.editor.clone());
+        ensure!(
+            console.read_with(&cx, |view, _| view.navigation.issues.is_empty()
+                && view.page.as_ref().is_some_and(|page| page.rows.len() == 7))
+        );
+        capture(&mut cx, window.into(), &output, "grid")?;
+        let bounds = editor
+            .read_with(&cx, |editor, _| editor.last_bounds().copied())
+            .context("SQL editor bounds")?;
+        click(
+            &mut cx,
+            window.into(),
+            512.,
+            f32::from(bounds.bottom()) + 139.,
+            MouseButton::Left,
+        )?;
+        ensure!(console.read_with(&cx, |view, _| matches!(
+            view.selection,
+            Some(Selection::Cell(..))
+        )));
+        capture(&mut cx, window.into(), &output, "grid-selection")?;
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            editor.update(cx, |editor, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([MultiBufferOffset(0)..MultiBufferOffset(query.len())])
+                });
+            });
+        })?;
+        cx.run_until_parked();
+        click(
+            &mut cx,
+            window.into(),
+            f32::from(bounds.left()) + 160.,
+            f32::from(bounds.top()) + 10.,
+            MouseButton::Right,
+        )?;
+        capture(&mut cx, window.into(), &output, "selection-menu")?;
+        ensure!(editor.read_with(&cx, |editor, _| editor.has_mouse_context_menu()));
+        Ok(())
+    }
+
     #[gpui::test]
     #[ignore = "requires the isolated PostgreSQL instance from script/test-database.mjs --ui"]
     async fn live_postgres_routine_navigation(cx: &mut TestAppContext) {

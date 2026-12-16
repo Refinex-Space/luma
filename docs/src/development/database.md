@@ -36,6 +36,34 @@ SQLx uses native TLS for SQL connections. The locked rustls adapter in SQLx 0.8.
 
 [Redis SCAN](https://redis.io/docs/latest/commands/scan/) can return empty batches with nonzero cursors and repeat keys. The driver filters key names before reading types and expiry, reuses a connection for up to 20 scans and checks a 250 ms budget between batches. A regular expression uses the existing Rust regex dependency with bounded compilation. The panel debounces input for 200 ms, deduplicates Redis keys, and limits automatic fetching to eight requests per round. Continuing a search reuses its cursor. Clearing input, closing the window or changing the session abandons pending results. A request already sent may finish.
 
+## Object navigation and query lifetime {#query-lifetime}
+
+[DataGrip query consoles](https://www.jetbrains.com/help/datagrip/query-consoles.html) and the [DBeaver navigator](https://dbeaver.com/docs/dbeaver/Database-Navigator/) informed the separation of a query identity from its tab and the active catalog. The panel has one inline search per selected instance. Search results and the object tree use the remaining flex height, with a virtual list for the rows. Selecting a hit checks the session and input again.
+
+The workspace retains query consoles through a release listener. The panel has a weak handle to the directory to avoid retaining itself through the console. Reopening activates an existing item across panes or restores that same entity. Deleting checks the original target again, removes the item, drops its reference to the shared metadata target and requests rollback for a live transaction. An explicit disconnect invalidates the source. Full catalog refresh can retire targets for vanished databases. Filtered or partial catalogs cannot prove absence.
+
+[DataGrip data editor settings](https://www.jetbrains.com/help/datagrip/settings-tools-database-data-views.html) informed alternating rows and value presentation. Selection, clipboard and export operate on the actual cells. SQL editor diagnostics are cleared when input changes and rebuilt only for the current text and metadata revision.
+
+Query names belong to the live console. Duplicate and open-file operations create new drafts without executing them. Save writes to a temporary file beside the destination, checks the editor snapshot and publishes without overwriting. The file contains the editor text and no generated connection metadata.
+
+### Browsing and pagination
+
+The [DataGrip data editor](https://www.jetbrains.com/help/datagrip/explore-data-in-data-editor.html) informed the separation of server filters and local result search. The server validates table and column names against metadata, binds typed values, and appends available primary-key columns to the sort order. A native browse page carries a private origin tied to its session, result ID, object, schema and view options. Full export validates that origin, starts at offset zero and applies the same conditions. A missing or changed origin blocks the export. The projection wizard uses its own explicit read.
+
+The console revalidates the original SELECT and each translated page as read-only statements. Only plain numeric terminal limits are rewritten. Manual transactions cannot request these fresh reads. Each result retains its executed SQL and previous offsets independently. The client installs a new page only after verifying its target, active result, cancellation state and column names.
+
+[Redis Insight](https://redis.io/docs/latest/develop/connect/insight/) informed the typed key editor. A private connection holds [WATCH](https://redis.io/docs/latest/develop/using-commands/transactions/) from inspection through approval and MULTI/EXEC. The mutation plan checks the database, hash slot, value type, expiry and command restrictions. A cancelled inspection releases its connection. The raw console and Agent do not inherit this write interface.
+
+[Discover](https://www.elastic.co/docs/explore-analyze/discover/document-explorer) informed the Elasticsearch document grid. It derives operators from the mapping and generates restricted single-index search requests. Missing fields, explicit nulls and unavailable source are distinct. The page window uses live reads. Only the separate full export uses a point in time.
+
+## Native management and transfer {#native-management}
+
+[Navicat's import workflow](https://www.navicat.com/manual/online_manual/en/navicat_18/win_manual/import_wizard.html) separates mapping from execution. A file snapshot is mapped before the first batch. Each approval uses the existing checked import path. The [export workflow](https://www.navicat.com/manual/online_manual/en/navicat_18/win_manual/export_wizard.html) led to a separate table wizard that reuses the result stream and file publication checks.
+
+MySQL and MariaDB management plans use a local, grant-free session. The UI freezes inputs for approval. Core rechecks the target, engine, metadata and permissions on the execution connection. [MySQL implicit commits](https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html) make duplicate-with-data a two-step operation. [CREATE TABLE LIKE](https://dev.mysql.com/doc/refman/8.4/en/create-table-like.html) does not copy foreign keys. A failed second step can leave the first change in place. A confirmed or uncertain database deletion retires that database's native query bindings.
+
+The SQL file path is separate from console execution. It validates the file in advance, retains its approved snapshot, and logs a digest, progress and final outcome. It never enables arbitrary client commands. Each DML statement locks and checks its target before execution. Cascading changes, trigger visibility and [partial privilege revocation](https://dev.mysql.com/doc/refman/8.4/en/partial-revokes.html) require care. Lack of global visibility may prevent DELETE and indexed UPDATE even with ordinary write privileges.
+
 ## Drivers and limits {#drivers}
 
 | Driver        | Local fixture                       | Notes                                                                                                                  |
@@ -49,7 +77,7 @@ SQLx uses native TLS for SQL connections. The locked rustls adapter in SQLx 0.8.
 
 SQL uses dialect-aware parsing and AST validation. The editor uses the registered SQL grammar when available and falls back to dialect token highlighting. The completion provider analyzes the current statement and resolves references from a catalog independent of the side panel filter. It caps catalog traversal at 10,000 objects and a 2 MiB name budget. Column lookups run in pairs with a 512 KiB budget. Incomplete metadata suppresses unprovable errors. Column requests share a bounded cache of 32 tables per connection. Refresh, disconnect and grant changes invalidate outstanding suggestions. On eligible tables the row editor verifies live column metadata, binds original values and requires a single matching row. Triggers, foreign keys, policies and privileges still need review. Use a dedicated account, particularly for views, functions and remote connections.
 
-The execution limit is six in-flight dispatches. The client waits up to 15 seconds for the driver. Server work can outlive the wait. Pages allow 200 rows and 512 KiB of retained row data. Cells and command text have a 16 KiB limit. Driver buffers, server work and transient allocations can exceed these limits. SCAN counts are hints. Offset pages can move under concurrent changes. Ordering without a unique key is not guaranteed.
+The execution limit is six in-flight dispatches. The integration harness uses four core test threads so multi-request cases can share the same capacity limit. The client waits up to 15 seconds for the driver. Server work can outlive the wait. Pages allow 200 rows and 512 KiB of retained row data. Cells and command text have a 16 KiB limit. Driver buffers, server work and transient allocations can exceed these limits. SCAN counts are hints. Offset pages can move under concurrent changes. Ordering without a unique key is not guaranteed.
 
 To add an engine, implement classification and execution for its supported operations. Validate identifiers, TLS and authentication, define cancellation behavior and bound the decoded result. Add a source form, command examples, safe actions, negative authorization tests and an isolated engine fixture. Keep unsupported actions unavailable.
 
@@ -71,6 +99,8 @@ cargo test --locked -p database_core
 node script/test-database.mjs --ui
 node script/test-database.mjs --ui --mysql57
 node script/test-database.mjs --visual
+node script/test-database.mjs --privileges
+node script/test-database.mjs --privileges --mysql57
 node script/test-database-routes.mjs
 node script/test-database-tls.mjs
 cargo test --locked -p database_ui --lib console::
@@ -78,7 +108,9 @@ cargo test --locked -p agent --lib database_tool
 cargo test --locked -p zed --bin zed test_database_panel_coexists_with_outline
 ```
 
-On macOS with Metal, `--visual` renders the native GPUI workspace in Chinese against the local MySQL and Redis fixtures. It exercises two simultaneously expanded MySQL databases, same-name tables with different columns, the database context menu, search and query results. It writes screenshots to `target/database-visual/` or `VISUAL_TEST_OUTPUT_DIR`. The visual check uses an offscreen window. It does not exercise system focus, native dialogs or OS-level input.
+The separate `--privileges` suite starts only disposable MySQL and MariaDB containers. Within those fixtures the test account receives global SELECT and a table-specific TRIGGER grant. The suite checks case-sensitive database and table names and compares an ordinary write with a cascading change. The main suite runs without global SELECT.
+
+On macOS with Metal, `--visual` renders the native GPUI workspace in Chinese against local MySQL, Redis and Elasticsearch fixtures. It exercises simultaneous database branches, same-name tables, menus, saved query identities, filters, paging, key management and document details. It writes screenshots to `target/database-visual/` or `VISUAL_TEST_OUTPUT_DIR`. Use `LUMA_DATABASE_VISUAL_TALL=1` to check the 920-pixel viewport with 80 inventory tables and a Unicode query fixture. The visual check uses an offscreen window. It does not exercise system focus, native dialogs or OS-level input.
 
 Set `LUMA_DATABASE_MILLION_ROWS=1` for the SQLite export test to write and check 1,000,003 rows instead of 100,003. Allow about 300 MiB of scratch space in addition to build artifacts. The test also cancels a second export and verifies competing-file and session revocation behavior.
 

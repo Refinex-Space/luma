@@ -50,7 +50,12 @@ fn database_search_visual() -> Result<()> {
         );
         anyhow::Ok((app, project))
     })?;
-    let window = cx.open_window(size(px(960.), px(640.)), |window, cx| {
+    let height = if env::var_os("LUMA_DATABASE_VISUAL_TALL").is_some() {
+        920.
+    } else {
+        640.
+    };
+    let window = cx.open_window(size(px(960.), px(height)), |window, cx| {
         let workspace = cx.new(|cx| Workspace::new(None, project, app, window, cx));
         cx.new(|cx| workspace::MultiWorkspace::new(workspace, window, cx))
     })?;
@@ -88,6 +93,13 @@ fn database_search_visual() -> Result<()> {
                 (r"^store:customer:\d+$", true, "redis-regex"),
             ],
         ),
+        (
+            Engine::Elasticsearch,
+            "ELASTICSEARCH",
+            "Metrics",
+            "export_docs",
+            vec![],
+        ),
     ] {
         let source = Source {
             id: Uuid::new_v4(),
@@ -95,10 +107,10 @@ fn database_search_visual() -> Result<()> {
             engine,
             host: "127.0.0.1".into(),
             port: env::var(format!("LUMA_DATABASE_TEST_{variable}_PORT"))?.parse()?,
-            user: if engine == Engine::Mysql {
-                "luma".into()
-            } else {
-                String::new()
+            user: match engine {
+                Engine::Mysql => "luma".into(),
+                Engine::Elasticsearch => "elastic".into(),
+                _ => String::new(),
             },
             database: database.into(),
             tls: false.into(),
@@ -129,18 +141,39 @@ fn database_search_visual() -> Result<()> {
             let state = panel.read(cx);
             state.refresh.is_none() && state.session(&source).is_ok()
         })?;
+        if engine == Engine::Elasticsearch {
+            elastic_view::visual(&panel, &source, &workspace, &mut cx, window.into(), &output)?;
+            continue;
+        }
+        capture(
+            &mut cx,
+            window.into(),
+            &output,
+            if engine == Engine::Mysql {
+                "mysql-initial"
+            } else {
+                "redis-initial"
+            },
+        )?;
+        let view = panel
+            .read_with(&cx, |panel, _| panel.search.clone())
+            .context("Missing inline search")?;
         cx.update_window(window.into(), |_, window, cx| {
-            panel.read(cx).session(&source)?;
-            open(panel.clone(), &source, window, cx);
-            anyhow::Ok(())
-        })??;
+            view.read(cx).input.focus_handle(cx).focus(window, cx);
+        })?;
         cx.run_until_parked();
-        let view = workspace
-            .read_with(&cx, |workspace, cx| workspace.active_modal::<Search>(cx))
-            .context("Missing search dialog")?;
         for (pattern, regex, file) in scenarios {
             if regex != view.read_with(&cx, |search, _| search.regex) {
-                click(&mut cx, window.into(), 748., 119., MouseButton::Left)?;
+                let position = view
+                    .read_with(&cx, |view, cx| view.input.read(cx).last_bounds().copied())
+                    .context("Input not laid out")?;
+                click(
+                    &mut cx,
+                    window.into(),
+                    f32::from(position.right()) + 10.,
+                    f32::from(position.center().y),
+                    MouseButton::Left,
+                )?;
                 ensure!(
                     view.read_with(&cx, |search, _| search.regex) == regex,
                     "Regex toggle did not switch modes"
@@ -241,24 +274,30 @@ fn database_search_visual() -> Result<()> {
                 "redis-opened"
             },
         )?;
+        if engine == Engine::Redis {
+            redis_key::visual(&panel, &source, &workspace, &mut cx, window.into(), &output)?;
+        }
         if engine == Engine::Mysql {
             // The test viewport is fixed at 960 x 640 logical pixels.
             for (x, y, button, name) in [
-                (945., 190., MouseButton::Left, "export-menu"),
-                (489., 245., MouseButton::Right, "result-menu"),
+                (945., 40., MouseButton::Left, "export-menu"),
+                (489., 118., MouseButton::Right, "result-menu"),
+                (112., 128., MouseButton::Right, "database-menu"),
+                (136., 226., MouseButton::Right, "table-menu"),
             ] {
                 click(&mut cx, window.into(), x, y, button)?;
                 capture(&mut cx, window.into(), &output, name)?;
-                click(&mut cx, window.into(), 406., 307., MouseButton::Left)?;
+                click(&mut cx, window.into(), 863., 521., MouseButton::Left)?;
             }
+            capture(&mut cx, window.into(), &output, "tree")?;
             let mut secondary = source.clone();
             secondary.database = "luma_secondary".into();
-            click(&mut cx, window.into(), 129., 322., MouseButton::Left)?;
+            click(&mut cx, window.into(), 132., 300., MouseButton::Left)?;
             pump(&mut cx, |cx| panel.read(cx).session(&secondary).is_ok())?;
             capture(&mut cx, window.into(), &output, "databases")?;
             let column_key =
                 |source: &Source| (source.id, source.database.clone(), "orders".to_owned());
-            for (target, y) in [(&secondary, 371.), (&source, 249.)] {
+            for (target, y) in [(&secondary, 349.), (&source, 226.)] {
                 click(&mut cx, window.into(), 84., y, MouseButton::Left)?;
                 pump(&mut cx, |cx| {
                     matches!(
@@ -276,82 +315,85 @@ fn database_search_visual() -> Result<()> {
                     };
                     ensure!(
                         columns.iter().any(|(name, _)| name == field),
-                        "Incorrect column in the tree"
+                        "Wrong table definition"
                     );
                 }
                 anyhow::Ok(())
             })?;
             capture(&mut cx, window.into(), &output, "database-columns")?;
-            click(&mut cx, window.into(), 108., 150., MouseButton::Right)?;
-            capture(&mut cx, window.into(), &output, "database-menu")?;
-            click(&mut cx, window.into(), 164., 163., MouseButton::Left)?;
-            pump(&mut cx, |cx| {
-                workspace
-                    .read(cx)
-                    .active_item(cx)
-                    .is_some_and(|item| item.tab_content_text(0, cx).contains(" / luma · "))
-            })?;
-            ensure!(
-                panel.read_with(&cx, |state, _| state.session(&secondary).is_ok()),
-                "New query changed the active branch"
-            );
-            capture(&mut cx, window.into(), &output, "database-query")?;
-            click(&mut cx, window.into(), 56., 150., MouseButton::Left)?;
+            click(&mut cx, window.into(), 56., 128., MouseButton::Left)?;
             panel.read_with(&cx, |state, _| {
                 ensure!(
                     state.database_branch(&source).is_none()
                         && state.expanded.contains_key(&column_key(&secondary)),
-                    "Collapsing one database changed another branch"
+                    "Sibling branch changed"
                 );
                 anyhow::Ok(())
             })?;
             capture(&mut cx, window.into(), &output, "database-collapsed")?;
-            click(&mut cx, window.into(), 322., 199., MouseButton::Left)?;
+            click(&mut cx, window.into(), 112., 128., MouseButton::Left)?;
+            pump(&mut cx, |cx| panel.read(cx).session(&source).is_ok())?;
+            let mut wide = source.clone();
+            wide.database = "warehouse".into();
             cx.update_window(window.into(), |_, window, cx| {
-                let filter = panel
-                    .read(cx)
-                    .database_branch(&secondary)
-                    .and_then(|branch| branch.filter_editor())
-                    .context("Filter did not open")?;
-                filter.update(cx, |editor, cx| editor.set_text("orders", window, cx));
-                anyhow::Ok(())
-            })??;
-            capture(&mut cx, window.into(), &output, "database-filter-input")?;
-            press(&mut cx, window.into(), "enter")?;
-            pump(&mut cx, |cx| {
-                panel
-                    .read(cx)
-                    .tree_connection(&secondary)
-                    .is_some_and(|connection| {
-                        connection.filter == "orders" && connection.page.rows.len() == 1
-                    })
+                panel.update(cx, |state, cx| {
+                    state.reveal_database(wide.clone(), window, cx)
+                })
             })?;
-            capture(&mut cx, window.into(), &output, "database-filtered")?;
-            let filter = panel
+            pump(&mut cx, |cx| panel.read(cx).session(&wide).is_ok())?;
+            capture(&mut cx, window.into(), &output, "tree-tall")?;
+            let scroll = panel
                 .read_with(&cx, |state, _| {
                     state
-                        .database_branch(&secondary)
-                        .and_then(|branch| branch.filter_editor())
+                        .databases
+                        .get(&source.id)
+                        .map(tree::Databases::test_scroll)
                 })
-                .context("Missing table filter")?;
+                .context("Missing tree")?;
+            let bounds = scroll.0.borrow().base_handle.bounds();
             ensure!(
-                filter.read_with(&cx, |editor, _| editor
-                    .last_bounds()
-                    .is_some_and(|bounds| bounds.size.width > px(140.))),
-                "The table filter collapsed to its padding"
+                bounds.bottom() > px(height - 37.),
+                "Tree ends early at {:?} of {height}",
+                bounds.bottom()
             );
-
-            click(&mut cx, window.into(), 322., 199., MouseButton::Left)?;
-            pump(&mut cx, |cx| {
-                panel
-                    .read(cx)
-                    .tree_connection(&secondary)
-                    .is_some_and(|connection| {
-                        connection.filter.is_empty() && connection.page.rows.len() == 2
-                    })
+            scroll.scroll_to_item(82, ScrollStrategy::Bottom);
+            capture(&mut cx, window.into(), &output, "tree-scrolled")?;
+            ensure!(
+                scroll.0.borrow().base_handle.offset().y < -px(700.),
+                "Tree did not reach the last table"
+            );
+            scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.update_window(window.into(), |_, window, cx| {
+                panel.update(cx, |state, cx| {
+                    state.toggle_database(wide.clone(), window, cx);
+                    state.select_branch(source.id, Some(source.database.clone()));
+                    state.new_query(source.clone(), window, cx);
+                    state.new_query(source.clone(), window, cx);
+                })
             })?;
-            click(&mut cx, window.into(), 108., 150., MouseButton::Left)?;
-            pump(&mut cx, |cx| panel.read(cx).session(&source).is_ok())?;
+            cx.run_until_parked();
+            capture(&mut cx, window.into(), &output, "query-windows")?;
+            DatabasePanel::visual_queries(&workspace, &mut cx, window.into(), &output)?;
+            DatabasePanel::visual_browse(
+                &panel,
+                &source,
+                &workspace,
+                &mut cx,
+                window.into(),
+                &output,
+            )?;
+            DatabasePanel::visual_export(
+                &panel,
+                &source,
+                &workspace,
+                &mut cx,
+                window.into(),
+                &output,
+            )?;
+            admin::visual(&panel, &source, &workspace, &mut cx, window.into(), &output)?;
+            sql_file::visual(&panel, &source, &workspace, &mut cx, window.into(), &output)?;
+            schema::visual_import(&panel, &source, &workspace, &mut cx, window.into(), &output)?;
+
             cx.update_window(window.into(), |_, window, cx| {
                 table_design::open(
                     panel.clone(),
@@ -412,7 +454,7 @@ fn database_search_visual() -> Result<()> {
     Ok(())
 }
 
-fn press(
+pub(crate) fn press(
     cx: &mut HeadlessAppContext,
     handle: gpui::AnyWindowHandle,
     key: &'static str,
@@ -432,7 +474,7 @@ fn press(
     Ok(())
 }
 
-fn click(
+pub(crate) fn click(
     cx: &mut HeadlessAppContext,
     handle: gpui::AnyWindowHandle,
     x: f32,
@@ -466,7 +508,7 @@ fn click(
     Ok(())
 }
 
-fn capture(
+pub(crate) fn capture(
     cx: &mut HeadlessAppContext,
     window: gpui::AnyWindowHandle,
     output: &std::path::Path,
@@ -485,7 +527,7 @@ fn capture(
     Ok(())
 }
 
-fn pump(cx: &mut HeadlessAppContext, ready: impl Fn(&App) -> bool) -> Result<()> {
+pub(crate) fn pump(cx: &mut HeadlessAppContext, ready: impl Fn(&App) -> bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(18);
     loop {
         cx.run_until_parked();

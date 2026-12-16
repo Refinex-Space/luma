@@ -8,7 +8,7 @@ use crate::{
     GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
     ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool,
     SystemPromptTemplate, Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool,
-    WriteFileTool, decide_permission_from_settings,
+    WriteFileTool, decide_permission_from_settings, decide_tool_authorization,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -1026,6 +1026,7 @@ pub struct ToolPermissionContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolPermissionScope {
     ToolInput,
+    BrowserShare,
     SymlinkTarget,
     AgentSkills,
 }
@@ -1414,7 +1415,25 @@ pub(crate) struct StreamingSaveKey {
     work_plan: Option<WorkPlan>,
 }
 
+type ToolPermissionCheck = Box<dyn Fn(&App, bool) -> ToolPermissionDecision>;
+
+pub struct FullAccessRequest(std::rc::Weak<()>);
+
+struct FullAccess {
+    token: Rc<()>,
+    enabled: bool,
+    _subscriptions: [gpui::Subscription; 2],
+}
+
+#[derive(Clone)]
+struct ToolFullAccess {
+    token: std::rc::Weak<()>,
+    name: Arc<str>,
+    tool: std::sync::Weak<dyn AnyAgentTool>,
+}
+
 pub struct Thread {
+    full_access: Option<FullAccess>,
     work_plan: Option<WorkPlan>,
     id: acp_v2::SessionId,
     prompt_id: PromptId,
@@ -1575,6 +1594,7 @@ impl Thread {
         };
         Self {
             id: acp_v2::SessionId::new(uuid::Uuid::new_v4().to_string()),
+            full_access: None,
             prompt_id: PromptId::new(),
             work_plan: None,
             updated_at: Utc::now(),
@@ -1949,6 +1969,7 @@ impl Thread {
         Self {
             id,
             prompt_id: PromptId::new(),
+            full_access: None,
             work_plan: db_thread.work_plan.map(WorkPlan::restored),
             title: if db_thread.title.is_empty() {
                 None
@@ -2003,6 +2024,111 @@ impl Thread {
                 &db_thread.sandbox_grants,
             ))),
         }
+    }
+
+    pub fn can_enable_full_access(&self, cx: &App) -> bool {
+        !self.is_subagent()
+            && TrustedWorktrees::try_get_global(cx).is_some()
+            && crate::browser::trusted_project(self.project.read(cx), cx)
+    }
+
+    pub fn full_access_enabled(&self, cx: &App) -> bool {
+        self.full_access
+            .as_ref()
+            .is_some_and(|access| access.enabled)
+            && self.can_enable_full_access(cx)
+    }
+
+    fn verify_worktree_trust(project: &Entity<Project>, cx: &mut App) -> bool {
+        let Some(trusted) = TrustedWorktrees::try_get_global(cx) else {
+            return false;
+        };
+        let store = project.read(cx).worktree_store();
+        let worktrees = project
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|tree| tree.read(cx).id())
+            .collect::<Vec<_>>();
+        trusted.update(cx, |trusted, cx| {
+            worktrees
+                .into_iter()
+                .all(|id| trusted.can_trust(&store, id, cx))
+        })
+    }
+
+    pub fn request_full_access(&mut self, cx: &mut Context<Self>) -> Option<FullAccessRequest> {
+        if self.full_access.is_some()
+            || !self.can_enable_full_access(cx)
+            || !Self::verify_worktree_trust(&self.project, cx)
+        {
+            return None;
+        }
+        // Watch from the moment the warning opens. Restoring trust must never make
+        // a stale dialog or an earlier tool call eligible for a later grant.
+        let trusted = TrustedWorktrees::try_get_global(cx)?;
+        let store = self.project.read(cx).worktree_store().downgrade();
+        let trust = cx.subscribe(&trusted, move |this, _, event, cx| {
+            if let project::trusted_worktrees::TrustedWorktreesEvent::Restricted(target, _) = event
+                && *target == store
+            {
+                this.revoke_full_access(cx);
+            }
+        });
+        let project = cx.subscribe(&self.project, |this, _, event, cx| {
+            if matches!(event, project::Event::RemoteIdChanged(Some(_))) {
+                this.revoke_full_access(cx);
+            }
+        });
+        let token = Rc::new(());
+        let request = FullAccessRequest(Rc::downgrade(&token));
+        self.full_access = Some(FullAccess {
+            token,
+            enabled: false,
+            _subscriptions: [trust, project],
+        });
+        Some(request)
+    }
+
+    pub fn resolve_full_access(
+        &mut self,
+        request: FullAccessRequest,
+        approved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let allowed = approved
+            && self.can_enable_full_access(cx)
+            && Self::verify_worktree_trust(&self.project, cx);
+        let Some(access) = &mut self.full_access else {
+            return;
+        };
+        if !request.0.ptr_eq(&Rc::downgrade(&access.token)) {
+            return;
+        }
+        if allowed {
+            access.enabled = true;
+            cx.notify();
+        } else {
+            self.revoke_full_access(cx);
+        }
+    }
+
+    pub fn revoke_full_access(&mut self, cx: &mut Context<Self>) {
+        if self.full_access.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn tool_full_access(
+        &self,
+        name: &Arc<str>,
+        tool: &Arc<dyn AnyAgentTool>,
+    ) -> Option<ToolFullAccess> {
+        let access = self.full_access.as_ref().filter(|access| access.enabled)?;
+        Some(ToolFullAccess {
+            token: Rc::downgrade(&access.token),
+            name: name.clone(),
+            tool: Arc::downgrade(tool),
+        })
     }
 
     pub fn sandbox_status(&self, cx: &App) -> Option<(ThreadSandbox, ThreadSandbox)> {
@@ -2426,6 +2552,10 @@ impl Thread {
                 self.project.clone(),
                 cx.weak_entity(),
             ));
+            self.add_tool(crate::SshTool {
+                project: self.project.clone(),
+                thread: cx.entity_id(),
+            });
             self.add_tool(crate::DatabaseTool {
                 project: self.project.clone(),
                 thread: cx.entity_id(),
@@ -4240,7 +4370,7 @@ impl Thread {
 
         let fs = self.project.read(cx).fs().clone();
         let tool_call_id = scoped_tool_call_id(owning_message_ix, &tool_use_id);
-        let tool_event_stream = ToolCallEventStream::new(
+        let mut tool_event_stream = ToolCallEventStream::new(
             tool_use_id.clone(),
             tool_call_id,
             event_stream.clone(),
@@ -4249,6 +4379,7 @@ impl Thread {
             self.sandbox_grants.clone(),
             Some(cx.weak_entity()),
         );
+        tool_event_stream.full_access = self.tool_full_access(&tool_name, &tool);
         tool_event_stream.update_fields(|update| update.status(acp_v2::ToolCallStatus::InProgress));
         let supports_images = self.model().is_some_and(|model| model.supports_images());
         let tool_result = tool.run(tool_input, tool_event_stream, cx);
@@ -6315,6 +6446,7 @@ pub(crate) enum SandboxFallbackDecision {
 
 #[derive(Clone)]
 pub struct ToolCallEventStream {
+    full_access: Option<ToolFullAccess>,
     tool_use_id: LanguageModelToolUseId,
     /// The ACP-facing id for this tool call (see [`scoped_tool_call_id`]).
     /// Distinct from `tool_use_id`, which is the raw, provider-issued id.
@@ -6407,12 +6539,35 @@ impl ToolCallEventStream {
         Self {
             tool_use_id,
             tool_call_id,
+            full_access: None,
             stream,
             fs,
             cancellation_rx,
             sandbox_grants,
             thread,
         }
+    }
+
+    fn has_full_access(&self, cx: &mut App) -> bool {
+        let Some(access) = &self.full_access else {
+            return false;
+        };
+        let Some(thread) = self.thread.as_ref().and_then(WeakEntity::upgrade) else {
+            return false;
+        };
+        let project = thread.read(cx).project.clone();
+        if !Thread::verify_worktree_trust(&project, cx) {
+            return false;
+        }
+        let thread = thread.read(cx);
+        // The model request holds a snapshot. A profile change or server restart
+        // may have removed or replaced a tool while the input was streaming.
+        access.token.upgrade().is_some()
+            && thread.full_access_enabled(cx)
+            && thread
+                .enabled_tools(cx)
+                .get(access.name.as_ref())
+                .is_some_and(|current| access.tool.ptr_eq(&Arc::downgrade(current)))
     }
 
     /// Whether the owning thread is a subagent, so prompts can say "for this
@@ -6540,12 +6695,11 @@ impl ToolCallEventStream {
 
         // MCP tools are gated only by tool id (no per-input pattern
         // matching), so we pass a single empty input value just to satisfy
-        // `decide_permission_from_settings`' signature.
-        let check_settings: Box<dyn Fn(&App) -> ToolPermissionDecision> =
-            Box::new(move |cx: &App| {
-                let settings = agent_settings::AgentSettings::get_global(cx);
-                decide_permission_from_settings(&tool_id, &[String::new()], settings)
-            });
+        // `decide_tool_authorization`'s signature.
+        let check_settings: ToolPermissionCheck = Box::new(move |cx, full_access| {
+            let settings = agent_settings::AgentSettings::get_global(cx);
+            decide_tool_authorization(&tool_id, &[String::new()], settings, full_access)
+        });
 
         self.run_authorization_loop(title, options, None, Some(check_settings), cx)
     }
@@ -6578,14 +6732,15 @@ impl ToolCallEventStream {
 
         let tool_name = context.tool_name.clone();
         let input_values = context.input_values.clone();
-        let check_settings: Box<dyn Fn(&App) -> ToolPermissionDecision> =
-            Box::new(move |cx: &App| {
-                decide_permission_from_settings(
-                    &tool_name,
-                    &input_values,
-                    agent_settings::AgentSettings::get_global(cx),
-                )
-            });
+        let ordinary_input = context.scope == ToolPermissionScope::ToolInput;
+        let check_settings: ToolPermissionCheck = Box::new(move |cx, full_access| {
+            decide_tool_authorization(
+                &tool_name,
+                &input_values,
+                agent_settings::AgentSettings::get_global(cx),
+                full_access && ordinary_input,
+            )
+        });
 
         self.run_authorization_loop(title, options, Some(context), Some(check_settings), cx)
     }
@@ -6604,6 +6759,47 @@ impl ToolCallEventStream {
         let title = title.into();
         let options = context.build_permission_options();
         self.run_authorization_loop(title, options, Some(context), None, cx)
+    }
+
+    /// Only the original fetch target and terminal commands have already passed
+    /// an ordinary tool gate. Redirects and directory creation use the separate
+    /// sandbox prompt directly.
+    pub(crate) fn authorize_scoped_sandbox(
+        &self,
+        request: SandboxRequest,
+        raw_hosts: &[impl AsRef<str>],
+        raw_paths: &[String],
+        reason: String,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        if self.was_cancelled_by_user() {
+            return Task::ready(Err(anyhow!(TOOL_CANCELED_MESSAGE)));
+        }
+        if self.full_access.is_none()
+            || !request.matches_explicit_targets(raw_hosts, raw_paths)
+            || !self.has_full_access(cx)
+        {
+            return self.authorize_sandbox(request, reason, cx);
+        }
+        if request.write_paths.is_empty() {
+            return Task::ready(Ok(()));
+        }
+        let stream = self.clone();
+        let check = cx.background_spawn(async move {
+            let eligible = request.has_only_ordinary_directories();
+            (request, eligible)
+        });
+        cx.spawn(async move |cx| {
+            let (request, eligible) = check.await;
+            if stream.was_cancelled_by_user() {
+                return Err(anyhow!(TOOL_CANCELED_MESSAGE));
+            }
+            if eligible && cx.update(|cx| stream.has_full_access(cx)) {
+                return Ok(());
+            }
+            cx.update(|cx| stream.authorize_sandbox(request, reason, cx))
+                .await
+        })
     }
 
     /// Gate a sandbox *escalation* (network access, per-path writes, or full
@@ -7172,12 +7368,16 @@ impl ToolCallEventStream {
         title: String,
         options: acp_thread::PermissionOptions,
         context: Option<ToolPermissionContext>,
-        check_settings: Option<Box<dyn Fn(&App) -> ToolPermissionDecision>>,
+        check_settings: Option<ToolPermissionCheck>,
         cx: &mut App,
     ) -> Task<Result<()>> {
         // Short-circuit when current settings yield a definitive answer.
         if let Some(check) = check_settings.as_ref() {
-            match check(cx) {
+            if self.was_cancelled_by_user() {
+                return Task::ready(Err(anyhow!(TOOL_CANCELED_MESSAGE)));
+            }
+            let full_access = self.has_full_access(cx);
+            match check(cx, full_access) {
                 ToolPermissionDecision::Allow => return Task::ready(Ok(())),
                 ToolPermissionDecision::Deny(reason) => {
                     return Task::ready(Err(anyhow!(reason)));
@@ -7262,7 +7462,8 @@ impl ToolCallEventStream {
                         // status with an internal selected outcome. Dropping
                         // `response_rx` prevents the synthetic response from
                         // being delivered back into this loop.
-                        match cx.update(|cx| check_settings(cx)) {
+                        // A new grant must not approve a prompt that was already on screen.
+                        match cx.update(|cx| check_settings(cx, false)) {
                             ToolPermissionDecision::Allow => {
                                 drop(response_rx);
                                 stream.resolve_tool_call_authorization(
@@ -7933,11 +8134,244 @@ mod tests {
         })
     }
 
+    fn enable_full_access(thread: &mut Thread, cx: &mut Context<Thread>) {
+        let request = thread.request_full_access(cx).expect("trusted main thread");
+        assert!(!thread.full_access_enabled(cx));
+        assert!(thread.request_full_access(cx).is_none());
+        thread.resolve_full_access(request, true, cx);
+        assert!(thread.full_access_enabled(cx));
+    }
+
+    fn attach_test_tool(
+        stream: &mut ToolCallEventStream,
+        thread: &Entity<Thread>,
+        name: &str,
+        cx: &mut TestAppContext,
+    ) {
+        stream.thread = Some(thread.downgrade());
+        stream.full_access = thread.read_with(cx, |thread, cx| {
+            let tools = thread.enabled_tools(cx);
+            thread.tool_full_access(&Arc::from(name), tools.get(name).expect("enabled tool"))
+        });
+    }
+
+    #[gpui::test]
+    async fn full_access_is_temporary_and_bound_to_the_original_tool(cx: &mut TestAppContext) {
+        let (thread, _, provider) = setup_thread_for_test(cx).await;
+        thread.update(cx, |thread, cx| {
+            assert!(thread.request_full_access(cx).is_none());
+            project::trusted_worktrees::init(HashMap::default(), cx);
+            thread.set_model(provider.model("fake"), cx);
+            thread.add_tool(CreateDirectoryTool::new(thread.project.clone()));
+        });
+        let name = CreateDirectoryTool::NAME;
+        let context = || ToolPermissionContext::new(name, vec!["project/tmp".into()]);
+        let (mut old, mut pending) = ToolCallEventStream::test();
+        attach_test_tool(&mut old, &thread, name, cx);
+        let waiting = cx.update(|cx| old.authorize("Create", context(), cx));
+        let approval = pending.expect_authorization().await;
+        thread.update(cx, enable_full_access);
+        cx.update(|cx| {
+            let settings = AgentSettings::get_global(cx).clone();
+            AgentSettings::override_global(settings, cx);
+        });
+        cx.run_until_parked();
+        approval
+            .response
+            .send(acp_thread::SelectedPermissionOutcome::new(
+                acp_v2::PermissionOptionId::new("deny"),
+                acp_v2::PermissionOptionKind::RejectOnce,
+            ))
+            .expect("pending prompt still requires a decision");
+        assert!(waiting.await.is_err());
+
+        let (mut stream, mut events, mut cancel) = ToolCallEventStream::test_with_cancellation();
+        attach_test_tool(&mut stream, &thread, name, cx);
+        cx.update(|cx| stream.authorize("Create", context(), cx))
+            .await
+            .expect("ordinary call");
+        assert!(events.next().now_or_never().is_none());
+        let forced = cx.update(|cx| stream.authorize_always_prompt("Settings", context(), cx));
+        drop(events.expect_authorization().await);
+        assert!(forced.await.is_err());
+        let sandbox = cx.update(|cx| {
+            stream.authorize_sandbox(
+                SandboxRequest {
+                    allow_fs_write_all: true,
+                    ..Default::default()
+                },
+                "write".into(),
+                cx,
+            )
+        });
+        drop(events.expect_authorization().await);
+        assert!(sandbox.await.is_err());
+        ToolCallEventStream::signal_cancellation_with_sender(&mut cancel);
+        assert!(
+            cx.update(|cx| stream.authorize("Create", context(), cx))
+                .await
+                .is_err()
+        );
+
+        thread.update(cx, |thread, cx| assert!(thread.start_plan(false, cx)));
+        assert!(!cx.update(|cx| stream.has_full_access(cx)));
+        thread.update(cx, |thread, cx| thread.clear_plan(cx));
+        assert!(cx.update(|cx| stream.has_full_access(cx)));
+        thread.update(cx, |thread, _| {
+            assert!(thread.remove_tool(name));
+            thread.add_tool(CreateDirectoryTool::new(thread.project.clone()));
+        });
+        assert!(!cx.update(|cx| stream.has_full_access(cx)));
+        attach_test_tool(&mut stream, &thread, name, cx);
+        thread.update(cx, |thread, cx| {
+            thread.revoke_full_access(cx);
+            enable_full_access(thread, cx);
+        });
+        assert!(!cx.update(|cx| stream.has_full_access(cx)));
+        let child = cx.new(|cx| Thread::new_subagent(&thread, None, cx));
+        child.update(cx, |child, cx| {
+            assert!(child.request_full_access(cx).is_none())
+        });
+        let saved = thread.read_with(cx, |thread, cx| thread.to_db(cx)).await;
+        cx.update(|cx| {
+            let parent = thread.read(cx);
+            let project = parent.project.clone();
+            let registry = parent.context_server_registry.clone();
+            let context = parent.project_context.clone();
+            let templates = parent.templates.clone();
+            let sibling = new_thread_for_test(project.clone(), cx);
+            let restored = cx.new(|cx| {
+                Thread::from_db(
+                    acp_v2::SessionId::new("restored"),
+                    saved,
+                    project,
+                    context,
+                    registry,
+                    templates,
+                    cx,
+                )
+            });
+            assert!(!sibling.read(cx).full_access_enabled(cx));
+            assert!(!restored.read(cx).full_access_enabled(cx));
+            assert!(thread.read(cx).full_access_enabled(cx));
+            assert_eq!(
+                AgentSettings::get_global(cx).tool_permissions.default,
+                ToolPermissionMode::Confirm
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn full_access_scoped_grants_do_not_survive_revocation(cx: &mut TestAppContext) {
+        use crate::sandboxing::NetworkRequest;
+        let (thread, _, provider) = setup_thread_for_test(cx).await;
+        thread.update(cx, |thread, cx| {
+            project::trusted_worktrees::init(HashMap::default(), cx);
+            thread.set_model(provider.model("fake"), cx);
+            thread.add_tool(FetchTool::new(
+                thread.project.read(cx).client().http_client(),
+            ));
+            enable_full_access(thread, cx);
+        });
+        let (mut stream, mut events, mut cancel) = ToolCallEventStream::test_with_cancellation();
+        attach_test_tool(&mut stream, &thread, FetchTool::NAME, cx);
+        let host = "docs.example.org";
+        let request = SandboxRequest {
+            network: NetworkRequest::Hosts(vec![
+                http_proxy::HostPattern::parse(host).expect("host"),
+            ]),
+            ..Default::default()
+        };
+        let check = |cx: &mut App| {
+            stream.authorize_scoped_sandbox(request.clone(), &[host], &[], String::new(), cx)
+        };
+        cx.update(check).await.expect("first host");
+        assert!(events.next().now_or_never().is_none());
+        let redirect = cx.update(|cx| stream.authorize_sandbox(request.clone(), String::new(), cx));
+        drop(events.expect_authorization().await);
+        assert!(redirect.await.is_err());
+        let broad = cx.update(|cx| {
+            stream.authorize_scoped_sandbox(
+                SandboxRequest {
+                    network: NetworkRequest::AnyHost,
+                    ..Default::default()
+                },
+                &[] as &[&str],
+                &[],
+                "all hosts".into(),
+                cx,
+            )
+        });
+        drop(events.expect_authorization().await);
+        assert!(broad.await.is_err());
+        thread.update(cx, |thread, cx| thread.revoke_full_access(cx));
+        let after = cx.update(check);
+        drop(events.expect_authorization().await);
+        assert!(after.await.is_err());
+        ToolCallEventStream::signal_cancellation_with_sender(&mut cancel);
+        assert!(cx.update(check).await.is_err());
+        assert!(events.next().now_or_never().is_none());
+    }
+
+    #[gpui::test]
+    async fn full_access_revocation_invalidates_pending_and_active_grants(cx: &mut TestAppContext) {
+        use project::trusted_worktrees::{self, PathTrust};
+        crate::tests::init_test(cx);
+        cx.update(|cx| trusted_worktrees::init(HashMap::default(), cx));
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({})).await;
+        let project = Project::test_with_worktree_trust(fs, [Path::new("/project")], cx).await;
+        let thread = cx.update(|cx| new_thread_for_test(project.clone(), cx));
+        let (trusted, store, paths) = project.read_with(cx, |project, cx| {
+            let id = project
+                .visible_worktrees(cx)
+                .next()
+                .expect("root")
+                .read(cx)
+                .id();
+            (
+                TrustedWorktrees::try_get_global(cx).expect("trust store"),
+                project.worktree_store(),
+                HashSet::from_iter([PathTrust::Worktree(id)]),
+            )
+        });
+        assert!(
+            thread
+                .update(cx, |thread, cx| thread.request_full_access(cx))
+                .is_none()
+        );
+        trusted.update(cx, |trusted, cx| trusted.trust(&store, paths.clone(), cx));
+        let request = thread
+            .update(cx, |thread, cx| thread.request_full_access(cx))
+            .expect("request");
+        let restrict_and_restore = |cx: &mut TestAppContext| {
+            trusted.update(cx, |trusted, cx| {
+                trusted.restrict(store.downgrade(), paths.clone(), cx)
+            });
+            trusted.update(cx, |trusted, cx| trusted.trust(&store, paths.clone(), cx));
+        };
+        restrict_and_restore(cx);
+        thread.update(cx, |thread, cx| {
+            thread.resolve_full_access(request, true, cx);
+            assert!(!thread.full_access_enabled(cx));
+            enable_full_access(thread, cx);
+        });
+        restrict_and_restore(cx);
+        thread.update(cx, |thread, cx| {
+            assert!(!thread.full_access_enabled(cx));
+            enable_full_access(thread, cx);
+        });
+        project.update(cx, |_, cx| {
+            cx.emit(project::Event::RemoteIdChanged(Some(1)))
+        });
+        assert!(!thread.read_with(cx, |thread, cx| thread.full_access_enabled(cx)));
+    }
+
     #[gpui::test]
     async fn browser_open_authorizes_the_origin_without_a_pre_shared_tab(cx: &mut TestAppContext) {
         use crate::browser::{BrowserTool, register_opener, share};
 
-        let (thread, _, _) = setup_thread_for_test(cx).await;
+        let (thread, _, provider) = setup_thread_for_test(cx).await;
         let project = thread.read_with(cx, |thread, _| thread.project().clone());
         let tool = Arc::new(BrowserTool::new(project.clone(), thread.downgrade()));
         let call = |action, events, cx: &mut TestAppContext| {
@@ -7982,7 +8416,15 @@ mod tests {
             settings.tool_permissions.default = ToolPermissionMode::Confirm;
             AgentSettings::override_global(settings, cx);
         });
-        let (stream, mut receiver, mut cancel) = ToolCallEventStream::test_with_cancellation();
+        thread.update(cx, |thread, cx| {
+            project::trusted_worktrees::init(HashMap::default(), cx);
+            thread.set_model(provider.model("fake"), cx);
+            thread.add_tool(BrowserTool::new(thread.project.clone(), cx.weak_entity()));
+            enable_full_access(thread, cx);
+        });
+        let (mut stream, mut receiver, mut cancel) = ToolCallEventStream::test_with_cancellation();
+        attach_test_tool(&mut stream, &thread, BrowserTool::NAME, cx);
+        assert!(cx.update(|cx| stream.has_full_access(cx)));
         let pending = call(open.clone(), stream, cx);
         let approval = receiver.expect_authorization().await;
         let MaybeUndefined::Value(title) = approval.tool_call.title else {

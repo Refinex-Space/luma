@@ -1,15 +1,20 @@
+mod browse;
 mod completion;
+mod drafts;
 mod edit;
 mod execution;
+mod find;
 pub(super) mod history;
 mod navigation;
 mod sql;
 mod target;
 mod transfer;
+mod windows;
 #[cfg(test)]
 pub(super) use target::test_targets;
 #[cfg(test)]
 pub(super) use transfer::test_export;
+pub(super) use windows::QueryWindows;
 
 use super::DatabasePanel;
 use database_core::{Engine, MAX_CELL, MAX_ROWS, Operation, Page, Source};
@@ -122,12 +127,17 @@ fn open_at(
             return;
         };
         let mut routine_kind = None;
+        let mut query_name = None;
         let (field, jump) = match target {
+            Some(navigation::DefinitionAt::DraftName(name)) => {
+                query_name = Some(name);
+                (None, None)
+            }
             Some(navigation::DefinitionAt::SearchHit { origin, kind }) => {
                 if !origin.active()
                     || !panel
                         .read(cx)
-                        .session(origin.source())
+                        .tree_session(origin.source())
                         .is_ok_and(|(session, _)| session.id == origin.id)
                 {
                     return;
@@ -228,6 +238,9 @@ fn open_at(
                 .is_sql()
                 .then(|| sql::SqlEditor::new(&editor, &panel, window, cx));
             let mut console = Console {
+                query_number: None,
+                query_name,
+                grid_only: object.is_some() && source.engine.is_sql(),
                 binding,
                 routine_kind,
                 editor_ratio: if matches!(
@@ -249,10 +262,12 @@ fn open_at(
                 operation: initial.clone(),
                 page: None,
                 interaction: cx.new(|cx| TableInteractionState::new(cx)),
-                widths: None,
+                grid_columns: None,
                 previous: Vec::new(),
+                browse_location: None,
                 column_start: 0,
                 selection: None,
+                finder: None,
                 detail: None,
                 edit: None,
                 running: None,
@@ -263,6 +278,7 @@ fn open_at(
             };
             if !console.is_definition() {
                 console.install_completions(cx);
+                console.install_selection_menu(cx);
             }
             console.refresh_sql(window, cx);
             if let Some(page) = result {
@@ -276,7 +292,7 @@ fn open_at(
                         | Operation::Catalog { .. }
                         | Operation::Routines
                 ) {
-                    console.execute(initial, window, cx);
+                    console.execute(initial.clone(), window, cx);
                 }
             }
             console
@@ -284,17 +300,19 @@ fn open_at(
         if let Some(range) = jump {
             console.update(cx, |console, cx| console.reveal(range, window, cx));
         }
+        windows::register(&console, &initial, window, cx);
         workspace.update(cx, |workspace, cx| {
             workspace.add_item_to_active_pane(Box::new(console), None, true, window, cx);
         });
     });
 }
 
-fn tool(id: &'static str, icon: IconName, label: &'static str) -> IconButton {
+fn tool(id: &'static str, icon: IconName, label: impl Into<SharedString>) -> IconButton {
+    let label = label.into();
     IconButton::new(id, icon)
         .shape(ui::IconButtonShape::Square)
         .icon_size(IconSize::Small)
-        .aria_label(label)
+        .aria_label(label.clone())
         .tooltip(Tooltip::text(label))
 }
 
@@ -303,6 +321,25 @@ fn result_object(operation: &Operation) -> Option<&String> {
         Operation::Browse { object, .. } | Operation::Describe(object) => Some(object),
         _ => None,
     }
+}
+
+fn numeric_column(page: &Page, column: usize) -> bool {
+    let mut has_numbers = false;
+    for (index, row) in page.rows.iter().enumerate() {
+        if row.get(column).is_none_or(Option::is_none) {
+            continue;
+        }
+        if page
+            .numeric_cells
+            .get(index)
+            .and_then(|flags| flags.get(column))
+            != Some(&true)
+        {
+            return false;
+        }
+        has_numbers = true;
+    }
+    has_numbers
 }
 
 fn row_count_label(page: &Page) -> String {
@@ -452,6 +489,9 @@ const COLUMNS_PER_VIEW: usize = 32;
 struct SplitHandle(gpui::EntityId);
 
 struct Console {
+    pub(super) query_number: Option<u64>,
+    query_name: Option<String>,
+    grid_only: bool,
     binding: Option<Arc<uuid::Uuid>>,
     editor_ratio: f32,
     routine_kind: Option<String>,
@@ -466,10 +506,12 @@ struct Console {
     operation: Operation,
     page: Option<Arc<Page>>,
     interaction: Entity<TableInteractionState>,
-    widths: Option<Entity<ResizableColumnsState>>,
+    grid_columns: Option<GridColumns>,
+    browse_location: Option<browse::Location>,
     previous: Vec<u64>,
     column_start: usize,
     selection: Option<Selection>,
+    finder: Option<find::Find>,
     detail: Option<Entity<Editor>>,
     edit: Option<edit::Draft>,
     running: Option<Task<()>>,
@@ -477,6 +519,11 @@ struct Console {
     error: Option<SharedString>,
     exporting: Option<transfer::Progress>,
     export_status: Option<SharedString>,
+}
+
+struct GridColumns {
+    names: Vec<String>,
+    widths: Entity<ResizableColumnsState>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -515,6 +562,16 @@ impl Selection {
 }
 
 impl Console {
+    fn grid_only(&self) -> bool {
+        self.grid_only
+            && self.object.is_some()
+            && matches!(
+                self.operation,
+                Operation::Browse { .. } | Operation::Describe(_)
+            )
+            && !self.execution.manual()
+    }
+
     fn target_active(&self, cx: &App) -> bool {
         self.binding.as_deref().is_some_and(|id| {
             self.panel
@@ -625,6 +682,11 @@ impl Console {
             };
             text.insert_str(0, prefix);
         }
+        if self.source.engine.is_sql()
+            && let Some(location) = self.location()
+        {
+            self.browse_location = Some(location);
+        }
         self.previous.clear();
         if self.source.engine.is_sql() {
             self.run_script(text, window, cx);
@@ -646,18 +708,22 @@ impl Console {
             return;
         }
         self.export_status = None;
-        self.execution.clear_results();
-        self.page = None;
-        self.selection = None;
-        self.detail = None;
-        self.operation = operation.clone();
+        let preserve = matches!(operation, Operation::Describe(_) | Operation::Browse { .. })
+            && self.page.is_some();
+        if !preserve {
+            self.execution.clear_results();
+            self.page = None;
+            self.selection = None;
+            self.detail = None;
+            self.operation = operation.clone();
+            self.elapsed = None;
+        }
         self.error = None;
-        self.elapsed = None;
         let started = Instant::now();
         let task = DatabasePanel::run(
             self.panel.clone(),
             self.source.clone(),
-            operation,
+            operation.clone(),
             window,
             cx,
         );
@@ -666,12 +732,23 @@ impl Console {
             this.update_in(cx, |this, window, cx| {
                 this.running = None;
                 let elapsed = started.elapsed().as_millis();
-                this.elapsed = Some(elapsed);
-                if matches!(this.operation, Operation::Query(_)) {
-                    this.record_history(&this.operation.clone(), result.is_ok(), elapsed, cx);
+                if !this.target_active(cx) {
+                    this.error = Some(ui::t("Data source changed. Reopen the console").into());
+                    cx.notify();
+                    return;
+                }
+                if matches!(operation, Operation::Query(_)) {
+                    this.record_history(&operation, result.is_ok(), elapsed, cx);
                 }
                 match result {
-                    Ok(page) => this.present(page, window, cx),
+                    Ok(page) => {
+                        this.operation = operation;
+                        this.elapsed = Some(elapsed);
+                        this.selection = None;
+                        this.detail = None;
+                        this.execution.clear_results();
+                        this.present(page, window, cx);
+                    }
                     Err(error) => this.error = Some(ui::t(&error.to_string()).to_owned().into()),
                 }
                 cx.notify();
@@ -693,7 +770,7 @@ impl Console {
         if self.running.take().is_some() {
             self.error =
                 Some(ui::t("Stopped waiting. The server may still finish this operation.").into());
-            self.editor.focus_handle(cx).focus(window, cx);
+            self.focus_handle(cx).focus(window, cx);
             cx.notify();
         }
     }
@@ -750,6 +827,7 @@ impl Console {
     }
 
     fn load(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.finder = None;
         self.page = Some(Arc::new(page));
         self.column_start = 0;
         self.prepare_columns(cx);
@@ -759,11 +837,12 @@ impl Console {
         let Some(page) = &self.page else {
             return;
         };
-        let count = page
-            .columns
-            .len()
-            .saturating_sub(self.column_start)
-            .min(COLUMNS_PER_VIEW);
+        let range =
+            self.column_start..(self.column_start + COLUMNS_PER_VIEW).min(page.columns.len());
+        let Some(names) = page.columns.get(range.clone()) else {
+            self.grid_columns = None;
+            return;
+        };
         self.interaction
             .read(cx)
             .set_scroll_offset(point(px(0.), px(0.)));
@@ -772,20 +851,20 @@ impl Console {
             .horizontal_scroll_handle
             .set_offset(point(px(0.), px(0.)));
         if self
-            .widths
+            .grid_columns
             .as_ref()
-            .is_some_and(|widths| widths.read(cx).cols() == count + 1)
+            .is_some_and(|columns| columns.names == names)
         {
             return;
         }
-        self.widths = Some(cx.new(|_| {
-            let mut widths = vec![rems(2.75)];
+        let widths = cx.new(|_| {
+            let mut widths = vec![rems(3.25)];
             let mut behaviors = vec![TableResizeBehavior::None];
-            for column in self.column_start..self.column_start + count {
+            for column in range {
                 let longest = page
                     .rows
                     .iter()
-                    .take(20)
+                    .take(40)
                     .filter_map(|row| row.get(column)?.as_ref())
                     .chain(page.columns.get(column))
                     .map(|value| {
@@ -797,103 +876,146 @@ impl Console {
                     })
                     .max()
                     .unwrap_or_default();
-                widths.push(rems((longest as f32 * 0.56 + 1.75).clamp(4.5, 30.)));
+                let padding = if self.source.engine.is_sql()
+                    && matches!(self.operation, Operation::Browse { .. })
+                {
+                    3.5
+                } else {
+                    2.
+                };
+                widths.push(rems((longest as f32 * 0.56 + padding).clamp(6., 30.)));
                 behaviors.push(TableResizeBehavior::Resizable);
             }
-            ResizableColumnsState::new(count + 1, widths, behaviors)
-        }));
+            ResizableColumnsState::new(names.len() + 1, widths, behaviors)
+        });
+        self.grid_columns = Some(GridColumns {
+            names: names.to_vec(),
+            widths,
+        });
     }
 
-    fn turn_page(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exporting.is_some() {
+    fn install_selection_menu(&self, cx: &mut Context<Self>) {
+        let console = cx.weak_entity();
+        self.editor.update(cx, |editor, _| {
+            editor.set_custom_context_menu(move |editor, position, window, cx| {
+                let display = editor.display_snapshot(cx);
+                if editor.selections.count() != 1
+                    || !editor
+                        .selections
+                        .newest_display(&display)
+                        .range()
+                        .contains(&position)
+                {
+                    return None;
+                }
+                let range = editor
+                    .selections
+                    .newest::<MultiBufferOffset>(&display)
+                    .range();
+                let buffer = display.buffer_snapshot();
+                let revision = buffer.edit_count();
+                let view = console.upgrade()?;
+                let query = view.read(cx);
+                let shareable = query.can_share_selection(cx)
+                    && buffer
+                        .text_for_range(range.clone())
+                        .any(|part| !part.trim().is_empty());
+                let binding = query.binding.as_deref().copied();
+                let focus = editor.focus_handle(cx);
+                let add = shareable.then(|| {
+                    let console = console.clone();
+                    ui::ContextMenuEntry::new(ui::t("Add selection to Agent"))
+                        .icon(IconName::Sparkle)
+                        .handler(move |window, cx| {
+                            console
+                                .update(cx, |this, cx| {
+                                    if this.binding.as_deref().copied() == binding {
+                                        this.attach_selection(range.clone(), revision, window, cx);
+                                    }
+                                })
+                                .log_err();
+                        })
+                });
+                Some(ui::ContextMenu::build(window, cx, |menu, _, _| {
+                    menu.context(focus)
+                        .when_some(add, |menu, entry| menu.item(entry).separator())
+                        .action(ui::t("Cut"), Box::new(editor::actions::Cut))
+                        .action(ui::t("Copy"), Box::new(editor::actions::Copy))
+                        .action(ui::t("Paste"), Box::new(editor::actions::Paste))
+                }))
+            });
+        });
+    }
+
+    fn can_share_selection(&self, cx: &App) -> bool {
+        self.running.is_none() && self.edit.is_none() && self.shareable_operation(cx)
+    }
+
+    fn attach_selection(
+        &self,
+        range: Range<MultiBufferOffset>,
+        revision: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if range.is_empty() || !self.can_share_selection(cx) {
             return;
         }
-        let Operation::Browse { object, offset } = &self.operation else {
+        let display = self
+            .editor
+            .update(cx, |editor, cx| editor.display_snapshot(cx));
+        let editor = self.editor.read(cx);
+        let buffer = display.buffer_snapshot();
+        if buffer.edit_count() != revision
+            || editor.selections.count() != 1
+            || editor
+                .selections
+                .newest::<MultiBufferOffset>(&display)
+                .range()
+                != range
+        {
             return;
-        };
-        let cursor = if next {
-            let Some(cursor) = self.page.as_ref().and_then(|page| page.next) else {
-                return;
-            };
-            if self.previous.len() == 256 {
-                self.previous.remove(0);
-            }
-            self.previous.push(*offset);
-            cursor
-        } else {
-            let Some(cursor) = self.previous.pop() else {
-                return;
-            };
-            cursor
-        };
-        self.execute(
-            Operation::Browse {
-                object: object.clone(),
-                offset: cursor,
-            },
+        }
+        let text = buffer
+            .text_for_range(range)
+            .flat_map(str::chars)
+            .take(crate::integration::MAX_AGENT_QUERY_CHARS + 1)
+            .collect::<String>();
+        DatabasePanel::attach(
+            self.panel.clone(),
+            &self.source,
+            &Operation::Query(text),
+            None,
             window,
             cx,
         );
     }
 
-    fn switch_object(&mut self, describe: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(object) = self.object.clone() else {
-            return;
-        };
-        self.previous.clear();
-        self.execute(
-            if describe {
-                Operation::Describe(object)
-            } else {
-                Operation::Browse { object, offset: 0 }
-            },
-            window,
-            cx,
-        );
-    }
-
-    fn attach(&mut self, with_results: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn attach_results(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.may_attach(cx) {
             return;
         }
-        if with_results {
-            let Some(page) = self.page.as_deref() else {
+        let Some(page) = self.page.as_deref() else {
+            return;
+        };
+        let projected;
+        let context = if let Some(selection) = self.selection {
+            let Some(selection) = selection.project(page) else {
                 return;
             };
-            let projected;
-            let context = if let Some(selection) = self.selection {
-                let Some(selection) = selection.project(page) else {
-                    return;
-                };
-                projected = selection;
-                &projected
-            } else {
-                page
-            };
-            DatabasePanel::attach(
-                self.panel.clone(),
-                &self.source,
-                &self.operation,
-                Some(context),
-                window,
-                cx,
-            );
+            projected = selection;
+            &projected
         } else {
-            match self.input(cx) {
-                Ok(text) => DatabasePanel::attach(
-                    self.panel.clone(),
-                    &self.source,
-                    &Operation::Query(text),
-                    None,
-                    window,
-                    cx,
-                ),
-                Err(error) => {
-                    self.error = Some(error.into());
-                    cx.notify();
-                }
-            }
-        }
+            page
+        };
+        DatabasePanel::attach(
+            self.panel.clone(),
+            &self.source,
+            &self.operation,
+            Some(context),
+            window,
+            cx,
+        );
     }
 
     fn select(
@@ -983,9 +1105,15 @@ impl Console {
             cx.stop_propagation();
             return;
         }
-        let (Some(page), Some(widths)) = (&self.page, &self.widths) else {
+        if event.keystroke.key == "f"
+            && modifiers.number_of_modifiers() == 1
+            && modifiers.secondary(cx)
+        {
+            self.open_find(window, cx);
+            cx.stop_propagation();
             return;
-        };
+        }
+        let Some(page) = &self.page else { return };
         if page.rows.is_empty() || page.columns.is_empty() || event.keystroke.modifiers.modified() {
             return;
         }
@@ -1007,13 +1135,26 @@ impl Console {
             }
             _ => return,
         };
+        self.reveal_cell(row, column, window, cx);
+        self.select(Selection::Cell(row, column), false, window, cx);
+        cx.stop_propagation();
+    }
+
+    fn reveal_cell(
+        &mut self,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let index = column % COLUMNS_PER_VIEW;
         if column - index != self.column_start {
             self.column_start = column - index;
             self.prepare_columns(cx);
-        } else {
+        }
+        if let Some(columns) = &self.grid_columns {
             let handle = &self.interaction.read(cx).horizontal_scroll_handle;
-            let widths = widths.read(cx);
+            let widths = columns.widths.read(cx);
             let left = widths.pinned_width(index + 1, window.rem_size())
                 - widths.pinned_width(1, window.rem_size());
             let right = widths.pinned_width(index + 2, window.rem_size())
@@ -1030,8 +1171,6 @@ impl Console {
             .read(cx)
             .scroll_handle
             .scroll_to_item(row, ScrollStrategy::Nearest);
-        self.select(Selection::Cell(row, column), false, window, cx);
-        cx.stop_propagation();
     }
 
     fn context_cell(
@@ -1055,30 +1194,47 @@ impl Console {
     }
 
     fn grid(&self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
-        let Some(widths) = &self.widths else {
+        let Some(columns) = &self.grid_columns else {
             return div().into_any_element();
         };
-        let range =
-            self.column_start..(self.column_start + COLUMNS_PER_VIEW).min(page.columns.len());
-        let mut headers = vec![Label::new("#").color(Color::Muted).into_any_element()];
+        let range = self.column_start..self.column_start + columns.names.len();
+        let colors = cx.theme().colors();
+        let mut headers = vec![
+            h_flex()
+                .w_full()
+                .pr_1()
+                .justify_end()
+                .child(Label::new("#").size(LabelSize::Small).color(Color::Muted))
+                .into_any_element(),
+        ];
         for column in range.clone() {
             let name = page.columns.get(column).cloned().unwrap_or_default();
+            let numeric = numeric_column(page, column);
+            let active = matches!(self.selection, Some(Selection::Column(index) | Selection::Cell(_, index)) if index == column);
             headers.push(
                 self.context_cell(
                     ("column-menu", column),
                     Selection::Column(column),
-                    div()
+                    h_flex()
                         .id(("column", column))
                         .cursor_pointer()
                         .w_full()
+                        .h(rems(1.4))
+                        .px_1()
+                        .rounded_sm()
                         .overflow_hidden()
+                        .when(numeric, |header| header.justify_end())
+                        .gap_0p5()
+                        .when(active, |header| header.bg(colors.text_accent.opacity(0.12)))
+                        .hover(|header| header.bg(colors.element_hover))
                         .child(
                             Label::new(name.clone())
+                                .single_line()
+                                .weight(gpui::FontWeight::SEMIBOLD)
                                 .truncate()
-                                .when(self.selection == Some(Selection::Column(column)), |label| {
-                                    label.color(Color::Accent)
-                                }),
+                                .when(active, |label| label.color(Color::Accent)),
                         )
+                        .children(self.header_decorations(&name, page))
                         .tooltip(Tooltip::text(name))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select(Selection::Column(column), false, window, cx);
@@ -1095,11 +1251,18 @@ impl Console {
             .child(
                 Table::new(headers.len())
                     .interactable(&self.interaction)
-                    .width_config(ColumnWidthConfig::Resizable(widths.clone()))
+                    .width_config(ColumnWidthConfig::Resizable(columns.widths.clone()))
                     .header(headers)
                     .disable_base_style()
                     .pin_cols(1)
-                    .striped()
+                    .hide_row_borders()
+                    .hide_row_hover()
+                    .map_row(|(index, row), _, cx| {
+                        let colors = cx.theme().colors();
+                        row.when(index % 2 == 1, |row| row.bg(colors.text.opacity(0.025)))
+                            .hover(|row| row.bg(colors.text_accent.opacity(0.08)))
+                            .into_any_element()
+                    })
                     .empty_table_callback(|_, _| {
                         Label::new(ui::t("No rows"))
                             .color(Color::Muted)
@@ -1121,8 +1284,11 @@ impl Console {
             Operation::Browse { offset, .. } if self.source.engine != Engine::Redis => {
                 offset.saturating_add(row as u64 + 1)
             }
+            Operation::Query(_) => self.query_offset().saturating_add(row as u64 + 1),
             _ => row as u64 + 1,
         };
+        let colors = cx.theme().colors();
+        let active = matches!(self.selection, Some(Selection::Row(index) | Selection::Cell(index, _)) if index == row);
         let mut cells = vec![
             self.context_cell(
                 ("row-menu", row),
@@ -1133,11 +1299,18 @@ impl Console {
                     .w_full()
                     .justify_end()
                     .px_2()
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.panel_background)
+                    .when(active, |cell| cell.bg(colors.text_accent.opacity(0.16)))
+                    .hover(|cell| cell.bg(colors.element_hover))
                     .cursor_pointer()
                     .child(
                         Label::new(row_number.to_string())
                             .size(LabelSize::Small)
-                            .color(Color::Muted),
+                            .buffer_font(cx)
+                            .color(if active { Color::Accent } else { Color::Muted }),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select(Selection::Row(row), false, window, cx);
@@ -1145,23 +1318,42 @@ impl Console {
                 cx,
             ),
         ];
+        let placeholder = Color::Custom(colors.text.opacity(0.7));
         let values = self.page.as_ref().and_then(|page| page.rows.get(row));
+        let numbers = self
+            .page
+            .as_ref()
+            .and_then(|page| page.numeric_cells.get(row));
         for column in columns {
             let value = values
                 .and_then(|row| row.get(column))
                 .and_then(Option::as_deref);
             let label = match value {
-                None => Label::new("NULL").italic().color(Color::Muted),
-                Some("") => Label::new("\"\"").color(Color::Muted),
-                Some(value) => Label::new(value.chars().take(256).collect::<String>()),
+                None => Label::new("NULL")
+                    .size(LabelSize::Small)
+                    .italic()
+                    .color(placeholder),
+                Some("") => Label::new("\"\"").italic().color(placeholder),
+                Some(value) => Label::new(
+                    value
+                        .chars()
+                        .take(256)
+                        .map(|character| match character {
+                            '\n' => '↵',
+                            '\r' => '␍',
+                            '\t' => '⇥',
+                            other => other,
+                        })
+                        .collect::<String>(),
+                ),
             };
-            let selected = [
-                Selection::Cell(row, column),
-                Selection::Row(row),
-                Selection::Column(column),
-            ]
-            .into_iter()
-            .any(|selection| self.selection == Some(selection));
+            let numeric = numbers
+                .and_then(|flags| flags.get(column))
+                .copied()
+                .unwrap_or(false);
+            let selected_cell = self.selection == Some(Selection::Cell(row, column));
+            let selected = self.selection == Some(Selection::Row(row))
+                || self.selection == Some(Selection::Column(column));
             let index = row * COLUMNS_PER_VIEW + column % COLUMNS_PER_VIEW;
             cells.push(
                 self.context_cell(
@@ -1173,11 +1365,19 @@ impl Console {
                         .w_full()
                         .px_2()
                         .border_r_1()
-                        .border_color(cx.theme().colors().border_variant)
+                        .border_b_1()
+                        .border_color(colors.border_variant.opacity(0.75))
                         .overflow_hidden()
                         .cursor_pointer()
-                        .when(selected, |cell| {
-                            cell.bg(cx.theme().colors().element_selected)
+                        .when(numeric, |cell| cell.justify_end())
+                        .when(self.find_matches(row, column), |cell| {
+                            cell.bg(colors.text_accent.opacity(0.09))
+                        })
+                        .when(selected, |cell| cell.bg(colors.text_accent.opacity(0.14)))
+                        .when(selected_cell, |cell| {
+                            cell.bg(colors.text_accent.opacity(0.16))
+                                .border_1()
+                                .border_color(colors.text_accent)
                         })
                         .child(label.buffer_font(cx).single_line().truncate())
                         .on_click(cx.listener(
@@ -1198,9 +1398,12 @@ impl Console {
     }
 
     fn may_attach(&self, cx: &App) -> bool {
+        self.shareable_operation(cx) && self.panel.read(cx).session(&self.source).is_ok()
+    }
+
+    fn shareable_operation(&self, cx: &App) -> bool {
         !self.source.production
             && self.target_active(cx)
-            && self.panel.read(cx).session(&self.source).is_ok()
             && !matches!(
                 self.operation,
                 Operation::CallRoutine(_)
@@ -1349,6 +1552,9 @@ impl Console {
                 bar.child(self.request_tools(cx))
             })
             .when(!definition, |bar| bar.child(self.history_button(cx)))
+            .when(!definition && source.engine.is_sql(), |bar| {
+                bar.child(self.draft_menu(cx))
+            })
             .when(
                 !definition && (source.production || source.read_only),
                 |bar| {
@@ -1408,17 +1614,6 @@ impl Console {
                         .tooltip(Tooltip::text(self.target())),
                 )
             })
-            .when(!definition && self.may_attach(cx), |bar| {
-                bar.child(
-                    tool(
-                        "attach-query",
-                        IconName::Sparkle,
-                        ui::t("Add query to Agent"),
-                    )
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.attach(false, window, cx))),
-                )
-            })
     }
 
     fn results_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1474,8 +1669,55 @@ impl Console {
                         .tooltip(Tooltip::text(object.clone())),
                 )
             })
+            .when(
+                self.object.is_some()
+                    && self.source.engine.is_sql()
+                    && result_object(&self.operation).is_some(),
+                |bar| {
+                    let label = if self.grid_only() {
+                        ui::t("Show SQL editor")
+                    } else {
+                        ui::t("Hide SQL editor")
+                    };
+                    bar.child(
+                        Button::new("toggle-table-sql", "SQL")
+                            .label_size(LabelSize::Small)
+                            .disabled(busy || self.execution.manual())
+                            .tooltip(Tooltip::text(label))
+                            .toggle_state(!self.grid_only())
+                            .selected_style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.grid_only = !this.grid_only;
+                                this.focus_handle(cx).focus(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+            .when(self.grid_only() && self.running.is_some(), |bar| {
+                bar.child(
+                    tool("stop-table-read", IconName::Stop, ui::t("Stop"))
+                        .on_click(cx.listener(|this, _, window, cx| this.stop(window, cx))),
+                )
+            })
             .when(result_object(&self.operation).is_none(), |bar| {
-                bar.child(Label::new(ui::t("Results")).size(LabelSize::Small))
+                bar.when_some(
+                    self.object.as_ref().filter(|_| self.source.engine.is_sql()),
+                    |bar, object| {
+                        bar.child(
+                            tool(
+                                "return-to-table",
+                                IconName::Table,
+                                format!("{} · {object}", ui::t("Browse data")),
+                            )
+                            .disabled(busy || self.execution.manual())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.switch_object(false, window, cx),
+                            )),
+                        )
+                    },
+                )
+                .child(Label::new(ui::t("Results")).size(LabelSize::Small))
             })
             .when(busy, |bar| bar.child(SpinnerLabel::new()))
             .when_some(page, |bar, page| {
@@ -1486,6 +1728,18 @@ impl Console {
                         .color(Color::Muted)
                         .size(LabelSize::Small),
                 )
+                .when_some(self.read_only_reason(page), |bar, reason| {
+                    bar.child(
+                        div()
+                            .id("read-only-grid")
+                            .child(
+                                Label::new(ui::t("Read-only"))
+                                    .color(Color::Muted)
+                                    .size(LabelSize::Small),
+                            )
+                            .tooltip(Tooltip::text(reason)),
+                    )
+                })
                 .when(page.truncated, |bar| {
                     bar.child(
                         Label::new(ui::t("Truncated"))
@@ -1525,6 +1779,76 @@ impl Console {
             .gap_0p5()
             .flex_none()
             .flex_wrap()
+            .when(
+                !self.source.engine.is_sql() && self.detail.is_none(),
+                |bar| {
+                    let Some(object) = result_object(&self.operation).cloned() else {
+                        return bar;
+                    };
+                    let redis = self.source.engine == Engine::Redis;
+                    bar.child(
+                        tool(
+                            "inspect-object",
+                            IconName::ListTree,
+                            if redis {
+                                ui::t("Manage key…")
+                            } else {
+                                ui::t("Explore documents")
+                            },
+                        )
+                        .disabled(busy || !self.target_active(cx))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if redis {
+                                    crate::redis_key::open(
+                                        this.panel.clone(),
+                                        this.source.clone(),
+                                        object.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    crate::elastic_view::open(
+                                        this.panel.clone(),
+                                        this.source.clone(),
+                                        object.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        )),
+                    )
+                },
+            )
+            .when(self.detail.is_none() && self.has_query_pages(), |bar| {
+                let offset = self.query_offset();
+                let count = page.map_or(0, |page| page.rows.len() as u64);
+                let range = if count == 0 {
+                    ui::t("No rows").to_owned()
+                } else {
+                    format!("{}–{}", offset + 1, offset.saturating_add(count))
+                };
+                let disabled = busy || self.execution.manual() || !self.target_active(cx);
+                bar.child(
+                    tool("previous-query-page", IconName::ChevronLeft, ui::t("Previous page"))
+                        .disabled(disabled || !self.has_previous_query_page())
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_query_page(false, window, cx))),
+                )
+                .child(
+                    div().id("query-range")
+                        .child(Label::new(range).size(LabelSize::Small).buffer_font(cx))
+                        .tooltip(Tooltip::text(ui::t(
+                            "Re-runs the original query. Use a unique ORDER BY for consistent pages.",
+                        ))),
+                )
+                .child(
+                    tool("next-query-page", IconName::ChevronRight, ui::t("Next page"))
+                        .disabled(disabled || page.is_none_or(|page| page.next.is_none()))
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_query_page(true, window, cx))),
+                )
+                .child(ui::Divider::vertical())
+            })
             .when(self.detail.is_some(), |bar| {
                 bar.child(
                     tool("close-value", IconName::Close, ui::t("Close value viewer")).on_click(
@@ -1541,7 +1865,9 @@ impl Console {
                 )
             })
             .when(
-                self.detail.is_none() && matches!(self.operation, Operation::Browse { .. }),
+                self.detail.is_none()
+                    && !self.source.engine.is_sql()
+                    && matches!(self.operation, Operation::Browse { .. }),
                 |bar| {
                     bar.child(
                         tool(
@@ -1570,6 +1896,10 @@ impl Console {
                 )
                 .when(self.detail.is_none(), |bar| {
                     bar.child(
+                        tool("find-in-data", IconName::MagnifyingGlass, ui::t("Find in this page"))
+                            .disabled(busy || page.is_none_or(|page| page.rows.is_empty()))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+                    ).child(
                         tool("inspect-cell", IconName::Eye, ui::t("View cell value"))
                             .disabled(!matches!(self.selection, Some(Selection::Cell(..))))
                             .on_click(cx.listener(|this, _, window, cx| this.inspect(window, cx))),
@@ -1675,7 +2005,9 @@ impl Console {
                             IconName::Sparkle,
                             ui::t("Add results to Agent"),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| this.attach(true, window, cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.attach_results(window, cx)),
+                        ),
                     )
                 })
             })
@@ -1712,7 +2044,11 @@ impl Console {
 
 impl Focusable for Console {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
+        if self.grid_only() {
+            self.interaction.read(cx).focus_handle.clone()
+        } else {
+            self.editor.focus_handle(cx)
+        }
     }
 }
 
@@ -1721,31 +2057,28 @@ impl EventEmitter<()> for Console {}
 impl Item for Console {
     type Event = ();
 
-    fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
-        if let Operation::Routine(name) = &self.operation {
-            return if matches!(self.source.engine, Engine::Mysql | Engine::Mariadb)
-                && !self.source.database.is_empty()
-            {
-                format!("{} / {} · {name}", self.source.name, self.source.database).into()
-            } else {
-                format!("{} · {name}", self.source.name).into()
-            };
+    fn tab_content_text(&self, _: usize, cx: &App) -> SharedString {
+        if let Some(title) = windows::title(self, cx) {
+            return title;
         }
-        let name = self
-            .object
-            .as_deref()
-            .unwrap_or_else(|| ui::t("Query Console"));
+        let name = match &self.operation {
+            Operation::Routine(name) => name.as_str(),
+            _ => self
+                .object
+                .as_deref()
+                .unwrap_or_else(|| ui::t("Query Console")),
+        };
         if matches!(self.source.engine, Engine::Mysql | Engine::Mariadb)
             && !self.source.database.is_empty()
         {
-            format!("{} / {} · {name}", self.source.name, self.source.database).into()
+            format!("{name} · {} / {}", self.source.database, self.source.name).into()
         } else {
-            format!("{} · {name}", self.source.name).into()
+            format!("{name} · {}", self.source.name).into()
         }
     }
 
-    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
-        Some(self.target().into())
+    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
+        Some(format!("{}\n{}", self.tab_content_text(0, cx), self.target()).into())
     }
 
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
@@ -1800,7 +2133,7 @@ impl Render for Console {
                     }
                 }),
             )
-            .child(self.toolbar(cx))
+            .when(!self.grid_only(), |view| view.child(self.toolbar(cx)))
             .when(!self.target_active(cx), |view| {
                 view.child(
                     div().px_2().py_1().child(
@@ -1810,16 +2143,18 @@ impl Render for Console {
                     ),
                 )
             })
-            .child(
-                div()
-                    .w_full()
-                    .when(show_results, |editor| editor.h(relative(self.editor_ratio)))
-                    .when(!show_results, |editor| editor.flex_1())
-                    .min_h(rems(3.))
-                    .overflow_hidden()
-                    .child(self.editor.clone()),
-            )
-            .when(show_results, |view| {
+            .when(!self.grid_only(), |view| {
+                view.child(
+                    div()
+                        .w_full()
+                        .when(show_results, |editor| editor.h(relative(self.editor_ratio)))
+                        .when(!show_results, |editor| editor.flex_1())
+                        .min_h(rems(3.))
+                        .overflow_hidden()
+                        .child(self.editor.clone()),
+                )
+            })
+            .when(show_results && !self.grid_only(), |view| {
                 view.child(
                     div()
                         .id("resize-database-results")
@@ -1839,17 +2174,21 @@ impl Render for Console {
                         })),
                 )
             })
-            .child(self.navigation_panel(cx))
+            .when(!self.grid_only(), |view| {
+                view.child(self.navigation_panel(cx))
+            })
             .child(self.result_tabs(cx))
             .when(show_results, |view| {
                 if let Some(edit) = &self.edit {
                     view.child(self.edit_bar(edit, cx))
-                } else if self.running.is_some() && self.page.is_some() {
+                } else if !self.grid_only() && self.running.is_some() && self.page.is_some() {
                     view.child(h_flex().p_2().child(SpinnerLabel::new()))
                 } else {
                     view.child(self.results_bar(cx))
                 }
             })
+            .children(self.browse_controls(cx))
+            .children(self.find_bar(cx))
             .when_some(self.error.clone(), |view, error| {
                 view.child(
                     h_flex()
@@ -1867,8 +2206,8 @@ impl Render for Console {
             })
             .when_some(self.page.as_deref(), |view, page| {
                 if let Some(edit) = &self.edit {
-                    view.child(self.edit_body(edit))
-                } else if self.running.is_some() {
+                    view.child(self.edit_body(edit, cx))
+                } else if self.running.is_some() && !self.grid_only() {
                     view
                 } else if let Some(detail) = &self.detail {
                     view.child(

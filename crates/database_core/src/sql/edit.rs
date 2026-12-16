@@ -45,7 +45,8 @@ const SQLITE: &str = "SELECT x.name,
 
 const POSTGRES: &str = "SELECT a.attname::text,
     CASE WHEN a.attgenerated='' AND a.attidentity='' AND typ.typnamespace='pg_catalog'::regnamespace
-      THEN upper(typ.typname::text) ELSE '' END,
+      THEN CASE WHEN typ.typname='numeric' THEN upper(pg_catalog.format_type(a.atttypid,a.atttypmod))
+                ELSE upper(typ.typname::text) END ELSE '' END,
     CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_index i
       WHERE i.indrelid=t.oid AND i.indisprimary AND i.indisvalid AND a.attnum=ANY(i.indkey))
       THEN 1 ELSE 0 END::bigint
@@ -60,7 +61,8 @@ const POSTGRES: &str = "SELECT a.attname::text,
 
 const MYSQL: &str = "SELECT CAST(c.COLUMN_NAME AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci,
     CAST(CASE WHEN c.EXTRA IN ('', 'auto_increment')
-      THEN UPPER(c.DATA_TYPE) ELSE '' END AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci,
+      THEN UPPER(IF(c.DATA_TYPE IN ('decimal','numeric'), c.COLUMN_TYPE, c.DATA_TYPE))
+      ELSE '' END AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_general_ci,
     CAST(c.COLUMN_KEY='PRI' AS SIGNED)
     FROM information_schema.COLUMNS c JOIN information_schema.TABLES t
       ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME
@@ -72,9 +74,72 @@ const MYSQL: &str = "SELECT CAST(c.COLUMN_NAME AS CHAR CHARACTER SET utf8mb4) CO
           AND (f.DELETE_RULE IN ('CASCADE', 'SET NULL') OR f.UPDATE_RULE IN ('CASCADE', 'SET NULL')))
     ORDER BY c.ORDINAL_POSITION LIMIT 65";
 
+#[derive(Clone, Copy)]
+enum Kind {
+    Integer,
+    Text,
+    Decimal(Decimal),
+}
+
+#[derive(Clone, Copy)]
+struct Decimal {
+    precision: usize,
+    scale: usize,
+    unsigned: bool,
+}
+
+impl Decimal {
+    fn parse(engine: Engine, declaration: &str) -> Option<Self> {
+        let unsigned = declaration.ends_with(" UNSIGNED");
+        let (definition, limit) = match engine {
+            Engine::Postgres if !unsigned => (declaration.strip_prefix("NUMERIC(")?, 1000),
+            Engine::Mysql | Engine::Mariadb => (
+                declaration
+                    .strip_suffix(" UNSIGNED")
+                    .unwrap_or(declaration)
+                    .strip_prefix("DECIMAL(")?,
+                65,
+            ),
+            // SQLite's declared NUMERIC type does not guarantee exact decimal storage.
+            _ => return None,
+        };
+        let (precision, scale) = definition.strip_suffix(')')?.split_once(',')?;
+        let precision = precision.parse::<usize>().ok()?;
+        let scale = scale.parse::<usize>().ok()?;
+        if !(1..=limit).contains(&precision) || scale > precision {
+            return None;
+        }
+        Some(Self {
+            precision,
+            scale,
+            unsigned,
+        })
+    }
+
+    fn accepts(self, text: &str) -> bool {
+        let negative = text.starts_with('-');
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        let (whole, fraction) = match digits.split_once('.') {
+            Some((_, "")) => return false,
+            Some(parts) => parts,
+            None => (digits, ""),
+        };
+        !whole.is_empty()
+            && (whole == "0"
+                || !whole.starts_with('0') && whole.len() <= self.precision - self.scale)
+            && fraction.len() <= self.scale
+            && whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|byte| byte.is_ascii_digit())
+            && !(negative
+                && (self.unsigned || whole == "0" && fraction.bytes().all(|byte| byte == b'0')))
+    }
+}
+
 struct Field {
     name: String,
-    integer: bool,
+    kind: Kind,
     primary: bool,
 }
 
@@ -83,11 +148,14 @@ impl Field {
         let Some(text) = value else {
             return !self.primary;
         };
-        if self.integer {
-            text.parse::<i64>()
-                .is_ok_and(|number| number.to_string() == text)
-        } else {
-            text.len() <= MAX_CELL && !text.contains('\0') && !text.starts_with("BLOB (")
+        match self.kind {
+            Kind::Integer => text
+                .parse::<i64>()
+                .is_ok_and(|number| number.to_string() == text),
+            Kind::Text => {
+                text.len() <= MAX_CELL && !text.contains('\0') && !text.starts_with("BLOB (")
+            }
+            Kind::Decimal(decimal) => decimal.accepts(text),
         }
     }
 }
@@ -95,22 +163,22 @@ impl Field {
 pub(super) struct Schema(Vec<Field>);
 
 impl Schema {
-    fn from_columns(columns: Vec<(String, String, i64)>) -> Option<Self> {
+    fn from_columns(engine: Engine, columns: Vec<(String, String, i64)>) -> Option<Self> {
         if columns.len() > 64 || !columns.iter().any(|(_, _, key)| *key > 0) {
             return None;
         }
         let mut fields = Vec::with_capacity(columns.len());
         for (name, kind, key) in columns {
             validate_identifier(&name).ok()?;
-            let integer = match kind.as_str() {
+            let kind = match kind.as_str() {
                 "INTEGER" | "INT" | "INT2" | "INT4" | "INT8" | "BIGINT" | "SMALLINT"
-                | "TINYINT" | "MEDIUMINT" => true,
-                "TEXT" | "VARCHAR" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => false,
-                _ => return None,
+                | "TINYINT" | "MEDIUMINT" => Kind::Integer,
+                "TEXT" | "VARCHAR" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" => Kind::Text,
+                declaration => Kind::Decimal(Decimal::parse(engine, declaration)?),
             };
             fields.push(Field {
                 name,
-                integer,
+                kind,
                 primary: key > 0,
             });
         }
@@ -141,6 +209,7 @@ pub(super) async fn sqlite(
     object: &str,
 ) -> Result<Option<Schema>> {
     Ok(Schema::from_columns(
+        Engine::Sqlite,
         sqlx::query_as(SQLITE)
             .bind(object)
             .fetch_all(connection)
@@ -153,6 +222,7 @@ pub(super) async fn postgres(
     object: &str,
 ) -> Result<Option<Schema>> {
     Ok(Schema::from_columns(
+        Engine::Postgres,
         sqlx::query_as(POSTGRES)
             .bind(object)
             .fetch_all(connection)
@@ -168,6 +238,7 @@ pub(super) async fn mysql(
         return Ok(None);
     }
     Ok(Schema::from_columns(
+        Engine::Mysql,
         sqlx::query_as(MYSQL)
             .bind(object)
             .fetch_all(connection)
@@ -183,11 +254,23 @@ struct Command<'a> {
 impl<'a> Command<'a> {
     fn bind(&mut self, engine: Engine, field: &Field, value: Option<&'a str>) -> String {
         self.arguments.push(value);
-        match (engine, field.integer) {
-            (Engine::Postgres, true) => format!("CAST(${}::text AS BIGINT)", self.arguments.len()),
-            (Engine::Postgres, false) => format!("${}::text", self.arguments.len()),
-            (Engine::Sqlite, true) => "CAST(? AS INTEGER)".into(),
-            (Engine::Mysql | Engine::Mariadb, true) => "CAST(? AS SIGNED)".into(),
+        match (engine, field.kind) {
+            (Engine::Postgres, Kind::Integer) => {
+                format!("CAST(${}::text AS BIGINT)", self.arguments.len())
+            }
+            (Engine::Postgres, Kind::Text) => format!("${}::text", self.arguments.len()),
+            (Engine::Postgres, Kind::Decimal(_)) => format!(
+                "CAST(${}::text AS pg_catalog.numeric)",
+                self.arguments.len()
+            ),
+            (Engine::Sqlite, Kind::Integer) => "CAST(? AS INTEGER)".into(),
+            (Engine::Mysql | Engine::Mariadb, Kind::Integer) => "CAST(? AS SIGNED)".into(),
+            // A DECIMAL compared directly to a string can be coerced to DOUBLE. Both
+            // predicates and assignments must use the exact, previously checked scale.
+            (Engine::Mysql | Engine::Mariadb, Kind::Decimal(decimal)) => format!(
+                "CAST(? AS DECIMAL({},{}))",
+                decimal.precision, decimal.scale
+            ),
             _ => "?".into(),
         }
     }
@@ -257,17 +340,17 @@ impl<'a> Command<'a> {
             let argument = command.bind(engine, field, Some(text));
             // Default collations can ignore case or trailing spaces. SQLite can also
             // store values of different storage classes in one declared column.
-            predicates.push(match (engine, field.integer) {
-                (Engine::Sqlite, false) => format!(
+            predicates.push(match (engine, field.kind) {
+                (Engine::Sqlite, Kind::Text) => format!(
                     "typeof({identifier})='text' AND {identifier} COLLATE BINARY = {argument}"
                 ),
-                (Engine::Sqlite, true) => {
+                (Engine::Sqlite, Kind::Integer) => {
                     format!("typeof({identifier})='integer' AND {identifier} = {argument}")
                 }
-                (Engine::Postgres, false) => {
+                (Engine::Postgres, Kind::Text) => {
                     format!("{identifier}::text COLLATE \"C\" = {argument}")
                 }
-                (Engine::Mysql | Engine::Mariadb, false) => {
+                (Engine::Mysql | Engine::Mariadb, Kind::Text) => {
                     // The wire value is UTF-8 even when the column uses a legacy charset.
                     format!("CAST(CONVERT({identifier} USING utf8mb4) AS BINARY) = CAST({argument} AS BINARY)")
                 }
@@ -373,3 +456,6 @@ pub(super) async fn apply_mysql(
     transaction.commit().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

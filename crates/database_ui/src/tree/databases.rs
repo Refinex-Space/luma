@@ -1,4 +1,5 @@
 use super::*;
+use ui::ScrollableHandle as _;
 
 #[derive(Default)]
 pub(crate) struct Databases {
@@ -6,6 +7,8 @@ pub(crate) struct Databases {
     current: Option<String>,
     requested: Option<String>,
     generation: Uuid,
+    revealed: Option<String>,
+    scroll: gpui::UniformListScrollHandle,
 }
 
 struct LoadFailure {
@@ -20,7 +23,6 @@ pub(crate) struct Branch {
     error: Option<LoadFailure>,
     loaded: bool,
     tables_folded: bool,
-    filter: Option<Entity<Editor>>,
     cursor: u64,
     back: Vec<u64>,
 }
@@ -29,14 +31,14 @@ impl Branch {
     pub(crate) fn loading(&self) -> bool {
         self.pending.is_some()
     }
-
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn filter_editor(&self) -> Option<Entity<Editor>> {
-        self.filter.clone()
-    }
 }
 
 impl Databases {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn test_scroll(&self) -> gpui::UniformListScrollHandle {
+        self.scroll.clone()
+    }
+
     pub(crate) fn sessions(&self) -> impl Iterator<Item = &Session> {
         self.branches
             .values()
@@ -147,7 +149,7 @@ impl DatabasePanel {
         }
     }
 
-    fn collapse_database(&mut self, source: &Source) {
+    pub(crate) fn collapse_database(&mut self, source: &Source) {
         if self
             .databases
             .get(&source.id)
@@ -160,6 +162,9 @@ impl DatabasePanel {
         };
         if tree.requested.as_ref() == Some(&source.database) {
             tree.requested = None;
+        }
+        if tree.revealed.as_ref() == Some(&source.database) {
+            tree.revealed = None;
         }
         if let Some(branch) = tree.branches.remove(&source.database) {
             self.catalogs.remove(&branch.connection.session.id);
@@ -198,6 +203,16 @@ impl DatabasePanel {
                 .iter()
                 .filter_map(|row| row.first()?.as_deref())
                 .collect::<std::collections::HashSet<_>>();
+            // Native query sessions outlive a folded branch. Invalidate them only
+            // when the complete instance catalog proves that a target disappeared.
+            self.query_targets.retain(|key, target| {
+                let source = target.connection.session.source();
+                if source.id != id || visible.contains(source.database.as_str()) {
+                    return true;
+                }
+                self.catalogs.remove(key);
+                false
+            });
             let removed = self
                 .databases
                 .get(&id)
@@ -210,6 +225,34 @@ impl DatabasePanel {
             for source in removed {
                 self.collapse_database(&source);
             }
+        }
+    }
+
+    pub(crate) fn reveal_database(
+        &mut self,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.connections.get(&source.id) else {
+            return;
+        };
+        if !root.session.source().lists_databases() {
+            return;
+        }
+        let tree = self.databases.entry(source.id).or_default();
+        tree.revealed = Some(source.database.clone());
+        tree.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        if let Some(branch) = tree.branches.get(&source.database) {
+            if branch.loaded {
+                self.select_branch(source.id, Some(source.database));
+            } else {
+                tree.requested = Some(source.database.clone());
+                self.refresh_database(&source, window, cx);
+            }
+            cx.notify();
+        } else {
+            self.toggle_database(source, window, cx);
         }
     }
 
@@ -230,6 +273,11 @@ impl DatabasePanel {
         if !root.session.source().lists_databases()
             || source.database.is_empty()
             || (root.session.configured_source() != &source
+                && self
+                    .databases
+                    .get(&source.id)
+                    .and_then(|tree| tree.revealed.as_ref())
+                    != Some(&source.database)
                 && !root
                     .page
                     .rows
@@ -263,7 +311,6 @@ impl DatabasePanel {
                 error: None,
                 loaded: false,
                 tables_folded: false,
-                filter: None,
                 cursor: 0,
                 back: Vec::new(),
             },
@@ -378,7 +425,6 @@ impl DatabasePanel {
 enum Row {
     Database,
     Tables,
-    Filter,
     Object(TreeRow),
     Routines,
     Routine(usize),
@@ -408,9 +454,6 @@ impl DatabasePanel {
         }
         rows.push(Row::Tables);
         if !branch.tables_folded {
-            if branch.filter.is_some() {
-                rows.push(Row::Filter);
-            }
             rows.extend(
                 self.object_rows(&branch.connection)
                     .into_iter()
@@ -457,7 +500,14 @@ impl DatabasePanel {
             && (root.page.next.is_some() || self.database_branch(default).is_some())
             && self.cursors.get(&id).copied().unwrap_or_default() == 0
             && !names.clone().any(|name| name == &default.database);
-        for name in pinned.then_some(&default.database).into_iter().chain(names) {
+        let tree_state = self.databases.get(&id);
+        let revealed = tree_state.and_then(|tree| tree.revealed.as_ref());
+        let rest = pinned
+            .then_some(&default.database)
+            .into_iter()
+            .chain(names)
+            .filter(|name| Some(*name) != revealed);
+        for name in revealed.into_iter().chain(rest) {
             let mut target = root.session.source().clone();
             target.database.clone_from(name);
             let index = targets.len();
@@ -469,7 +519,7 @@ impl DatabasePanel {
             targets.push(target);
         }
         let count = rows.len();
-        let mut tree = v_flex().w_full().flex_none().pl(px(14.));
+        let mut tree = v_flex().w_full().flex_1().min_h(rems(3.5)).pl(px(14.));
         if count == 0 {
             tree = tree.child(
                 div().pl_6().child(
@@ -499,11 +549,15 @@ impl DatabasePanel {
                             .collect()
                     }),
                 )
+                .when_some(tree_state, |list, state| list.track_scroll(&state.scroll))
                 .w_full()
-                .h(rems(1.75 * count.min(24) as f32)),
+                .flex_1()
+                .min_h_0(),
             );
         }
-        tree.children(self.page_controls(root, cx))
+        let pages = self.page_controls(root, cx);
+        let height = rems(1.75 * (count.max(1) + usize::from(pages.is_some())) as f32);
+        tree.max_h(height).children(pages)
     }
 
     fn database_row(
@@ -587,51 +641,6 @@ impl DatabasePanel {
             Row::Pager => self
                 .page_controls(&branch.connection, cx)
                 .map(|row| row.into_any_element()),
-            Row::Filter => {
-                let input = branch.filter.clone()?;
-                let filter = input.clone();
-                let source = source.clone();
-                Some(
-                    h_flex()
-                        .w_full()
-                        .pl_8()
-                        .pr_1()
-                        .gap_1()
-                        .h(rems(1.75))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(cx.theme().colors().border)
-                                .bg(cx.theme().colors().editor_background)
-                                .child(input),
-                        )
-                        .child(
-                            IconButton::new(
-                                ("apply-table-filter", index),
-                                IconName::MagnifyingGlass,
-                            )
-                            .aria_label(t("Filter objects"))
-                            .tooltip(Tooltip::text(t("Filter objects")))
-                            .on_click(cx.listener(
-                                move |panel, _, window, cx| {
-                                    panel.load_database(
-                                        &source,
-                                        filter.read(cx).text(cx),
-                                        0,
-                                        window,
-                                        cx,
-                                    )
-                                },
-                            )),
-                        )
-                        .into_any_element(),
-                )
-            }
         }
     }
 
@@ -696,6 +705,8 @@ impl DatabasePanel {
                             });
                         }
                     };
+                    let user_database = !database_core::admin::is_system_database(&target.database);
+                    let writable = !target.production && !target.read_only;
                     menu.item(query_action(&panel, &target, t("New query"), String::new()))
                         .item(
                             ContextMenuEntry::new(if expanded {
@@ -738,6 +749,45 @@ impl DatabasePanel {
                                     }),
                             )
                         })
+                        .when(writable, |menu| {
+                            menu.separator()
+                                .item(admin_entry(
+                                    &panel,
+                                    &target,
+                                    t("New database…"),
+                                    IconName::Plus,
+                                    admin::Action::CreateDatabase,
+                                ))
+                                .when(user_database, |menu| {
+                                    menu.item(admin_entry(
+                                        &panel,
+                                        &target,
+                                        t("Edit database…"),
+                                        IconName::Pencil,
+                                        admin::Action::EditDatabase,
+                                    ))
+                                    .item(admin_entry(
+                                        &panel,
+                                        &target,
+                                        t("New table…"),
+                                        IconName::Table,
+                                        admin::Action::CreateTable,
+                                    ))
+                                })
+                        })
+                        .when(user_database, |menu| {
+                            let menu = menu.separator().when(writable, |menu| {
+                                let (panel, source) = (panel.clone(), target.clone());
+                                menu.item(
+                                    ContextMenuEntry::new(t("Run SQL file…"))
+                                        .icon(IconName::PlayFilled)
+                                        .handler(move |window, cx| {
+                                            sql_file::run(panel.clone(), source.clone(), window, cx)
+                                        }),
+                                )
+                            });
+                            dump_menu(menu, &panel, &target, None)
+                        })
                         .when(loaded, |menu| {
                             let (panel, source) = (panel.clone(), target.clone());
                             menu.separator().item(
@@ -754,10 +804,10 @@ impl DatabasePanel {
                                     }),
                             )
                         })
-                        .when(loaded && !target.production && !target.read_only, |menu| {
+                        .when(loaded && user_database && writable, |menu| {
                             let (panel, source) = (panel.clone(), target.clone());
                             menu.item(
-                                ContextMenuEntry::new(t("Import data"))
+                                ContextMenuEntry::new(t("Import wizard…"))
                                     .icon(IconName::File)
                                     .handler(move |window, cx| {
                                         schema::open(
@@ -783,6 +833,15 @@ impl DatabasePanel {
                                     }
                                 }),
                         )
+                        .when(user_database && writable, |menu| {
+                            menu.separator().item(admin_entry(
+                                &panel,
+                                &target,
+                                t("Delete database…"),
+                                IconName::Trash,
+                                admin::Action::DropDatabase,
+                            ))
+                        })
                 })
             })
             .into_any_element()
@@ -811,7 +870,6 @@ impl DatabasePanel {
             page.rows.len(),
             if page.next.is_some() { "+" } else { "" }
         );
-        let target = source.clone();
         ListItem::new(("database-tables", index))
             .height(rems(1.75))
             .indent_level(2)
@@ -832,68 +890,11 @@ impl DatabasePanel {
                     .size(LabelSize::Small),
             )
             .end_slot(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Label::new(count)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        IconButton::new(("table-filter", index), IconName::Filter)
-                            .icon_size(IconSize::Small)
-                            .toggle_state(branch.filter.is_some())
-                            .aria_label(t("Filter objects"))
-                            .tooltip(Tooltip::text(t("Filter objects")))
-                            .on_click(cx.listener(move |panel, _, window, cx| {
-                                cx.stop_propagation();
-                                let Some(branch) = panel.branch_mut(&target) else {
-                                    return;
-                                };
-                                branch.tables_folded = false;
-                                if branch.filter.take().is_some() {
-                                    panel.load_database(&target, String::new(), 0, window, cx);
-                                } else {
-                                    let input = cx.new(|cx| {
-                                        let mut editor = Editor::single_line(window, cx);
-                                        editor.set_placeholder_text(
-                                            t("Filter objects"),
-                                            window,
-                                            cx,
-                                        );
-                                        editor
-                                    });
-                                    input.focus_handle(cx).focus(window, cx);
-                                    branch.filter = Some(input);
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                Label::new(count)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
             )
             .into_any_element()
-    }
-
-    pub(crate) fn apply_table_filter(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(tree) = self.selected.and_then(|id| self.databases.get(&id)) else {
-            return false;
-        };
-        let Some((source, filter)) = tree.branches.values().find_map(|branch| {
-            let input = branch.filter.as_ref()?;
-            input.focus_handle(cx).is_focused(window).then(|| {
-                (
-                    branch.connection.session.source().clone(),
-                    input.read(cx).text(cx),
-                )
-            })
-        }) else {
-            return false;
-        };
-        self.load_database(&source, filter, 0, window, cx);
-        true
     }
 }
 

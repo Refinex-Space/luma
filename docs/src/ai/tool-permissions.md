@@ -6,6 +6,18 @@ For a list of available tools, [see the Tools page](./tools.md).
 > **Note:** In Zed v0.224.0 and above, tool approval is controlled by `agent.tool_permissions.default`.
 > In earlier versions, it was controlled by the `agent.always_allow_tool_actions` boolean (default `false`).
 
+## Full Access for one Luma Agent thread
+
+In the built-in Luma Agent, select **Default Permissions** below the message editor, then **Enable Full Access**. Select **Full Access** to restore your usual rules immediately. This option is available in trusted local projects while sharing is off.
+
+Full Access automatically approves new calls to enabled tools, including MCP tools, when the global or per-tool default is `confirm`. Commands can delete files, and external tools can send data or change remote systems. Without a sandbox, commands can access files outside the project.
+
+Explicit denials and `always_confirm` patterns still apply. Protected file operations, new browser shares and database change reviews keep their own approval rules. A prompt already on screen still needs an answer. Turning off Full Access does not stop commands that have already started.
+
+The agent can request specific hosts and existing folders for a sandboxed command. Full Access approves these requests for that command only. A folder grant includes its contents and subfolders. Automatic approval is limited to ordinary subfolders of your home or temporary directory. Wildcards, ambiguous paths, unrestricted access and running outside the sandbox still follow the usual approval rules. The fetch tool can reach its initial host under Full Access. Redirects follow the existing per-host policy.
+
+The choice stays in memory for this thread. New threads, subagents and threads reloaded from storage start with your usual rules. Sharing the project or losing workspace trust revokes Full Access. External agents keep their own permission modes.
+
 ## Quick Start
 
 Use Zed's Settings Editor to [configure tool permissions](zed://settings/agent.tool_permissions), or add rules directly to your settings file:

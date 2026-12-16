@@ -211,7 +211,7 @@ impl ThreadView {
         }
     }
 
-    fn owns_composer(&self, cx: &Context<Self>) -> bool {
+    pub(super) fn owns_composer(&self, cx: &Context<Self>) -> bool {
         let Some(workspace) = self.workspace.upgrade() else {
             return false;
         };

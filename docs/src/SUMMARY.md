@@ -41,6 +41,7 @@
 # Remote Development
 
 - [Overview](./remote-development.md)
+- [SSH servers and SFTP](./servers.md)
 - [Environment Variables](./environment.md)
 - [Dev Containers](./dev-containers.md)
 

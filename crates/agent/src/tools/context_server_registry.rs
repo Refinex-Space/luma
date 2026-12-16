@@ -184,7 +184,7 @@ impl ContextServerRegistry {
                     for tool in response.tools {
                         let tool = Arc::new(ContextServerTool::new(
                             this.server_store.clone(),
-                            server.id(),
+                            &server,
                             tool,
                         ));
                         registered_server.tools.insert(tool.name(), tool);
@@ -273,18 +273,20 @@ impl ContextServerRegistry {
 struct ContextServerTool {
     store: Entity<ContextServerStore>,
     server_id: ContextServerId,
+    server: std::sync::Weak<context_server::ContextServer>,
     tool: context_server::types::Tool,
 }
 
 impl ContextServerTool {
     fn new(
         store: Entity<ContextServerStore>,
-        server_id: ContextServerId,
+        server: &Arc<context_server::ContextServer>,
         tool: context_server::types::Tool,
     ) -> Self {
         Self {
             store,
-            server_id,
+            server_id: server.id(),
+            server: Arc::downgrade(server),
             tool,
         }
     }
@@ -328,25 +330,30 @@ impl AnyAgentTool for ContextServerTool {
         event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<AgentToolOutput, AgentToolOutput>> {
-        let Some(server) = self.store.read(cx).get_running_server(&self.server_id) else {
-            return Task::ready(Err(anyhow::anyhow!("Context server not found").into()));
-        };
         let tool_name = self.tool.name.clone();
         let tool_id = mcp_tool_id(&self.server_id.0, &self.tool.name);
         let display_name = self.tool.name.clone();
         let initial_title = self.initial_title(serde_json::Value::Null, cx);
-        let authorize =
-            event_stream.authorize_third_party_tool(initial_title, tool_id, display_name, cx);
-
         cx.spawn(async move |cx| {
             let input = input
                 .recv()
                 .await
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
-            authorize
-                .await
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            let current_server = |cx: &App| {
+                self.store.read(cx).get_running_server(&self.server_id)
+                    .filter(|server| self.server.ptr_eq(&Arc::downgrade(server)))
+                    .ok_or_else(|| anyhow::anyhow!("Context server is no longer available"))
+            };
+            let authorize = cx.update(|cx| {
+                current_server(cx)?;
+                anyhow::Ok(event_stream.authorize_third_party_tool(initial_title, tool_id, display_name, cx))
+            })?;
+            authorize.await?;
+            if event_stream.was_cancelled_by_user() {
+                return Err(anyhow::anyhow!("MCP tool cancelled by user").into());
+            }
+            let server = cx.update(|cx| current_server(cx))?;
 
             let Some(protocol) = server.client() else {
                 return Err(anyhow::anyhow!("Context server not initialized").into());
@@ -358,11 +365,7 @@ impl AnyAgentTool for ContextServerTool {
                 None
             };
 
-            log::trace!(
-                "Running tool: {} with arguments: {:?}",
-                tool_name,
-                arguments
-            );
+            log::trace!("Running MCP tool: {}", tool_name);
 
             let request = protocol.request::<context_server::types::requests::CallTool>(
                 context_server::types::CallToolParams {

@@ -949,6 +949,69 @@ async fn test_streaming_tool_calls(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn full_access_stops_prompting_for_repeated_terminal_calls_until_revoked(
+    cx: &mut TestAppContext,
+) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+    disable_sandboxing(cx);
+    let environment = Rc::new(cx.update(|cx| {
+        FakeThreadEnvironment::default()
+            .with_terminal(FakeTerminalHandle::new_with_immediate_exit(cx, 0))
+    }));
+    let mut events = thread
+        .update(cx, |thread, cx| {
+            enable_test_full_access(thread, cx);
+            thread.add_tool(TerminalTool::new(
+                thread.project().clone(),
+                environment.clone(),
+            ));
+            thread.send(ClientUserMessageId::new(), ["run checks"], cx)
+        })
+        .expect("start turn");
+    cx.run_until_parked();
+    for index in 0..3 {
+        if index == 2 {
+            thread.update(cx, |thread, cx| thread.revoke_full_access(cx));
+        }
+        let input = json!({"command": format!("echo {index}"), "cd": "."});
+        fake.send_last_event(
+            &model,
+            LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                id: format!("terminal_{index}").into(),
+                name: TerminalTool::NAME.into(),
+                raw_input: input.to_string(),
+                input: language_model::LanguageModelToolUseInput::Json(input),
+                is_input_complete: true,
+                thought_signature: None,
+            }),
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+        assert_eq!(environment.terminal_creation_count(), (index + 1).min(2));
+    }
+    let approval = next_tool_call_authorization(&mut events)
+        .now_or_never()
+        .expect("third call must ask");
+    assert_eq!(approval.context.expect("terminal").input_values, ["echo 2"]);
+    approval
+        .response
+        .send(acp_thread::SelectedPermissionOutcome::new(
+            acp_v2::PermissionOptionId::new("deny"),
+            acp_v2::PermissionOptionKind::RejectOnce,
+        ))
+        .expect("deny the third command");
+    cx.run_until_parked();
+    fake.end_last(&model);
+    cx.run_until_parked();
+    assert_eq!(environment.terminal_creation_count(), 2);
+}
+
+#[gpui::test]
 async fn test_tool_authorization(cx: &mut TestAppContext) {
     let ThreadTest {
         model,
@@ -1811,6 +1874,28 @@ async fn test_profiles(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn test_mcp_tools(cx: &mut TestAppContext) {
+    exercise_mcp_tools(false, cx).await;
+}
+
+#[gpui::test]
+async fn full_access_approves_enabled_mcp_tools(cx: &mut TestAppContext) {
+    exercise_mcp_tools(true, cx).await;
+}
+
+fn enable_test_full_access(thread: &mut Thread, cx: &mut gpui::Context<Thread>) {
+    project::trusted_worktrees::init(HashMap::default(), cx);
+    let mut settings = ProjectSettings::get_global(cx).clone();
+    settings.session.trust_all_worktrees = true;
+    ProjectSettings::override_global(settings, cx);
+    assert_eq!(
+        AgentSettings::get_global(cx).tool_permissions.default,
+        settings::ToolPermissionMode::Confirm
+    );
+    let request = thread.request_full_access(cx).expect("local thread");
+    thread.resolve_full_access(request, true, cx);
+}
+
+async fn exercise_mcp_tools(full_access: bool, cx: &mut TestAppContext) {
     let ThreadTest {
         model,
         fake,
@@ -1825,7 +1910,7 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
         paths::settings_file(),
         json!({
             "agent": {
-                "tool_permissions": { "default": "allow" },
+                "tool_permissions": { "default": if full_access { "confirm" } else { "allow" } },
                 "profiles": {
                     "test": {
                         "name": "Test Profile",
@@ -1843,7 +1928,10 @@ async fn test_mcp_tools(cx: &mut TestAppContext) {
     .await;
     cx.run_until_parked();
     thread.update(cx, |thread, cx| {
-        thread.set_profile(AgentProfileId("test".into()), cx)
+        thread.set_profile(AgentProfileId("test".into()), cx);
+        if full_access {
+            enable_test_full_access(thread, cx);
+        }
     });
 
     let mut mcp_tool_calls = setup_context_server(

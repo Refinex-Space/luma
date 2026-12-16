@@ -75,6 +75,12 @@ const TOOLS: &[ToolInfo] = &[
         regex_explanation: "Match open followed by the origin, such as open http://localhost:5173, or an action name such as snapshot. Existing tabs require sharing.",
     },
     ToolInfo {
+        id: "ssh",
+        name: "SSH",
+        description: "Operate explicitly shared Linux servers",
+        regex_explanation: "Patterns match commands, subcommands, and paths. Routine diagnostics on shared servers run directly. Risky operations always require one-time approval.",
+    },
+    ToolInfo {
         id: "database",
         name: "Database",
         description: "Access explicitly shared database sources",
@@ -333,6 +339,7 @@ fn get_tool_render_fn(
         "create_directory" => render_create_directory_tool_config,
         "fetch" => render_fetch_tool_config,
         "browser" => render_browser_tool_config,
+        "ssh" => render_ssh_tool_config,
         "database" => render_database_tool_config,
         "search_web" => render_web_search_tool_config,
         "skill" => render_skill_tool_config,
@@ -653,9 +660,14 @@ fn find_matched_patterns(tool_id: &str, input: &str, cx: &App) -> Vec<MatchedPat
     // matches the real permission engine's behavior.
     // When parsing fails (extract_commands returns None), the real engine
     // ignores always_allow rules, so we track parse success to mirror that.
-    let (inputs_to_check, allow_enabled) = if tool_id == TerminalTool::NAME {
+    let (inputs_to_check, allow_enabled) = if matches!(tool_id, TerminalTool::NAME | "ssh") {
         match extract_commands(input) {
-            Some(cmds) => (cmds, true),
+            Some(mut cmds) => {
+                if tool_id == "ssh" {
+                    cmds.push(input.to_owned());
+                }
+                (cmds, true)
+            }
             None => (vec![input.to_string()], false),
         }
     } else {
@@ -756,6 +768,9 @@ fn render_matched_patterns(patterns: &[MatchedPattern], cx: &App) -> AnyElement 
 fn evaluate_test_input(tool_id: &str, input: &str, cx: &App) -> ToolPermissionDecision {
     let settings = AgentSettings::get_global(cx);
 
+    if tool_id == "ssh" {
+        return agent::ssh_permission(&[input.to_owned()], Some(input), cx);
+    }
     // ShellKind is only used for terminal tool's hardcoded security rules;
     // for other tools, the check returns None immediately.
     ToolPermissionDecision::from_input(
@@ -1421,6 +1436,7 @@ tool_config_page_fn!(render_create_directory_tool_config, "create_directory");
 tool_config_page_fn!(render_fetch_tool_config, "fetch");
 tool_config_page_fn!(render_browser_tool_config, "browser");
 tool_config_page_fn!(render_database_tool_config, "database");
+tool_config_page_fn!(render_ssh_tool_config, "ssh");
 tool_config_page_fn!(render_web_search_tool_config, "search_web");
 tool_config_page_fn!(render_skill_tool_config, "skill");
 

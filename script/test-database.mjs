@@ -13,6 +13,10 @@ const exportFixture = `CREATE TABLE export_probe (id INT PRIMARY KEY, title VARC
         `(${index + 1}, ${["NULL", "''", "'O''Brien'", "'=example'"][index % 4]}, 12345678901234567890.12345678)`).join(",")};`;
 const visual = process.argv.includes("--visual");
 const mysql57 = process.argv.includes("--mysql57");
+const privileges = process.argv.includes("--privileges");
+if (privileges && (visual || process.argv.includes("--ui"))) {
+    throw new Error("Run --privileges separately from --ui or --visual");
+}
 const mysql = (prefix) => ({
     [prefix + "_USER"]: "luma",
     [prefix + "_DATABASE"]: "luma",
@@ -67,7 +71,10 @@ const fixtures = [
         command: ["sh", "-c", 'echo "requirepass $REDISCLI_AUTH" | redis-server -'],
         ready: ["redis-cli", "-e", "PING"],
     },
-].filter(({ engine }) => !visual || engine === "MYSQL" || engine === "REDIS");
+].filter(({ engine }) => {
+    if (privileges) return engine === "MYSQL" || engine === "MARIADB";
+    return !visual || ["MYSQL", "REDIS", "ELASTICSEARCH"].includes(engine);
+});
 
 const containers = [];
 const testEnv = {
@@ -140,6 +147,26 @@ try {
     for (const [index, fixture] of fixtures.entries()) await ready(fixture, containers[index]);
     if (interrupted) throw new Error("Interrupted");
     const suites = [["database_core", testEnv.CARGO_TARGET_DIR]];
+    if (privileges) {
+        // Keep the global SELECT fixture separate from the ordinary least-privilege suite.
+        for (const [index, {engine}] of fixtures.entries()) {
+            const client = engine === "MYSQL" ? "mysql" : "mariadb";
+            await docker([
+                "exec", containers[index], "sh", "-c",
+                'export MYSQL_PWD="$' + engine + '_ROOT_PASSWORD"; exec ' + client + ' -uroot -e "$1"',
+                "seed",
+                `CREATE DATABASE admin_case;
+                 CREATE DATABASE Admin_case;
+                 CREATE TABLE admin_case.target (id INT);
+                 CREATE TABLE admin_case.Target (id INT);
+                 CREATE TABLE Admin_case.target (id INT);
+                 GRANT SELECT ON *.* TO 'luma'@'%';
+                 GRANT TRIGGER ON admin_case.target TO 'luma'@'%';`,
+            ]);
+        }
+        testEnv.LUMA_DATABASE_TEST_TRIGGER_CASE = "1";
+        testEnv.LUMA_DATABASE_TEST_DUMP_GLOBAL_SELECT = "1";
+    }
     if (process.argv.includes("--ui") || visual) {
         for (const engine of visual ? ["MYSQL"] : ["MYSQL", "MARIADB"]) {
             const container = containers[fixtures.findIndex((fixture) => fixture.engine === engine)];
@@ -154,10 +181,29 @@ try {
                  CREATE TABLE luma_secondary.target_probe (marker INT, secondary_field INT);
                  INSERT INTO luma_secondary.target_probe VALUES (29, 2);
                  GRANT SELECT ON luma_secondary.* TO 'luma'@'%';
+                 GRANT CREATE, ALTER, DROP, SELECT, INSERT ON lumaadminfixture.* TO 'luma'@'%';
+                 ${visual ? "" : "CREATE DATABASE luma_dump; GRANT ALL ON luma_dump.* TO 'luma'@'%';"}
                  USE luma;
                  ${visual ? "" : exportFixture}`,
             ]);
         }
+        const elastic = containers[fixtures.findIndex(({ engine }) => engine === "ELASTICSEARCH")];
+        const documents = Array.from({ length: 257 }, (_, serial) =>
+            JSON.stringify({ index: { _id: String(serial) } }) + "\n" + JSON.stringify({
+                serial,
+                title: "Order " + String(serial).padStart(3, "0"),
+                amount: (serial * 121 + 99) / 100,
+                active: serial % 2 === 0,
+                customer: {
+                    id: serial % 20,
+                    city: serial % 7 === 0 ? undefined : ["Shanghai", "Chengdu", "Tokyo"][serial % 3],
+                },
+            })
+        ).join("\n") + "\n";
+        const uploaded = await docker(["exec", elastic, "sh", "-c",
+            'echo "user = elastic:$ELASTIC_PASSWORD" | curl -K - -fsS --max-time 15 -H "Content-Type: application/x-ndjson" --data-binary "$1" "http://127.0.0.1:9200/export_docs/_bulk?refresh=true&filter_path=errors"',
+            "seed", documents]);
+        if (JSON.parse(uploaded).errors !== false) throw new Error("Failed to prepare export fixture");
         if (visual) {
             testEnv.VISUAL_TEST_OUTPUT_DIR ||= fileURLToPath(new URL("../target/database-visual/", import.meta.url));
             if (process.platform !== "darwin") throw new Error("Search captures require macOS and Metal");
@@ -166,9 +212,17 @@ try {
                 "exec", database, "sh", "-c",
                 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -uroot -e "$1"',
                 "seed",
-                `CREATE TABLE luma.customers (id INT PRIMARY KEY, name VARCHAR(100));
+                `CREATE DATABASE warehouse;
+                 GRANT SELECT ON warehouse.* TO 'luma'@'%';
+                 CREATE TABLE warehouse.def_user (id INT PRIMARY KEY, NATIVE_NAME VARCHAR(64), city VARCHAR(64)) CHARACTER SET utf8mb4;
+                 INSERT INTO warehouse.def_user VALUES (101, CONVERT(0xE69D8EE5B0A7 USING utf8mb4), 'Chengdu');
+                 ${Array.from({length: 80}, (_, index) => "CREATE TABLE warehouse.inventory_" + String(index).padStart(3, "0") + " (id INT PRIMARY KEY);").join("\n")}
+                 INSERT INTO warehouse.inventory_000 VALUES (7);
+                 CREATE TABLE luma.customers (id INT PRIMARY KEY, name VARCHAR(100));
                  CREATE TABLE luma.orders (id INT PRIMARY KEY, customer_id INT, total DECIMAL(10,2));
                  INSERT INTO luma.orders VALUES (1, 100, 42.25);
+                 INSERT INTO luma.orders VALUES ${Array.from({length: 254}, (_, i) =>
+                    "(" + (i + 2) + "," + (i % 7 === 0 ? "NULL" : String(101 + (i % 8))) + "," + ((i * 131 + 99) / 100).toFixed(2) + ")").join(",")};
                  CREATE DEFINER='luma'@'%' PROCEDURE luma.adjust_order(IN delta INT, INOUT amount INT, OUT doubled INT)
                      SET amount = amount + delta, doubled = amount * 2;
                  CREATE TABLE luma_secondary.orders (id INT PRIMARY KEY, region TEXT);
@@ -189,14 +243,6 @@ try {
             const redis = containers[fixtures.findIndex(({ engine }) => engine === "REDIS")];
             await docker(["exec", redis, "redis-cli", "-e", "RPUSH", "export_queue",
                 ...Array.from({ length: 257 }, (_, index) => `item-${index}`)]);
-            const elastic = containers[fixtures.findIndex(({ engine }) => engine === "ELASTICSEARCH")];
-            const documents = Array.from({ length: 257 }, (_, serial) =>
-                JSON.stringify({ index: { _id: String(serial) } }) + "\n" + JSON.stringify({ serial })
-            ).join("\n") + "\n";
-            const uploaded = await docker(["exec", elastic, "sh", "-c",
-                'echo "user = elastic:$ELASTIC_PASSWORD" | curl -K - -fsS --max-time 15 -H "Content-Type: application/x-ndjson" --data-binary "$1" "http://127.0.0.1:9200/export_docs/_bulk?refresh=true&filter_path=errors"',
-                "seed", documents]);
-            if (JSON.parse(uploaded).errors !== false) throw new Error("Failed to prepare export fixture");
             const postgres = containers[fixtures.findIndex(({ engine }) => engine === "POSTGRES")];
             await docker([
                 "exec", postgres, "psql", "-U", "luma", "-d", "luma", "-v", "ON_ERROR_STOP=1", "-c",
@@ -211,14 +257,20 @@ try {
                  END $$;`,
             ]);
             testEnv.LUMA_DATABASE_TEST_ROUTINES = "1";
+            testEnv.LUMA_DATABASE_TEST_ADMIN = "1";
+            testEnv.LUMA_DATABASE_TEST_DUMP_DATABASE = "1";
         }
         suites.push(["database_ui", "target/database-regression"]);
     }
     for (const [name, directory] of suites) {
         if (interrupted) throw new Error("Interrupted");
-        const options = visual
+        const options = privileges
+            ? ["--lib", "--", "--ignored", "sql::admin::tests::admin_mysql_and_mariadb", "sql::dump::tests::mysql_and_mariadb_round_trip_and_stop_at_first_error"]
+            : visual
             ? ["--lib", "database_search_visual", "--", "--ignored", "--test-threads=1"]
             : ["--", "--include-ignored", "--skip", "live_routes_", "--skip", "database_search_visual"];
+        // The integration tests exercise a process-wide limit of six database requests.
+        if (name === "database_core") options.push("--test-threads=4");
         cargo = spawn("cargo", ["test", "--locked", "-p", name, ...options], {
             cwd: root, env: { ...testEnv, CARGO_TARGET_DIR: directory }, stdio: "inherit",
         });

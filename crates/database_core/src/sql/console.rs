@@ -21,12 +21,108 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    collect, headers, mysql_cell, open_mysql, open_postgres, open_sqlite, postgres_cell, quote,
-    sqlite_cell,
+    collect_page, headers, mysql_cell, open_mysql, open_postgres, open_sqlite, postgres_cell,
+    quote, sqlite_cell,
 };
 use crate::{
     Actor, CAPACITY, Engine, MAX_CELL, Operation, Page, Request, Risk, Session, Source, audit,
 };
+
+impl Source {
+    /// Re-run a bounded slice of a read-only console result. The editor text and
+    /// original operation remain unchanged for history, export and other tabs.
+    pub fn query_page(&self, sql: &str, skipped: u64) -> Option<Operation> {
+        use sqlparser::ast::{Expr, LimitClause, SetExpr, Value};
+        fn select_only(body: &SetExpr) -> bool {
+            match body {
+                SetExpr::Select(_) => true,
+                SetExpr::SetOperation { left, right, .. } => {
+                    select_only(left) && select_only(right)
+                }
+                _ => false,
+            }
+        }
+        fn literal(expr: &Expr) -> Option<u64> {
+            let Expr::Value(value) = expr else {
+                return None;
+            };
+            let Value::Number(digits, false) = &value.value else {
+                return None;
+            };
+            if !digits.bytes().all(|value| value.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse().ok()
+        }
+        let dialect: &dyn Dialect = match self.engine {
+            Engine::Mysql | Engine::Mariadb => &MySqlDialect {},
+            Engine::Sqlite => &SQLiteDialect {},
+            Engine::Postgres => &PostgreSqlDialect {},
+            _ => return None,
+        };
+        if self.risk(&Operation::Query(sql.to_owned())).ok()? != Risk::Read {
+            return None;
+        }
+        let sql = sql
+            .trim()
+            .strip_suffix(';')
+            .unwrap_or(sql.trim())
+            .trim_end();
+        let statements = Parser::new(dialect)
+            .with_recursion_limit(32)
+            .try_with_sql(sql)
+            .ok()?
+            .parse_statements()
+            .ok()?;
+        let [Parsed::Query(query)] = statements.as_slice() else {
+            return None;
+        };
+        if query.fetch.is_some() || !select_only(&query.body) {
+            return None;
+        }
+        let (body, first, count) = if let Some(clause) = &query.limit_clause {
+            let (first, count) = match clause {
+                LimitClause::LimitOffset {
+                    limit: Some(limit),
+                    offset,
+                    limit_by,
+                } if limit_by.is_empty() => {
+                    let first = match offset {
+                        None => 0,
+                        Some(offset) => literal(&offset.value)?,
+                    };
+                    (first, literal(limit)?)
+                }
+                LimitClause::OffsetCommaLimit { offset, limit } => {
+                    (literal(offset)?, literal(limit)?)
+                }
+                _ => return None,
+            };
+            // Only replace a plain terminal clause confirmed by the dialect AST.
+            // Reformatting the whole AST can change quoted names and SQL literals.
+            let position = sql.to_ascii_lowercase().rfind("limit")?;
+            let normalize = |value: &str| {
+                value
+                    .split_ascii_whitespace()
+                    .collect::<String>()
+                    .to_ascii_uppercase()
+            };
+            if normalize(sql.get(position..)?) != normalize(&clause.to_string()) {
+                return None;
+            }
+            (sql.get(..position)?.trim_end(), first, count)
+        } else {
+            (sql, 0, u64::MAX)
+        };
+        let offset = first.checked_add(skipped)?;
+        let count = count.checked_sub(skipped)?.min(crate::MAX_ROWS as u64 + 1);
+        if count == 0 || offset > i64::MAX as u64 {
+            return None;
+        }
+        let operation = Operation::Query(format!("{body} LIMIT {count} OFFSET {offset}"));
+        (self.risk(&operation).ok()? == Risk::Read).then_some(operation)
+    }
+}
 
 pub fn sql_statement_ranges(engine: Engine, sql: &str) -> Result<Vec<Range<usize>>> {
     let dialect: &dyn Dialect = match engine {
@@ -135,7 +231,10 @@ impl Target {
     }
 }
 
-async fn transactional_mysql(connection: &mut sqlx::MySqlConnection, sql: &str) -> Result<()> {
+pub(super) async fn transactional_mysql(
+    connection: &mut sqlx::MySqlConnection,
+    sql: &str,
+) -> Result<String> {
     let statements = Parser::new(&MySqlDialect {})
         .with_recursion_limit(32)
         .try_with_sql(sql)?
@@ -160,6 +259,7 @@ async fn transactional_mysql(connection: &mut sqlx::MySqlConnection, sql: &str) 
         },
         _ => None,
     }
+    .filter(|name| name.0.len() == 1)
     .and_then(|name| name.0.first())
     .and_then(|part| part.as_ident())
     .ok_or_else(|| anyhow!("Unsupported transaction target"))?;
@@ -177,12 +277,12 @@ async fn transactional_mysql(connection: &mut sqlx::MySqlConnection, sql: &str) 
         super::mysql_can_inspect_triggers(connection, &table.value).await?,
         "Unsupported transaction target"
     );
-    sqlx::query("SELECT 1 FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA=DATABASE() AND t.TABLE_NAME=?
+    sqlx::query("SELECT 1 FROM information_schema.TABLES t WHERE BINARY t.TABLE_SCHEMA=BINARY DATABASE() AND BINARY t.TABLE_NAME=BINARY ?
         AND t.TABLE_TYPE='BASE TABLE' AND t.ENGINE='InnoDB'
         AND NOT EXISTS (SELECT 1 FROM information_schema.TRIGGERS tr
-          WHERE tr.TRIGGER_SCHEMA=t.TABLE_SCHEMA AND tr.EVENT_OBJECT_TABLE=t.TABLE_NAME)")
+          WHERE BINARY tr.TRIGGER_SCHEMA=BINARY t.TABLE_SCHEMA AND BINARY tr.EVENT_OBJECT_TABLE=BINARY t.TABLE_NAME)")
         .bind(&table.value).fetch_one(&mut *connection).await?;
-    Ok(())
+    Ok(table.value.clone())
 }
 
 impl Driver {
@@ -303,7 +403,22 @@ impl Driver {
                     let columns = headers($connection.prepare(&statement).await?.columns())?;
                     ensure!(!console.cancelled(), "Query cancelled before execution");
                     let rows = $connection.fetch(statement.as_str());
-                    collect(rows, &request.operation, columns, $cell).await
+                    let mut page = collect_page(
+                        rows,
+                        &request.operation,
+                        columns,
+                        $cell,
+                        crate::MAX_ROWS,
+                        !manual && request.risk == Risk::Read,
+                    )
+                    .await?;
+                    if let Some(next) = page.next
+                        && request.session.source().query_page(sql, next).is_none()
+                    {
+                        page.next = None;
+                        page.truncated = true;
+                    }
+                    Ok(page)
                 }
             }};
         }

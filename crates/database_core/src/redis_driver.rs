@@ -1,4 +1,5 @@
 mod export;
+pub mod key;
 pub(crate) use export::stream_export;
 
 use crate::{MAX_CELL, MAX_ROWS, Operation, Page, Risk, Source};
@@ -357,6 +358,10 @@ fn cell(value: &Value, truncated: &mut bool) -> Result<Option<String>> {
     })
 }
 
+fn binary(value: &Value) -> bool {
+    matches!(value, Value::BulkString(bytes) if std::str::from_utf8(bytes).is_err())
+}
+
 fn tabulate(names: &[&str], values: &[Value]) -> Result<Page> {
     let mut page = Page::new(names);
     for fields in values.chunks(names.len()) {
@@ -368,6 +373,7 @@ fn tabulate(names: &[&str], values: &[Value]) -> Result<Page> {
         if !page.push(row) {
             break;
         }
+        page.binary_cells.push(fields.iter().map(binary).collect());
     }
     Ok(page)
 }
@@ -389,6 +395,8 @@ fn stream_rows(entries: &[Value]) -> Result<Page> {
             if !page.push(row) {
                 return Ok(page);
             }
+            page.binary_cells
+                .push(std::iter::once(id).chain(pair).map(binary).collect());
         }
     }
     Ok(page)

@@ -211,6 +211,26 @@ fn host_pattern_for_url(url: &str) -> Result<http_proxy::HostPattern> {
     })
 }
 
+fn explicit_initial_host(url: &str, redirects: usize) -> Option<&str> {
+    if redirects != 0 {
+        return None;
+    }
+    let address = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let authority = address.split(['/', '?', '#']).next()?;
+    match authority.split_once(':') {
+        Some((host, port))
+            if port.parse::<u16>().is_ok() && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Some(host)
+        }
+        Some(_) => None,
+        None => Some(authority),
+    }
+}
+
 impl AgentTool for FetchTool {
     type Input = FetchToolInput;
     type Output = String;
@@ -300,7 +320,17 @@ impl AgentTool for FetchTool {
                             network: NetworkRequest::Hosts(vec![host]),
                             ..Default::default()
                         };
-                        event_stream.authorize_sandbox(request, String::new(), cx)
+                        if let Some(raw) = explicit_initial_host(&current_url, redirects) {
+                            event_stream.authorize_scoped_sandbox(
+                                request,
+                                &[raw],
+                                &[],
+                                String::new(),
+                                cx,
+                            )
+                        } else {
+                            event_stream.authorize_sandbox(request, String::new(), cx)
+                        }
                     });
                     futures::select! {
                         result = authorize_host.fuse() => result.map_err(|e| e.to_string())?,
@@ -374,6 +404,36 @@ impl AgentTool for FetchTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_access_only_approves_the_unambiguous_initial_fetch_host() {
+        let eligible = |url: &str, redirects| {
+            let Some(raw) = explicit_initial_host(url, redirects) else {
+                return false;
+            };
+            let Ok(host) = host_pattern_for_url(url) else {
+                return false;
+            };
+            SandboxRequest {
+                network: NetworkRequest::Hosts(vec![host]),
+                ..Default::default()
+            }
+            .matches_explicit_targets(&[raw], &[])
+        };
+        assert!(eligible("https://docs.example.org:8443/page", 0));
+        assert!(eligible("example.org", 0));
+        assert!(!eligible("https://other.example.org/page", 1));
+        for url in [
+            "https://example.org@other.example",
+            "https://%65xample.org",
+            "https://bücher.example.org",
+            "https://api.xn--bcher-kva.example.org",
+            "https://example.org\\other",
+            "https://exam\nple.org",
+        ] {
+            assert!(!eligible(url, 0), "{url:?}");
+        }
+    }
 
     // These use IP-literal URLs, which "resolve" to themselves, so the SSRF gate
     // is exercised without depending on real DNS. IP literals can't be *granted*
