@@ -5932,6 +5932,7 @@ impl ThreadView {
                                                 this.toggle_details(cx)
                                             })),
                                     )
+                                    .children(self.render_full_access_control(cx))
                                     .map(|this| match &self.config_options_view {
                                         Some(config_view) => this
                                             .children(config_view.read(cx).response_controls(cx)),

@@ -1182,6 +1182,14 @@ Default Mode	默认模式
 Default Model	默认模型
 Default Open Behavior	默认打开方式
 Default Permission	默认权限
+Default Permissions	默认权限
+Full Access	完整权限
+Enable Full Access	开启完整权限
+Enable full access for this thread	为当前会话开启完整权限
+Enable full access for this thread?	为当前会话开启完整权限？
+Restore default permissions for this thread	恢复当前会话的默认权限
+Full access requires a trusted local project that is not shared.	仅可在受信任且未共享的本地项目中开启完整权限。
+Luma Agent can run commands, change or delete files, and use MCP tools to send data or change external systems. It can access specific hosts and write to selected folders outside the project, including their contents. Without a sandbox, commands can have wider access.\n\nOnly new tool calls in this thread are affected. Deny rules, required confirmations and requests to remove sandbox limits still apply.	Luma Agent 可以执行命令、修改或删除文件，也能通过 MCP 工具发送数据或写入外部系统。它可自行访问指定网站，并写入项目外的指定目录及其子目录。未启用沙箱时，命令的访问范围可能更大。\n\n仅对当前会话后续的工具调用生效。拒绝规则和强制确认仍然有效，解除沙箱限制仍需审批。
 Default Prettier options, in the format as in package.json section for Prettier.	Prettier 的默认选项，格式与 package.json 中的 Prettier 配置相同。
 Default Speed and Usage	默认速度和用量
 Default Width	默认宽度

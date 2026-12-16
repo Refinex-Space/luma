@@ -634,8 +634,15 @@ async fn run_terminal_tool(
                     .to_string(),
             );
         };
-        let approve =
-            cx.update(|cx| event_stream.authorize_sandbox(request.clone(), reason.to_string(), cx));
+        let approve = cx.update(|cx| {
+            event_stream.authorize_scoped_sandbox(
+                request.clone(),
+                &sandbox_input.allow_hosts,
+                &sandbox_input.fs_write_paths,
+                reason.to_string(),
+                cx,
+            )
+        });
         if let Err(error) = approve.await {
             if want_unsandboxed {
                 return Ok(format!(
@@ -918,8 +925,7 @@ async fn run_terminal_tool(
 /// Relative paths are resolved against the command's working directory when
 /// known, otherwise against the project's first worktree root. Paths that
 /// can't be made absolute (relative paths with no base) are dropped. The
-/// resulting paths are shown to the user for approval, so resolving against
-/// model-controlled inputs is safe — nothing is granted without that prompt.
+/// A transformed or dropped path precludes automatic approval for the batch.
 fn resolve_write_paths(
     raw_paths: &[String],
     working_dir: Option<&Path>,

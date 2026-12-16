@@ -1,5 +1,7 @@
-use crate::AgentTool;
-use crate::tools::TerminalTool;
+use crate::{
+    AgentTool, CopyPathTool, CreateDirectoryTool, DeletePathTool, EditFileTool, MovePathTool,
+    TerminalTool, WriteFileTool,
+};
 use agent_settings::{AgentSettings, CompiledRegex, ToolPermissions, ToolRules};
 use settings::ToolPermissionMode;
 use shell_command_parser::{
@@ -256,6 +258,16 @@ impl ToolPermissionDecision {
         permissions: &ToolPermissions,
         shell_kind: ShellKind,
     ) -> ToolPermissionDecision {
+        Self::evaluate(tool_name, inputs, permissions, shell_kind, false)
+    }
+
+    fn evaluate(
+        tool_name: &str,
+        inputs: &[String],
+        permissions: &ToolPermissions,
+        shell_kind: ShellKind,
+        full_access: bool,
+    ) -> Self {
         // First, check hardcoded security rules, such as banning `rm -rf /` in terminal tool.
         // These cannot be bypassed by any user settings.
         if let Some(denial) = check_hardcoded_security_rules(tool_name, inputs, shell_kind) {
@@ -285,11 +297,20 @@ impl ToolPermissionDecision {
             return ToolPermissionDecision::Deny(INVALID_TERMINAL_COMMAND_MESSAGE.into());
         }
 
+        // Changing the settings before validation would also relax terminal syntax checks.
+        // Only the fallback changes. Explicit confirmation patterns still win.
+        let default = match rules
+            .and_then(|rules| rules.default)
+            .unwrap_or(permissions.default)
+        {
+            ToolPermissionMode::Confirm if full_access => ToolPermissionMode::Allow,
+            mode => mode,
+        };
         let rules = match rules {
             Some(rules) => rules,
             None => {
                 // No tool-specific rules, use the global default
-                return match permissions.default {
+                return match default {
                     ToolPermissionMode::Allow => ToolPermissionDecision::Allow,
                     ToolPermissionMode::Deny => {
                         ToolPermissionDecision::Deny("Blocked by global default: deny".into())
@@ -329,7 +350,7 @@ impl ToolPermissionDecision {
                     rules,
                     tool_name,
                     false,
-                    permissions.default,
+                    default,
                 );
             }
 
@@ -346,20 +367,14 @@ impl ToolPermissionDecision {
                 }
             }
             // If any command failed to parse, disable allow patterns for safety.
-            check_commands(
-                all_commands,
-                rules,
-                tool_name,
-                !any_parse_failed,
-                permissions.default,
-            )
+            check_commands(all_commands, rules, tool_name, !any_parse_failed, default)
         } else {
             check_commands(
                 inputs.iter().map(|s| s.to_string()),
                 rules,
                 tool_name,
                 true,
-                permissions.default,
+                default,
             )
         }
     }
@@ -380,7 +395,7 @@ fn check_commands(
     rules: &ToolRules,
     tool_name: &str,
     allow_enabled: bool,
-    global_default: ToolPermissionMode,
+    default: ToolPermissionMode,
 ) -> ToolPermissionDecision {
     // Single pass through all commands:
     // - DENY: If ANY command matches a deny pattern, deny immediately (short-circuit)
@@ -421,7 +436,7 @@ fn check_commands(
         return ToolPermissionDecision::Allow;
     }
 
-    match rules.default.unwrap_or(global_default) {
+    match default {
         ToolPermissionMode::Deny => {
             ToolPermissionDecision::Deny(format!("{} tool is disabled", tool_name))
         }
@@ -516,8 +531,42 @@ pub fn decide_permission_for_paths(
     raw_paths: &[String],
     settings: &AgentSettings,
 ) -> ToolPermissionDecision {
-    let raw_inputs: Vec<String> = raw_paths.to_vec();
-    let raw_decision = decide_permission_from_settings(tool_name, &raw_inputs, settings);
+    check_paths(raw_paths, |inputs| {
+        decide_permission_from_settings(tool_name, inputs, settings)
+    })
+}
+
+pub(crate) fn decide_tool_authorization(
+    tool_name: &str,
+    inputs: &[String],
+    settings: &AgentSettings,
+    full_access: bool,
+) -> ToolPermissionDecision {
+    let decide = |values: &[String]| {
+        ToolPermissionDecision::evaluate(
+            tool_name,
+            values,
+            &settings.tool_permissions,
+            ShellKind::system(),
+            full_access,
+        )
+    };
+    match tool_name {
+        CopyPathTool::NAME
+        | MovePathTool::NAME
+        | DeletePathTool::NAME
+        | CreateDirectoryTool::NAME
+        | EditFileTool::NAME
+        | WriteFileTool::NAME => check_paths(inputs, decide),
+        _ => decide(inputs),
+    }
+}
+
+fn check_paths(
+    raw_paths: &[String],
+    decide: impl Fn(&[String]) -> ToolPermissionDecision,
+) -> ToolPermissionDecision {
+    let raw_decision = decide(raw_paths);
 
     let normalized: Vec<String> = raw_paths.iter().map(|p| normalize_path(p)).collect();
     let any_changed = raw_paths
@@ -528,7 +577,7 @@ pub fn decide_permission_for_paths(
         return raw_decision;
     }
 
-    let normalized_decision = decide_permission_from_settings(tool_name, &normalized, settings);
+    let normalized_decision = decide(&normalized);
 
     most_restrictive(raw_decision, normalized_decision)
 }
@@ -780,6 +829,72 @@ mod tests {
 
     fn t(input: &'static str) -> PermTest {
         PermTest::new(input)
+    }
+
+    #[test]
+    fn full_access_only_approves_default_confirmations() {
+        use ToolPermissionDecision::{Allow, Confirm, Deny};
+        let mut settings = test_agent_settings(ToolPermissions::default());
+        let check = |name, values: &[&str], settings: &AgentSettings| {
+            let inputs = values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>();
+            decide_tool_authorization(name, &inputs, settings, true)
+        };
+        assert_eq!(check("terminal", &["cargo test"], &settings), Allow);
+        assert!(matches!(
+            check("terminal", &["rm -rf /"], &settings),
+            Deny(_)
+        ));
+        assert!(matches!(
+            check("terminal", &["echo $(pwd)"], &settings),
+            Deny(_)
+        ));
+        settings.tool_permissions.default = ToolPermissionMode::Deny;
+        assert!(matches!(
+            check("fetch", &["example.org"], &settings),
+            Deny(_)
+        ));
+        for name in ["terminal", "move_path", "copy_path", "mcp:test:write"] {
+            settings.tool_permissions.tools.insert(
+                Arc::from(name),
+                ToolRules {
+                    default: Some(ToolPermissionMode::Confirm),
+                    always_confirm: vec![
+                        CompiledRegex::new("^review", false).expect("valid pattern"),
+                    ],
+                    always_deny: vec![
+                        CompiledRegex::new("^blocked", false).expect("valid pattern"),
+                    ],
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(check("terminal", &["cargo test"], &settings), Allow);
+        assert_eq!(
+            check("terminal", &["echo ok && review"], &settings),
+            Confirm
+        );
+        assert!(matches!(
+            check("terminal", &["review && blocked"], &settings),
+            Deny(_)
+        ));
+        for name in ["move_path", "copy_path"] {
+            assert_eq!(check(name, &["a", "tmp/../review"], &settings), Confirm);
+            assert!(matches!(
+                check(name, &["tmp/../blocked", "review"], &settings),
+                Deny(_)
+            ));
+        }
+        assert_eq!(check("mcp:test:write", &[""], &settings), Allow);
+        let rules = settings
+            .tool_permissions
+            .tools
+            .get_mut("mcp:test:write")
+            .expect("tool rules");
+        rules.default = Some(ToolPermissionMode::Deny);
+        assert!(matches!(check("mcp:test:write", &[""], &settings), Deny(_)));
     }
 
     fn no_rules(input: &str, global_default: ToolPermissionMode) -> ToolPermissionDecision {

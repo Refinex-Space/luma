@@ -331,6 +331,94 @@ pub(crate) struct SandboxRequest {
 }
 
 impl SandboxRequest {
+    pub(crate) fn matches_explicit_targets(
+        &self,
+        raw_hosts: &[impl AsRef<str>],
+        raw_paths: &[String],
+    ) -> bool {
+        let hosts = self.network.host_patterns();
+        !self.unsandboxed
+            && !self.allow_fs_write_all
+            && !matches!(self.network, NetworkRequest::AnyHost)
+            && hosts.len() == raw_hosts.len()
+            && hosts.iter().zip(raw_hosts).all(|(host, raw)| {
+                let HostPattern::Exact(name) = host else {
+                    return false;
+                };
+                name.len() <= 253
+                    && name.eq_ignore_ascii_case(raw.as_ref())
+                    && name.split('.').all(|label| {
+                        (1..=63).contains(&label.len())
+                            && !label.starts_with("xn--")
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    })
+            })
+            && self.write_paths.len() == raw_paths.len()
+            && self.write_paths.iter().zip(raw_paths).all(|(grant, raw)| {
+                let requested = &grant.requested;
+                requested.is_absolute()
+                    && requested.as_os_str() == raw.as_str()
+                    && grant
+                        .resolved
+                        .as_ref()
+                        .is_some_and(|path| path.as_os_str() == requested.as_os_str())
+                    && raw
+                        .bytes()
+                        .all(|byte| byte.is_ascii() && !byte.is_ascii_control())
+                    && requested.components().all(|component| {
+                        !component.as_os_str().as_encoded_bytes().starts_with(b".")
+                    })
+            })
+    }
+
+    pub(crate) fn has_only_ordinary_directories(&self) -> bool {
+        // Each grant covers its whole subtree. Never let a parent stand in for
+        // the user's home or for a custom Luma settings location.
+        let Ok(home) = sandbox::resolve_canonical(paths::home_dir()) else {
+            return false;
+        };
+        let Ok(config) = sandbox::resolve_canonical(paths::config_dir()) else {
+            return false;
+        };
+        let temp = sandbox::resolve_canonical(std::env::temp_dir()).ok();
+        self.directories_within_scope(&home, &[paths::config_dir(), &config], temp.as_deref())
+    }
+
+    fn directories_within_scope(
+        &self,
+        home: &std::path::Path,
+        config_paths: &[&std::path::Path],
+        temp: Option<&std::path::Path>,
+    ) -> bool {
+        self.write_paths.iter().all(|grant| {
+            let path = &grant.requested;
+            let under_home = path.strip_prefix(home).is_ok_and(|relative| {
+                relative.components().next().is_some_and(|first| {
+                    let name = first.as_os_str().as_encoded_bytes();
+                    !name.eq_ignore_ascii_case(b"Library") && !name.eq_ignore_ascii_case(b"AppData")
+                })
+            });
+            let under_temp = temp.is_some_and(|temp| {
+                temp.parent().is_some()
+                    && !home.starts_with(temp)
+                    && path != temp
+                    && path.starts_with(temp)
+            });
+            (under_home || under_temp)
+                && path.parent().is_some()
+                && !home.starts_with(path)
+                && config_paths
+                    .iter()
+                    .all(|config| !path.starts_with(config) && !config.starts_with(path))
+                && path.is_dir()
+                && sandbox::resolve_canonical(path).is_ok_and(|resolved| resolved == *path)
+        })
+    }
+
     /// Whether this request asks for anything beyond the default sandbox
     /// scope, and therefore needs user approval.
     pub fn needs_escalation(&self) -> bool {
@@ -738,6 +826,114 @@ mod tests {
             allow_fs_write_all: false,
             unsandboxed: true,
             write_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn full_access_checks_every_original_sandbox_target() {
+        let explicit = request(hosts(&["docs.example.org"]), false, &[]);
+        assert!(explicit.matches_explicit_targets(&["DOCS.example.org"], &[]));
+        assert!(!explicit.matches_explicit_targets(&[" docs.example.org"], &[]));
+        assert!(!explicit.matches_explicit_targets(&["docs.example.org"], &["dropped".into()]));
+        for host in [
+            "*.example.org",
+            "api.xn--bcher-kva.example",
+            "bücher.example",
+        ] {
+            assert!(!request(hosts(&[host]), false, &[]).matches_explicit_targets(&[host], &[]));
+        }
+        let empty: &[&str] = &[];
+        for invalid in [
+            "example@other.org",
+            "a\nb.example",
+            "-bad.example",
+            "example-.org",
+        ] {
+            let mixed = NetworkRequest::Hosts(vec![
+                HostPattern::Exact("docs.example.org".into()),
+                HostPattern::Exact(invalid.into()),
+            ]);
+            assert!(
+                !request(mixed, false, &[])
+                    .matches_explicit_targets(&["docs.example.org", invalid], &[])
+            );
+        }
+        for broad in [
+            request(NetworkRequest::AnyHost, false, &[]),
+            request(NetworkRequest::None, true, &[]),
+            unsandboxed_request(),
+        ] {
+            assert!(!broad.matches_explicit_targets(empty, &[]));
+        }
+    }
+
+    #[test]
+    fn full_access_only_grants_existing_ordinary_subdirectories() {
+        let root = tempfile::Builder::new()
+            .prefix("access-")
+            .tempdir()
+            .expect("test root");
+        let root = sandbox::resolve_canonical(root.path()).expect("canonical test root");
+        let home = root.join("home");
+        let config = home.join("settings/luma");
+        let config_link = home.join("custom/config");
+        let configs = [config.as_path(), config_link.as_path()];
+        let build = home.join("build");
+        let file = home.join("file");
+        std::fs::create_dir_all(&config).expect("test config");
+        std::fs::create_dir(home.join("custom")).expect("settings link parent");
+        std::fs::create_dir(&build).expect("test directory");
+        std::fs::write(&file, b"").expect("test file");
+        let target = |path: &Path| SandboxRequest {
+            write_paths: vec![GrantedWritePath::resolved(path.to_owned(), path.to_owned())],
+            ..Default::default()
+        };
+        let eligible =
+            |path: &Path| target(path).directories_within_scope(&home, &configs, Some(&root));
+        assert!(eligible(&build));
+        let library = home.join("Library");
+        std::fs::create_dir(&library).expect("private settings");
+        assert!(
+            !eligible(&library),
+            "an overly broad temporary root cannot grant private settings"
+        );
+        let temp = root.join("temp");
+        let output = temp.join("output");
+        std::fs::create_dir_all(&output).expect("test temp directory");
+        assert!(target(&output).directories_within_scope(&home, &configs, Some(&temp)));
+        assert!(!target(&temp).directories_within_scope(&home, &configs, Some(&temp)));
+        for path in [
+            &root,
+            &home,
+            &config,
+            &home.join("settings"),
+            &home.join("custom"),
+            &home.join("missing"),
+            &file,
+        ] {
+            assert!(!eligible(path));
+        }
+        let empty: &[&str] = &[];
+        let raw = build.to_string_lossy().into_owned();
+        let grant = target(&build);
+        assert_eq!(
+            grant.matches_explicit_targets(empty, std::slice::from_ref(&raw)),
+            raw.is_ascii()
+        );
+        assert!(!grant.matches_explicit_targets(empty, &["build".into()]));
+        assert!(!grant.matches_explicit_targets(empty, &[format!("{raw}/../build")]));
+        for name in [".config", "hidden\u{200b}name", "control\n"] {
+            let path = home.join(name);
+            assert!(
+                !target(&path)
+                    .matches_explicit_targets(empty, &[path.to_string_lossy().into_owned()])
+            );
+        }
+        #[cfg(unix)]
+        {
+            let link = home.join("link");
+            std::os::unix::fs::symlink(&build, &link).expect("link");
+            assert!(!eligible(&link));
         }
     }
 

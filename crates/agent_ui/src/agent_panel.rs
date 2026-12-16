@@ -2124,7 +2124,10 @@ impl AgentPanel {
         if !self.draft_has_content(draft, cx)
             && let Some(thread) = draft.read(cx).as_native_thread(cx)
         {
-            thread.update(cx, |thread, cx| thread.reset_to_defaults(cx));
+            thread.update(cx, |thread, cx| {
+                thread.revoke_full_access(cx);
+                thread.reset_to_defaults(cx);
+            });
         }
     }
 
@@ -15747,6 +15750,73 @@ mod tests {
         });
         cx.run_until_parked();
         (panel, fake_provider, cx)
+    }
+
+    #[gpui::test]
+    async fn full_access_requires_the_original_active_native_thread(cx: &mut TestAppContext) {
+        use project::project_settings::ProjectSettings;
+        let (panel, _, mut cx) = open_draft(cx).await;
+        cx.update(|_, cx| {
+            project::trusted_worktrees::init(Default::default(), cx);
+            let mut settings = ProjectSettings::get_global(cx).clone();
+            settings.session.trust_all_worktrees = true;
+            ProjectSettings::override_global(settings, cx);
+        });
+        let (view, native) = panel.read_with(&cx, |panel, cx| {
+            (
+                panel.active_thread_view(cx).expect("draft"),
+                panel.active_native_agent_thread(cx).expect("native"),
+            )
+        });
+        let toggle = |cx: &mut VisualTestContext| {
+            view.update_in(cx, |view, window, cx| view.toggle_full_access(window, cx));
+            cx.run_until_parked();
+        };
+        let enabled = |cx: &VisualTestContext| {
+            native.read_with(cx, |thread, cx| thread.full_access_enabled(cx))
+        };
+        toggle(&mut cx);
+        let (_, detail) = cx.pending_prompt().expect("warning before enabling");
+        assert!(detail.contains("MCP"));
+        assert!(!enabled(&cx));
+        cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        assert!(!enabled(&cx));
+        toggle(&mut cx);
+        cx.simulate_prompt_answer(ui::t("Enable Full Access"));
+        cx.run_until_parked();
+        assert!(enabled(&cx));
+        toggle(&mut cx);
+        assert!(!enabled(&cx));
+        assert!(!cx.has_pending_prompt());
+
+        toggle(&mut cx);
+        cx.simulate_prompt_answer(ui::t("Enable Full Access"));
+        cx.run_until_parked();
+        assert!(enabled(&cx));
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.new_thread(&NewThread, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            !enabled(&cx),
+            "a reused empty draft starts with default permissions"
+        );
+
+        toggle(&mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.select_agent(Agent::Stub, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(ui::t("Enable Full Access"));
+        cx.run_until_parked();
+        assert!(!enabled(&cx));
+        let other = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).expect("stub"));
+        other.update_in(&mut cx, |view, window, cx| {
+            assert!(view.as_native_thread(cx).is_none());
+            view.toggle_full_access(window, cx);
+        });
+        assert!(!cx.has_pending_prompt());
     }
 
     #[gpui::test]

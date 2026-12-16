@@ -358,10 +358,11 @@ impl BrowserTool {
             ensure!(cx.has_global::<BrowserOpener>(), "Luma Browser unavailable");
             anyhow::Ok(events.authorize(
                 BrowserInput::open_title(&url),
-                ToolPermissionContext::new(
-                    Self::NAME,
-                    vec![format!("open {}", url.origin().ascii_serialization())],
-                ),
+                ToolPermissionContext {
+                    tool_name: Self::NAME.into(),
+                    input_values: vec![format!("open {}", url.origin().ascii_serialization())],
+                    scope: crate::ToolPermissionScope::BrowserShare,
+                },
                 cx,
             ))
         })?
