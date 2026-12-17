@@ -1134,6 +1134,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_tool_details_are_opt_in_independently(cx: &mut gpui::App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::DisableAiSettings::register(cx);
+        AgentSettings::register(cx);
+        for (content, edit, terminal) in [
+            (r#"{"agent": {}}"#, false, false),
+            (r#"{"agent": {"expand_edit_card": true}}"#, true, false),
+            (r#"{"agent": {"expand_terminal_card": true}}"#, false, true),
+        ] {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(content, cx)
+                    .expect("load display preferences");
+            });
+            let settings = AgentSettings::get_global(cx);
+            assert_eq!(settings.expand_edit_card, edit);
+            assert_eq!(settings.expand_terminal_card, terminal);
+        }
+    }
+
+    #[gpui::test]
     fn test_prevent_idle_sleep_defaults_to_true_and_follows_user_settings(cx: &mut gpui::App) {
         let store = SettingsStore::test(cx);
         cx.set_global(store);

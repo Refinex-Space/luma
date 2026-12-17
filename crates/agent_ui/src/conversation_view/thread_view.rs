@@ -20,12 +20,15 @@ use agent::{
 };
 use agent_settings::UserAgentsMd;
 use agent_skills::MAX_SKILL_DESCRIPTION_LEN;
+mod activity;
 mod checks;
 mod enhancer;
 mod session_controls;
+mod tool_summary;
 use editor::actions::OpenExcerpts;
 use sandbox::{SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 use session_controls::SessionDetails;
+use tool_summary::command_summary;
 
 use crate::completion_provider::{AvailableSkill, PromptLocalCommand, pluralize};
 use crate::message_editor::SharedSessionCapabilities;
@@ -675,6 +678,7 @@ pub struct ThreadView {
     enhancer: enhancer::Enhancer,
     show_work_steps: bool,
     pub list_state: ListState,
+    pub(super) activity: activity::ActivityHistory,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
@@ -985,6 +989,7 @@ impl ThreadView {
                     | AcpThreadEvent::ToolAuthorizationReceived(_)
             ) {
                 // Request-owned controls change row height without changing the tool snapshot.
+                this.activity.invalidate(0);
                 this.list_state
                     .remeasure_items(0..this.list_state.item_count());
                 cx.notify();
@@ -1268,6 +1273,7 @@ impl ThreadView {
             model_selector,
             profile_selector,
             list_state,
+            activity: activity::ActivityHistory::default(),
             session_capabilities,
             resumed_without_history,
             _subscriptions: subscriptions,
@@ -4332,45 +4338,7 @@ impl ThreadView {
                         let file = buffer.read(cx).file()?;
                         let path = file.path();
                         let path_style = file.path_style(cx);
-                        let separator = file.path_style(cx).primary_separator();
-
-                        let fallback_full_path =
-                            full_path_for_empty_project_path(file.as_ref(), cx);
-
-                        let file_path = path.parent().and_then(|parent| {
-                            if parent.is_empty() {
-                                None
-                            } else {
-                                Some(
-                                    Label::new(format!(
-                                        "{}{separator}",
-                                        parent.display(path_style)
-                                    ))
-                                    .color(Color::Muted)
-                                    .size(LabelSize::XSmall)
-                                    .buffer_font(cx),
-                                )
-                            }
-                        });
-
-                        let file_name = path
-                            .file_name()
-                            .map(|name| {
-                                Label::new(name.to_string())
-                                    .size(LabelSize::XSmall)
-                                    .buffer_font(cx)
-                                    .ml_1()
-                            })
-                            .or_else(|| {
-                                fallback_full_path.as_ref().map(|path| {
-                                    Label::new(path.clone())
-                                        .size(LabelSize::XSmall)
-                                        .buffer_font(cx)
-                                        .ml_1()
-                                })
-                            });
-
-                        let full_path = fallback_full_path
+                        let full_path = full_path_for_empty_project_path(file.as_ref(), cx)
                             .unwrap_or_else(|| path.display(path_style).to_string());
 
                         let file_icon = FileIcons::get_icon(path.as_std_path(), cx)
@@ -4399,30 +4367,34 @@ impl ThreadView {
                             .id(("file-container", index))
                             .relative()
                             .min_w_0()
-                            .p_1p5()
-                            .gap_2()
-                            .justify_between()
+                            .px_2()
+                            .py_1()
                             .bg(editor_bg_color)
-                            .when(index < changed_buffers.len() - 1, |parent| {
-                                parent.border_color(cx.theme().colors().border).border_b_1()
-                            })
                             .child(
                                 h_flex()
                                     .id(("file-name-path", index))
+                                    .min_w_0()
+                                    .flex_1()
                                     .cursor_pointer()
-                                    .pr_0p5()
-                                    .gap_0p5()
-                                    .rounded_xs()
+                                    .p_1()
+                                    .gap_1p5()
+                                    .rounded_sm()
                                     .child(file_icon)
-                                    .children(file_name)
-                                    .children(file_path)
+                                    .child(
+                                        div().min_w_0().flex_1().overflow_hidden().child(
+                                            Label::new(full_path.clone())
+                                                .size(LabelSize::Small)
+                                                .truncate_start(),
+                                        ),
+                                    )
                                     .child(
                                         DiffStat::new(
                                             "file",
                                             file_stats.lines_added as usize,
                                             file_stats.lines_removed as usize,
                                         )
-                                        .label_size(LabelSize::XSmall),
+                                        .on_background(editor_bg_color)
+                                        .label_size(LabelSize::Small),
                                     )
                                     .hover(|s| s.bg(cx.theme().colors().element_hover))
                                     .tooltip({
@@ -4692,7 +4664,15 @@ impl ThreadView {
                             })
                             .child(command.command.clone()),
                     )
-                    .child(format!("Working directory: {}", command.cwd.0.display())),
+                    .child(
+                        Label::new(format!(
+                            "{} · {}",
+                            ui::t("Working directory"),
+                            command.cwd.0.display()
+                        ))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                    ),
             ),
             Some(acp_v2::RequestPermissionSubject::ToolCall(_)) => None,
             Some(acp_v2::RequestPermissionSubject::Other(subject)) => Some(
@@ -4706,6 +4686,10 @@ impl ThreadView {
         v_flex()
             .id(format!("generic-permission-{request_id:?}"))
             .debug_selector(|| format!("generic-permission-{request_id:?}"))
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().status().warning.opacity(0.45))
+            .bg(cx.theme().colors().editor_background)
             .p_2()
             .gap_2()
             .w_full()
@@ -4720,6 +4704,7 @@ impl ThreadView {
             .child(
                 div()
                     .debug_selector(|| format!("generic-permission-title-{}", request.title))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(request.title.clone()),
             )
             .children(request.description.as_ref().map(|description| {
@@ -5082,7 +5067,8 @@ impl ThreadView {
         h_flex()
             .id("plan_summary")
             .debug_selector(|| "plan_summary".into())
-            .p_1()
+            .px_2()
+            .py_1p5()
             .w_full()
             .gap_1()
             .when(plan_expanded, |this| {
@@ -5190,9 +5176,13 @@ impl ThreadView {
                             )))
                             .child(
                                 div().pr_0p5().bg(self.activity_bar_bg(cx)).child(
-                                    Label::new(format!("{} left", stats.pending))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
+                                    Label::new(format!(
+                                        "{} / {}",
+                                        stats.completed,
+                                        plan.entries().len()
+                                    ))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
                                 ),
                             ),
                     )
@@ -5266,7 +5256,8 @@ impl ThreadView {
                         _ => (IconName::TodoPending, Color::Muted),
                     };
                     let icon = Icon::new(icon_name).size(IconSize::Small).color(icon_color);
-                    let icon = if matches!(entry.source.status, acp_v2::PlanEntryStatus::InProgress)
+                    let icon = if !cx.reduce_motion()
+                        && matches!(entry.source.status, acp_v2::PlanEntryStatus::InProgress)
                     {
                         icon.with_rotate_animation(2).into_any_element()
                     } else {
@@ -5340,9 +5331,9 @@ impl ThreadView {
             acp_thread::ContextCompactionStatus::Other(_) => ui::t("Context Compaction"),
         };
         let chevron_end = if is_expanded {
-            IconName::ChevronUp
-        } else {
             IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
         };
         let header = h_flex()
             .gap_1()
@@ -5351,6 +5342,11 @@ impl ThreadView {
             .child(
                 Button::new(id, header_label)
                     .label_size(LabelSize::Small)
+                    .color(if compaction.error.is_some() {
+                        Color::Error
+                    } else {
+                        Color::Muted
+                    })
                     .loading(is_compacting)
                     .disabled(!has_details)
                     .start_icon(
@@ -5488,7 +5484,9 @@ impl ThreadView {
         let agent_workspace = self.in_agent_workspace(cx);
 
         h_flex()
-            .p_1()
+            .px_2()
+            .py_1p5()
+            .gap_1()
             .justify_between()
             .flex_wrap()
             .when(expanded, |this| {
@@ -5502,72 +5500,55 @@ impl ThreadView {
                     .child(Disclosure::new("edits-disclosure", expanded))
                     .map(|this| {
                         if pending_edits {
-                            this.child(
-                                Label::new(format!(
-                                    "Editing {} {}…",
-                                    changed_buffers.len(),
-                                    if changed_buffers.len() == 1 {
-                                        "file"
-                                    } else {
-                                        "files"
-                                    }
-                                ))
-                                .color(Color::Muted)
-                                .size(LabelSize::Small)
-                                .with_animation(
-                                    "edit-label",
-                                    Animation::new(Duration::from_secs(2))
-                                        .repeat()
-                                        .with_easing(pulsating_between(0.3, 0.7)),
-                                    |label, delta| label.alpha(delta),
-                                ),
-                            )
+                            let label = Label::new(if changed_buffers.len() == 1 {
+                                ui::t("Editing 1 file…").to_owned()
+                            } else {
+                                ui::t("Editing {} files…")
+                                    .replace("{}", &changed_buffers.len().to_string())
+                            })
+                            .color(Color::Muted)
+                            .size(LabelSize::Small);
+                            if cx.reduce_motion() {
+                                this.child(label)
+                            } else {
+                                this.child(
+                                    label.with_animation(
+                                        "edit-label",
+                                        Animation::new(Duration::from_secs(2))
+                                            .repeat()
+                                            .with_easing(pulsating_between(0.65, 1.0)),
+                                        |label, delta| label.alpha(delta),
+                                    ),
+                                )
+                            }
                         } else {
                             let stats = DiffStats::all_files(changed_buffers.iter().cloned(), cx);
-                            let dot_divider = || {
-                                Label::new("•")
-                                    .size(LabelSize::XSmall)
-                                    .color(Color::Disabled)
+                            let count = if changed_buffers.len() == 1 {
+                                ui::t("1 file").to_owned()
+                            } else {
+                                ui::t("{count} files")
+                                    .replace("{count}", &changed_buffers.len().to_string())
                             };
-
                             this.child(
-                                Label::new(if agent_workspace {
-                                    ui::t("Conversation changes")
-                                } else {
-                                    ui::t("Edits")
-                                })
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                            )
-                            .child(dot_divider())
-                            .child(
-                                Label::new(if agent_workspace {
-                                    if changed_buffers.len() == 1 {
-                                        ui::t("1 file").to_owned()
+                                Label::new(format!(
+                                    "{} · {count}",
+                                    if agent_workspace {
+                                        ui::t("Conversation changes")
                                     } else {
-                                        ui::t("{count} files")
-                                            .replace("{count}", &changed_buffers.len().to_string())
+                                        ui::t("Edits")
                                     }
-                                } else {
-                                    format!(
-                                        "{} {}",
-                                        changed_buffers.len(),
-                                        if changed_buffers.len() == 1 {
-                                            "file"
-                                        } else {
-                                            "files"
-                                        }
-                                    )
-                                })
+                                ))
                                 .size(LabelSize::Small)
-                                .color(Color::Muted),
+                                .weight(gpui::FontWeight::MEDIUM),
                             )
-                            .child(dot_divider())
-                            .child(DiffStat::new(
-                                "total",
-                                stats.lines_added as usize,
-                                stats.lines_removed as usize,
-                            ))
+                            .child(
+                                DiffStat::new(
+                                    "total",
+                                    stats.lines_added as usize,
+                                    stats.lines_removed as usize,
+                                )
+                                .on_background(self.activity_bar_bg(cx)),
+                            )
                         }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -7898,7 +7879,10 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 
 impl ThreadView {
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
+        self.sync_activity(cx);
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let viewport = self.list_state.viewport_bounds().size.width;
+        let content_width = max_content_width.map_or(viewport, |limit| limit.min(viewport));
         let centered_container = move |content: AnyElement| {
             h_flex().w_full().justify_center().child(
                 div()
@@ -7913,7 +7897,14 @@ impl ThreadView {
             cx.processor(move |this, index: usize, window, cx| {
                 let entries = this.thread.read(cx).entries();
                 if let Some(entry) = entries.get(index) {
-                    let rendered = this.render_entry(index, entries.len(), entry, window, cx);
+                    let rendered = this.render_activity_entry(
+                        index,
+                        entries,
+                        entry,
+                        content_width,
+                        window,
+                        cx,
+                    );
                     centered_container(rendered.into_any_element()).into_any_element()
                 } else if this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
@@ -9281,22 +9272,28 @@ impl ThreadView {
             .gap_2()
             .map(|this| {
                 if confirmation {
-                    this.child(
-                        h_flex()
-                            .w_2()
-                            .justify_center()
-                            .child(GeneratingSpinnerElement::new(SpinnerVariant::Sand)),
-                    )
+                    this.when(!cx.reduce_motion(), |row| {
+                        row.child(
+                            h_flex()
+                                .w_2()
+                                .justify_center()
+                                .child(GeneratingSpinnerElement::new(SpinnerVariant::Sand)),
+                        )
+                    })
                     .child(
-                        div().min_w(rems(8.)).child(
-                            LoadingLabel::new(ui::t("Awaiting Confirmation"))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                                .single_line(),
-                        ),
+                        Label::new(ui::t("Awaiting Confirmation"))
+                            .size(LabelSize::Small)
+                            .color(Color::Warning)
+                            .single_line(),
                     )
-                } else if is_blocked_on_terminal_command {
+                } else if is_blocked_on_terminal_command || self.streaming_tail(cx).is_some() {
                     this
+                } else if cx.reduce_motion() {
+                    this.child(
+                        Label::new(ui::t("Generating"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
                 } else {
                     this.child(
                         h_flex()
@@ -9347,9 +9344,13 @@ impl ThreadView {
     }
 
     pub(crate) fn clear_auto_expand_tracking(&mut self, cx: &mut Context<Self>) {
-        self.entry_view_state.update(cx, |state, _cx| {
-            state.clear_auto_expand_tracking();
-        });
+        if let Some(index) = self
+            .entry_view_state
+            .update(cx, |state, cx| state.clear_auto_expand_tracking(cx))
+        {
+            self.list_state.remeasure_items(index..index + 1);
+            cx.notify();
+        }
     }
 
     fn toggle_thinking_block_expansion(
@@ -9361,8 +9362,118 @@ impl ThreadView {
         self.entry_view_state.update(cx, |state, cx| {
             state.toggle_thinking_block_expansion(key, cx);
         });
+        self.list_state.remeasure_items(key.0..key.0 + 1);
         self.refresh_thread_search(window, cx);
         cx.notify();
+    }
+
+    fn response_markdown_style(window: &Window, cx: &App, thought: bool) -> MarkdownStyle {
+        let mut style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+        let fonts = theme_settings::ThemeSettings::get_global(cx);
+        let font_size = fonts.agent_ui_font_size(cx);
+        let text = if thought { font_size * 0.94 } else { font_size };
+        let line_height = relative(if thought { 1.48 } else { 1.62 });
+        style.base_text_style.font_size = text.into();
+        style.container_style.text.font_size = Some(text.into());
+        style.base_text_style.line_height = line_height;
+        style.paragraph_line_height = line_height;
+        style.paragraph_spacing = text * if thought { 0.4 } else { 0.76 };
+        style.list_spacing = text * 0.52;
+        style.table_cell_padding = gpui::point(text * 0.72, text * 0.4);
+        style.block_quote.color = Some(cx.theme().colors().text_muted);
+        style.block_quote_border_color = cx.theme().colors().border;
+        style.inline_code.font_size = Some((fonts.agent_buffer_font_size(cx) * 0.92).into());
+        style.inline_code.background_color = Some(cx.theme().colors().text.opacity(0.09));
+        style.link.background_color = None;
+        let link = ui::utils::ensure_minimum_contrast(
+            cx.theme().colors().text_accent,
+            cx.theme().colors().panel_background,
+            75.0,
+        );
+        style.link.color = Some(link);
+        if let Some(underline) = &mut style.link.underline {
+            underline.color = Some(link.opacity(0.65));
+        }
+        style.code_block.text.line_height = Some(relative(1.5));
+        style.code_block.background = Some(cx.theme().colors().editor_background.into());
+        style.code_block.padding.top = Some((text * 0.7).into());
+        style.code_block.padding.bottom = Some((text * 0.7).into());
+        style.code_block.padding.left = Some((text * 0.86).into());
+        style.code_block.padding.right = Some((text * 0.86).into());
+        style.code_block.margin.top = Some(px(3.).into());
+        style.code_block.margin.bottom = Some((text * 0.86).into());
+        let heading = |scale: f32| {
+            Some(gpui::TextStyleRefinement {
+                font_size: Some((text * scale).into()),
+                font_weight: Some(gpui::FontWeight::SEMIBOLD),
+                line_height: Some(relative(1.36)),
+                ..Default::default()
+            })
+        };
+        style.heading.margin.top = Some((text * 0.74).into());
+        style.heading.margin.bottom = Some((text * 0.48).into());
+        style.heading_level_styles = Some(markdown::HeadingLevelStyles {
+            h1: heading(1.34),
+            h2: heading(1.21),
+            h3: heading(1.1),
+            h4: heading(1.04),
+            h5: heading(1.0),
+            h6: heading(0.95),
+        });
+        if thought {
+            style = style.with_muted_text(cx);
+        }
+        style
+    }
+
+    fn streaming_tail(&self, cx: &App) -> Option<gpui::EntityId> {
+        if cx.reduce_motion() || self.thread_search_visible || self.editing_message.is_some() {
+            return None;
+        }
+        let thread = self.thread.read(cx);
+        if thread.status() != ThreadStatus::Generating
+            || thread.is_waiting_for_confirmation()
+            || thread.has_in_progress_tool_calls()
+        {
+            return None;
+        }
+        let AgentThreadEntry::AssistantMessage(message) = thread.entries().last()? else {
+            return None;
+        };
+        let AssistantMessageChunk::Message { block, .. } = message.chunks.last()? else {
+            return None;
+        };
+        let markdown = block.blocks().last()?.markdown()?;
+        (!markdown.read(cx).source().trim().is_empty()).then(|| markdown.entity_id())
+    }
+
+    fn render_reply_text(
+        &self,
+        markdown: Entity<Markdown>,
+        thought: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let active = !thought && self.streaming_tail(cx) == Some(markdown.entity_id());
+        let style = Self::response_markdown_style(window, cx, thought);
+        let element = self.render_markdown(markdown, style, cx);
+        if !active {
+            return element.into_any_element();
+        }
+        let color = cx.theme().colors().text_accent;
+        div()
+            .debug_selector(|| "response-streaming-tail".into())
+            .child(
+                element.with_animation(
+                    "streaming-cursor",
+                    Animation::new(Duration::from_millis(1250))
+                        .repeat_synced()
+                        .with_max_fps(15.)
+                        .with_easing(pulsating_between(0.4, 1.)),
+                    move |element, delta| element.streaming_cursor(color.opacity(delta)),
+                ),
+            )
+            .into_any_element()
     }
 
     fn render_message_content(
@@ -9373,15 +9484,22 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let thought = matches!(self.thread.read(cx).entries().get(entry_ix),
+            Some(AgentThreadEntry::AssistantMessage(message)) if matches!(message.chunks.get(chunk_ix),Some(AssistantMessageChunk::Thought { .. })));
         v_flex().w_full().gap_3().children(
             content
                 .blocks()
                 .enumerate()
                 .filter(|(_, block)| block.visible_content(cx))
                 .map(|(block_ix, block)| {
-                    let content = self.render_output_content_block(
-                        entry_ix, block_ix, block, None, false, window, cx,
-                    );
+                    let content = match block.markdown() {
+                        Some(markdown) => {
+                            self.render_reply_text(markdown.clone(), thought, window, cx)
+                        }
+                        None => self.render_output_content_block(
+                            entry_ix, block_ix, block, None, false, window, cx,
+                        ),
+                    };
                     div()
                         .id(("message-content-block", block_ix))
                         .debug_selector(move || {
@@ -9412,7 +9530,10 @@ impl ThreadView {
 
         let entry_view_state = self.entry_view_state.read(cx);
         let (is_open, is_constrained) = entry_view_state.thinking_block_state(key, cx);
-        let should_auto_scroll = entry_view_state.is_auto_expanded_thinking_block(key);
+        let active = self.thread.read(cx).status() == ThreadStatus::Generating
+            && entry_ix + 1 == self.thread.read(cx).entries().len()
+            && matches!(self.thread.read(cx).entries().last(), Some(AgentThreadEntry::AssistantMessage(message)) if chunk_ix + 1 == message.chunks.len());
+        let should_auto_scroll = active && entry_view_state.is_auto_expanded_thinking_block(key);
         let scroll_handle = entry_view_state
             .entry(entry_ix)
             .and_then(|entry| entry.scroll_handle_for_assistant_message_chunk(chunk_ix));
@@ -9433,6 +9554,9 @@ impl ThreadView {
                     .id(header_id)
                     .group(&card_header_id)
                     .relative()
+                    .cursor_pointer()
+                    .rounded_sm()
+                    .hover(|style| style.bg(cx.theme().colors().element_hover))
                     .w_full()
                     .pr_1()
                     .justify_between()
@@ -9450,14 +9574,17 @@ impl ThreadView {
                                 div()
                                     .text_size(self.tool_name_font_size())
                                     .text_color(cx.theme().colors().text_muted)
-                                    .child(ui::t("Thinking")),
+                                    .child(if active {
+                                        ui::t("Thinking")
+                                    } else {
+                                        ui::t("Thoughts")
+                                    }),
                             ),
                     )
                     .child(
                         Disclosure::new(("expand", entry_ix), is_open)
-                            .opened_icon(IconName::ChevronUp)
-                            .closed_icon(IconName::ChevronDown)
-                            .visible_on_hover(&card_header_id)
+                            .opened_icon(IconName::ChevronDown)
+                            .closed_icon(IconName::ChevronRight)
                             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
                                 this.toggle_thinking_block_expansion(key, window, cx);
                             })),
@@ -9480,7 +9607,7 @@ impl ThreadView {
                                 .pl_3p5()
                                 .border_l_1()
                                 .border_color(self.tool_card_border_color(cx))
-                                .when(is_constrained, |this| this.max_h_64())
+                                .when(is_constrained, |this| this.max_h_24())
                                 .when_some(scroll_handle, |this, scroll_handle| {
                                     this.track_scroll(&scroll_handle)
                                 })
@@ -9885,6 +10012,115 @@ impl ThreadView {
         })
     }
 
+    fn toggle_tool_details(
+        &mut self,
+        entry_ix: usize,
+        id: &acp_v2::ToolCallId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opening = !self.entry_view_state.read(cx).is_tool_call_expanded(id);
+        if opening && self.list_state.is_following_tail() {
+            self.list_state.pause_following_tail();
+        }
+        self.entry_view_state.update(cx, |state, _| {
+            state.toggle_tool_call_expansion(id);
+        });
+        if opening {
+            self.materialize_tool_call_views(entry_ix, window, cx);
+        }
+        self.list_state.remeasure_items(entry_ix..entry_ix + 1);
+        self.refresh_thread_search(window, cx);
+        cx.notify();
+    }
+
+    fn render_command_row(
+        &self,
+        entry_ix: usize,
+        tool: &ToolCall,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = tool.id.clone();
+        let summary = command_summary(tool.label.read(cx).source());
+        let toggle = if expanded {
+            ui::t("Hide command details")
+        } else {
+            ui::t("Show command details")
+        };
+        let status = tool.status();
+        let active = matches!(status, ToolCallStatus::InProgress | ToolCallStatus::Pending);
+        h_flex()
+            .min_w_0()
+            .gap_1()
+            .child(
+                div().flex_1().min_w_0().child(
+                    ButtonLike::new(("command-details", entry_ix))
+                        .full_width()
+                        .tab_index(0_isize)
+                        .aria_expanded(expanded)
+                        .aria_label(format!("{toggle} · {summary}"))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(
+                                    Icon::new(IconName::ToolTerminal)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_left()
+                                        .overflow_hidden()
+                                        .child(
+                                            Label::new(summary)
+                                                .size(LabelSize::Small)
+                                                .color(if active {
+                                                    Color::Default
+                                                } else {
+                                                    Color::Muted
+                                                })
+                                                .truncate(),
+                                        ),
+                                )
+                                .children(tool_status_label(status, cx))
+                                .child(
+                                    Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_tool_details(entry_ix, &id, window, cx)
+                        })),
+                ),
+            )
+            .when(tool.can_cancel(), |row| {
+                let id = tool.id.clone();
+                row.child(
+                    IconButton::new(("stop-command", entry_ix), IconName::Stop)
+                        .aria_label(ui::t("Stop Tool Call"))
+                        .tab_index(0_isize)
+                        .icon_color(Color::Error)
+                        .icon_size(IconSize::Small)
+                        .tooltip(Tooltip::text(ui::t("Stop Tool Call")))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.cancel_tool_call(id.clone(), cx)
+                            }),
+                        ),
+                )
+            })
+    }
+
     fn render_collapsible_command(
         &self,
         group: SharedString,
@@ -9896,11 +10132,12 @@ impl ThreadView {
         // The label's markdown source is a fenced code block (```\n...\n```);
         // strip the fences so the copy button yields just the command text.
         let command_source = command.read(cx).source();
-        let command_text = command_source
+        let fenced = command_source
             .strip_prefix("```\n")
-            .and_then(|s| s.strip_suffix("\n```"))
-            .unwrap_or(&command_source)
-            .to_string();
+            .and_then(|body| body.strip_suffix("\n```"));
+        let command_text = fenced.unwrap_or(command_source).to_string();
+        let plain_command = (!is_preview && !self.thread_search_visible && fenced.is_some())
+            .then(|| command_text.clone());
 
         let mut style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
@@ -9916,12 +10153,19 @@ impl ThreadView {
 
         let run_command_label = if is_preview {
             Some(
-                h_flex().h_6().child(
-                    Label::new(ui::t("Run Command"))
-                        .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
+                h_flex()
+                    .h_6()
+                    .child(
+                        Icon::new(IconName::ToolTerminal)
+                            .size(IconSize::Small)
+                            .color(Color::Warning),
+                    )
+                    .gap_1p5()
+                    .child(
+                        Label::new(ui::t("Run Command"))
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::MEDIUM),
+                    ),
             )
         } else {
             None
@@ -9946,7 +10190,13 @@ impl ThreadView {
             .relative()
             .p_1p5()
             .when(is_preview, |this| this.pt_1().children(run_command_label))
-            .child(markdown_element)
+            .pr_6()
+            .map(|row| match plain_command {
+                Some(command) => {
+                    row.child(Label::new(command).buffer_font(cx).size(LabelSize::Small))
+                }
+                None => row.child(markdown_element),
+            })
             .child(div().absolute().top_1().right_1().child(copy_button))
     }
 
@@ -10013,19 +10263,12 @@ impl ThreadView {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| ui::t("current directory").to_string());
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
-
         let is_expanded = self
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
 
+        let compact = !needs_confirmation && !is_expanded;
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
                 if output_line_count + 10 > terminal::MAX_SCROLL_HISTORY_LINES {
@@ -10058,22 +10301,25 @@ impl ThreadView {
 
         let header = TerminalToolHeader::new(
             terminal.entity_id().to_string(),
-            header_group,
+            header_group.clone(),
             working_dir,
             is_expanded,
         )
         .rounded_corners(is_standalone, is_standalone && !has_content_below)
         .elapsed(time_elapsed)
-        .running(!command_finished && !needs_confirmation)
+        .running(
+            !command_finished
+                && !needs_confirmation
+                && !tool_failed
+                && tool_call.status() != ToolCallStatus::Paused,
+        )
+        .when(!needs_confirmation, |header| {
+            header.outcome(tool_call.status(), output_line_count)
+        })
         .on_toggle_expand(cx.listener({
             let id = tool_call.id.clone();
             move |this, _event, window, cx| {
-                this.entry_view_state.update(cx, |state, _cx| {
-                    state.toggle_tool_call_expansion(&id);
-                });
-                this.materialize_tool_call_views(entry_ix, window, cx);
-                this.refresh_thread_search(window, cx);
-                cx.notify();
+                this.toggle_tool_details(entry_ix, &id, window, cx);
             }
         }))
         .when(terminal_data.is_process_backed(), |header| {
@@ -10108,7 +10354,19 @@ impl ThreadView {
         .when_some(tool_call.sandbox_not_applied.as_ref(), |header, reason| {
             header.sandbox_warning(self.sandbox_not_applied_warning(reason, cx))
         })
-        .command_slot(command_element);
+        .map(|header| {
+            if compact {
+                header.summary(command_summary(tool_call.label.read(cx).source()))
+            } else {
+                header.command_slot(self.render_collapsible_command(
+                    header_group,
+                    false,
+                    tool_call.label.clone(),
+                    window,
+                    cx,
+                ))
+            }
+        });
 
         let terminal_content = terminal_view.filter(|_| is_expanded).map(|terminal_view| {
             let element = if terminal_view
@@ -10143,6 +10401,9 @@ impl ThreadView {
 
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
+                if compact {
+                    return this.mx_4().my_0p5();
+                }
                 this.my_1p5()
                     .mx_5()
                     .border_1()
@@ -10335,6 +10596,90 @@ impl ThreadView {
             })
     }
 
+    fn render_tool_input(
+        &self,
+        entry_ix: usize,
+        tool: &ToolCall,
+        card: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let input = tool.raw_input_markdown.as_ref()?;
+        let id = tool.id.clone();
+        let expanded = self.expanded_tool_call_raw_inputs.contains(&id);
+        let label = if expanded {
+            ui::t("Raw Input:")
+        } else {
+            ui::t("View Raw Input")
+        };
+        Some(
+            v_flex()
+                .when(card, |row| {
+                    row.px_1()
+                        .py_0p5()
+                        .border_t_1()
+                        .border_color(self.tool_card_border_color(cx))
+                })
+                .when(!card, |row| {
+                    row.ml(rems(0.4))
+                        .pl_2()
+                        .border_l_1()
+                        .border_color(self.tool_card_border_color(cx))
+                })
+                .child(
+                    h_flex().child(
+                        div()
+                            .debug_selector(move || format!("tool-input-toggle-{entry_ix}"))
+                            .child(
+                                ButtonLike::new(("tool-input", entry_ix))
+                                    .tab_index(0_isize)
+                                    .aria_label(label)
+                                    .aria_expanded(expanded)
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(label)
+                                                    .color(Color::Muted)
+                                                    .size(LabelSize::XSmall),
+                                            )
+                                            .child(
+                                                Icon::new(if expanded {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .color(Color::Muted)
+                                                .size(IconSize::XSmall),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.expanded_tool_call_raw_inputs.remove(&id) {
+                                            this.expanded_tool_call_raw_inputs.insert(id.clone());
+                                        }
+                                        this.list_state.remeasure_items(entry_ix..entry_ix + 1);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+                )
+                .when(expanded, |row| {
+                    row.child(
+                        div()
+                            .id(("tool-call-raw-input-markdown", entry_ix))
+                            .debug_selector(move || format!("tool-input-content-{entry_ix}"))
+                            .px_1()
+                            .pb_1()
+                            .child(self.render_markdown(
+                                input.clone(),
+                                MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                                cx,
+                            )),
+                    )
+                }),
+        )
+    }
+
     fn render_tool_call(
         &self,
         active_session_id: &acp_v2::SessionId,
@@ -10388,28 +10733,27 @@ impl ThreadView {
             })
             .unwrap_or((false, focus_handle.clone()));
 
-        let use_card_layout = needs_confirmation || is_edit || is_terminal_tool;
-
-        let has_image_content = tool_call.content().iter().any(|c| c.image().is_some());
-
-        let should_show_raw_input = !is_terminal_tool && !is_edit && !has_image_content;
-
-        let has_content = !tool_call.content().is_empty()
-            || (should_show_raw_input && tool_call.raw_input.is_some());
-
-        let is_collapsible = has_content && !needs_confirmation;
         let is_open = self
             .entry_view_state
             .read(cx)
             .is_tool_call_content_visible(tool_call)
-            || generic_permissions.is_some();
+            || needs_confirmation;
+        let use_card_layout = needs_confirmation || is_open;
+        let stats =
+            (is_edit && !needs_confirmation && tool_call.status() == ToolCallStatus::Completed)
+                .then(|| {
+                    self.entry_view_state
+                        .read(cx)
+                        .entry(entry_ix)
+                        .and_then(|entry| tool_summary::edit_stats(tool_call, entry, cx))
+                })
+                .flatten();
 
-        let input_output_header = |label: SharedString| {
-            Label::new(label)
-                .size(LabelSize::XSmall)
-                .color(Color::Muted)
-                .buffer_font(cx)
-        };
+        let has_content = is_terminal_tool
+            || !tool_call.content().is_empty()
+            || tool_call.raw_input_markdown.is_some();
+        let is_collapsible = has_content && !needs_confirmation;
+        let show_summary = is_collapsible && !is_open && !self.thread_search_visible;
 
         let tool_output_display = if is_open {
             match tool_call.status() {
@@ -10454,74 +10798,7 @@ impl ThreadView {
                                 )
                             },
                         )
-                        .when(should_show_raw_input, |this| {
-                            let is_raw_input_expanded =
-                                self.expanded_tool_call_raw_inputs.contains(&tool_call.id);
-
-                            let input_header = if is_raw_input_expanded {
-                                ui::t("Raw Input:")
-                            } else {
-                                ui::t("View Raw Input")
-                            };
-
-                            this.child(
-                                v_flex()
-                                    .p_2()
-                                    .gap_1()
-                                    .border_t_1()
-                                    .border_color(self.tool_card_border_color(cx))
-                                    .child(
-                                        h_flex()
-                                            .id("disclosure_container")
-                                            .pl_0p5()
-                                            .gap_1()
-                                            .justify_between()
-                                            .rounded_xs()
-                                            .hover(|s| s.bg(cx.theme().colors().element_hover))
-                                            .child(input_output_header(input_header.into()))
-                                            .child(
-                                                Disclosure::new(
-                                                    ("raw-input-disclosure", entry_ix),
-                                                    is_raw_input_expanded,
-                                                )
-                                                .opened_icon(IconName::ChevronUp)
-                                                .closed_icon(IconName::ChevronDown),
-                                            )
-                                            .on_click(cx.listener({
-                                                let id = tool_call.id.clone();
-
-                                                move |this: &mut Self, _, _, cx| {
-                                                    if this
-                                                        .expanded_tool_call_raw_inputs
-                                                        .contains(&id)
-                                                    {
-                                                        this.expanded_tool_call_raw_inputs
-                                                            .remove(&id);
-                                                    } else {
-                                                        this.expanded_tool_call_raw_inputs
-                                                            .insert(id.clone());
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .when(is_raw_input_expanded, |this| {
-                                        this.children(tool_call.raw_input_markdown.clone().map(
-                                            |input| {
-                                                self.render_markdown(
-                                                    input,
-                                                    MarkdownStyle::themed(
-                                                        MarkdownFont::Agent,
-                                                        window,
-                                                        cx,
-                                                    ),
-                                                    cx,
-                                                )
-                                            },
-                                        ))
-                                    }),
-                            )
-                        });
+                        .children(self.render_tool_input(entry_ix, tool_call, true, window, cx));
 
                     confirmation_content.into_any()
                 }
@@ -10537,29 +10814,15 @@ impl ThreadView {
                 | ToolCallStatus::Paused
                 | ToolCallStatus::Completed
                 | ToolCallStatus::Failed
+                | ToolCallStatus::Rejected
                 | ToolCallStatus::Canceled => v_flex()
-                    .when(should_show_raw_input, |this| {
-                        this.mt_1p5().w_full().child(
-                            v_flex()
-                                .ml(rems(0.4))
-                                .px_3p5()
-                                .pb_1()
-                                .gap_1()
-                                .border_l_1()
-                                .border_color(self.tool_card_border_color(cx))
-                                .child(input_output_header(ui::t("Raw Input:").into()))
-                                .children(tool_call.raw_input_markdown.clone().map(|input| {
-                                    div().id(("tool-call-raw-input-markdown", entry_ix)).child(
-                                        self.render_markdown(
-                                            input,
-                                            MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                                            cx,
-                                        ),
-                                    )
-                                }))
-                                .child(input_output_header(ui::t("Output:").into())),
-                        )
-                    })
+                    .children(self.render_tool_input(
+                        entry_ix,
+                        tool_call,
+                        use_card_layout,
+                        window,
+                        cx,
+                    ))
                     .children(tool_call.content().iter().enumerate().map(
                         |(content_ix, content)| {
                             let output_id = SharedString::from(format!(
@@ -10582,40 +10845,7 @@ impl ThreadView {
                                 ))
                         },
                     ))
-                    .when(!use_card_layout, |this| {
-                        let button_id =
-                            SharedString::from(format!("tool_output-collapse-{:?}", tool_call.id));
-                        let tool_call_id = tool_call.id.clone();
-
-                        this.child(
-                            div()
-                                .ml(rems(0.4))
-                                .px_3p5()
-                                .pt_2()
-                                .border_l_1()
-                                .border_color(self.tool_card_border_color(cx))
-                                .child(
-                                    IconButton::new(button_id, IconName::ChevronUp)
-                                        .full_width()
-                                        .style(ButtonStyle::Outlined)
-                                        .icon_color(Color::Muted)
-                                        .on_click(cx.listener({
-                                            move |this: &mut Self,
-                                                  _,
-                                                  window,
-                                                  cx: &mut Context<Self>| {
-                                                this.entry_view_state.update(cx, |state, _cx| {
-                                                    state.collapse_tool_call(&tool_call_id);
-                                                });
-                                                this.refresh_thread_search(window, cx);
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                        )
-                    })
                     .into_any(),
-                ToolCallStatus::Rejected => Empty.into_any(),
             }
             .into()
         } else {
@@ -10641,7 +10871,9 @@ impl ThreadView {
 
         let body = v_flex()
             .map(|this| {
-                if is_terminal_tool {
+                if is_terminal_tool && !needs_confirmation {
+                    this.child(self.render_command_row(entry_ix,tool_call,is_open,cx))
+                } else if is_terminal_tool {
                     this.child(
                         self.render_collapsible_command(
                             card_header_id.clone(),
@@ -10655,10 +10887,20 @@ impl ThreadView {
                 } else {
                     this.child(
                         h_flex()
+                            .id(("tool-heading", entry_ix))
                             .group(&card_header_id)
                             .relative()
+                            .min_w_0()
                             .w_full()
                             .justify_between()
+                            .when(is_collapsible && !has_location, |row| {
+                                let id = tool_call.id.clone();
+                                row.cursor_pointer().rounded_sm()
+                                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_tool_details(entry_ix, &id, window, cx);
+                                    }))
+                            })
                             .when(use_card_layout, |this| {
                                 this.p_0p5()
                                     .rounded_t(rems_from_px(5_f32))
@@ -10667,7 +10909,7 @@ impl ThreadView {
                             .child(self.render_tool_call_label(
                                 entry_ix,
                                 tool_call,
-                                is_edit,
+                                show_summary,
                                 is_cancelled_edit,
                                 has_diff_changes,
                                 use_card_layout,
@@ -10675,8 +10917,10 @@ impl ThreadView {
                                 cx,
                             ))
                             .child(
-                                h_flex()
-                                    .when(is_collapsible || failed_or_canceled, |this| {
+                                h_flex().flex_none().gap_1()
+                                    .children(stats)
+                                    .children(tool_status_label(tool_call.status(),cx))
+                                    .when(is_collapsible || is_cancelled_edit, |this| {
                                         let diff_for_discard = if has_diff_changes
                                             && is_cancelled_edit
                                         {
@@ -10691,58 +10935,22 @@ impl ThreadView {
                                                 .gap_1()
                                                 .when(is_collapsible, |this| {
                                                     this.child(
-                                                        Disclosure::new(
-                                                            ("expand-output", entry_ix),
-                                                            is_open,
-                                                        )
-                                                        .opened_icon(IconName::ChevronUp)
-                                                        .closed_icon(IconName::ChevronDown)
-                                                        .visible_on_hover(&card_header_id)
-                                                        .on_click(cx.listener({
-                                                            let id = tool_call.id.clone();
-                                                            move |this: &mut Self,
-                                                                  _,
-                                                                  window,
-                                                                  cx: &mut Context<Self>| {
-                                                                this.entry_view_state.update(
-                                                                    cx,
-                                                                    |state, _cx| {
-                                                                        state
-                                                                            .toggle_tool_call_expansion(
-                                                                                &id,
-                                                                            );
-                                                                    },
-                                                                );
-                                                                this.materialize_tool_call_views(entry_ix, window, cx);
-                                                                this.refresh_thread_search(window, cx);
-                                                                cx.notify();
-                                                            }
-                                                        })),
+                                                        IconButton::new(("expand-output", entry_ix), if is_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                                            .icon_color(Color::Muted)
+                                                            .icon_size(IconSize::XSmall)
+                                                            .tab_index(0_isize)
+                                                            .aria_label(if is_open { ui::t("Hide details") } else { ui::t("Expand") })
+                                                            .aria_expanded(is_open)
+                                                            .on_click(cx.listener({
+                                                                let id = tool_call.id.clone();
+                                                                move |this, _, window, cx| this.toggle_tool_details(entry_ix,&id,window,cx)
+                                                            })),
                                                     )
                                                 })
-                                                .when(failed_or_canceled, |this| {
-                                                    if is_cancelled_edit && !has_diff_changes {
-                                                        this.child(
-                                                            div()
-                                                                .id(entry_ix)
-                                                                .tooltip(Tooltip::text(
-                                                                    ui::t("Interrupted Edit"),
-                                                                ))
-                                                                .child(
-                                                                    Icon::new(IconName::XCircle)
-                                                                        .color(Color::Muted)
-                                                                        .size(IconSize::Small),
-                                                                ),
-                                                        )
-                                                    } else if is_cancelled_edit {
-                                                        this
-                                                    } else {
-                                                        this.child(
-                                                            Icon::new(IconName::Close)
-                                                                .color(Color::Error)
-                                                                .size(IconSize::Small),
-                                                        )
-                                                    }
+                                                .when(is_cancelled_edit && !has_diff_changes, |row| {
+                                                    row.child(div().id(entry_ix)
+                                                        .tooltip(Tooltip::text(ui::t("Interrupted Edit")))
+                                                        .child(Icon::new(IconName::XCircle).color(Color::Muted).size(IconSize::Small)))
                                                 })
                                                 .when_some(diff_for_discard, |this, diff| {
                                                     let tool_call_id = tool_call.id.clone();
@@ -10784,22 +10992,6 @@ impl ThreadView {
                                                 }),
                                         )
                                     })
-                                    .when(
-                                        tool_call.status() == ToolCallStatus::Paused,
-                                        |this| {
-                                            this.child(
-                                                div()
-                                                    .id(("paused-tool-call", entry_ix))
-                                                    .pr_0p5()
-                                                    .tooltip(Tooltip::text(ui::t("Paused")))
-                                                    .child(
-                                                        Icon::new(IconName::DebugPause)
-                                                            .color(Color::Muted)
-                                                            .size(IconSize::Small),
-                                                    ),
-                                            )
-                                        },
-                                    )
                                     .when(tool_call.can_cancel(), |this| {
                                         let tool_call_id = tool_call.id.clone();
                                         this.child(
@@ -10842,7 +11034,29 @@ impl ThreadView {
                     )
                 }
             })
-            .children(tool_output_display);
+            .when_some(tool_output_display, |body, output| {
+                if needs_confirmation {
+                    return body.child(output);
+                }
+                let details = div()
+                    .id(("tool-details", entry_ix))
+                    .debug_selector(move || format!("tool-details-{entry_ix}"))
+                    .w_full().min_w_0().max_h(rems(20.)).overflow_y_scroll()
+                    .border_t_1().border_color(self.tool_card_border_color(cx))
+                    .when_some(self.entry_view_state.read(cx).tool_detail_scroll(entry_ix), |details, handle| details.track_scroll(&handle))
+                    .when(is_terminal_tool, |details| details.child(
+                        self.render_collapsible_command(card_header_id.clone(), false, tool_call.label.clone(), window,cx)
+                            .bg(self.tool_card_header_bg(cx))
+                    ))
+                    .child(output);
+                if cx.reduce_motion() {
+                    body.child(details)
+                } else {
+                    body.child(details.with_animation(("tool-reveal", entry_ix),
+                        Animation::new(Duration::from_millis(140)).with_easing(ease_in_out),
+                        |view, progress| view.opacity(0.55 + 0.45 * progress)))
+                }
+            });
 
         v_flex()
             .map(|this| {
@@ -10852,17 +11066,22 @@ impl ThreadView {
                     this.my_1p5()
                         .rounded_md()
                         .border_1()
-                        .when(failed_or_canceled, |this| this.border_dashed())
-                        .border_color(self.tool_card_border_color(cx))
+                        .border_color(match tool_call.status() {
+                            ToolCallStatus::Failed => cx.theme().status().error.opacity(0.55),
+                            ToolCallStatus::WaitingForConfirmation => {
+                                cx.theme().status().warning.opacity(0.6)
+                            }
+                            _ => self.tool_card_border_color(cx),
+                        })
                         .bg(cx.theme().colors().editor_background)
                         .overflow_hidden()
                 } else {
-                    this.my_1()
+                    this.my_0p5()
                 }
             })
             .when(layout == ToolCallLayout::Standalone, |this| {
                 this.map(|this| {
-                    if has_location && !use_card_layout {
+                    if (has_location || is_terminal_tool) && !use_card_layout {
                         this.ml_4()
                     } else {
                         this.ml_5()
@@ -12060,18 +12279,23 @@ impl ThreadView {
                 _ => base.w_1_2(),
             };
 
-            modified.with_animation(
-                ElementId::Integer(n),
-                Animation::new(Duration::from_secs(2)).repeat(),
-                move |tab, delta| {
-                    let delta = (delta - 0.15 * n as f32) / 0.7;
-                    let delta = 1.0 - (0.5 - delta).abs() * 2.;
-                    let delta = ease_in_out(delta.clamp(0., 1.));
-                    let delta = 0.1 + 0.9 * delta;
+            if cx.reduce_motion() {
+                return modified.bg(bg_color).into_any_element();
+            }
+            modified
+                .with_animation(
+                    ElementId::Integer(n),
+                    Animation::new(Duration::from_secs(2)).repeat(),
+                    move |tab, delta| {
+                        let delta = (delta - 0.15 * n as f32) / 0.7;
+                        let delta = 1.0 - (0.5 - delta).abs() * 2.;
+                        let delta = ease_in_out(delta.clamp(0., 1.));
+                        let delta = 0.1 + 0.9 * delta;
 
-                    tab.bg(bg_color.opacity(delta))
-                },
-            )
+                        tab.bg(bg_color.opacity(delta))
+                    },
+                )
+                .into_any_element()
         };
 
         v_flex()
@@ -12104,7 +12328,7 @@ impl ThreadView {
         &self,
         entry_ix: usize,
         tool_call: &ToolCall,
-        is_edit: bool,
+        show_summary: bool,
         has_failed: bool,
         has_diff_changes: bool,
         use_card_layout: bool,
@@ -12115,8 +12339,8 @@ impl ThreadView {
         let is_file = matches!(tool_call.kind(), acp_v2::ToolKind::Edit) && has_location;
         let is_subagent_tool_call = tool_call.is_subagent();
 
-        let file_icon = if has_location {
-            FileIcons::get_icon(&tool_call.locations[0].path, cx)
+        let file_icon = if let [location] = tool_call.locations.as_slice() {
+            FileIcons::get_icon(&location.path, cx)
                 .map(|from_path| Icon::from_path(from_path).color(Color::Muted))
                 .unwrap_or(Icon::new(IconName::ToolPencil).color(Color::Muted))
         } else {
@@ -12124,6 +12348,7 @@ impl ThreadView {
         };
 
         let interrupted_edit = is_file && has_failed && has_diff_changes;
+        let file_icon = file_icon.size(IconSize::Small);
         let tool_icon = if interrupted_edit {
             div()
                 .child(DecoratedIcon::new(
@@ -12142,6 +12367,11 @@ impl ThreadView {
                     ),
                 ))
                 .into_any_element()
+        } else if tool_summary::image_count(tool_call) > 0 {
+            Icon::new(IconName::Image)
+                .size(IconSize::Small)
+                .color(Color::Muted)
+                .into_any_element()
         } else if is_file {
             div().child(file_icon).into_any_element()
         } else if is_subagent_tool_call {
@@ -12151,7 +12381,7 @@ impl ThreadView {
                 .into_any_element()
         } else {
             Icon::new(match tool_call.kind() {
-                acp_v2::ToolKind::Read => IconName::ToolSearch,
+                acp_v2::ToolKind::Read => IconName::File,
                 acp_v2::ToolKind::Edit => IconName::ToolPencil,
                 acp_v2::ToolKind::Delete => IconName::ToolDeleteFile,
                 acp_v2::ToolKind::Move => IconName::ArrowRightLeft,
@@ -12167,6 +12397,27 @@ impl ThreadView {
             .into_any_element()
         };
 
+        let summary = show_summary
+            .then(|| tool_summary::tool_summary(tool_call, cx))
+            .flatten();
+        let has_summary = summary.is_some();
+        let label = if let Some(summary) = summary {
+            Label::new(summary)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .truncate()
+                .into_any_element()
+        } else {
+            self.render_markdown(
+                tool_call.label.clone(),
+                MarkdownStyle {
+                    prevent_mouse_interaction: has_location,
+                    ..MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx)
+                },
+                cx,
+            )
+            .into_any_element()
+        };
         let gradient_overlay = {
             div()
                 .absolute()
@@ -12196,8 +12447,10 @@ impl ThreadView {
 
         h_flex()
             .relative()
-            .w_full()
-            .h(window.line_height() - px(2.))
+            .min_w_0()
+            .flex_1()
+            .min_h_6()
+            .when(show_summary, |row| row.h_6())
             .text_size(self.tool_name_font_size())
             .gap_1p5()
             .when(has_location || use_card_layout, |this| this.px_1())
@@ -12220,44 +12473,32 @@ impl ThreadView {
                     )
                     .child(tool_icon),
             )
-            .child(if has_location {
+            .child(
                 h_flex()
                     .id(("open-tool-call-location", entry_ix))
-                    .w_full()
-                    .map(|this| {
-                        if use_card_layout {
-                            this.text_color(cx.theme().colors().text)
-                        } else {
-                            this.text_color(cx.theme().colors().text_muted)
-                        }
-                    })
-                    .child(
-                        self.render_markdown(
-                            tool_call.label.clone(),
-                            MarkdownStyle {
-                                prevent_mouse_interaction: true,
-                                ..MarkdownStyle::themed(MarkdownFont::Agent, window, cx)
-                                    .with_muted_text(cx)
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(label)
+                    .when(has_location, |row| {
+                        let path = tool_call
+                            .locations
+                            .first()
+                            .map(|location| location.path.display().to_string())
+                            .unwrap_or_default();
+                        row.tooltip(move |_, cx| {
+                            Tooltip::with_meta(ui::t("Go to File"), None, path.clone(), cx)
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open_tool_call_location(entry_ix, 0, window, cx);
                             },
-                            cx,
-                        ),
-                    )
-                    .tooltip(Tooltip::text(ui::t("Go to File")))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_tool_call_location(entry_ix, 0, window, cx);
-                    }))
-                    .into_any_element()
-            } else {
-                h_flex()
-                    .w_full()
-                    .child(self.render_markdown(
-                        tool_call.label.clone(),
-                        MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx),
-                        cx,
-                    ))
-                    .into_any()
+                        ))
+                    }),
+            )
+            .when(show_summary && !has_summary, |this| {
+                this.child(gradient_overlay)
             })
-            .when(!is_edit, |this| this.child(gradient_overlay))
     }
 
     fn open_tool_call_location(
@@ -12720,7 +12961,12 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let markdown_style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+        let mut markdown_style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+        if card_layout {
+            markdown_style.code_block.border_widths = Default::default();
+            markdown_style.code_block.margin = Default::default();
+            markdown_style.code_block.padding = Default::default();
+        }
         let output = self
             .render_numbered_read_file_output(
                 markdown.clone(),
@@ -12732,6 +12978,15 @@ impl ThreadView {
             )
             .unwrap_or_else(|| {
                 self.render_markdown(markdown, markdown_style, cx)
+                    .when(
+                        self.thread_search_visible && tool_call.authorization_id().is_none(),
+                        |element| {
+                            element.when_some(
+                                self.entry_view_state.read(cx).tool_detail_scroll(entry_ix),
+                                |element, handle| element.scroll_handle(handle),
+                            )
+                        },
+                    )
                     .into_any()
             });
 
@@ -12769,7 +13024,7 @@ impl ThreadView {
             .tool_name
             .as_ref()
             .is_some_and(|tool_name| tool_name.as_ref() == "read_file");
-        if !is_read_file {
+        if !is_read_file || self.thread_search_visible {
             return None;
         }
 
@@ -12818,10 +13073,18 @@ impl ThreadView {
                 )
             })
             .child(
-                img(image)
+                div()
+                    .w_full()
                     .max_w_96()
-                    .max_h_96()
-                    .object_fit(ObjectFit::ScaleDown),
+                    .rounded_md()
+                    .overflow_hidden()
+                    .when(card_layout, |frame| frame.max_w_64())
+                    .child(
+                        img(image)
+                            .max_w_full()
+                            .max_h(if card_layout { rems(12.) } else { rems(24.) })
+                            .object_fit(ObjectFit::ScaleDown),
+                    ),
             )
             .into_any_element()
     }
@@ -12922,6 +13185,10 @@ impl ThreadView {
 
         let icon =
             h_flex().w_4().justify_center().child(match state.status {
+                SubagentStatus::Running if cx.reduce_motion() => Icon::new(IconName::TodoProgress)
+                    .size(IconSize::Small)
+                    .color(Color::Accent)
+                    .into_any_element(),
                 SubagentStatus::Running => SpinnerLabel::new()
                     .size(LabelSize::Small)
                     .into_any_element(),
@@ -12997,8 +13264,13 @@ impl ThreadView {
             .w_full()
             .rounded_md()
             .border_1()
-            .when(has_no_title_or_canceled, |this| this.border_dashed())
-            .border_color(self.tool_card_border_color(cx))
+            .border_color(if is_pending_tool_call {
+                cx.theme().status().warning.opacity(0.55)
+            } else if state.status == SubagentStatus::Failed {
+                cx.theme().status().error.opacity(0.5)
+            } else {
+                self.tool_card_border_color(cx)
+            })
             .overflow_hidden()
             .child(
                 h_flex()
@@ -13007,8 +13279,10 @@ impl ThreadView {
                     .p_1()
                     .w_full()
                     .justify_between()
-                    .when(!has_no_title_or_canceled, |this| {
+                    .when(is_expanded, |this| {
                         this.bg(self.tool_card_header_bg(cx))
+                            .border_b_1()
+                            .border_color(self.tool_card_border_color(cx))
                     })
                     .child(
                         h_flex()
@@ -13057,15 +13331,14 @@ impl ThreadView {
                                                 .flex_none()
                                                 .gap_1p5()
                                                 .child(
-                                                    Label::new(format!(
-                                                        "— {} {} changed",
-                                                        files_changed,
-                                                        if files_changed == 1 {
-                                                            "file"
-                                                        } else {
-                                                            "files"
-                                                        }
-                                                    ))
+                                                    Label::new(if files_changed == 1 {
+                                                        ui::t("1 file").to_owned()
+                                                    } else {
+                                                        ui::t("{count} files").replace(
+                                                            "{count}",
+                                                            &files_changed.to_string(),
+                                                        )
+                                                    })
                                                     .size(LabelSize::Custom(
                                                         self.tool_name_font_size(),
                                                     ))
@@ -13077,6 +13350,7 @@ impl ThreadView {
                                                         diff_stats.lines_added as usize,
                                                         diff_stats.lines_removed as usize,
                                                     )
+                                                    .on_background(self.tool_card_header_bg(cx))
                                                     .label_size(LabelSize::Custom(
                                                         self.tool_name_font_size(),
                                                     )),
@@ -13098,11 +13372,11 @@ impl ThreadView {
                                 this.cursor_pointer()
                                     .hover(|s| s.bg(cx.theme().colors().element_hover))
                                     .child(
-                                        div().visible_on_hover(card_header_id).child(
+                                        div().child(
                                             Icon::new(if is_expanded {
-                                                IconName::ChevronUp
-                                            } else {
                                                 IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
                                             })
                                             .color(Color::Muted)
                                             .size(IconSize::Small),
@@ -15427,6 +15701,38 @@ fn file_link_candidates(
     candidates
 }
 
+fn tool_status_label(status: ToolCallStatus, cx: &App) -> Option<AnyElement> {
+    let (label, color) = match status {
+        ToolCallStatus::Pending => (ui::t("Pending"), Color::Muted),
+        ToolCallStatus::InProgress => (ui::t("Running"), Color::Accent),
+        ToolCallStatus::Paused => (ui::t("Paused"), Color::Warning),
+        ToolCallStatus::Failed => (ui::t("Failed"), Color::Error),
+        ToolCallStatus::Rejected => (ui::t("Rejected"), Color::Warning),
+        ToolCallStatus::Canceled => (ui::t("Cancelled"), Color::Muted),
+        ToolCallStatus::Completed | ToolCallStatus::WaitingForConfirmation => return None,
+    };
+    let label = Label::new(label)
+        .color(crate::ui::tool_status_color(color, cx))
+        .size(LabelSize::XSmall)
+        .single_line();
+    Some(
+        if status == ToolCallStatus::InProgress && !cx.reduce_motion() {
+            label
+                .with_animation(
+                    "tool-progress",
+                    Animation::new(Duration::from_millis(1600))
+                        .repeat()
+                        .with_max_fps(20.)
+                        .with_easing(pulsating_between(0.85, 1.0)),
+                    |label, delta| label.alpha(delta),
+                )
+                .into_any_element()
+        } else {
+            label.into_any_element()
+        },
+    )
+}
+
 /// Returns the name of the leading built-in (native-category) slash command —
 /// e.g. `compact` for `/compact` or `/compact summarize the API work` — whether
 /// or not the user typed any trailing text after it. Built-in commands ignore
@@ -15660,6 +15966,44 @@ mod tests {
         acp_v2::AvailableCommand::Command(acp_v2::Command::new(name, "").meta(
             acp_thread::meta_with_command_category(acp_thread::CommandCategory::Mcp),
         ))
+    }
+
+    #[test]
+    fn test_command_summary_recognizes_wrappers_and_preserves_scope() {
+        for (command, expected) in [
+            (
+                "```\n/usr/bin/env bash -lc 'rg --files -g Cargo.toml'\n```",
+                "Find project files",
+            ),
+            (
+                "/bin/zsh -lc \"cargo test --locked -p agent_ui --lib\"",
+                "Run tests · agent_ui",
+            ),
+            (
+                "cargo tree -p workspace --depth 1",
+                "Inspect dependencies · workspace",
+            ),
+            ("git status --short", "Check working tree"),
+            ("cargo test && cargo build", "Run shell commands"),
+            ("echo hi | rg text", "Run shell commands"),
+        ] {
+            assert_eq!(command_summary(command), expected);
+        }
+    }
+
+    #[test]
+    fn test_command_summary_keeps_arguments_in_details() {
+        for command in [
+            "curl -H 'Authorization: private-value' https://example.org",
+            "export TEST=private-value; cargo test",
+            "custom_tool --data private-value",
+            "python -c \"print('private-value')\"",
+            "/bin/bash -lc 'unterminated private-value",
+        ] {
+            let summary = command_summary(command);
+            assert!(!summary.contains("private-value"));
+            assert!(!summary.is_empty());
+        }
     }
 
     #[test]

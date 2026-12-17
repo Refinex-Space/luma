@@ -140,8 +140,14 @@ impl EntryViewState {
         }
     }
 
-    pub(crate) fn clear_auto_expand_tracking(&mut self) {
-        self.auto_expanded_thinking_block = None;
+    pub(crate) fn clear_auto_expand_tracking(&mut self, cx: &App) -> Option<usize> {
+        let key = self.auto_expanded_thinking_block.take()?;
+        if AgentSettings::get_global(cx).thinking_display == ThinkingBlockDisplay::Auto
+            && !self.user_toggled_thinking_blocks.contains(&key)
+        {
+            self.expanded_thinking_blocks.remove(&key);
+        }
+        Some(key.0)
     }
 
     pub(crate) fn is_auto_expanded_thinking_block(&self, key: (usize, usize)) -> bool {
@@ -169,24 +175,15 @@ impl EntryViewState {
             _ => None,
         };
 
-        if let Some(key) = key {
-            if self.auto_expanded_thinking_block != Some(key) {
-                self.auto_expanded_thinking_block = Some(key);
-                self.expanded_thinking_blocks.insert(key);
-                return true;
-            }
-        } else if self.auto_expanded_thinking_block.is_some() {
-            if thinking_display == ThinkingBlockDisplay::Auto
-                && let Some(key) = self.auto_expanded_thinking_block
-                && !self.user_toggled_thinking_blocks.contains(&key)
-            {
-                self.expanded_thinking_blocks.remove(&key);
-            }
-            self.auto_expanded_thinking_block = None;
-            return true;
+        if self.auto_expanded_thinking_block == key {
+            return false;
         }
-
-        false
+        self.clear_auto_expand_tracking(cx);
+        if let Some(key) = key {
+            self.auto_expanded_thinking_block = Some(key);
+            self.expanded_thinking_blocks.insert(key);
+        }
+        true
     }
 
     pub(crate) fn toggle_thinking_block_expansion(&mut self, key: (usize, usize), cx: &App) {
@@ -243,7 +240,7 @@ impl EntryViewState {
         match AgentSettings::get_global(cx).thinking_display {
             ThinkingBlockDisplay::Auto => {
                 let is_open = is_user_toggled || is_in_expanded_set;
-                (is_open, false)
+                (is_open, is_open && !is_user_toggled)
             }
             ThinkingBlockDisplay::Preview => {
                 let is_open = is_user_toggled || is_in_expanded_set;
@@ -253,6 +250,17 @@ impl EntryViewState {
             ThinkingBlockDisplay::AlwaysExpanded => (!is_user_toggled, false),
             ThinkingBlockDisplay::AlwaysCollapsed => (is_user_toggled, false),
         }
+    }
+
+    pub(crate) fn tool_detail_scroll(&self, index: usize) -> Option<ScrollHandle> {
+        let Entry::ToolCall(tool) = self.entry(index)? else {
+            return None;
+        };
+        Some(tool.detail_scroll.get_or_init(ScrollHandle::new).clone())
+    }
+
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn entry(&self, index: usize) -> Option<&Entry> {
@@ -411,6 +419,7 @@ impl EntryViewState {
                         self.set_entry(
                             index,
                             Entry::ToolCall(ToolCallEntry {
+                                detail_scroll: Default::default(),
                                 content: HashMap::default(),
                                 patch_hunk_ids: HashSet::default(),
                                 restored_view_ids: HashSet::default(),
@@ -711,6 +720,7 @@ impl AssistantMessageEntry {
 
 #[derive(Debug)]
 pub struct ToolCallEntry {
+    detail_scroll: std::cell::OnceCell<ScrollHandle>,
     content: HashMap<EntityId, AnyEntity>,
     patch_hunk_ids: HashSet<EntityId>,
     restored_view_ids: HashSet<EntityId>,

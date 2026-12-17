@@ -2351,22 +2351,30 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::NewEntry => {
-                let len = thread.read(cx).entries().len();
-                let index = len - 1;
                 if let Some(active) = self.thread_view(&session_id) {
                     let entry_view_state = active.read(cx).entry_view_state.clone();
                     let list_state = active.read(cx).list_state.clone();
+                    // ACP may append several entries before delivering the first notification.
+                    // The list can also contain the generating indicator, so use the view count.
+                    let start = entry_view_state.read(cx).entry_count();
+                    let end = thread.read(cx).entries().len();
+                    if start >= end {
+                        return;
+                    }
                     entry_view_state.update(cx, |view_state, cx| {
-                        view_state.sync_entry(index, thread, window, cx);
+                        for index in start..end {
+                            view_state.sync_entry(index, thread, window, cx);
+                        }
                         list_state.splice_focusable(
-                            index..index,
-                            [view_state
-                                .entry(index)
-                                .and_then(|entry| entry.focus_handle(cx))],
+                            start..start,
+                            (start..end).map(|index| view_state.entry(index)?.focus_handle(cx)),
                         );
                     });
                     active.update(cx, |active, cx| {
-                        active.sync_elicitation_state_for_entry(index, window, cx);
+                        for index in start..end {
+                            active.sync_elicitation_state_for_entry(index, window, cx);
+                        }
+                        active.auto_expand_streaming_thought(cx);
                         active.sync_editor_mode(cx);
                         active.sync_generating_indicator(cx);
                     });
@@ -2381,6 +2389,7 @@ impl ConversationView {
                     });
                     list_state.remeasure_items(*index..*index + 1);
                     active.update(cx, |active, cx| {
+                        active.activity.invalidate(*index);
                         if active.editing_message == Some(*index)
                             && !active.can_edit_user_message(*index, cx)
                         {
@@ -2400,6 +2409,7 @@ impl ConversationView {
                     entry_view_state.update(cx, |view_state, _cx| view_state.remove(range.clone()));
                     list_state.splice(range.clone(), 0);
                     active.update(cx, |active, cx| {
+                        active.activity.invalidate(range.start);
                         active.sync_editor_mode(cx);
                     });
                 }
@@ -4918,15 +4928,15 @@ impl AgentCodeSpanResolver {
 fn plan_summary_label(stats: &acp_thread::PlanStats<'_>, entry_count: usize) -> String {
     if stats.pending == 0 {
         if stats.cancelled == 0 {
-            "All Done"
+            ui::t("All Done")
         } else if stats.completed == 0 {
-            "Cancelled"
+            ui::t("Cancelled")
         } else {
-            "Finished"
+            ui::t("Finished")
         }
         .to_owned()
     } else if stats.completed == 0 {
-        format!("{entry_count} Tasks")
+        ui::t("{} Tasks").replace("{}", &entry_count.to_string())
     } else {
         format!("{}/{entry_count}", stats.completed)
     }
@@ -14810,6 +14820,331 @@ pub(crate) mod tests {
                 assert_eq!(copied.as_deref(), Some(expected));
             }
         }
+    }
+
+    #[gpui::test]
+    async fn test_response_streaming_tail_and_reduced_motion(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let finish = connection.defer_next_prompt_response();
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        message_editor(&conversation, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Explain", window, cx);
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let append = |text: &str, cx: &mut VisualTestContext| {
+            thread
+                .update(cx, |thread, cx| {
+                    thread.handle_session_update(
+                        acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                            text.into(),
+                        )),
+                        cx,
+                    )
+                })
+                .expect("append response");
+            cx.run_until_parked();
+        };
+        append("## 入口\n\n", cx);
+        assert!(cx.debug_bounds("response-streaming-tail").is_some());
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        append("读取 `panel.rs` 🦀", cx);
+        assert!(cx.debug_bounds("response-streaming-tail").is_none());
+        thread.read_with(cx, |thread, cx| {
+            let Some(AgentThreadEntry::AssistantMessage(message)) = thread.entries().last() else {
+                panic!("assistant reply")
+            };
+            let Some(AssistantMessageChunk::Message { block, .. }) = message.chunks.last() else {
+                panic!("text block")
+            };
+            assert_eq!(
+                block
+                    .markdowns()
+                    .next()
+                    .expect("Markdown")
+                    .read(cx)
+                    .source(),
+                "## 入口\n\n读取 `panel.rs` 🦀"
+            );
+        });
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("response-streaming-tail").is_some());
+        finish
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("complete turn");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("response-streaming-tail").is_none());
+        assert!(cx.debug_bounds("message-content-1-0-0").is_some());
+    }
+
+    fn activity_command(id: &str, status: acp_v1::ToolCallStatus) -> acp_v1::SessionUpdate {
+        acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new(
+                acp_v1::ToolCallId::new(id.to_owned()),
+                "cargo test --workspace",
+            )
+            .kind(acp_v1::ToolKind::Execute)
+            .status(status)
+            .raw_input(json!({"command": "cargo test --workspace"}))
+            .content(vec![acp_v1::ToolCallContent::Content(
+                acp_v1::Content::new(acp_v1::ContentBlock::Text(acp_v1::TextContent::new(
+                    format!("```text\n{}final-match\n```", "output line\n".repeat(599)),
+                ))),
+            )]),
+        )
+    }
+
+    #[gpui::test]
+    async fn test_activity_failed_execute_without_terminal_has_bounded_details(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![
+            activity_command("failed", acp_v1::ToolCallStatus::Failed),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                "Check failed".into(),
+            )),
+        ]);
+        let (_conversation, cx) =
+            setup_full_size_conversation_and_send(connection, "Check", cx).await;
+        let header = cx
+            .debug_bounds("tool-call-failed-standalone")
+            .expect("failure stays visible");
+        assert!(cx.debug_bounds("tool-call-output-1-0").is_none());
+        cx.simulate_click(header.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let details = cx
+            .debug_bounds("tool-details-1")
+            .expect("the command output opens");
+        assert!(details.size.height <= px(420.));
+        assert!(cx.debug_bounds("tool-call-output-1-0").is_some());
+        let raw_input = cx
+            .debug_bounds("tool-input-toggle-1")
+            .expect("command arguments available");
+        assert!(cx.debug_bounds("tool-input-content-1").is_none());
+        cx.simulate_click(raw_input.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-input-content-1").is_some());
+        assert!(cx.debug_bounds("message-content-2-0-0").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_activity_search_scrolls_inside_long_output(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![activity_command(
+            "search",
+            acp_v1::ToolCallStatus::Completed,
+        )]);
+        let (conversation, cx) = setup_full_size_conversation_and_send(connection, "Run", cx).await;
+        let view = active_thread(&conversation, cx);
+        let header = cx
+            .debug_bounds("tool-call-search-standalone")
+            .expect("command");
+        cx.simulate_click(header.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_search(&crate::ToggleSearch, window, cx)
+        });
+        cx.run_until_parked();
+        let bar = view
+            .read_with(cx, |view, _| view.thread_search_bar.clone())
+            .expect("search bar");
+        bar.update_in(cx, |bar, window, cx| {
+            bar.query_editor
+                .update(cx, |editor, cx| editor.set_text("final-match", window, cx));
+            bar.update_matches(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |bar, _| bar.match_count()), 1);
+        // Markdown computes the offset in prepaint, after the viewport has positioned its children.
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        let details = cx.debug_bounds("tool-details-1").expect("scroll viewport");
+        let output = cx
+            .debug_bounds("tool-call-output-1-0")
+            .expect("tool output");
+        let handle = view
+            .read_with(cx, |view, cx| {
+                view.entry_view_state.read(cx).tool_detail_scroll(1)
+            })
+            .expect("command details scroll handle");
+        assert!(
+            output.top() < details.top(),
+            "output {output:?}, viewport {details:?}, offset {:?} of {:?}",
+            handle.offset(),
+            handle.max_offset()
+        );
+        assert!(output.bottom() <= details.bottom() + px(40.));
+    }
+
+    #[gpui::test]
+    async fn test_semantic_destructive_actions_remain_visible(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let mut updates = Vec::new();
+        for (id, kind) in [
+            ("remove", acp_v1::ToolKind::Delete),
+            ("move", acp_v1::ToolKind::Move),
+        ] {
+            updates.push(acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new(acp_v1::ToolCallId::new(id), "Change file")
+                    .kind(kind)
+                    .status(acp_v1::ToolCallStatus::Completed),
+            ));
+        }
+        updates.push(acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Finished".into()),
+        ));
+        connection.set_next_prompt_updates(updates);
+        let (_conversation, cx) =
+            setup_full_size_conversation_and_send(connection, "Update", cx).await;
+        assert!(cx.debug_bounds("tool-call-remove-standalone").is_some());
+        assert!(cx.debug_bounds("tool-call-move-standalone").is_some());
+        assert!(cx.debug_bounds("message-content-3-0-0").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_activity_history_reveals_progress_and_keeps_the_answer(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let message = |text: &str| {
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(text.into()))
+        };
+        connection.set_next_prompt_updates(vec![
+            message("Checking the workspace"),
+            activity_command("check", acp_v1::ToolCallStatus::Completed),
+            message("The final answer"),
+        ]);
+        let (conversation, cx) =
+            setup_full_size_conversation_and_send(connection, "Check", cx).await;
+        let view = active_thread(&conversation, cx);
+        let summary = cx
+            .debug_bounds("activity-summary-1")
+            .expect("completed response summary");
+        assert!(cx.debug_bounds("message-content-1-0-0").is_none());
+        assert!(cx.debug_bounds("message-content-3-0-0").is_some());
+        assert!(cx.debug_bounds("tool-call-check-standalone").is_none());
+        for expanded in [true, false] {
+            cx.simulate_click(summary.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("message-content-1-0-0").is_some(), expanded);
+            assert_eq!(
+                cx.debug_bounds("tool-call-check-standalone").is_some(),
+                expanded
+            );
+            assert!(cx.debug_bounds("tool-call-output-2-0").is_none());
+            assert!(cx.debug_bounds("message-content-3-0-0").is_some());
+        }
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_search(&crate::ToggleSearch, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("message-content-1-0-0").is_some());
+        view.update_in(cx, |view, window, cx| view.close_thread_search(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-summary-1").is_some());
+        assert!(cx.debug_bounds("message-content-1-0-0").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_activity_live_batch_and_tool_only_turn_keep_latest_action(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let finish = connection.defer_next_prompt_response();
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        message_editor(&conversation, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Run checks", window, cx);
+        });
+        view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            for id in ["one", "two", "three", "four"] {
+                thread
+                    .handle_session_update(
+                        activity_command(id, acp_v1::ToolCallStatus::Completed),
+                        cx,
+                    )
+                    .expect("completed command");
+            }
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-summary-1").is_some());
+        assert!(cx.debug_bounds("tool-call-one-standalone").is_none());
+        assert!(cx.debug_bounds("tool-call-four-standalone").is_some());
+        finish
+            .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
+            .expect("finish");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-call-four-standalone").is_some());
+        connection.set_next_prompt_updates(vec![
+            activity_command("new", acp_v1::ToolCallStatus::Completed),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                "Second answer".into(),
+            )),
+        ]);
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Next", cx))
+            .await
+            .expect("second turn");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("activity-summary-1").is_some());
+        assert!(cx.debug_bounds("tool-call-four-standalone").is_some());
+        assert!(cx.debug_bounds("activity-summary-6").is_some());
+        assert!(cx.debug_bounds("message-content-7-0-0").is_some());
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                        "two",
+                        acp_v1::ToolCallUpdateFields::new().status(acp_v1::ToolCallStatus::Failed),
+                    )),
+                    cx,
+                )
+                .expect("late failure");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-call-two-standalone").is_some());
+        assert!(cx.debug_bounds("activity-summary-6").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_activity_auto_thought_closes_unless_manually_opened(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentThoughtChunk(
+            acp_v1::ContentChunk::new("Working".into()),
+        )]);
+        let (conversation, cx) =
+            setup_full_size_conversation_and_send(connection, "Think", cx).await;
+        let view = active_thread(&conversation, cx);
+        view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, cx| {
+                let key = (1, 0);
+                state.auto_expand_streaming_thought(view.thread.read(cx), cx);
+                assert_eq!(state.thinking_block_state(key, cx), (true, true));
+                state.clear_auto_expand_tracking(cx);
+                assert_eq!(state.thinking_block_state(key, cx), (false, false));
+                state.auto_expand_streaming_thought(view.thread.read(cx), cx);
+                state.toggle_thinking_block_expansion(key, cx);
+                state.toggle_thinking_block_expansion(key, cx);
+                state.clear_auto_expand_tracking(cx);
+                assert_eq!(state.thinking_block_state(key, cx), (true, false));
+            });
+        });
     }
 
     #[gpui::test]

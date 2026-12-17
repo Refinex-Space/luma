@@ -19,6 +19,14 @@ use acp_thread::AgentDescriptionFormat;
 use gpui::{App, ElementId, SharedString};
 use ui::{ButtonLike, IconButton, TintColor, Tooltip, prelude::*};
 
+pub(crate) fn tool_status_color(color: Color, cx: &App) -> Color {
+    Color::Custom(ui::utils::ensure_minimum_contrast(
+        color.color(cx),
+        cx.theme().colors().panel_background,
+        75.0,
+    ))
+}
+
 pub(crate) fn description(
     text: impl Into<SharedString>,
     format: AgentDescriptionFormat,
