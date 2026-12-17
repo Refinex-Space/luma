@@ -9727,6 +9727,23 @@ fn ai_page(cx: &App) -> SettingsPage {
 
         items.extend([
             SettingsPageItem::SettingItem(SettingItem {
+                title: "Prompt Enhancement Model",
+                description: "Choose a model to enhance drafts across threads. When unset, Luma Agent uses the current model and external agents ask you to choose one.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.prompt_enhancer_model"),
+                    pick: |content| content.agent.as_ref()?.prompt_enhancer_model.as_ref(),
+                    write: |content, value, _| {
+                        content.agent.get_or_insert_default().prompt_enhancer_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
                 title: "Single File Review",
                 description: "When enabled, agent edits will also be displayed in single-file buffers for review.",
                 field: Box::new(SettingField {
@@ -12195,6 +12212,46 @@ fn write_helix_mode_inner(settings: &mut SettingsContent, value: Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn prompt_enhancer_model_can_be_changed_and_cleared(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let page = ai_page(cx);
+            let field = page
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SettingsPageItem::SettingItem(item)
+                        if item.field.json_path() == Some("agent.prompt_enhancer_model") =>
+                    {
+                        assert!(
+                            item.metadata
+                                .as_ref()
+                                .is_some_and(|metadata| metadata.allow_unset)
+                        );
+                        item.field
+                            .as_any()
+                            .downcast_ref::<SettingField<settings::LanguageModelSelection>>()
+                    }
+                    _ => None,
+                })
+                .expect("model setting in AI");
+            let mut content = SettingsContent::default();
+            for model in ["first", "second"] {
+                let selection = settings::LanguageModelSelection {
+                    provider: "test".to_owned().into(),
+                    model: model.into(),
+                    enable_thinking: false,
+                    effort: None,
+                    speed: None,
+                };
+                (field.write)(&mut content, Some(selection.clone()), cx);
+                assert_eq!((field.pick)(&content), Some(&selection));
+            }
+            (field.write)(&mut content, None, cx);
+            assert_eq!((field.pick)(&content), None);
+        });
+    }
 
     #[test]
     fn markdown_width_presets_use_existing_settings() {

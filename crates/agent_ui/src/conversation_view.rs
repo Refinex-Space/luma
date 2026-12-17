@@ -1148,6 +1148,7 @@ enum ServerState {
 // current -> Entity
 // hashmap of threads, current becomes session_id
 pub struct ConnectedServerState {
+    pub(crate) closing: bool,
     auth_state: AuthState,
     deferred_start: Option<DeferredSessionStart>,
     active_id: Option<acp_v2::SessionId>,
@@ -1245,7 +1246,7 @@ impl ConnectedServerState {
     }
 
     fn release_sessions(&self, cx: &mut App) -> Task<Result<()>> {
-        if self.connection.should_close_sessions_on_release() {
+        if !self.closing && self.connection.should_close_sessions_on_release() {
             self.close_all_sessions(cx)
         } else {
             Task::ready(Ok(()))
@@ -1781,6 +1782,7 @@ impl ConversationView {
                             Self::request_elicitation_subscription(&connection, cx);
                         this.set_server_state(
                             ServerState::Connected(ConnectedServerState {
+                                closing: false,
                                 connection,
                                 auth_state: AuthState::Ok,
                                 deferred_start: None,
@@ -2162,6 +2164,7 @@ impl ConversationView {
                 };
                 this.set_server_state(
                     ServerState::Connected(ConnectedServerState {
+                        closing: false,
                         auth_state,
                         deferred_start,
                         active_id: None,
@@ -3190,6 +3193,58 @@ impl ConversationView {
                 Ok(())
             }
         })
+    }
+
+    pub fn close_external_thread_entry(
+        &self,
+        panel: WeakEntity<AgentPanel>,
+        cx: &App,
+    ) -> Option<ContextMenuEntry> {
+        if !self.can_close_external_thread(cx) {
+            return None;
+        }
+        let id = self.thread_id;
+        let owner = self.root_thread(cx)?.downgrade();
+        Some(ContextMenuEntry::new(ui::t("Close Thread"))
+            .disabled(self.as_connected()?.closing)
+            .documentation_aside(crate::ui::documentation_aside_side(cx), |_| {
+                Label::new(ui::t("Keeps the thread in history. The agent may stop background terminals for this thread."))
+                    .into_any_element()
+            })
+            .handler(move |window, cx| {
+                panel.update(cx, |panel,cx| {
+                    if let Some(view) = panel.conversation_view_for_id(&id, cx)
+                        && view.read(cx).root_thread(cx).is_some_and(|root| root.entity_id() == owner.entity_id()) {
+                        panel.close_external_thread(id, window, cx);
+                    }
+                }).log_err();
+            }))
+    }
+
+    pub(crate) fn can_close_external_thread(&self, cx: &App) -> bool {
+        !self.agent_key().is_native()
+            && self.root_thread(cx).is_some_and(|thread| {
+                let thread = thread.read(cx);
+                (!self.created_here || !thread.is_draft_thread())
+                    && (thread.connection().supports_load_session()
+                        || thread.connection().supports_resume_session())
+            })
+    }
+
+    pub(crate) fn has_pending_work_or_input(&self, cx: &App) -> bool {
+        self.has_saved_input()
+            || self.has_pending_selections()
+            || self.has_local_draft(cx)
+            || self.root_thread_is_waiting_for_input(cx)
+            || self.as_connected().is_some_and(|connected| {
+                connected.threads.values().any(|view| {
+                    let view = view.read(cx);
+                    view.is_submitting_draft()
+                        || view.has_queued_messages()
+                        || !view.message_editor.read(cx).is_empty(cx)
+                        || !view.thread.read(cx).is_idle_for_retention()
+                })
+            })
     }
 
     pub fn has_user_submitted_prompt(&self, cx: &App) -> bool {
@@ -4637,6 +4692,12 @@ impl Render for ConversationView {
                 .justify_end()
                 .child(self.render_load_error(e, window, cx))
                 .into_any(),
+            ServerState::Connected(connected) if connected.closing => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(Label::new(ui::t("Closing thread…")).color(Color::Muted))
+                .into_any_element(),
             ServerState::Connected(ConnectedServerState {
                 connection,
                 auth_state:

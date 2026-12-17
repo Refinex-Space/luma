@@ -62,16 +62,25 @@ async fn close_session_and_drain(
     supports_close: bool,
     dispatch_tx: &mpsc::UnboundedSender<ForegroundWork>,
 ) -> Result<()> {
-    if supports_close {
-        connection
+    let result = if supports_close {
+        match connection
             .send_request(acp::CloseSessionRequest::new(acp::SessionId::new(
                 session_id.0,
             )))
             .block_task()
             .await
-            .log_err();
-    }
-    drain_foreground_queue(dispatch_tx).await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND => {
+                Ok(())
+            }
+            Err(error) => Err(map_acp_error(error)),
+        }
+    } else {
+        Ok(())
+    };
+    let drained = drain_foreground_queue(dispatch_tx).await;
+    result.and(drained)
 }
 
 pub struct AcpConnection {
@@ -186,6 +195,7 @@ impl AcpConnectionDefaults {
 }
 
 struct PendingAcpSession {
+    closing: bool,
     thread: WeakEntity<AcpThread>,
     task: Shared<Task<Result<(), Arc<anyhow::Error>>>>,
 }
@@ -973,9 +983,14 @@ impl AcpConnection {
                 }
             })
             .shared();
-        self.pending_sessions
-            .borrow_mut()
-            .insert(session_id, PendingAcpSession { thread, task });
+        self.pending_sessions.borrow_mut().insert(
+            session_id,
+            PendingAcpSession {
+                closing: true,
+                thread,
+                task,
+            },
+        );
     }
 
     fn agent_supports_session_close(&self) -> bool {
@@ -1028,9 +1043,15 @@ impl AcpConnection {
             .pending_sessions
             .borrow()
             .get(&session_id)
-            .map(|pending| (pending.thread.clone(), pending.task.clone()));
-        if let Some((thread, task)) = pending {
-            if let Some(thread) = thread.upgrade() {
+            .map(|pending| {
+                (
+                    pending.closing,
+                    pending.thread.clone(),
+                    pending.task.clone(),
+                )
+            });
+        if let Some((closing, thread, task)) = pending {
+            if !closing && let Some(thread) = thread.upgrade() {
                 return cx.foreground_executor().spawn(async move {
                     task.await.map_err(|err| anyhow!(err))?;
                     Ok(thread)
@@ -1193,6 +1214,7 @@ impl AcpConnection {
         self.pending_sessions.borrow_mut().insert(
             session_id,
             PendingAcpSession {
+                closing: false,
                 thread: thread.downgrade(),
                 task: shared_task.clone(),
             },
@@ -1581,6 +1603,73 @@ impl AgentConnection for AcpConnection {
                 .map_err(|_| anyhow!("ACP new-session ordering callback ended before registration"))?;
             Ok(thread)
         })
+    }
+
+    fn supports_close_session(&self) -> bool {
+        self.agent_supports_session_close()
+    }
+
+    fn should_close_sessions_on_release(&self) -> bool {
+        // The last AcpThread owner already runs release_session.
+        false
+    }
+
+    fn close_session(
+        self: Rc<Self>,
+        session_id: &acp_v2::SessionId,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        if !self.supports_close_session() || self.pending_sessions.borrow().contains_key(session_id)
+        {
+            return Task::ready(Err(anyhow!("Session is not available for close")));
+        }
+        let Some(thread) = self
+            .sessions
+            .borrow()
+            .get(session_id)
+            .filter(|session| session.subagent_root.is_none())
+            .and_then(|session| session.thread.upgrade())
+        else {
+            return Task::ready(Err(anyhow!("No open root session")));
+        };
+        let task = cx
+            .spawn({
+                let owner = Rc::downgrade(&self);
+                let connection = self.connection.clone();
+                let dispatch_tx = self.dispatch_tx.clone();
+                let session_id = session_id.clone();
+                let thread = thread.downgrade();
+                async move |cx| {
+                    let result = close_session_and_drain(
+                        &connection,
+                        session_id.clone(),
+                        true,
+                        &dispatch_tx,
+                    )
+                    .await;
+                    if let Some(owner) = owner.upgrade() {
+                        owner.remove_pending_session(&session_id, thread.entity_id());
+                        if result.is_ok() || thread.upgrade().is_none() {
+                            owner.remove_session(&session_id, thread.entity_id(), cx);
+                            if let Some(thread) = thread.upgrade() {
+                                thread.update(cx, |thread, cx| thread.handle_session_closed(cx));
+                            }
+                        }
+                    }
+                    result.map_err(Arc::new)
+                }
+            })
+            .shared();
+        self.pending_sessions.borrow_mut().insert(
+            session_id.clone(),
+            PendingAcpSession {
+                closing: true,
+                thread: thread.downgrade(),
+                task: task.clone(),
+            },
+        );
+        cx.foreground_executor()
+            .spawn(async move { task.await.map_err(|error| anyhow!(error)) })
     }
 
     fn supports_load_session(&self) -> bool {
@@ -9455,6 +9544,35 @@ exit 7
         {
             panic!("timed out exercising permission RPC supersession and cancellation");
         }
+    }
+
+    #[gpui::test]
+    async fn explicit_close_releases_loaded_session_once_before_reopen(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (connection, project, loads, closes, _, _, _agent) = connect_fake_agent(None, cx).await;
+        let id = acp_v2::SessionId::new("imported");
+        let load = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                connection.clone().load_session(
+                    id.clone(),
+                    project.clone(),
+                    util::path_list::PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+        };
+        let original = load(cx).await.expect("load imported session");
+        cx.update(|cx| connection.clone().close_session(&id, cx))
+            .await
+            .expect("explicit close");
+        let reopened = load(cx).await.expect("reopen");
+        assert_ne!(original.entity_id(), reopened.entity_id());
+        drop(original);
+        release_dropped_entities(cx);
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]

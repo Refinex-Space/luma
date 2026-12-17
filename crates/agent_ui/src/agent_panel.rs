@@ -3557,6 +3557,125 @@ impl AgentPanel {
         }
     }
 
+    pub(crate) fn close_external_thread(
+        &mut self,
+        id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.conversation_view_for_id(&id, cx).cloned() else {
+            return;
+        };
+        let conversation = view.read(cx);
+        if !conversation.can_close_external_thread(cx)
+            || conversation
+                .as_connected()
+                .is_some_and(|state| state.closing)
+        {
+            return;
+        }
+        if conversation.has_pending_work_or_input(cx) {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("Finish or stop pending work and save or clear unsent input before closing."),
+                cx,
+            );
+            return;
+        }
+        let Some(root) = conversation.root_thread(cx) else {
+            return;
+        };
+        let connection = root.read(cx).connection().clone();
+        let session = root.read(cx).session_id().clone();
+        if !connection.supports_close_session() {
+            self.detach_external_thread(&view, &root, window, cx);
+            return;
+        }
+        view.update(cx, |view, cx| {
+            if let Some(state) = view.as_connected_mut() {
+                state.closing = true;
+                cx.notify();
+            }
+        });
+        let closing = connection.close_session(&session, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = closing.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.conversation_view_for_id(&id, cx) != Some(&view)
+                    || view.read(cx).root_thread(cx).as_ref() != Some(&root)
+                {
+                    return;
+                }
+                if result.is_err() {
+                    view.update(cx, |view, cx| {
+                        if let Some(state) = view.as_connected_mut() {
+                            state.closing = false;
+                            cx.notify();
+                        }
+                    });
+                    Self::show_deferred_toast(
+                        &this.workspace,
+                        ui::t("Could not close the external thread. Try again."),
+                        cx,
+                    );
+                    return;
+                }
+                this.detach_external_thread(&view, &root, window, cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn detach_external_thread(
+        &mut self,
+        view: &Entity<ConversationView>,
+        root: &Entity<AcpThread>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = view.read(cx).thread_id;
+        let key = view.read(cx).agent_key().clone();
+        let connection = root.read(cx).connection().clone();
+        // Drop the cache's last reference before activating a draft. Otherwise
+        // the draft immediately opens a new session on the same transport.
+        let shared = self
+            .conversation_views()
+            .iter()
+            .chain(self.draft_thread.iter())
+            .any(|other| other != view && other.read(cx).agent_key() == &key);
+        if !shared {
+            self.connection_store.update(cx, |store, cx| {
+                store.forget_connection(&key, &connection, cx)
+            });
+        } else if !connection.supports_close_session() {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("This agent can only release sessions when all its threads are closed."),
+                cx,
+            );
+        }
+        self.remove_retained_thread(&id);
+        if self
+            .draft_thread
+            .as_ref()
+            .is_some_and(|view| view.read(cx).thread_id == id)
+        {
+            self.draft_thread = None;
+            self._draft_editor_observation = None;
+        }
+        if self.active_thread_id(cx) == Some(id) {
+            self.base_view = BaseView::Uninitialized;
+            self.activate_draft(false, AgentThreadSource::AgentWorkspace, window, cx);
+            if matches!(self.base_view, BaseView::Uninitialized) {
+                self.refresh_base_view_subscriptions(window, cx);
+            }
+        }
+        self.serialize(cx);
+        cx.emit(AgentPanelEvent::ActiveViewChanged);
+        cx.notify();
+    }
+
     /// Drops a thread — retained or the active ephemeral draft — from
     /// the panel and deletes its metadata row. Used by the sidebar when
     /// the user dismisses a parked draft.
@@ -4666,7 +4785,8 @@ impl AgentPanel {
             .iter()
             .filter(|(_id, view)| {
                 let view = view.read(cx);
-                if view.has_pending_selections()
+                if view.as_connected().is_some_and(|state| state.closing)
+                    || view.has_pending_selections()
                     || view.has_saved_input()
                     || view.has_local_draft(cx)
                 {
@@ -6162,7 +6282,11 @@ impl AgentPanel {
                     Some(ContextMenu::build(window, cx, |mut menu, _window, cx| {
                         menu = menu.context(menu_action_context.clone());
 
-                        if has_thread_messages {
+                        let close_thread = conversation_view.as_ref().and_then(|view| {
+                            view.read(cx)
+                                .close_external_thread_entry(agent_panel.clone(), cx)
+                        });
+                        if has_thread_messages || close_thread.is_some() {
                             menu = menu.header(ui::t("Current Thread"));
 
                             if let Some(conversation_view) = conversation_view.as_ref() {
@@ -6212,6 +6336,10 @@ impl AgentPanel {
                                                 .log_err();
                                         },
                                     );
+                                }
+
+                                if let Some(entry) = close_thread {
+                                    menu = menu.item(entry);
                                 }
 
                                 menu = menu.separator();
@@ -12284,6 +12412,114 @@ mod tests {
                 .expect("first terminal should remain in the panel");
             assert!(!first_terminal.has_notification);
         });
+    }
+
+    #[gpui::test]
+    async fn close_external_thread_releases_only_the_selected_session(cx: &mut TestAppContext) {
+        for background in [false, true] {
+            let (panel, mut cx) = setup_panel(cx).await;
+            let connection = StubAgentConnection::new()
+                .with_supports_load_session(true)
+                .with_supports_close_session(true)
+                .with_close_sessions_on_release(false);
+            connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new("Response".into()),
+            )]);
+            open_thread_with_connection(&panel, connection.clone(), &mut cx);
+            send_message(&panel, &mut cx);
+            let id = active_thread_id(&panel, &cx);
+            let session = active_session_id(&panel, &cx);
+            if background {
+                open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+            }
+            let current = active_thread_id(&panel, &cx);
+            panel.update_in(&mut cx, |panel, window, cx| {
+                panel.close_external_thread(id, window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(connection.take_close_session_calls(), vec![session]);
+            panel.read_with(&cx, |panel, cx| {
+                assert!(panel.conversation_view_for_id(&id, cx).is_none());
+                assert!(ThreadMetadataStore::global(cx).read(cx).entry(id).is_some());
+                if background {
+                    assert_eq!(panel.active_thread_id(cx), Some(current));
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn close_external_thread_drops_last_cached_transport_without_reconnecting(
+        cx: &mut TestAppContext,
+    ) {
+        for supports_close in [false, true] {
+            let (panel, mut cx) = setup_panel(cx).await;
+            let connection = StubAgentConnection::new()
+                .with_supports_load_session(true)
+                .with_supports_close_session(supports_close);
+            connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new("Response".into()),
+            )]);
+            open_thread_with_connection(&panel, connection.clone(), &mut cx);
+            send_message(&panel, &mut cx);
+            let id = active_thread_id(&panel, &cx);
+            let key = panel.read_with(&cx, |panel, cx| panel.selected_agent(cx));
+            panel.update_in(&mut cx, |panel, window, cx| {
+                assert!(panel.connection_store.read(cx).entry(&key).is_some());
+                panel.close_external_thread(id, window, cx);
+            });
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, cx| {
+                assert!(panel.connection_store.read(cx).entry(&key).is_none());
+                assert!(panel.conversation_view_for_id(&id, cx).is_none());
+                assert!(ThreadMetadataStore::global(cx).read(cx).entry(id).is_some());
+            });
+            assert_eq!(
+                connection.take_close_session_calls().len(),
+                usize::from(supports_close)
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn close_external_thread_preserves_drafts_and_failed_closes(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_supports_close_session(true)
+            .with_close_sessions_on_release(false);
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("Response".into()),
+        )]);
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+        let id = active_thread_id(&panel, &cx);
+        crate::test_support::type_draft_prompt(&panel, "unsent", &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.close_external_thread(id, window, cx)
+        });
+        assert!(connection.take_close_session_calls().is_empty());
+        crate::test_support::type_draft_prompt(&panel, "", &mut cx);
+        let response = connection.defer_next_close_response();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.close_external_thread(id, window, cx);
+            panel.close_external_thread(id, window, cx);
+        });
+        assert_eq!(connection.take_close_session_calls().len(), 1);
+        response
+            .send(Err(anyhow!("synthetic close failure")))
+            .expect("close receiver");
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), id);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.close_external_thread(id, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(connection.take_close_session_calls().len(), 1);
+        assert_ne!(
+            panel.read_with(&cx, |panel, cx| panel.active_thread_id(cx)),
+            Some(id)
+        );
     }
 
     #[gpui::test]

@@ -167,6 +167,20 @@ impl AgentConnectionStore {
             .collect()
     }
 
+    pub(crate) fn forget_connection(
+        &mut self,
+        key: &Agent,
+        connection: &Rc<dyn AgentConnection>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.entries.get(key).is_some_and(|entry| {
+            matches!(entry.read(cx), AgentConnectionEntry::Connected(state) if Rc::ptr_eq(&state.connection, connection))
+        }) {
+            self.entries.remove(key);
+            cx.notify();
+        }
+    }
+
     pub fn restart_connection(
         &mut self,
         key: Agent,

@@ -5074,7 +5074,20 @@ AI features are disabled.	AI 功能已停用。
 Finish typing or add text to enhance this draft.	请先完成输入或添加正文。
 Remove sensitive information before enhancing.	请移除敏感信息后再强化。
 Shorten the draft and try again.	请缩短草稿后重试。
-Could not verify the rewrite. Original kept.	强化结果未通过检查，已保留原稿。
+Prompt Enhancement Model	提示词强化模型
+Choose a model to enhance drafts across threads. When unset, Luma Agent uses the current model and external agents ask you to choose one.	所有会话共用此强化模型。未指定时，内置智能体使用当前模型，外部智能体会提示你选择模型。
+No dedicated model	不指定独立模型
+The model returned an unexpected format. Original kept.	模型返回的格式不正确，已保留原稿。
+The model did not finish the rewrite. Original kept.	模型未完整返回强化结果，已保留原稿。
+The rewrite may change the request or its references. Original kept.	强化结果可能改变了需求或引用，已保留原稿。
+The rewrite was too long. Original kept.	强化结果过长，已保留原稿。
+The rewrite may contain sensitive information. Original kept.	强化结果可能包含敏感信息，已保留原稿。
+Close Thread	关闭会话
+Keeps the thread in history. The agent may stop background terminals for this thread.	保留会话历史。智能体可能会停止此会话的后台终端。
+Closing thread…	正在关闭会话…
+Finish or stop pending work and save or clear unsent input before closing.	请先完成或停止任务，并保存或清空未发送的内容后再关闭。
+This agent can only release sessions when all its threads are closed.	此智能体需要关闭它的全部会话后才能释放占用。
+Could not close the external thread. Try again.	外部会话关闭失败，请重试。
 Enhancement failed. Check the model connection.	强化失败，请检查模型连接。
 Enhancement timed out. Original kept.	强化超时，已保留原稿。
 Page crashed. Reload to recover.	页面已崩溃，请重新加载。

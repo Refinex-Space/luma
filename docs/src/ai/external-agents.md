@@ -201,6 +201,14 @@ Zed connects to each selected agent over ACP and adds sessions that are not alre
 
 Only configured External Agents appear in the import dialog. Sessions without an associated working directory are skipped, and re-importing is safe because threads already in your history are skipped.
 
+### Close an imported thread
+
+To resume the thread in another app, open **… → Close Thread** in the Agent Panel or right-click the open thread in the sidebar and choose **Close Thread**. Luma keeps it in history. Finish or stop any running work first and save unsent text elsewhere. Some agents, including Codex, can stop background terminals when closing the session. If the agent cannot close sessions individually, you may need to close its other threads as well.
+
+### 关闭导入的会话
+
+要在其他应用接着使用会话，点击智能体面板右上角的 **… → 关闭会话**，或在侧栏右键点击已打开的会话，选择 **关闭会话**。历史记录会保留。请先结束进行中的任务并另存未发送的内容。Codex 等智能体可能会停止此会话的后台终端。如果智能体不支持单独关闭会话，可能还需要关闭它的其他会话。
+
 ## MCP {#mcp}
 
 Zed-configured [MCP servers](./mcp.md) may be forwarded to External Agents over ACP. External Agents may also read their own native MCP configuration.
