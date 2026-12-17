@@ -150,9 +150,10 @@ fn show_form(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let workspace = panel.read(cx).workspace.clone();
-    let panel = panel.downgrade();
     window.defer(cx, move |window, cx| {
+        // Toolbar and row listeners still hold the panel's update borrow until they return.
+        let workspace = panel.read(cx).workspace.clone();
+        let panel = panel.downgrade();
         workspace
             .update(cx, |workspace, cx| {
                 workspace.toggle_modal(window, cx, |window, cx| {
@@ -830,21 +831,25 @@ fn check(
         .on_click(listener)
 }
 
-#[gpui::test]
-async fn creating_servers_respects_the_selected_group_and_search(cx: &mut gpui::TestAppContext) {
+#[cfg(test)]
+async fn test_server_panel(
+    cx: &mut gpui::TestAppContext,
+) -> (
+    Entity<Workspace>,
+    Entity<ServerPanel>,
+    Entity<Registry>,
+    tempfile::TempDir,
+    &mut gpui::VisualTestContext,
+) {
     cx.executor().allow_parking();
     cx.update(gpui_tokio::init);
     agent_ui::test_support::init_test(cx);
     let temp = tempfile::tempdir().expect("test directory");
     let registry = cx.update(|cx| {
         let queue = cx.new(|cx| Queue::new_at(temp.path().join("history"), cx));
-        let mut catalog = Catalog::default();
-        catalog
-            .edit_group(None, "Staging", "")
-            .expect("create empty group");
         let registry = cx.new(|_| Registry {
             queue,
-            catalog,
+            catalog: Catalog::default(),
             loaded: true,
             saving: false,
             error: None,
@@ -859,11 +864,84 @@ async fn creating_servers_respects_the_selected_group_and_search(cx: &mut gpui::
         cx.add_window_view(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));
     let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
     workspace.update_in(cx, |workspace, window, cx| {
-        add_to_workspace(workspace, window, cx)
+        add_to_workspace(workspace, window, cx);
+        workspace.focus_panel::<ServerPanel>(window, cx);
     });
     let panel = workspace
         .read_with(cx, |workspace, cx| workspace.panel::<ServerPanel>(cx))
         .expect("server panel");
+    cx.run_until_parked();
+    (workspace, panel, registry, temp, cx)
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn click_ssh_group_button_opens_modal(cx: &mut gpui::TestAppContext) {
+    let (workspace, _panel, registry, _temp, cx) = test_server_panel(cx).await;
+    let group = cx.debug_bounds("ICON-FolderAdd").expect("New group button");
+    cx.simulate_click(group.center(), gpui::Modifiers::none());
+    assert!(workspace.update_in(cx, |workspace, window, cx| {
+        workspace.has_active_modal(window, cx)
+    }));
+    cx.simulate_input("Staging");
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert!(registry.read_with(cx, |registry, _| {
+        registry.catalog.groups.contains("Staging")
+    }));
+    let add = cx.debug_bounds("ICON-Plus").expect("Add to group");
+    cx.simulate_click(add.center(), gpui::Modifiers::none());
+    let form = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.active_modal::<ConnectionForm>(cx)
+        })
+        .expect("Group server form");
+    assert_eq!(
+        form.read_with(cx, |form, cx| form.group.read(cx).text(cx)),
+        "Staging"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn click_ssh_server_button_opens_modal(cx: &mut gpui::TestAppContext) {
+    let (workspace, _panel, _registry, _temp, cx) = test_server_panel(cx).await;
+    let quick = cx
+        .debug_bounds("ICON-BoltOutlined")
+        .expect("Quick connect")
+        .center();
+    let group = cx
+        .debug_bounds("ICON-FolderAdd")
+        .expect("New group")
+        .center();
+    // The default group's + also matches ICON-Plus. Use the toolbar spacing.
+    let new_server = gpui::point(group.x + (group.x - quick.x), group.y);
+    for (position, temporary) in [(new_server, false), (quick, true), (new_server, false)] {
+        cx.simulate_click(position, gpui::Modifiers::none());
+        let form = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<ConnectionForm>(cx)
+            })
+            .expect("Connection form");
+        assert_eq!(form.read_with(cx, |form, _| form.quick), temporary);
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        assert!(!workspace.update_in(cx, |workspace, window, cx| {
+            workspace.has_active_modal(window, cx)
+        }));
+    }
+}
+
+#[gpui::test]
+async fn creating_servers_respects_the_selected_group_and_search(cx: &mut gpui::TestAppContext) {
+    let (workspace, panel, registry, _temp, cx) = test_server_panel(cx).await;
+    registry.update(cx, |registry, cx| {
+        registry
+            .catalog
+            .edit_group(None, "Staging", "")
+            .expect("create empty group");
+        cx.notify();
+    });
     for group in ["Staging", ""] {
         cx.update(|window, cx| {
             if group.is_empty() {
