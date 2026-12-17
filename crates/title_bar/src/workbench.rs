@@ -1,12 +1,11 @@
 use gpui::{Action, Anchor, Entity, MouseButton, Window};
 use ui::{
-    ButtonLike, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, TintColor,
-    ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonWithIcon,
-    Tooltip, prelude::*,
+    ButtonLike, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, TintColor, Tooltip,
+    prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{
-    ToggleAllDocks, ToggleFileFinder, WorkbenchLayout, Workspace,
+    ToggleAllDocks, ToggleFileFinder, Workspace,
     dock::{Dock, DockPosition},
     notifications::NotifyTaskExt as _,
 };
@@ -46,39 +45,6 @@ impl TitleBarWidth {
             Self::Wide
         }
     }
-}
-
-pub(super) fn workspace_modes(width: TitleBarWidth, agent_mode: bool) -> Div {
-    let mode = |label: &'static str, icon, action: Box<dyn Action>| {
-        let tooltip = Tooltip::for_action_title(label, action.as_ref());
-        let on_click = move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
-            window.dispatch_action(action.boxed_clone(), cx);
-        };
-        if width == TitleBarWidth::Compact {
-            ToggleButtonWithIcon::icon_only(label, icon, on_click)
-        } else {
-            ToggleButtonWithIcon::new(label, icon, on_click)
-        }
-        .tooltip(tooltip)
-    };
-
-    div()
-        .debug_selector(|| "titlebar-workspace-modes".into())
-        .flex_none()
-        .child(
-            ToggleButtonGroup::single_row(
-                "workspace-modes",
-                [
-                    mode(ui::t("Classic"), IconName::Code, Box::new(UseClassicLayout)),
-                    mode(ui::t("Agentic"), IconName::Chat, Box::new(UseAgenticLayout)),
-                ],
-            )
-            .auto_width()
-            .size(ToggleButtonGroupSize::Custom(rems_from_px(24_f32)))
-            .style(ToggleButtonGroupStyle::Filled)
-            .selected_index(usize::from(agent_mode))
-            .tab_index(&mut 0),
-        )
 }
 
 pub(super) fn quick_open(width: TitleBarWidth, cx: &App) -> Div {
@@ -220,132 +186,120 @@ fn focus_entry(workspace: &Workspace, cx: &App) -> (&'static str, bool, bool) {
     (label, collapsed, available)
 }
 
+fn layout_toggle(label: &'static str, action: Box<dyn Action>, checked: bool) -> ContextMenuEntry {
+    ContextMenuEntry::new(label)
+        .toggleable(IconPosition::End, checked)
+        .action(action.boxed_clone())
+        .handler(move |window, cx| window.dispatch_action(action.boxed_clone(), cx))
+}
+
 fn layout_menu(
     workspace: &Entity<Workspace>,
+    show_dock_buttons: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<ContextMenu> {
     ContextMenu::build(window, cx, |mut menu, window, cx| {
         let state = workspace.read(cx);
         let agent_mode = state.is_agent_mode();
-        menu = menu.header(if agent_mode {
-            ui::t("Switch to Classic Layout")
-        } else {
-            ui::t("Workspace Layout")
-        });
-        for (layout, name) in [
-            (WorkbenchLayout::Coding, ui::t("Daily Coding")),
-            (WorkbenchLayout::Inspect, ui::t("Investigate Issues")),
-            (WorkbenchLayout::Review, ui::t("Review Changes")),
-        ] {
-            let enabled = state.can_apply_layout(layout, cx);
-            let name: SharedString = if enabled {
-                name.into()
-            } else {
-                format!("{} · {}", name, ui::t("Panel unavailable")).into()
-            };
-            let handle = workspace.downgrade();
-            menu = menu.item(
-                ContextMenuEntry::new(name)
-                    .toggleable(
-                        IconPosition::Start,
-                        !agent_mode && state.matches_layout(layout, cx),
-                    )
-                    .disabled(!enabled)
-                    .handler(move |window, cx| {
-                        handle
-                            .update(cx, |workspace, cx| {
-                                workspace.apply_layout(layout, window, cx)
-                            })
-                            .log_err();
-                    }),
-            );
+        if state.agent_mode_available(cx) {
+            menu = menu
+                .item(layout_toggle(
+                    ui::t("Classic"),
+                    Box::new(UseClassicLayout),
+                    !agent_mode,
+                ))
+                .item(layout_toggle(
+                    ui::t("Agentic"),
+                    Box::new(UseAgenticLayout),
+                    agent_mode,
+                ))
+                .separator();
         }
-        menu = if agent_mode {
-            menu.separator().header(ui::t("Agentic"))
-        } else {
-            let (label, _, available) = focus_entry(state, cx);
-            menu.action_disabled_when(!available, label, ToggleAllDocks.boxed_clone())
-                .separator()
-        };
-        for dock in state.all_docks() {
-            let dock = dock.read(cx);
-            let (label, checked, disabled) = match dock.position() {
-                DockPosition::Left if agent_mode => (
-                    ui::t("Navigation"),
-                    state.agent_navigation_visible(window),
-                    false,
-                ),
-                DockPosition::Right if agent_mode => {
-                    (ui::t("Editor"), state.agent_editor_open(), false)
-                }
-                position => {
-                    let label = match position {
-                        DockPosition::Left => ui::t("Left dock"),
-                        DockPosition::Bottom => ui::t("Bottom dock"),
-                        DockPosition::Right => ui::t("Right dock"),
-                    };
-                    (
-                        label,
-                        dock_visible(dock, state),
-                        !dock.has_enabled_panel(cx),
-                    )
-                }
-            };
-            menu =
-                menu.action_checked_with_disabled(label, dock.toggle_action(), checked, disabled);
+        if !show_dock_buttons {
+            if !agent_mode {
+                let (label, _, available) = focus_entry(state, cx);
+                menu = menu.action_disabled_when(!available, label, ToggleAllDocks.boxed_clone());
+            }
+            for dock in state.all_docks() {
+                let dock = dock.read(cx);
+                let (label, checked, disabled) = match dock.position() {
+                    DockPosition::Left if agent_mode => (
+                        ui::t("Navigation"),
+                        state.agent_navigation_visible(window),
+                        false,
+                    ),
+                    DockPosition::Right if agent_mode => {
+                        (ui::t("Editor"), state.agent_editor_open(), false)
+                    }
+                    position => {
+                        let label = match position {
+                            DockPosition::Left => ui::t("Left dock"),
+                            DockPosition::Bottom => ui::t("Bottom dock"),
+                            DockPosition::Right => ui::t("Right dock"),
+                        };
+                        (
+                            label,
+                            dock_visible(dock, state),
+                            !dock.has_enabled_panel(cx),
+                        )
+                    }
+                };
+                menu = menu
+                    .item(layout_toggle(label, dock.toggle_action(), checked).disabled(disabled));
+            }
+            menu = menu.separator();
         }
         let handle = workspace.downgrade();
-        menu.separator()
-            .submenu(
-                ui::t("Interface Density (Preview)"),
-                move |mut menu, _, cx| {
-                    let current = theme::theme_settings(cx).ui_density(cx);
-                    for (label, value, active) in [
-                        (
-                            ui::t("Compact"),
-                            settings::UiDensity::Compact,
-                            theme::UiDensity::Compact,
-                        ),
-                        (
-                            ui::t("Default"),
-                            settings::UiDensity::Default,
-                            theme::UiDensity::Default,
-                        ),
-                        (
-                            ui::t("Comfortable"),
-                            settings::UiDensity::Comfortable,
-                            theme::UiDensity::Comfortable,
-                        ),
-                    ] {
-                        let handle = handle.clone();
-                        menu = menu.toggleable_entry(
-                            label,
-                            current == active,
-                            IconPosition::Start,
-                            None,
-                            move |window, cx| {
-                                if current == active {
-                                    return;
-                                }
-                                let fs = <dyn fs::Fs>::global(cx);
-                                let result = settings::update_settings_file_with_completion(
-                                    fs,
-                                    cx,
-                                    move |settings, _| settings.theme.ui_density = Some(value),
-                                );
-                                cx.spawn(async move |_| -> anyhow::Result<()> { result.await? })
-                                    .detach_and_notify_err(handle.clone(), window, cx);
-                            },
-                        );
-                    }
-                    menu
-                },
-            )
-            .action(
-                ui::t("Themes…"),
-                zed_actions::theme_selector::Toggle::default().boxed_clone(),
-            )
+        menu.submenu(
+            ui::t("Interface Density (Preview)"),
+            move |mut menu, _, cx| {
+                let current = theme::theme_settings(cx).ui_density(cx);
+                for (label, value, active) in [
+                    (
+                        ui::t("Compact"),
+                        settings::UiDensity::Compact,
+                        theme::UiDensity::Compact,
+                    ),
+                    (
+                        ui::t("Default"),
+                        settings::UiDensity::Default,
+                        theme::UiDensity::Default,
+                    ),
+                    (
+                        ui::t("Comfortable"),
+                        settings::UiDensity::Comfortable,
+                        theme::UiDensity::Comfortable,
+                    ),
+                ] {
+                    let handle = handle.clone();
+                    menu = menu.toggleable_entry(
+                        label,
+                        current == active,
+                        IconPosition::End,
+                        None,
+                        move |window, cx| {
+                            if current == active {
+                                return;
+                            }
+                            let fs = <dyn fs::Fs>::global(cx);
+                            let result = settings::update_settings_file_with_completion(
+                                fs,
+                                cx,
+                                move |settings, _| settings.theme.ui_density = Some(value),
+                            );
+                            cx.spawn(async move |_| -> anyhow::Result<()> { result.await? })
+                                .detach_and_notify_err(handle.clone(), window, cx);
+                        },
+                    );
+                }
+                menu
+            },
+        )
+        .action(
+            ui::t("Themes…"),
+            zed_actions::theme_selector::Toggle::default().boxed_clone(),
+        )
     })
 }
 
@@ -432,7 +386,7 @@ impl TitleBar {
             .tab_index(0isize)
             .aria_label(ui::t("Workspace Layout"))
             .child(Icon::new(IconName::Screen).size(IconSize::Medium))
-            .when(width == TitleBarWidth::Wide, |button| {
+            .when(width >= TitleBarWidth::Medium, |button| {
                 button.child(Label::new(label).size(LabelSize::Small))
             })
             .child(
@@ -446,10 +400,24 @@ impl TitleBar {
                 .flex_none()
                 .gap_0p5()
                 .child(
-                    PopoverMenu::new("titlebar-layout-menu")
-                        .trigger_with_tooltip(trigger, Tooltip::text(ui::t("Workspace Layout")))
-                        .menu(move |window, cx| Some(layout_menu(&handle.upgrade()?, window, cx)))
-                        .anchor(Anchor::TopRight),
+                    div()
+                        .debug_selector(|| "titlebar-layout-trigger".into())
+                        .child(
+                            PopoverMenu::new("titlebar-layout-menu")
+                                .trigger_with_tooltip(
+                                    trigger,
+                                    Tooltip::text(ui::t("Workspace Layout")),
+                                )
+                                .menu(move |window, cx| {
+                                    Some(layout_menu(
+                                        &handle.upgrade()?,
+                                        show_dock_buttons,
+                                        window,
+                                        cx,
+                                    ))
+                                })
+                                .anchor(Anchor::TopRight),
+                        ),
                 )
                 .when(show_dock_buttons, |row| {
                     row.children(

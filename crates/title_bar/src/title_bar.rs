@@ -248,7 +248,6 @@ impl Render for TitleBar {
         let workspace = self.workspace.upgrade();
         let workspace = workspace.as_ref().map(|workspace| workspace.read(cx));
         let agent_mode = workspace.is_some_and(Workspace::is_agent_mode);
-        let mode_available = workspace.is_some_and(|workspace| workspace.agent_mode_available(cx));
         let navigation_open =
             workspace.is_some_and(|workspace| workspace.agent_navigation_visible(window));
         let editor_open = workspace.is_some_and(Workspace::agent_editor_open);
@@ -410,9 +409,6 @@ impl Render for TitleBar {
                         .flex_none()
                         .gap_1()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .when(mode_available, |row| {
-                            row.child(workbench::workspace_modes(width, agent_mode))
-                        })
                         .children(self.render_layout_controls(width, cx))
                         .when(agent_mode, |row| {
                             row.child(self.agent_editor_button(editor_open))
@@ -1294,7 +1290,6 @@ impl TitleBar {
 
     pub fn render_user_menu_button(&mut self, cx: &mut Context<Self>) -> impl Element {
         let show_update_button = self.update_version.read(cx).show_update_in_menu_bar();
-        let workspace = self.workspace.clone();
 
         let trigger = ButtonLike::new("user-menu")
             .aria_label(ui::t("User menu"))
@@ -1304,11 +1299,6 @@ impl TitleBar {
         PopoverMenu::new("user-menu")
             .trigger(trigger)
             .menu(move |window, cx| {
-                let workspace = workspace.upgrade()?;
-                let workspace = workspace.read(cx);
-                let mode_available = workspace.agent_mode_available(cx);
-                let is_agent = workspace.is_agent_mode();
-
                 ContextMenu::build(window, cx, |menu, _, _cx| {
                     menu.when(show_update_button, |this| {
                         this.custom_entry(
@@ -1348,31 +1338,6 @@ impl TitleBar {
                         ui::t("Extensions"),
                         zed_actions::Extensions::default().boxed_clone(),
                     )
-                    .when(mode_available, |menu| {
-                        menu.separator().submenu(
-                            ui::t("Panel Layout"),
-                            move |menu, _window, _cx| {
-                                menu.toggleable_entry(
-                                    ui::t("Classic"),
-                                    !is_agent,
-                                    IconPosition::Start,
-                                    Some(UseClassicLayout.boxed_clone()),
-                                    move |window, cx| {
-                                        window.dispatch_action(UseClassicLayout.boxed_clone(), cx);
-                                    },
-                                )
-                                .toggleable_entry(
-                                    ui::t("Agentic"),
-                                    is_agent,
-                                    IconPosition::Start,
-                                    Some(UseAgenticLayout.boxed_clone()),
-                                    move |window, cx| {
-                                        window.dispatch_action(UseAgenticLayout.boxed_clone(), cx);
-                                    },
-                                )
-                            },
-                        )
-                    })
                 })
                 .into()
             })
@@ -1405,6 +1370,29 @@ mod tests {
     use settings::{SidebarSide, TitleBarVisibility};
     use workspace::dock::test::TestAgentPanel;
 
+    fn open_layout_menu(cx: &mut VisualTestContext) {
+        let trigger = cx
+            .debug_bounds("titlebar-layout-trigger")
+            .expect("layout trigger");
+        cx.simulate_click(trigger.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Themes…").is_some());
+        for preset in [
+            "MENU_ITEM-Daily Coding",
+            "MENU_ITEM-Investigate Issues",
+            "MENU_ITEM-Review Changes",
+        ] {
+            assert!(cx.debug_bounds(preset).is_none());
+        }
+    }
+
+    fn select_layout_mode(selector: &'static str, cx: &mut VisualTestContext) {
+        let item = cx.debug_bounds(selector).expect("mode");
+        cx.simulate_click(item.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Themes…").is_none());
+    }
+
     #[gpui::test]
     async fn agent_workspace_title_bar_switches_modes_and_fits_narrow_windows(
         cx: &mut TestAppContext,
@@ -1428,11 +1416,11 @@ mod tests {
             workspace.add_panel(agent, window, cx);
         });
         cx.run_until_parked();
-        let modes = cx.debug_bounds("titlebar-workspace-modes").expect("modes");
-        let mut agent = modes.center();
-        agent.x += modes.size.width / 4.;
-        cx.simulate_click(agent, gpui::Modifiers::none());
-        cx.run_until_parked();
+        assert!(cx.debug_bounds("titlebar-workspace-modes").is_none());
+        open_layout_menu(cx);
+        assert!(cx.debug_bounds("MENU_ITEM-Left dock").is_none());
+        assert!(cx.debug_bounds("MENU_ITEM-Focus on Editor").is_none());
+        select_layout_mode("MENU_ITEM-Agentic", cx);
         assert!(workspace.read_with(cx, |workspace, _| workspace.is_agent_mode()));
         let navigation = cx
             .debug_bounds("titlebar-agent-navigation")
@@ -1451,24 +1439,23 @@ mod tests {
             cx.simulate_resize(gpui::size(width, px(800.)));
             cx.run_until_parked();
             let search = cx.debug_bounds("titlebar-quick-open").expect("search");
-            let switcher = cx.debug_bounds("titlebar-workspace-modes").expect("modes");
+            assert!(cx.debug_bounds("titlebar-workspace-modes").is_none());
             let layout = cx.debug_bounds("titlebar-layout-controls").expect("layout");
             let editor = cx.debug_bounds("titlebar-agent-editor").expect("editor");
             let tools = cx
                 .debug_bounds("agent-tool-controls")
                 .expect("file tree and tools");
             let account = cx.debug_bounds("github-button").expect("account");
-            assert!(search.right() <= switcher.left() && switcher.right() <= layout.left());
+            assert!(search.right() <= layout.left());
             assert!(layout.right() <= editor.left() && editor.right() <= account.left());
             assert!(editor.right() <= tools.left() && tools.right() <= account.left());
             assert!(account.right() <= width);
-            if width <= px(640.) {
-                assert!(switcher.size.width < modes.size.width);
-            }
         }
 
-        cx.dispatch_action(UseClassicLayout);
-        cx.run_until_parked();
+        open_layout_menu(cx);
+        assert!(cx.debug_bounds("MENU_ITEM-Navigation").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Editor").is_some());
+        select_layout_mode("MENU_ITEM-Classic", cx);
         assert!(!workspace.read_with(cx, |workspace, _| workspace.is_agent_mode()));
         assert!(cx.debug_bounds("titlebar-agent-navigation").is_none());
         assert!(cx.debug_bounds("titlebar-agent-editor").is_none());
@@ -1480,10 +1467,54 @@ mod tests {
             });
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("titlebar-workspace-modes").is_none());
+        open_layout_menu(cx);
+        assert!(cx.debug_bounds("MENU_ITEM-Classic").is_none());
+        assert!(cx.debug_bounds("MENU_ITEM-Agentic").is_none());
+        let trigger = cx
+            .debug_bounds("titlebar-layout-trigger")
+            .expect("layout trigger");
+        cx.simulate_click(trigger.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
         cx.dispatch_action(UseAgenticLayout);
         cx.run_until_parked();
         assert!(!workspace.read_with(cx, |workspace, _| workspace.is_agent_mode()));
+    }
+
+    #[gpui::test]
+    async fn compact_layout_menu_keeps_dock_labels_aligned(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+            workspace.add_panel(agent, window, cx);
+        });
+        cx.simulate_resize(gpui::size(px(640.), px(800.)));
+        cx.run_until_parked();
+        open_layout_menu(cx);
+        let left = cx
+            .debug_bounds("MENU_ITEM-Classic")
+            .expect("current mode")
+            .left();
+        for label in [
+            "MENU_ITEM-Agentic",
+            "MENU_ITEM-Left dock",
+            "MENU_ITEM-Bottom dock",
+            "MENU_ITEM-Right dock",
+            "MENU_ITEM-Themes…",
+        ] {
+            let bounds = cx.debug_bounds(label).expect("menu item");
+            assert_eq!(bounds.left(), left, "{label}");
+        }
+        let focus = cx
+            .debug_bounds("MENU_ITEM-Focus on Editor")
+            .or_else(|| cx.debug_bounds("MENU_ITEM-Restore Panels"))
+            .expect("focus action");
+        assert_eq!(focus.left(), left);
+        let trigger = cx
+            .debug_bounds("titlebar-layout-trigger")
+            .expect("layout trigger");
+        cx.simulate_click(trigger.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Classic").is_none());
     }
 
     #[gpui::test]
