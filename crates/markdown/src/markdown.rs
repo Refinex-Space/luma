@@ -2075,6 +2075,7 @@ pub struct MarkdownElement {
     on_image_click: Option<ImageClickCallback>,
     edit_code_language: Option<EditLanguageCallback>,
     document_code_cards: bool,
+    streaming_cursor: Option<Hsla>,
     on_selection_finished: Option<SelectionCallback>,
     selection_toolbar: Option<AnyElement>,
     selection_toolbar_bounds: Option<Bounds<Pixels>>,
@@ -2119,6 +2120,7 @@ impl MarkdownElement {
             on_image_click: None,
             edit_code_language: None,
             document_code_cards: false,
+            streaming_cursor: None,
             on_selection_finished: None,
             selection_toolbar: None,
             selection_toolbar_bounds: None,
@@ -2323,6 +2325,11 @@ impl MarkdownElement {
         callback: impl Fn(usize, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_viewport_anchor = Some(Box::new(callback));
+        self
+    }
+
+    pub fn streaming_cursor(mut self, color: Hsla) -> Self {
+        self.streaming_cursor = Some(color);
         self
     }
 
@@ -3080,10 +3087,12 @@ impl MarkdownElement {
                     current_offset.y
                 };
 
-                scroll_handle.set_offset(point(
-                    current_offset.x,
-                    new_offset_y.clamp(-scroll_handle.max_offset().y, Pixels::ZERO),
-                ));
+                let offset_y = new_offset_y.clamp(-scroll_handle.max_offset().y, Pixels::ZERO);
+                if offset_y != current_offset.y {
+                    // Prepaint has already positioned the scroll container's children.
+                    scroll_handle.set_offset(point(current_offset.x, offset_y));
+                    window.request_animation_frame();
+                }
             }
             AutoscrollBehavior::Propagate => {
                 let text_style = self.style.base_text_style.clone();
@@ -4407,6 +4416,39 @@ impl Element for MarkdownElement {
 
         self.paint_mouse_listeners(hitbox, &rendered_markdown.text, window, cx);
         rendered_markdown.element.paint(window, cx);
+        // Paint at the last laid-out glyph. A character in the source would change
+        // Markdown delimiters, selection offsets and wrapping at the right edge.
+        if let Some(color) = self.streaming_cursor
+            && !cx.reduce_motion()
+            && let Some(line) = rendered_markdown
+                .text
+                .lines
+                .iter()
+                .rev()
+                .find(|line| !line.is_source_anchor && line.layout.len() > 0)
+            && let Some(visible) = line.visible_bounds.get()
+            && let Some(end) = line.layout.position_for_index(line.layout.len())
+        {
+            let height = line.layout.line_height();
+            let cursor = Bounds::new(
+                point(end.x + px(3.), end.y + height * 0.19),
+                size(px(2.5), height * 0.62),
+            );
+            if cursor.right() <= visible.right()
+                && cursor.bottom() <= visible.bottom()
+                && cursor.top() >= visible.top()
+                && cursor.left() >= visible.left()
+            {
+                window.paint_quad(quad(
+                    cursor,
+                    px(1.25),
+                    color,
+                    Edges::default(),
+                    Hsla::transparent_black(),
+                    BorderStyle::default(),
+                ));
+            }
+        }
     }
 }
 

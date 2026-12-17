@@ -24,12 +24,14 @@ pub struct TerminalToolHeader {
     running: bool,
     truncated_tooltip: Option<SharedString>,
     failed: bool,
+    outcome: Option<(acp_thread::ToolCallStatus, usize)>,
     exit_code: Option<i64>,
     sandbox_warning: Option<TerminalSandboxWarning>,
     on_toggle_expand: Option<ClickHandler>,
     on_stop: Option<ClickHandler>,
     stop_description: SharedString,
     command_slot: Option<AnyElement>,
+    summary: Option<SharedString>,
     rounded_top: bool,
     rounded_bottom: bool,
 }
@@ -50,12 +52,14 @@ impl TerminalToolHeader {
             running: false,
             truncated_tooltip: None,
             failed: false,
+            outcome: None,
             exit_code: None,
             sandbox_warning: None,
             on_toggle_expand: None,
             on_stop: None,
             stop_description: ui::t("Also possible by placing your cursor inside the terminal and using regular terminal bindings.").into(),
             command_slot: None,
+            summary: None,
             rounded_top: false,
             rounded_bottom: false,
         }
@@ -114,6 +118,16 @@ impl TerminalToolHeader {
         self
     }
 
+    pub(crate) fn outcome(mut self, status: acp_thread::ToolCallStatus, lines: usize) -> Self {
+        self.outcome = Some((status, lines));
+        self
+    }
+
+    pub(crate) fn summary(mut self, summary: String) -> Self {
+        self.summary = Some(summary.into());
+        self
+    }
+
     pub fn command_slot(mut self, element: impl IntoElement) -> Self {
         self.command_slot = Some(element.into_any_element());
         self
@@ -135,12 +149,14 @@ impl RenderOnce for TerminalToolHeader {
             running,
             truncated_tooltip,
             failed,
+            outcome,
             exit_code,
             sandbox_warning,
             on_toggle_expand,
             on_stop,
             stop_description,
             command_slot,
+            summary,
             rounded_top,
             rounded_bottom,
         } = self;
@@ -153,36 +169,109 @@ impl RenderOnce for TerminalToolHeader {
             .element_background
             .blend(cx.theme().colors().editor_foreground.opacity(0.025));
 
+        let compact = summary.is_some();
+        let outcome = outcome.and_then(|(status, lines)| {
+            use acp_thread::ToolCallStatus;
+            let (text, color) = match status {
+                ToolCallStatus::Rejected => (ui::t("Rejected").to_owned(), Color::Warning),
+                ToolCallStatus::Canceled => (ui::t("Cancelled").to_owned(), Color::Muted),
+                ToolCallStatus::Paused => (ui::t("Paused").to_owned(), Color::Warning),
+                _ if failed => (ui::t("Failed").to_owned(), Color::Error),
+                ToolCallStatus::Completed if !compact && lines > 0 => (
+                    if lines == 1 {
+                        ui::t("1 line").to_owned()
+                    } else {
+                        ui::t("{} lines").replace("{}", &lines.to_string())
+                    },
+                    Color::Muted,
+                ),
+                _ => return None,
+            };
+            Some(
+                Label::new(text)
+                    .size(LabelSize::XSmall)
+                    .color(super::tool_status_color(color, cx))
+                    .single_line(),
+            )
+        });
+        let mut toggle = on_toggle_expand;
         let header_row = h_flex()
             .id(child_id("header"))
-            .pt_1()
-            .pl_1p5()
-            .pr_1()
             .flex_none()
             .gap_1()
             .justify_between()
             .rounded_t_md()
-            .child(
-                div().w_full().min_w_0().overflow_hidden().child(
-                    Label::new(working_dir)
-                        .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .truncate_start(),
-                ),
-            )
-            .child(
-                Disclosure::new(child_id("disclosure"), is_expanded)
-                    .opened_icon(IconName::ChevronUp)
-                    .closed_icon(IconName::ChevronDown)
-                    .visible_on_hover(&hover_group)
-                    .when_some(on_toggle_expand, |this, handler| this.on_click(handler)),
-            )
+            .map(|row| {
+                if let Some(summary) = summary {
+                    return row.child(
+                        div().flex_1().min_w_0().child(
+                            ui::ButtonLike::new(child_id("summary"))
+                                .full_width()
+                                .tab_index(0_isize)
+                                .aria_label(format!(
+                                    "{} · {summary}",
+                                    ui::t("Show command details")
+                                ))
+                                .aria_expanded(false)
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .w_full()
+                                        .gap_1p5()
+                                        .child(
+                                            Icon::new(IconName::ToolTerminal)
+                                                .size(IconSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_left()
+                                                .overflow_hidden()
+                                                .child(
+                                                    Label::new(summary)
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted)
+                                                        .truncate(),
+                                                ),
+                                        )
+                                        .child(
+                                            Icon::new(IconName::ChevronRight)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Muted),
+                                        ),
+                                )
+                                .when_some(toggle.take(), |button, handler| {
+                                    button.on_click(handler)
+                                }),
+                        ),
+                    );
+                }
+                row.pt_1()
+                    .pl_1p5()
+                    .pr_1()
+                    .child(
+                        div().flex_1().min_w_0().overflow_hidden().child(
+                            Label::new(working_dir)
+                                .buffer_font(cx)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .truncate_start(),
+                        ),
+                    )
+                    .child(
+                        Disclosure::new(child_id("disclosure"), is_expanded)
+                            .opened_icon(IconName::ChevronUp)
+                            .closed_icon(IconName::ChevronDown)
+                            .when_some(toggle.take(), |this, handler| this.on_click(handler)),
+                    )
+            })
+            .children(outcome)
             .when(show_elapsed, |header| {
                 let elapsed = elapsed.unwrap_or_default();
                 header.child(
-                    Label::new(format!("({})", duration_alt_display(elapsed)))
-                        .buffer_font(cx)
+                    Label::new(duration_alt_display(elapsed))
                         .color(Color::Muted)
                         .size(LabelSize::XSmall)
                         .mr_0p5()
@@ -192,17 +281,23 @@ impl RenderOnce for TerminalToolHeader {
             .when(running, |header| {
                 header
                     .gap_1p5()
-                    .child(
-                        Icon::new(IconName::LoadCircle)
+                    .child({
+                        let icon = Icon::new(IconName::LoadCircle)
                             .size(IconSize::Small)
-                            .color(Color::Muted)
-                            .with_rotate_animation(2),
-                    )
+                            .color(Color::Muted);
+                        if cx.reduce_motion() {
+                            icon.into_any_element()
+                        } else {
+                            icon.with_rotate_animation(2).into_any_element()
+                        }
+                    })
                     .when_some(on_stop, |header, handler| {
                         header
                             .child(Divider::vertical().color(DividerColor::Border).ml_1())
                             .child(
                                 IconButton::new(child_id("stop"), IconName::Stop)
+                                    .tab_index(0_isize)
+                                    .aria_label(ui::t("Stop This Command"))
                                     .icon_size(IconSize::Small)
                                     .icon_color(Color::Error)
                                     .tooltip(move |_window, cx| {
@@ -265,7 +360,7 @@ impl RenderOnce for TerminalToolHeader {
         v_flex()
             .group(hover_group)
             .text_xs()
-            .bg(header_bg)
+            .when(!compact, |view| view.bg(header_bg))
             .when(rounded_top, |header| header.rounded_t_md())
             .when(rounded_bottom, |header| header.rounded_b_md())
             .child(header_row)

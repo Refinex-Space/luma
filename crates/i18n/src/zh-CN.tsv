@@ -5074,7 +5074,20 @@ AI features are disabled.	AI 功能已停用。
 Finish typing or add text to enhance this draft.	请先完成输入或添加正文。
 Remove sensitive information before enhancing.	请移除敏感信息后再强化。
 Shorten the draft and try again.	请缩短草稿后重试。
-Could not verify the rewrite. Original kept.	强化结果未通过检查，已保留原稿。
+Prompt Enhancement Model	提示词强化模型
+Choose a model to enhance drafts across threads. When unset, Luma Agent uses the current model and external agents ask you to choose one.	所有会话共用此强化模型。未指定时，内置智能体使用当前模型，外部智能体会提示你选择模型。
+No dedicated model	不指定独立模型
+The model returned an unexpected format. Original kept.	模型返回的格式不正确，已保留原稿。
+The model did not finish the rewrite. Original kept.	模型未完整返回强化结果，已保留原稿。
+The rewrite may change the request or its references. Original kept.	强化结果可能改变了需求或引用，已保留原稿。
+The rewrite was too long. Original kept.	强化结果过长，已保留原稿。
+The rewrite may contain sensitive information. Original kept.	强化结果可能包含敏感信息，已保留原稿。
+Close Thread	关闭会话
+Keeps the thread in history. The agent may stop background terminals for this thread.	保留会话历史。智能体可能会停止此会话的后台终端。
+Closing thread…	正在关闭会话…
+Finish or stop pending work and save or clear unsent input before closing.	请先完成或停止任务，并保存或清空未发送的内容后再关闭。
+This agent can only release sessions when all its threads are closed.	此智能体需要关闭它的全部会话后才能释放占用。
+Could not close the external thread. Try again.	外部会话关闭失败，请重试。
 Enhancement failed. Check the model connection.	强化失败，请检查模型连接。
 Enhancement timed out. Original kept.	强化超时，已保留原稿。
 Page crashed. Reload to recover.	页面已崩溃，请重新加载。
@@ -5618,3 +5631,65 @@ Unsafe path, symbolic link or special file.	路径不安全，或目标为符号
 Could not verify private transfer file permissions.	无法确认传输暂存文件仅限本人访问。
 On Windows, temporary files can inherit folder permissions. Choose a private folder for sensitive files.	Windows 上的暂存文件可能继承目录权限。保存敏感文件时请选择私有目录。
 Upload interrupted. Check the destination for temporary files before retrying.	上传中断，目标目录可能留有暂存文件，请核对后再重试。
+Show command details	展开命令详情
+Hide command details	收起命令详情
+Activity	执行过程
+1 tool call	1 次调用
+{} tool calls	{} 次调用
+Expand activity	展开执行过程
+Collapse activity	收起执行过程
+Rejected	已拒绝
+Thoughts	思考过程
+Generating	正在生成
+Editing 1 file…	正在编辑 1 个文件…
+Editing {} files…	正在编辑 {} 个文件…
+Find project files	查找项目文件
+Search project contents	搜索项目内容
+Browse directory	查看目录
+Inspect file contents	查看文件内容
+Check working tree	检查工作区状态
+Review Git changes	查看 Git 差异
+Inspect Git history	查阅提交记录
+Inspect branches	查看分支
+Run tests	运行测试
+Build project	构建项目
+Check compilation	检查编译
+Check code quality	检查代码质量
+Inspect dependencies	查看依赖关系
+Check formatting	检查代码格式
+Format code	格式化代码
+Run shell commands	运行多条命令
+Run command	运行命令
+Run task	运行任务
+Read file	读取文件
+Edit file	编辑文件
+Delete file	删除文件
+Move file	移动文件
+Search files	搜索文件
+Fetch page	获取网页
+Inspect image	查看图片
+Inspect {} images	查看 {} 张图片
+{} reads	读取 {} 次
+1 read	读取 1 次
+{} searches	搜索 {} 次
+1 search	搜索 1 次
+{} edits	编辑 {} 次
+1 edit	编辑 1 次
+{} commands	{} 条命令
+1 command	1 条命令
+{} other actions	其他 {} 次
+1 other action	其他 1 次
+Worked for {}	用时 {}
+{}h	{} 小时
+{}m	{} 分
+{}s	{} 秒
+{} lines	{} 行
+1 line	1 行
+Working directory	工作目录
+All Done	全部完成
+Finished	已结束
+{} Tasks	{} 项任务
+Waiting for completion	等待完成
+Submitted	已提交
+Declined	已拒绝
+Canceled	已取消

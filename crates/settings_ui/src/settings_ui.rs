@@ -439,6 +439,7 @@ impl Focusable for NonFocusableHandle {
 
 #[derive(Default)]
 struct SettingsFieldMetadata {
+    allow_unset: bool,
     placeholder: Option<&'static str>,
     should_do_titlecase: Option<bool>,
     display_confirm_button: bool,
@@ -697,6 +698,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::WindowButtonLayoutContentDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::ScanSymlinksSetting>(render_dropdown)
         .add_basic_renderer::<settings::FontSize>(render_editable_number_field)
+        .add_basic_renderer::<settings::LanguageModelSelection>(render_enhancement_model)
         .add_basic_renderer::<settings::OllamaModelName>(render_ollama_model_picker)
         .add_basic_renderer::<settings::SemanticTokens>(render_dropdown)
         .add_basic_renderer::<settings::DocumentFoldingRanges>(render_dropdown)
@@ -1239,7 +1241,13 @@ impl SettingsPageItem {
                     renderers.get(&AnySettingField::type_id(setting_item.field.as_ref()));
                 let field_renderer_or_warning =
                     field_renderer.ok_or("NO RENDERER").and_then(|renderer| {
-                        if cfg!(debug_assertions) && !found {
+                        if cfg!(debug_assertions)
+                            && !found
+                            && !setting_item
+                                .metadata
+                                .as_ref()
+                                .is_some_and(|metadata| metadata.allow_unset)
+                        {
                             Err("NO DEFAULT")
                         } else {
                             Ok(renderer)
@@ -5539,6 +5547,117 @@ where
     .tab_index(0)
     .title_case(should_do_titlecase)
     .into_any_element()
+}
+
+fn model_selection_menu(
+    default_label: &'static str,
+    selected: Option<&settings::LanguageModelSelection>,
+    selection: fn(
+        &language_model::LanguageModel,
+        Option<&settings::LanguageModelSelection>,
+    ) -> settings::LanguageModelSelection,
+    select: impl Fn(Option<settings::LanguageModelSelection>, &mut Window, &mut App) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<ContextMenu> {
+    ContextMenu::build(window, cx, |menu, _, cx| {
+        let mut menu = menu.toggleable_entry(
+            default_label,
+            selected.is_none(),
+            ui::IconPosition::End,
+            None,
+            {
+                let select = select.clone();
+                move |window, cx| select(None, window, cx)
+            },
+        );
+        let mut last_provider = None;
+        for model in language_model::LanguageModelRegistry::global(cx)
+            .read(cx)
+            .available_models(cx)
+        {
+            if last_provider.as_ref() != Some(&model.provider_id) {
+                menu = menu.separator().header(model.provider_name.0.clone());
+                last_provider = Some(model.provider_id.clone());
+            }
+            let active = selected.is_some_and(|choice| {
+                choice.provider.0 == model.provider_id.0 && choice.model == model.id.0
+            });
+            let select = select.clone();
+            let choice = selection(&model, selected);
+            menu = menu.toggleable_entry_disabled_when(
+                model.name.0,
+                active,
+                model.disabled_reason.is_some(),
+                ui::IconPosition::End,
+                None,
+                move |window, cx| {
+                    if !active {
+                        select(Some(choice.clone()), window, cx);
+                    }
+                },
+            );
+        }
+        if last_provider.is_none() {
+            menu = menu.separator().label(ui::t("No models configured"));
+        }
+        menu
+    })
+}
+
+fn render_enhancement_model(
+    field: SettingField<settings::LanguageModelSelection>,
+    file: SettingsUiFile,
+    _metadata: Option<&SettingsFieldMetadata>,
+    title: &'static str,
+    description: &'static str,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let (_, selected) =
+        SettingsStore::global(cx).get_value_from_file(file.to_settings(), field.pick);
+    let selected = selected.cloned();
+    let default_label = ui::t("No dedicated model");
+    let label = selected
+        .as_ref()
+        .map(|model| format!("{} / {}", model.provider.0, model.model))
+        .unwrap_or_else(|| default_label.to_owned());
+    let handle = ui::PopoverMenuHandle::default();
+    let trigger = render_picker_trigger_button("enhancement-model".into(), label.into())
+        .aria_label(title)
+        .aria_description(description)
+        .truncate(true);
+    PopoverMenu::new("enhancement-model-menu")
+        .trigger(wire_picker_trigger_a11y(trigger, handle.clone()))
+        .with_handle(handle)
+        .anchor(gpui::Anchor::TopRight)
+        .menu(move |window, cx| {
+            let file = file.clone();
+            Some(model_selection_menu(
+                default_label,
+                selected.as_ref(),
+                |model, _| settings::LanguageModelSelection {
+                    provider: model.provider_id.0.to_string().into(),
+                    model: model.id.0.to_string(),
+                    enable_thinking: false,
+                    effort: None,
+                    speed: None,
+                },
+                move |value, window, cx| {
+                    update_settings_file(
+                        file.clone(),
+                        field.json_path,
+                        window,
+                        cx,
+                        move |settings, app| (field.write)(settings, value, app),
+                    )
+                    .log_err();
+                },
+                window,
+                cx,
+            ))
+        })
+        .into_any_element()
 }
 
 fn render_picker_trigger_button(id: SharedString, label: SharedString) -> Button {

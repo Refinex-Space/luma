@@ -48,6 +48,10 @@ enum Failure {
     Sensitive,
     TooLong,
     Invalid,
+    Incomplete,
+    ChangedIntent,
+    ResponseTooLong,
+    SensitiveResponse,
     Request,
     Timeout,
 }
@@ -57,7 +61,8 @@ impl From<EnhancementError> for Failure {
         match error {
             EnhancementError::Sensitive => Self::Sensitive,
             EnhancementError::TooLong => Self::TooLong,
-            EnhancementError::Invalid | EnhancementError::Unsafe => Self::Invalid,
+            EnhancementError::Invalid => Self::Invalid,
+            EnhancementError::Unsafe => Self::ChangedIntent,
         }
     }
 }
@@ -70,7 +75,15 @@ impl Failure {
             Self::Draft => ui::t("Finish typing or add text to enhance this draft."),
             Self::Sensitive => ui::t("Remove sensitive information before enhancing."),
             Self::TooLong => ui::t("Shorten the draft and try again."),
-            Self::Invalid => ui::t("Could not verify the rewrite. Original kept."),
+            Self::Invalid => ui::t("The model returned an unexpected format. Original kept."),
+            Self::Incomplete => ui::t("The model did not finish the rewrite. Original kept."),
+            Self::ChangedIntent => {
+                ui::t("The rewrite may change the request or its references. Original kept.")
+            }
+            Self::ResponseTooLong => ui::t("The rewrite was too long. Original kept."),
+            Self::SensitiveResponse => {
+                ui::t("The rewrite may contain sensitive information. Original kept.")
+            }
             Self::Request => ui::t("Enhancement failed. Check the model connection."),
             Self::Timeout => ui::t("Enhancement timed out. Original kept."),
         }
@@ -137,6 +150,8 @@ async fn read_reply(
                 output.push_str(&text);
             }
             Event::Stop(StopReason::EndTurn) if !finished => finished = true,
+            Event::Text(_) if !finished => return Err(Failure::ResponseTooLong),
+            Event::Stop(StopReason::MaxTokens) => return Err(Failure::Incomplete),
             Event::Stop(_)
             | Event::Text(_)
             | Event::ToolUse(_)
@@ -145,10 +160,14 @@ async fn read_reply(
         }
     }
     if !finished || output.trim().is_empty() {
-        return Err(Failure::Invalid);
+        return Err(Failure::Incomplete);
     }
     // An oversized or sensitive response says nothing about the original draft.
-    enhancement.parse(&output).map_err(|_| Failure::Invalid)
+    enhancement.parse(&output).map_err(|error| match error {
+        EnhancementError::TooLong => Failure::ResponseTooLong,
+        EnhancementError::Sensitive => Failure::SensitiveResponse,
+        other => other.into(),
+    })
 }
 
 #[derive(PartialEq)]
@@ -419,7 +438,7 @@ impl ThreadView {
                                 original: draft.text().to_owned(),
                                 applied,
                             },
-                            None => Feedback::Error(Failure::Invalid),
+                            None => Feedback::Error(Failure::Draft),
                         }
                     }
                     Ok(None) => Feedback::Unchanged,
@@ -570,7 +589,14 @@ impl ThreadView {
                 .when(
                     matches!(
                         self.enhancer.feedback,
-                        Some(Feedback::Error(Failure::Configure))
+                        Some(Feedback::Error(
+                            Failure::Configure
+                                | Failure::Invalid
+                                | Failure::Incomplete
+                                | Failure::ChangedIntent
+                                | Failure::ResponseTooLong
+                                | Failure::SensitiveResponse
+                        ))
                     ),
                     |row| {
                         row.child(self.enhancement_picker(
@@ -760,26 +786,58 @@ mod tests {
     async fn enhancer_accepts_only_complete_text_streams(_cx: &mut gpui::TestAppContext) {
         let draft = Enhancement::prepare("Fix the login bug", &[], None).expect("draft");
         let text = || Event::Text(r#"{"prompt":null}"#.into());
-        for events in [
-            vec![text()],
-            vec![text(), Event::Stop(StopReason::MaxTokens)],
-            vec![text(), Event::Stop(StopReason::Refusal(None))],
-            vec![text(), Event::Stop(StopReason::ToolUse)],
-            vec![Event::Stop(StopReason::EndTurn), text()],
-            vec![
-                Event::Text(
-                    serde_json::json!({"prompt": "Fix the login bug ".repeat(20)}).to_string(),
-                ),
-                Event::Stop(StopReason::EndTurn),
-            ],
-            vec![
-                Event::Text("x".repeat(MAX_RESPONSE_BYTES + 1)),
-                Event::Stop(StopReason::EndTurn),
-            ],
+        for (events, expected) in [
+            (vec![text()], Failure::Incomplete),
+            (
+                vec![text(), Event::Stop(StopReason::MaxTokens)],
+                Failure::Incomplete,
+            ),
+            (
+                vec![text(), Event::Stop(StopReason::Refusal(None))],
+                Failure::Invalid,
+            ),
+            (
+                vec![text(), Event::Stop(StopReason::ToolUse)],
+                Failure::Invalid,
+            ),
+            (
+                vec![Event::Stop(StopReason::EndTurn), text()],
+                Failure::Invalid,
+            ),
+            (
+                vec![
+                    Event::Text(
+                        serde_json::json!({"prompt": "Fix the login bug ".repeat(20)}).to_string(),
+                    ),
+                    Event::Stop(StopReason::EndTurn),
+                ],
+                Failure::ResponseTooLong,
+            ),
+            (
+                vec![
+                    Event::Text("x".repeat(MAX_RESPONSE_BYTES + 1)),
+                    Event::Stop(StopReason::EndTurn),
+                ],
+                Failure::ResponseTooLong,
+            ),
+            (
+                vec![
+                    Event::Text(r#"{"prompt":"Fix the login bug and deploy"}"#.into()),
+                    Event::Stop(StopReason::EndTurn),
+                ],
+                Failure::ChangedIntent,
+            ),
+            (
+                vec![
+                    Event::Text("invalid".into()),
+                    Event::Stop(StopReason::EndTurn),
+                ],
+                Failure::Invalid,
+            ),
         ] {
             assert_eq!(
                 read_reply(&draft, stream::iter(events.into_iter().map(Ok)).boxed()).await,
-                Err(Failure::Invalid)
+                Err(expected)
             );
         }
         assert_eq!(

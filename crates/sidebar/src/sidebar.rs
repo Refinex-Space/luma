@@ -7075,7 +7075,7 @@ impl Sidebar {
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
-                    ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
+                    ContextMenu::build(_window, cx, move |mut menu, _window, cx| {
                         menu = menu.entry(ui::t("Rename Title"), None, {
                             let sidebar = sidebar.clone();
                             let rename_title = rename_title.clone();
@@ -7152,6 +7152,18 @@ impl Sidebar {
                                     }
                                 }
                             });
+                        }
+
+                        if !is_zed_thread
+                            && let Some(workspace) = &thread_workspace
+                            && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
+                            && let Some(view) =
+                                panel.read(cx).conversation_view_for_id(&thread_id, cx)
+                            && let Some(entry) = view
+                                .read(cx)
+                                .close_external_thread_entry(panel.downgrade(), cx)
+                        {
+                            menu = menu.item(entry);
                         }
 
                         menu.separator().entry(ui::t("Archive Thread"), None, {

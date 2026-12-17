@@ -31,14 +31,14 @@ pub(super) fn show(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let state = panel.read(cx);
-    let owner = state.workspace.clone();
-    let route = old
-        .as_ref()
-        .and_then(|name| state.registry.read(cx).catalog.routes.get(name))
-        .cloned()
-        .unwrap_or_default();
     window.defer(cx, move |window, cx| {
+        let state = panel.read(cx);
+        let owner = state.workspace.clone();
+        let route = old
+            .as_ref()
+            .and_then(|name| state.registry.read(cx).catalog.routes.get(name))
+            .cloned()
+            .unwrap_or_default();
         owner
             .update(cx, |workspace, cx| {
                 workspace.toggle_modal(window, cx, |window, cx| GroupForm {

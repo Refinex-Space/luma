@@ -6,11 +6,9 @@ use gpui::{
     Anchor, Entity, Focusable as _, PromptButton, PromptLevel, ReadGlobal as _, ScrollHandle,
 };
 use language::{Buffer, language_settings::SoftWrap};
-use language_model::LanguageModelRegistry;
 use settings::{LanguageModelSelection, SettingsContent, SettingsStore, UiLanguage};
 use ui::{
-    ContextMenu, Divider, IconPosition, PopoverMenu, SwitchField, ToggleState, Tooltip,
-    WithScrollbar, prelude::*,
+    ContextMenu, Divider, PopoverMenu, SwitchField, ToggleState, Tooltip, WithScrollbar, prelude::*,
 };
 use util::ResultExt as _;
 
@@ -263,49 +261,14 @@ impl GitPromptPage {
                         }
                     }
                 };
-                Some(ContextMenu::build(window, cx, |menu, _, cx| {
-                    let mut menu = menu.toggleable_entry(
-                        ui::t("Default Model"),
-                        selected.is_none(),
-                        IconPosition::End,
-                        None,
-                        {
-                            let select = select.clone();
-                            move |window, cx| select(None, window, cx)
-                        },
-                    );
-                    let mut last_provider = None;
-                    for model in LanguageModelRegistry::global(cx)
-                        .read(cx)
-                        .available_models(cx)
-                    {
-                        if last_provider.as_ref() != Some(&model.provider_id) {
-                            menu = menu.separator().header(model.provider_name.0.clone());
-                            last_provider = Some(model.provider_id.clone());
-                        }
-                        let active = selected.as_ref().is_some_and(|choice| {
-                            choice.provider.0 == model.provider_id.0 && choice.model == model.id.0
-                        });
-                        let select = select.clone();
-                        let choice = language_model_to_selection(&model, selected.as_ref());
-                        menu = menu.toggleable_entry_disabled_when(
-                            model.name.0,
-                            active,
-                            model.disabled_reason.is_some(),
-                            IconPosition::End,
-                            None,
-                            move |window, cx| {
-                                if !active {
-                                    select(Some(choice.clone()), window, cx);
-                                }
-                            },
-                        );
-                    }
-                    if last_provider.is_none() {
-                        menu = menu.separator().label(ui::t("No models configured"));
-                    }
-                    menu
-                }))
+                Some(crate::model_selection_menu(
+                    ui::t("Default Model"),
+                    selected.as_ref(),
+                    language_model_to_selection,
+                    select,
+                    window,
+                    cx,
+                ))
             })
             .anchor(Anchor::TopRight)
     }

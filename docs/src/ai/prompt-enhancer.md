@@ -12,7 +12,7 @@ For example, if you write “Fix pagination here” with a relevant editor open,
 
 ## Choose the model
 
-Open **Session details → Enhancement model**. Luma Agent uses the current model until you choose another. The selection applies to prompt enhancement across threads. Clear it with the reset icon. The model that receives the final message and its permission settings stay the same.
+Go to **Settings → AI → Agent Configuration → Prompt Enhancement Model**, or open **Session details → Enhancement model**. Luma Agent uses the current model until you choose another. The selection applies to prompt enhancement across threads. Select **No dedicated model** or click the reset icon to clear it. The model that receives the final message and its permission settings stay the same.
 
 For an external ACP agent, choose an authenticated model available through Luma. The agent's login alone does not supply a separate inference endpoint. If the selected model is unavailable, Luma keeps the draft and offers a model picker.
 
@@ -52,7 +52,7 @@ Drafts and rewrites are limited to 24 KiB each. A small model context window may
 
 ### 模型与费用
 
-在 **会话详情 → 强化模型** 选择已登录的模型。内置 Luma Agent 默认使用会话当前模型。单独指定后，这个选择适用于所有会话的强化操作。点击旁边的重置图标即可清除。正常发送使用的模型、思考深度和权限保持不变。
+在 **设置 → AI → 智能体配置 → 提示词强化模型** 中选择或切换模型。也可以在 **会话详情 → 强化模型** 中修改。内置 Luma Agent 默认使用会话当前模型。单独指定后，这个选择适用于所有会话的强化操作。在设置中选择 **不指定独立模型** 或点击重置图标即可清除。正常发送使用的模型、思考深度和权限保持不变。
 
 外部 ACP 会话需要单独指定 Luma 能调用的模型。外部智能体的登录状态无法直接用于独立请求。模型不可用时可以重新选择，Luma 不会自动改用其他服务商。
 

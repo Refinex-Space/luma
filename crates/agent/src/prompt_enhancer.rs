@@ -66,7 +66,7 @@ impl Enhancement {
             .collect();
 
         Ok(Self {
-            draft: draft.to_owned(),
+            draft: draft.replace("\r\n", "\n"),
             evidence,
             target: target.map(|model| Capabilities {
                 reasoning: model.supports_thinking(),
@@ -106,9 +106,13 @@ impl Enhancement {
         if response.len() > MAX_RESPONSE_BYTES {
             return Err(EnhancementError::TooLong);
         }
-        let response = response.trim();
+        let response = response.trim().trim_start_matches('\u{feff}').trim_start();
         let response = match response.split_once('\n') {
-            Some((fence, body)) if matches!(fence.trim_end(), "```json" | "```") => {
+            Some((fence, body))
+                if fence.strip_prefix("```").is_some_and(|tag| {
+                    tag.trim().is_empty() || tag.trim().eq_ignore_ascii_case("json")
+                }) =>
+            {
                 body.strip_suffix("```").ok_or(EnhancementError::Invalid)?
             }
             _ => response,
@@ -116,10 +120,46 @@ impl Enhancement {
         if !response.trim_start().starts_with('{') {
             return Err(EnhancementError::Invalid);
         }
-        let reply: Reply = serde_json::from_str(response).map_err(|_| EnhancementError::Invalid)?;
+        let reply: Reply = serde_json::from_str(response)
+            .or_else(|error| {
+                // Some models write physical line breaks inside the JSON string. Keep
+                // parsing the entire envelope so extra keys or prose still fail.
+                if !response.contains(['\n', '\r', '\t']) {
+                    return Err(error);
+                }
+                let mut escaped = String::with_capacity(response.len());
+                let mut quoted = false;
+                let mut backslash = false;
+                for character in response.chars() {
+                    if quoted && !backslash {
+                        match character {
+                            '\n' => {
+                                escaped.push_str("\\n");
+                                continue;
+                            }
+                            '\r' => {
+                                escaped.push_str("\\r");
+                                continue;
+                            }
+                            '\t' => {
+                                escaped.push_str("\\t");
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !backslash && character == '"' {
+                        quoted = !quoted;
+                    }
+                    backslash = !backslash && character == '\\';
+                    escaped.push(character);
+                }
+                serde_json::from_str(&escaped)
+            })
+            .map_err(|_| EnhancementError::Invalid)?;
         let prompt = match reply.prompt {
             Value::Null => return Ok(None),
-            Value::String(text) if !text.trim().is_empty() => text,
+            Value::String(text) if !text.trim().is_empty() => text.replace("\r\n", "\n"),
             _ => return Err(EnhancementError::Invalid),
         };
         if prompt.trim() == self.draft.trim() {

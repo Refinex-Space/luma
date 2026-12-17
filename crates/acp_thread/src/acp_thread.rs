@@ -4010,15 +4010,18 @@ struct StreamingTextBuffer {
     /// The number of bytes to reveal per timer turn.
     bytes_to_reveal_per_tick: usize,
     target: StreamingTextTarget,
-    _reveal_task: Task<()>,
+    _reveal_task: Option<Task<()>>,
 }
 
 impl StreamingTextBuffer {
     /// The number of milliseconds between each timer tick, controlling how quickly
     /// text is revealed.
     const TASK_UPDATE_MS: u64 = 16;
-    /// The time in milliseconds to reveal the entire pending text.
-    const REVEAL_TARGET: f32 = 200.0;
+    fn reveal_budget(pending: usize) -> usize {
+        // Small deltas should not queue up behind a slow typewriter. Even a large
+        // burst should catch up within ten frames without dropping any source text.
+        pending.div_ceil(10).max(4)
+    }
 
     fn reveal(&mut self, entries: &[AgentThreadEntry], max_bytes: usize, cx: &mut App) -> bool {
         let Some(content) = self.target.content(entries) else {
@@ -6203,18 +6206,19 @@ impl AcpThread {
             && buffer.target == target
         {
             buffer.cursor.pending_bytes += text_len;
-            buffer.bytes_to_reveal_per_tick = (buffer.cursor.pending_bytes as f32
-                / StreamingTextBuffer::REVEAL_TARGET
-                * StreamingTextBuffer::TASK_UPDATE_MS as f32)
-                .ceil() as usize;
+            buffer.bytes_to_reveal_per_tick =
+                StreamingTextBuffer::reveal_budget(buffer.cursor.pending_bytes);
+            if cx.reduce_motion() {
+                self.flush_streaming_text(cx);
+            }
             return;
         }
         self.flush_streaming_text(cx);
-
-        let _reveal_task = self.start_streaming_reveal(cx);
-        let bytes_to_reveal = (text_len as f32 / StreamingTextBuffer::REVEAL_TARGET
-            * StreamingTextBuffer::TASK_UPDATE_MS as f32)
-            .ceil() as usize;
+        if text_len == 0 {
+            return;
+        }
+        let _reveal_task = (!cx.reduce_motion()).then(|| self.start_streaming_reveal(cx));
+        let bytes_to_reveal = StreamingTextBuffer::reveal_budget(text_len);
         self.streaming_text_buffer = Some(StreamingTextBuffer {
             cursor: TextCursor {
                 source_index,
@@ -6225,6 +6229,9 @@ impl AcpThread {
             target,
             _reveal_task,
         });
+        if cx.reduce_motion() {
+            self.flush_streaming_text(cx);
+        }
     }
 
     /// Flush all buffered streaming text into the Markdown entity immediately.
@@ -6264,12 +6271,17 @@ impl AcpThread {
                             return false;
                         };
 
-                        let valid =
-                            buffer.reveal(&this.entries, buffer.bytes_to_reveal_per_tick, cx);
-                        if !valid {
+                        let budget = if cx.reduce_motion() {
+                            usize::MAX
+                        } else {
+                            buffer.bytes_to_reveal_per_tick
+                        };
+                        let pending = buffer.reveal(&this.entries, budget, cx)
+                            && buffer.cursor.pending_bytes > 0;
+                        if !pending {
                             this.streaming_text_buffer.take();
                         }
-                        valid
+                        pending
                     })
                     .unwrap_or(false);
 
@@ -9200,6 +9212,12 @@ mod tests {
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
+        thread.read_with(cx, |thread, _| {
+            assert!(
+                thread.streaming_text_buffer.is_none(),
+                "an idle stream must release the reveal timer"
+            );
+        });
         current_markdown.read_with(cx, |markdown, _| {
             assert_eq!(markdown.source(), "fresh streamed");
         });

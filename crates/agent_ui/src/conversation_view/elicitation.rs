@@ -2045,20 +2045,21 @@ impl<'a> ElicitationCard<'a> {
             (ElicitationStatus::Accepted, acp::ElicitationMode::Url(_))
         );
         let (status_label, status_icon, status_color) = match &self.elicitation.status {
-            ElicitationStatus::Pending { .. } => ("Waiting for input", IconName::Info, Color::Info),
-            ElicitationStatus::Accepted if is_accepted_url => {
-                ("Waiting for completion", IconName::Info, Color::Info)
+            ElicitationStatus::Pending { .. } => {
+                (ui::t("Waiting for input"), IconName::Info, Color::Info)
             }
-            ElicitationStatus::Accepted => ("Submitted", IconName::Check, Color::Success),
-            ElicitationStatus::Declined => ("Declined", IconName::Close, Color::Muted),
-            ElicitationStatus::Canceled => ("Canceled", IconName::Circle, Color::Muted),
-            ElicitationStatus::Completed => ("Completed", IconName::Check, Color::Success),
+            ElicitationStatus::Accepted if is_accepted_url => {
+                (ui::t("Waiting for completion"), IconName::Info, Color::Info)
+            }
+            ElicitationStatus::Accepted => (ui::t("Submitted"), IconName::Check, Color::Success),
+            ElicitationStatus::Declined => (ui::t("Declined"), IconName::Close, Color::Muted),
+            ElicitationStatus::Canceled => (ui::t("Canceled"), IconName::Circle, Color::Muted),
+            ElicitationStatus::Completed => (ui::t("Completed"), IconName::Check, Color::Success),
         };
 
-        let body = v_flex()
-            .gap_2()
-            .p_3()
-            .child(Label::new(self.elicitation.request.message.clone()).size(LabelSize::Small));
+        let body = v_flex().gap_2().p_3().child(
+            Label::new(self.elicitation.request.message.clone()).weight(gpui::FontWeight::MEDIUM),
+        );
         let body = match &self.elicitation.request.mode {
             acp::ElicitationMode::Form(mode) if is_pending => {
                 body.child(self.render_form(mode, cx))
@@ -2078,7 +2079,11 @@ impl<'a> ElicitationCard<'a> {
             .my_1p5()
             .rounded_md()
             .border_1()
-            .border_color(border_color)
+            .border_color(if is_pending {
+                cx.theme().status().info.opacity(0.45)
+            } else {
+                border_color
+            })
             .overflow_hidden()
             .child(
                 h_flex()

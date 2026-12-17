@@ -119,6 +119,12 @@ Right-click on any agent response in the thread view to access a context menu wi
 
 ### Navigating the Thread {#navigating-the-thread}
 
+While the agent works, consecutive completed tools can share a summary. Once the answer is ready, select the activity row above it to review the steps. Failed actions, permission requests, moves, and deletions stay visible. A command label describes the task. Expand it to check the exact command and its output before drawing conclusions about the result.
+
+Scroll inside a long result to read it. Open a tool before searching its output. Thread search temporarily reveals grouped steps and restores your groups when you close it. Select **View Raw Input** to inspect arguments when the agent provides them.
+
+New edit and terminal cards start collapsed. To open them automatically, search Settings for **Expand Edit Card** or **Expand Terminal Card**. **Reduce Motion** disables the streaming cursor and shows incoming text immediately.
+
 In long conversations, use the scroll arrow buttons at the bottom of the panel to jump to your most recent prompt or to the very beginning of the thread. You can also scroll the thread using arrow keys, Page Up/Down, Home/End, and Shift+Page Up/Down to jump between messages, when the thread pane is focused.
 
 When focus is in the message editor, you can also use {#kb agent::ScrollOutputPageUp}, {#kb agent::ScrollOutputPageDown}, {#kb agent::ScrollOutputToTop}, {#kb agent::ScrollOutputToBottom}, {#kb agent::ScrollOutputLineUp}, and {#kb agent::ScrollOutputLineDown} to navigate the thread, or {#kb agent::ScrollOutputToPreviousMessage} and {#kb agent::ScrollOutputToNextMessage} to jump between your prompts.

@@ -9,6 +9,7 @@ pub struct DiffStat {
     removed: usize,
     label_size: LabelSize,
     tooltip: Option<SharedString>,
+    background: Option<gpui::Hsla>,
 }
 
 impl DiffStat {
@@ -19,7 +20,13 @@ impl DiffStat {
             removed,
             label_size: LabelSize::Small,
             tooltip: None,
+            background: None,
         }
+    }
+
+    pub fn on_background(mut self, background: gpui::Hsla) -> Self {
+        self.background = Some(background);
+        self
     }
 
     pub fn label_size(mut self, label_size: LabelSize) -> Self {
@@ -34,7 +41,15 @@ impl DiffStat {
 }
 
 impl RenderOnce for DiffStat {
-    fn render(self, _: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let foreground = |color: Color| match self.background {
+            Some(background) => Color::Custom(crate::utils::ensure_minimum_contrast(
+                color.color(cx),
+                background,
+                75.0,
+            )),
+            None => color,
+        };
         let tooltip = self.tooltip;
         let added = format_number_with_commas(self.added as u128);
         let removed = format_number_with_commas(self.removed as u128);
@@ -44,12 +59,12 @@ impl RenderOnce for DiffStat {
             .gap_1()
             .child(
                 Label::new(format!("+\u{2009}{added}"))
-                    .color(Color::VersionControlAdded)
+                    .color(foreground(Color::VersionControlAdded))
                     .size(self.label_size),
             )
             .child(
                 Label::new(format!("\u{2012}\u{2009}{removed}"))
-                    .color(Color::VersionControlDeleted)
+                    .color(foreground(Color::VersionControlDeleted))
                     .size(self.label_size),
             )
             .when_some(tooltip, |this, tooltip| {

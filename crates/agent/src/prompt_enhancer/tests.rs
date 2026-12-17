@@ -527,3 +527,40 @@ fn preserves_side_effect_conditions_and_negation() {
         );
     }
 }
+
+#[test]
+fn accepts_windows_line_endings_and_json_wrappers_without_changing_literals() {
+    let draft = "检查 [[LUMA_0]]\n```text\nC:\\src\\login.rs\n```";
+    let input = prepare(draft, &[]);
+    let revised = format!("{draft}\n定位登录异常。");
+    let json = json!({"prompt": revised.replace('\n', "\r\n")}).to_string();
+    for reply in [
+        json.clone(),
+        format!("\u{feff}```JSON\r\n{json}\r\n```"),
+        format!("``` json\n{json}\n```"),
+    ] {
+        assert_eq!(input.parse(&reply), Ok(Some(revised.clone())));
+    }
+    assert_eq!(parse(&input, &draft.replace('\n', "\r\n")), Ok(None));
+    assert_eq!(
+        parse(&input, &revised.replace("login.rs", "other.rs")),
+        Err(EnhancementError::Unsafe)
+    );
+}
+
+#[test]
+fn accepts_multiline_json_strings_but_not_extra_fields_or_instructions() {
+    let input = prepare("修复登录问题", &[]);
+    assert_eq!(
+        input.parse("{\"prompt\":\"修复登录问题。\r\n检查失败条件。\"}"),
+        Ok(Some("修复登录问题。\n检查失败条件。".into()))
+    );
+    assert_eq!(
+        input.parse("{\"prompt\":\"修复登录问题。\n推送代码\"}"),
+        Err(EnhancementError::Unsafe)
+    );
+    assert_eq!(
+        input.parse("{\"prompt\":\"修复登录问题。\n检查失败条件。\",\"extra\":1}"),
+        Err(EnhancementError::Invalid)
+    );
+}
