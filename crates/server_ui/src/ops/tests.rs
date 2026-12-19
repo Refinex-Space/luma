@@ -231,12 +231,11 @@ async fn checked_paths_create_only_new_directories_and_read_only_regular_files()
 fn server_menu_labels_show_accounts_and_never_reuse_old_connections() {
     let mut snapshot = MenuServer {
         host: Uuid::new_v4(),
-        generation: Uuid::new_v4(),
+        connection: MenuConnection::Connected(Uuid::new_v4()),
         session: "session".into(),
         target: "deploy@example.test:2222".into(),
         title: "Site".into(),
         production: true,
-        terminal: false,
         grant: None,
     };
     let label = snapshot.label();
@@ -245,13 +244,13 @@ fn server_menu_labels_show_accounts_and_never_reuse_old_connections() {
             && label.contains("Site")
             && label.contains(t("Production"))
     );
-    snapshot.terminal = true;
+    snapshot.connection = MenuConnection::Terminal(Uuid::new_v4());
     assert!(snapshot.label().starts_with(t("SSH terminal · Open SFTP")));
-    snapshot.terminal = false;
+    snapshot.connection = MenuConnection::Connected(Uuid::new_v4());
     snapshot.grant = Some(Uuid::new_v4());
     assert!(snapshot.label().contains(t("Revoke access")));
     let newer = MenuServer {
-        generation: Uuid::new_v4(),
+        connection: MenuConnection::Connected(Uuid::new_v4()),
         session: snapshot.session.clone(),
         target: snapshot.target.clone(),
         title: snapshot.title.clone(),
@@ -374,4 +373,33 @@ async fn agent_context_menu_opens_servers_without_granting_access(cx: &mut gpui:
         );
         assert!(panel.read(cx).grants.is_empty());
     });
+}
+
+#[gpui::test]
+async fn offline_menu_binds_saved_profiles_without_exposing_them_to_the_model(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_workspace, panel, registry, _temp, cx) = connection::test_server_panel(cx).await;
+    let host = Host::parse("deploy@dev.example").expect("valid");
+    let temporary = Host::parse("demo@temp.example").expect("valid");
+    registry.update(cx, |registry, _| registry.catalog.hosts.push(host.clone()));
+    panel.update(cx, |panel, _| panel.temporary.push(temporary.clone()));
+    let thread = panel.entity_id();
+    let snapshot = |id, cx: &gpui::VisualTestContext| {
+        panel.read_with(cx, |panel, cx| MenuServer::current(panel, id, thread, cx))
+    };
+    assert!(snapshot(temporary.id, cx).is_none());
+    let saved = snapshot(host.id, cx).expect("saved host must be selectable before connecting");
+    assert!(saved.label().contains(&host.target()));
+    assert!(saved.grant.is_none());
+    panel.read_with(cx, |panel, _| {
+        assert!(panel.pending.is_empty() && panel.links.is_empty());
+        assert!(listed_servers(panel, thread).is_empty());
+    });
+    registry.update(cx, |registry, _| {
+        for saved in &mut registry.catalog.hosts {
+            saved.revision = Uuid::new_v4();
+        }
+    });
+    assert!(snapshot(host.id, cx).is_some_and(|current| current != saved));
 }

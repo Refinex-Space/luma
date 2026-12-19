@@ -273,7 +273,13 @@ impl PasswordProxy {
         >,
         executor: BackgroundExecutor,
     ) -> Result<Self> {
-        let temp_dir = tempfile::Builder::new().prefix("zed-askpass").tempdir()?;
+        let mut directory = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            directory.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let temp_dir = directory.prefix("zed-askpass").tempdir()?;
         let askpass_socket = temp_dir.path().join("askpass.sock");
         let current_exec =
             std::env::current_exe().context("Failed to determine current zed executable path.")?;
@@ -622,6 +628,24 @@ fn find_gpg_program() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn askpass_socket_directory_is_private(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        use std::os::unix::fs::PermissionsExt as _;
+        let proxy = PasswordProxy::new(
+            Box::new(|_| Task::ready(ControlFlow::Break(()))),
+            cx.executor().clone(),
+        )
+        .await
+        .expect("create proxy");
+        let directory = proxy.askpass_script_path.parent().expect("proxy directory");
+        assert_eq!(
+            directory.metadata().expect("metadata").permissions().mode() & 0o077,
+            0
+        );
+    }
 
     #[gpui::test]
     async fn dropping_password_request_cancels_prompt(cx: &mut TestAppContext) {

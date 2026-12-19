@@ -116,7 +116,7 @@ async fn build_terminal(
     let (session, mut args, env) = match shared {
         Some(args) => (None, args, Default::default()),
         None => {
-            let session = Session::prepare(host, owner, false, cx).await?;
+            let session = Session::prepare(host, owner, transport::Login::Terminal, cx).await?;
             ensure!(
                 panel.read_with(cx, |panel, cx| panel.starting(generation, cx))?,
                 "SSH session has ended"

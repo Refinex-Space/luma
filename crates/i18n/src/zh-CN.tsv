@@ -5540,11 +5540,13 @@ excluded	项已排除
 items	项
 items found	项已发现
 need attention	项待处理
-Enter manually	手动输入
 Group and routing	分组与路由
 Select your default OpenSSH config with at least one host alias.	请选择包含主机别名的用户默认 SSH 配置文件。
-Use saved SSH password?	使用已保存的 SSH 密码？
-Use saved password	使用已保存的密码
+Remember password after login	登录成功后记住密码
+Use saved password when available	有已保存的密码时自动使用
+Could not confirm SSH login. Password not saved.	未能确认 SSH 登录成功，密码未保存。
+Could not read the saved password. Enter it to connect.	无法读取已保存的密码，请手动输入。
+Saved password rejected. Enter the current password.	服务器拒绝了已保存的密码，请输入当前密码。
 Affected servers will disconnect and their saved passwords will be removed.	受影响的服务器将断开连接，并清除之前保存的密码。
 Change the inherited route?	更改继承的连接路由？
 Choose a valid group name	请输入有效的分组名称
@@ -5558,7 +5560,10 @@ Group no longer exists	分组已不存在
 Move to group	移动到分组
 New group	新建分组
 New server in this group	在此分组新建服务器
-No SSH servers connected	尚未连接 SSH 服务器
+No saved or connected servers	暂无已保存或已连接的服务器
+Loading servers…	正在加载服务器…
+Connect and add	连接并添加
+Could not connect to SFTP. No Agent access was granted.	无法连接 SFTP，未向 Agent 授权。
 Open Servers Panel	打开服务器面板
 Optional jump chain or proxy	跳板链或代理（可选）
 SSH Servers	SSH 服务器
