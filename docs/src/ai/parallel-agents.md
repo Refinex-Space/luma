@@ -11,10 +11,10 @@ Open the Threads Sidebar with {#kb multi_workspace::ToggleWorkspaceSidebar}.
 
 ## Agentic workspace {#agentic-workspace}
 
-Choose **Layout → Agentic** in the title bar or run {#action workspace::UseAgenticLayout}. The left sidebar lists your projects and threads. Select **Files** at the top right to open the file tree. The adjacent **…** menu gives you access to Git, the outline, the database panel and project search.
+Choose **Layout → Agentic** in the title bar or run {#action workspace::UseAgenticLayout}. The left sidebar lists your projects and threads. Use **View editor** to open the third column. Its empty page lists the available tools, including **Files**, Git, the outline, databases, servers, project search and **New browser tab**. After you open a tab, select **Tool Windows** in the column header to switch tools.
 
 1. Select a thread or choose **New Thread**. Use the arrow beside it to choose Luma Agent, a terminal or an available external agent. The **+** beside a project starts a thread in that project. The shortcuts below the composer add to your draft. You decide when to send it.
-2. Select the current file in the conversation header or open a file from the tree to show the editor. The file tree stays on the right when space permits. In smaller windows it opens temporarily over the workspace. Drag a divider to resize a pane. Double-click it to reset the split.
+2. Open a file from the tree or [browse a running site](../browser.md). The file tree stays on the right when space permits. In smaller windows it opens temporarily over the workspace. Drag a divider to resize a pane. Double-click it to reset the split.
 3. Choose **Review Changes** to inspect edits tracked in the conversation. Changes may include manual edits. **Mark as viewed** records reading progress in the open review without accepting or rejecting edits. Editing a file clears its viewed status.
 4. Use **Focus conversation** to put the editor away. In narrow windows the sidebar collapses first, then the editor takes the full width. Choose **Back to Conversation** to return.
 

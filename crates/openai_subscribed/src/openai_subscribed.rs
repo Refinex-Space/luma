@@ -226,6 +226,10 @@ impl State {
         }
     }
 
+    pub fn quota_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
     pub fn is_authenticated(&self) -> bool {
         self.credentials.is_some()
     }
@@ -696,6 +700,156 @@ fn codex_extra_headers(
         header_pairs.push((HeaderName::from_static("thread-id"), value));
     }
     CustomHeaders::new(header_pairs)
+}
+
+/// The subscription is managed by Luma, independently of any Codex CLI login.
+pub fn account_quota(
+    state: &Entity<State>,
+    cx: &mut gpui::App,
+) -> Task<Result<language_model::AccountQuota, SubscriptionError>> {
+    let generation = state.read(cx).auth_generation;
+    let state = state.downgrade();
+    cx.spawn(async move |cx| {
+        let timeout = cx.background_executor().timer(Duration::from_secs(8));
+        let request = async {
+            let client = state
+                .read_with(&*cx, |state, _| {
+                    (state.auth_generation == generation).then(|| state.http_client.clone())
+                })
+                .ok()
+                .flatten()
+                .ok_or(SubscriptionError::SessionChanged)?;
+            let credentials = get_fresh_credentials(&state, &client, cx).await?;
+            let result = fetch_quota(client.as_ref(), &credentials).await;
+            if state.read_with(&*cx, |state, _| state.auth_generation).ok() != Some(generation) {
+                return Err(SubscriptionError::SessionChanged);
+            }
+            result
+        };
+        futures::select_biased! {
+            result = request.fuse() => result,
+            _ = timeout.fuse() => Err(SubscriptionError::TimedOut),
+        }
+    })
+}
+
+async fn fetch_quota(
+    client: &dyn HttpClient,
+    credentials: &CodexCredentials,
+) -> Result<language_model::AccountQuota, SubscriptionError> {
+    use smol::io::AsyncReadExt as _;
+    const MAX_BODY: u64 = 128 * 1024;
+    let mut builder = HttpRequest::builder()
+        .method(Method::GET)
+        .uri("https://chatgpt.com/backend-api/wham/usage")
+        .header("Accept", "application/json")
+        .header("Cache-Control", "no-store")
+        .header(
+            "Authorization",
+            format!("Bearer {}", credentials.access_token),
+        );
+    if let Some(id) = credentials
+        .account_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+    {
+        builder = builder.header("ChatGPT-Account-Id", id);
+    }
+    let request = builder
+        .body(AsyncBody::default())
+        .map_err(|_| SubscriptionError::SessionExpired)?;
+    let response = client
+        .send(request)
+        .await
+        .map_err(|_| SubscriptionError::Connection)?;
+    if !response.status().is_success() {
+        return Err(SubscriptionError::Http(response.status()));
+    }
+    let mut body = Vec::new();
+    response
+        .into_body()
+        .take(MAX_BODY + 1)
+        .read_to_end(&mut body)
+        .await
+        .map_err(|_| SubscriptionError::ResponseRead)?;
+    if body.len() as u64 > MAX_BODY {
+        return Err(SubscriptionError::InvalidResponse);
+    }
+    parse_quota(&body, credentials.account_id.as_deref())
+}
+
+fn parse_quota(
+    body: &[u8],
+    account: Option<&str>,
+) -> Result<language_model::AccountQuota, SubscriptionError> {
+    let payload: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| SubscriptionError::InvalidResponse)?;
+    if !payload.is_object() {
+        return Err(SubscriptionError::InvalidResponse);
+    }
+    if let (Some(expected), Some(actual)) = (account, payload["account_id"].as_str())
+        && !expected.is_empty()
+        && expected != actual
+    {
+        return Err(SubscriptionError::SessionChanged);
+    }
+    let label = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 64
+                    && value
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || " _.-+".contains(ch))
+            })
+            .map(str::to_owned)
+    };
+    let credits = &payload["credits"]["balance"];
+    let mut quota = language_model::AccountQuota {
+        plan: label(&payload["plan_type"]),
+        exhausted: payload["rate_limit"]["limit_reached"] == true
+            || payload["rate_limit"]["allowed"] == false,
+        credits: credits
+            .as_f64()
+            .or_else(|| credits.as_str()?.parse().ok())
+            .filter(|balance| balance.is_finite()),
+        unlimited_credits: payload["credits"]["unlimited"] == true,
+        ..Default::default()
+    };
+    let mut push_windows = |limit: &serde_json::Value, name: Option<String>| {
+        for key in ["primary_window", "secondary_window"] {
+            let window = &limit[key];
+            let Some(used_percent) = window["used_percent"]
+                .as_f64()
+                .filter(|used| (0.0..=100.0).contains(used))
+            else {
+                continue;
+            };
+            quota.windows.push(language_model::QuotaWindow {
+                name: name.clone(),
+                used_percent,
+                duration_seconds: window["limit_window_seconds"]
+                    .as_u64()
+                    .filter(|seconds| *seconds > 0),
+                resets_at: window["reset_at"]
+                    .as_i64()
+                    .filter(|timestamp| *timestamp > 0),
+            });
+        }
+    };
+    push_windows(&payload["rate_limit"], None);
+    if let Some(items) = payload["additional_rate_limits"].as_array() {
+        for item in items.iter().take(5) {
+            if let Some(name) =
+                label(&item["limit_name"]).or_else(|| label(&item["metered_feature"]))
+            {
+                push_windows(&item["rate_limit"], Some(name));
+            }
+        }
+    }
+    Ok(quota)
 }
 
 #[derive(Deserialize)]
@@ -1461,6 +1615,130 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn subscription_request_sends_image_bytes_with_text() -> Result<()> {
+        use language_model::{
+            LanguageModelImage, LanguageModelImageExt, LanguageModelRequestMessage, MessageContent,
+            Role,
+        };
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let image =
+            LanguageModelImage::from_base64_image(png, "image/png")?.context("test image")?;
+        let expected = image.to_base64_url();
+        let request = codex_responses_request(
+            &ChatGptModel::Gpt55,
+            LanguageModelRequest {
+                messages: vec![LanguageModelRequestMessage {
+                    role: Role::User,
+                    content: vec![
+                        MessageContent::Text("Describe this".into()),
+                        MessageContent::Image(image),
+                    ],
+                    cache: false,
+                    reasoning_details: None,
+                }],
+                ..Default::default()
+            },
+        )?;
+        let wire = serde_json::to_value(request)?;
+        let content = wire
+            .pointer("/input/0/content")
+            .and_then(|value| value.as_array())
+            .context("user content")?;
+        assert!(
+            content
+                .iter()
+                .any(|item| item["type"] == "input_text" && item["text"] == "Describe this")
+        );
+        assert!(
+            content
+                .iter()
+                .any(|item| item["type"] == "input_image" && item["image_url"] == expected)
+        );
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn subscription_quota_is_bound_to_the_signed_in_account(cx: &mut TestAppContext) {
+        let http = FakeHttpClient::create(|request| async move {
+            assert_eq!(request.method(), Method::GET);
+            assert_eq!(
+                request.uri().to_string(),
+                "https://chatgpt.com/backend-api/wham/usage"
+            );
+            assert_eq!(
+                request
+                    .headers()
+                    .get("chatgpt-account-id")
+                    .and_then(|value| value.to_str().ok()),
+                Some("fixture")
+            );
+            assert!(request.headers().contains_key("authorization"));
+            Ok(http_client::Response::builder().status(200).body(AsyncBody::from(
+                serde_json::json!({
+                    "account_id":"fixture", "plan_type":"plus",
+                    "rate_limit":{"primary_window":{"used_percent":17,"limit_window_seconds":18000,"reset_at":1730947200},
+                                  "secondary_window":{"used_percent":0,"limit_window_seconds":604800}},
+                    "additional_rate_limits":[{"limit_name":"Review", "rate_limit":{"primary_window":{"used_percent":57.5}}}],
+                    "credits":{"balance":"1.50"}
+                }).to_string()))?)
+        });
+        let mut credentials = make_fresh_credentials();
+        credentials.account_id = Some("fixture".into());
+        let state = make_state(http, Some(credentials), cx);
+        let quota = cx
+            .update(|cx| account_quota(&state, cx))
+            .await
+            .expect("reported quota");
+        assert_eq!(quota.plan.as_deref(), Some("plus"));
+        assert_eq!(quota.windows.len(), 3);
+        assert_eq!(
+            quota.windows.first().and_then(|window| window.resets_at),
+            Some(1730947200)
+        );
+        assert_eq!(
+            quota
+                .windows
+                .last()
+                .and_then(|window| window.name.as_deref()),
+            Some("Review")
+        );
+        assert_eq!(quota.credits, Some(1.5));
+        let stale = cx.update(|cx| account_quota(&state, cx));
+        state
+            .update(cx, |state, cx| state.sign_out(cx))
+            .await
+            .expect("sign out");
+        assert_eq!(stale.await, Err(SubscriptionError::SessionChanged));
+    }
+
+    #[test]
+    fn subscription_quota_ignores_invalid_fields_and_rejects_other_accounts() -> Result<()> {
+        let body = br#"{"account_id":"a","plan_type":"pro","rate_limit":{"limit_reached":true,"primary_window":{"used_percent":-5},"secondary_window":{"used_percent":140}},"credits":{"balance":"nan"}}"#;
+        assert_eq!(
+            parse_quota(body, Some("b")),
+            Err(SubscriptionError::SessionChanged)
+        );
+        let quota = parse_quota(body, Some("a"))?;
+        assert!(quota.exhausted && quota.windows.is_empty() && quota.credits.is_none());
+        assert_eq!(
+            parse_quota(b"not json", None),
+            Err(SubscriptionError::InvalidResponse)
+        );
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn subscription_quota_times_out_without_interrupting_chat(cx: &mut TestAppContext) {
+        let client = FakeHttpClient::create(|_| futures::future::pending());
+        let state = make_state(client, Some(make_fresh_credentials()), cx);
+        let pending = cx.update(|cx| account_quota(&state, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(9));
+        assert_eq!(pending.await, Err(SubscriptionError::TimedOut));
+        assert!(state.read_with(cx, |state, _| state.is_authenticated()));
+    }
 
     #[gpui::test]
     async fn test_concurrent_refresh_deduplicates(cx: &mut TestAppContext) {

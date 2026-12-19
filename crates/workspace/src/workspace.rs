@@ -3007,6 +3007,7 @@ impl Workspace {
         });
 
         cx.emit(Event::PanelAdded(any_panel));
+        self.refresh_agent_tool_rows(cx);
         if T::persistent_name() == agent_workspace::AGENT_PANEL {
             cx.defer_in(window, |workspace, window, cx| {
                 workspace.restore_agent_mode(window, cx)
@@ -3026,6 +3027,7 @@ impl Workspace {
         for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
             dock.update(cx, |dock, cx| dock.remove_panel(panel, window, cx));
         }
+        self.refresh_agent_tool_rows(cx);
     }
 
     pub fn status_bar(&self) -> &Entity<StatusBar> {

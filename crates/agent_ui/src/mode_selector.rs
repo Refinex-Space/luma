@@ -4,11 +4,11 @@ use agent_servers::AgentServer;
 
 use fs::Fs;
 use gpui::{Context, Entity, WeakEntity, Window, prelude::*};
+use language_model_selector::selector_trigger;
 
 use std::{rc::Rc, sync::Arc};
 use ui::{
-    Button, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, PopoverMenuHandle, Tooltip,
-    prelude::*,
+    ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*,
 };
 
 use crate::{CycleModeSelector, ToggleProfileSelector, ui::documentation_aside_side};
@@ -99,6 +99,13 @@ impl ModeSelector {
             for mode in all_modes {
                 let is_selected = &mode.value == &current_mode;
                 let entry = ContextMenuEntry::new(mode.name.clone())
+                    .icon(IconName::AgentHand)
+                    .icon_size(IconSize::Medium)
+                    .icon_color(if is_selected {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    })
                     .toggleable(IconPosition::End, is_selected);
 
                 let entry = if let Some(description) = &mode.description {
@@ -142,17 +149,17 @@ impl Render for ModeSelector {
 
         let this = cx.weak_entity();
 
-        let icon = if self.menu_handle.is_deployed() {
-            IconName::ChevronUp
-        } else {
-            IconName::ChevronDown
-        };
-
-        let trigger_button = Button::new("mode-selector-trigger", current_mode_name)
-            .label_size(LabelSize::Small)
-            .color(Color::Muted)
-            .end_icon(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
-            .disabled(self.setting_mode);
+        let trigger_button = selector_trigger(
+            "mode-selector-trigger",
+            current_mode_name.clone(),
+            Icon::new(IconName::AgentHand).color(Color::Muted),
+            self.menu_handle.is_deployed(),
+            px(128.),
+            cx,
+        )
+        .aria_description(ui::t("Change Mode"))
+        .when(self.setting_mode, |button| button.opacity(0.6))
+        .disabled(self.setting_mode);
 
         PopoverMenu::new("mode-selector")
             .trigger_with_tooltip(
@@ -161,6 +168,8 @@ impl Render for ModeSelector {
                     move |_window, cx| {
                         v_flex()
                             .gap_1()
+                            .max_w(rems(24.))
+                            .child(Label::new(current_mode_name.clone()).line_clamp(3))
                             .child(
                                 h_flex()
                                     .gap_2()

@@ -5,6 +5,7 @@ mod inspector;
 
 use agent::browser::{BrowserShare, trusted_project};
 use anyhow::{Context as _, Result, ensure};
+use controls::{Layout, PageHistory};
 use editor::{Editor, SelectionEffects, scroll::Autoscroll};
 use engine::{Engine, Session};
 use futures::channel::oneshot;
@@ -51,9 +52,12 @@ pub fn init(cx: &mut App) {
                 open(workspace, session.clone(), String::new(), window, cx);
             })
             .register_action(move |workspace, _: &ReopenClosedTab, window, cx| {
-                let url = recent.closed.borrow_mut().pop();
-                if let Some(url) = url {
-                    open(workspace, recent.clone(), url, window, cx);
+                let active = workspace
+                    .active_item_as::<Browser>(cx)
+                    .map(|tab| tab.read(cx).engine.session.clone());
+                if let Some((session, url)) = recent.reopen(active) {
+                    session.notify_tabs(cx);
+                    open(workspace, session, url, window, cx);
                 }
             })
             .register_action(
@@ -134,6 +138,7 @@ fn open_preview(
                 anyhow::Ok(generation)
             })?;
             workspace.update(cx, |workspace, cx| {
+                workspace.show_agent_editor(window, cx);
                 workspace.add_item_to_active_pane(Box::new(tab.clone()), None, false, window, cx);
             });
             Ok((tab.downgrade(), receiver, generation))
@@ -179,6 +184,7 @@ fn open(
 ) {
     let owner = cx.weak_entity();
     let tab = cx.new(|cx| Browser::new(owner, session, url, window, cx));
+    workspace.show_agent_editor(window, cx);
     workspace.add_item_to_active_pane(Box::new(tab), None, true, window, cx);
 }
 
@@ -188,24 +194,36 @@ fn address(input: &str) -> Result<String> {
         !input.is_empty() && input.len() <= 8192 && !input.chars().any(char::is_control),
         t("Invalid browser address")
     );
-    let site = input.split('/').next().unwrap_or_default();
-    let local = site == "localhost"
-        || site.starts_with("localhost:")
+    ensure!(
+        !input.starts_with(['/', '\\']) && !input.starts_with("./") && !input.starts_with("../"),
+        t("Invalid browser address")
+    );
+    // The route may contain a nested URL or a private document name, neither
+    // of which should change how the host is classified or reach a search engine.
+    let site = input.split(['/', '?', '#']).next().unwrap_or_default();
+    let route = input.strip_prefix(site).unwrap_or_default();
+    let host = site.split(':').next().unwrap_or_default();
+    let local = host.eq_ignore_ascii_case("localhost")
         || site.starts_with('[')
-        || site
-            .split(':')
-            .next()
-            .is_some_and(|host| host.parse::<std::net::Ipv4Addr>().is_ok());
-    let url = if input.contains("://") {
+        || host.parse::<std::net::Ipv4Addr>().is_ok();
+    let single_label_route = !site.is_empty()
+        && !site.contains(':')
+        && !route.is_empty()
+        && !route
+            .trim_start_matches(['?', '#'])
+            .starts_with(char::is_whitespace);
+    let url = if site.ends_with(':') && route.starts_with("//") {
         Url::parse(input)?
-    } else if !input.contains(char::is_whitespace) && (local || site.contains('.')) {
+    } else if local
+        || (!site.contains(char::is_whitespace) && (site.contains('.') || single_label_route))
+    {
         Url::parse(&format!(
             "{}://{input}",
             if local { "http" } else { "https" }
         ))?
     } else {
         ensure!(
-            !site.contains(':'),
+            !site.contains(':') && !input.contains("://"),
             t("Only HTTP and HTTPS addresses are supported")
         );
         Url::parse_with_params("https://duckduckgo.com/", [("q", input)])?
@@ -230,6 +248,7 @@ fn field(hint: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
 
 enum Reply {
     Tool(oneshot::Sender<Result<Value>>),
+    DraftScreenshot(DraftScreenshot),
     Pick,
     RefreshTarget,
     Markers,
@@ -240,6 +259,36 @@ enum Reply {
     Authorize,
     Hover(Point<Pixels>),
     Viewport,
+}
+
+struct DraftScreenshot {
+    target: gpui::EntityId,
+    generation: u64,
+    revision: u64,
+    url: String,
+}
+
+impl DraftScreenshot {
+    fn data<'a>(
+        &self,
+        result: &'a Value,
+        url: &str,
+        generation: u64,
+        revision: u64,
+        visible: bool,
+    ) -> Result<&'a str> {
+        ensure!(
+            visible
+                && self.generation == generation
+                && self.revision == revision
+                && self.url == url,
+            t("Browser tab or conversation changed. Capture the page again.")
+        );
+        result["data"]
+            .as_str()
+            .filter(|data| !data.is_empty())
+            .context(t("Cannot capture this page."))
+    }
 }
 
 struct Browser {
@@ -261,7 +310,7 @@ struct Browser {
     scale: f32,
     hidden: bool,
     ack: bool,
-    more: bool,
+    layout: Layout,
     finding: bool,
     matches: String,
     inspecting: bool,
@@ -275,7 +324,7 @@ struct Browser {
     offset: Point<Pixels>,
     hover_rect: Value,
     hover_point: Option<Point<Pixels>>,
-    copied: Option<Task<()>>,
+    copied: Option<(&'static str, Task<()>)>,
     cursor: String,
     marked: String,
     anchor: Option<Point<Pixels>>,
@@ -286,11 +335,12 @@ struct Browser {
     diagnostics: Option<Value>,
     context: Option<String>,
     popup: Option<String>,
-    history: Option<Vec<Value>>,
+    history: Option<PageHistory>,
     history_query: Entity<Editor>,
     serial: u64,
     pending: HashMap<u64, Reply>,
     generation: u64,
+    capture_revision: u64,
     share: Option<BrowserShare>,
     external: bool,
     previewing: bool,
@@ -326,7 +376,7 @@ impl Browser {
             scale: window.scale_factor().clamp(1., 2.),
             hidden: false,
             ack: false,
-            more: false,
+            layout: Layout::Stacked,
             finding: false,
             matches: String::new(),
             inspecting: false,
@@ -356,6 +406,7 @@ impl Browser {
             serial: 0,
             pending: HashMap::new(),
             generation: 0,
+            capture_revision: 0,
             share: None,
             external: false,
             previewing: false,
@@ -363,23 +414,47 @@ impl Browser {
             endpoint: String::new(),
         };
         cx.on_release(|this, cx| {
-            if !this.url.is_empty() {
-                let mut recent = this.engine.session.closed.borrow_mut();
-                if recent.len() >= 16 {
-                    recent.remove(0);
-                }
-                recent.push(this.url.clone());
-            }
             this.engine.tabs.borrow_mut().remove(&this.id);
+            if !this.url.is_empty() {
+                this.engine.session.remember(std::mem::take(&mut this.url));
+                this.engine.session.notify_tabs(cx);
+            }
             this.engine.send(this.id, json!({"op":"close"})).log_err();
             if let Some(frame) = this.frame.take() {
                 cx.drop_image(frame, None);
             }
         })
         .detach();
-        for editor in [&this.comment, &this.history_query] {
-            cx.subscribe(editor, |_, _, event, cx| {
+        let address = this.address.focus_handle(cx);
+        cx.on_focus(&address, window, |_, _, cx| cx.notify())
+            .detach();
+        cx.on_blur(&address, window, |_, _, cx| cx.notify())
+            .detach();
+        // Returning to the same URL or tab must not revive an old capture.
+        cx.on_blur(&this.focus, window, |this, _, _| this.capture_revision += 1)
+            .detach();
+        cx.observe_window_activation(window, |this, window, _| {
+            if !window.is_window_active() {
+                this.capture_revision += 1;
+            }
+        })
+        .detach();
+        for editor in [
+            &this.address,
+            &this.comment,
+            &this.history_query,
+            &this.find,
+        ] {
+            cx.subscribe(editor, |this, editor, event, cx| {
                 if matches!(event, editor::EditorEvent::Edited { .. }) {
+                    if editor == this.history_query
+                        && let Some(history) = &mut this.history
+                    {
+                        history.reset();
+                    }
+                    if editor == this.find {
+                        this.matches.clear();
+                    }
                     cx.notify();
                 }
             })
@@ -410,6 +485,9 @@ impl Browser {
         }
     }
     fn op(&mut self, op: &str) {
+        if matches!(op, "back" | "forward") {
+            self.capture_revision += 1;
+        }
         self.send(json!({"op":op}));
     }
     fn request(&mut self, mut message: Value, reply: Reply) -> Result<()> {
@@ -428,6 +506,7 @@ impl Browser {
         }
     }
     fn navigate(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_revision += 1;
         self.status.clear();
         self.history = None;
         self.address
@@ -441,6 +520,24 @@ impl Browser {
             Ok(url) => self.navigate(url, window, cx),
             Err(error) => self.status = error.to_string(),
         }
+        cx.notify();
+    }
+    fn is_blank(&self) -> bool {
+        self.url.is_empty()
+            && self.frame.is_none()
+            && !self.previewing
+            && self.state["loading"] != true
+    }
+    fn show_copied(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            })
+            .log_err();
+        });
+        self.copied = Some((message, task));
         cx.notify();
     }
     fn disconnected(&mut self, cx: &mut Context<Self>) {
@@ -514,11 +611,16 @@ impl Browser {
             }
             "state" => {
                 let url = data["url"].as_str().unwrap_or_default();
+                if url != self.url || data["loading"] == true {
+                    self.capture_revision += 1;
+                }
                 if !url.is_empty() && self.url != url {
                     self.url = url.into();
-                    self.address.update(cx, |editor, cx| {
-                        editor.set_text(self.url.clone(), window, cx)
-                    });
+                    if !self.address.focus_handle(cx).is_focused(window) {
+                        self.address.update(cx, |editor, cx| {
+                            editor.set_text(self.url.clone(), window, cx)
+                        });
+                    }
                 }
                 if data["zoom"] != self.state["zoom"] {
                     self.highlight(None);
@@ -535,6 +637,7 @@ impl Browser {
                 cx.emit(ItemEvent::UpdateTab);
             }
             "document" => {
+                self.capture_revision += 1;
                 self.target = Value::Null;
                 self.notes.clear();
                 self.diagnostics = None;
@@ -557,10 +660,8 @@ impl Browser {
                     .as_u64()
                     .and_then(|key| self.pending.remove(&key));
                 let result = if event == "error" {
-                    Err(anyhow::anyhow!(
-                        "{}",
-                        data["message"].as_str().unwrap_or("Browser error")
-                    ))
+                    let message = data["message"].as_str().unwrap_or("Browser error");
+                    Err(anyhow::anyhow!("{}", t(message)))
                 } else {
                     Ok(data["result"].take())
                 };
@@ -582,6 +683,9 @@ impl Browser {
                         self.reset_share();
                     }
                     self.status = error.to_string();
+                    if self.url.is_empty() && self.focus.is_focused(window) {
+                        window.focus(&self.address.focus_handle(cx), cx);
+                    }
                 } else if let Ok(result) = result {
                     if !matches!(
                         reply,
@@ -592,6 +696,13 @@ impl Browser {
                         self.status.clear();
                     }
                     match reply {
+                        Some(Reply::DraftScreenshot(capture)) => {
+                            self.status = match self.append_screenshot(capture, &result, window, cx)
+                            {
+                                Ok(()) => t("Added to the Agent draft").into(),
+                                Err(error) => error.to_string(),
+                            };
+                        }
                         Some(Reply::Markers) => {
                             for marker in result.as_array().into_iter().flatten() {
                                 if marker["ref"] == self.target["ref"] && !self.target.is_null() {
@@ -653,30 +764,15 @@ impl Browser {
                 self.anchor = None;
                 self.highlight(None);
             }
-            "history" => {
-                self.history = Some(
-                    data["entries"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .rev()
-                        .cloned()
-                        .collect(),
-                );
+            "history" if !self.hidden => {
+                self.history = Some(PageHistory::new(data["entries"].take()));
                 self.history_query
                     .update(cx, |editor, cx| editor.set_text("", window, cx));
                 window.focus(&self.history_query.focus_handle(cx), cx);
             }
             "copied" => {
                 self.status.clear();
-                self.copied = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
-                    this.update(cx, |this, cx| {
-                        this.copied = None;
-                        cx.notify();
-                    })
-                    .log_err();
-                }));
+                self.show_copied(t("Screenshot copied"), cx);
             }
             "activity" => {
                 self.activity = data["action"].as_str().unwrap_or_default().into();
@@ -895,6 +991,70 @@ impl Browser {
         })
         .detach();
     }
+    fn can_capture_for_draft(&self) -> bool {
+        !self.hidden
+            && !self.url.is_empty()
+            && self.frame.is_some()
+            && self.state["loading"] == false
+            && !self
+                .pending
+                .values()
+                .any(|reply| matches!(reply, Reply::DraftScreenshot(_)))
+    }
+
+    fn capture_for_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_capture_for_draft() {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        match agent_ui::browser_image_target(&workspace, cx) {
+            Ok(target) => {
+                window.focus(&self.focus, cx);
+                self.status.clear();
+                self.run(
+                    json!({"action":"screenshot","copyVisible":true}),
+                    Reply::DraftScreenshot(DraftScreenshot {
+                        target,
+                        generation: self.generation,
+                        revision: self.capture_revision,
+                        url: self.url.clone(),
+                    }),
+                );
+            }
+            Err(error) => self.status = error.to_string(),
+        }
+        cx.notify();
+    }
+
+    fn append_screenshot(
+        &self,
+        capture: DraftScreenshot,
+        result: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let workspace = self.workspace.upgrade().context(t(
+            "Browser tab or conversation changed. Capture the page again.",
+        ))?;
+        let visible = self.can_capture_for_draft()
+            && window.is_window_active()
+            && self.focus.is_focused(window)
+            && workspace
+                .read(cx)
+                .active_item(cx)
+                .is_some_and(|item| item.item_id() == cx.entity_id());
+        let data = capture.data(
+            result,
+            &self.url,
+            self.generation,
+            self.capture_revision,
+            visible,
+        )?;
+        agent_ui::append_browser_image(&workspace, capture.target, data, window, cx)
+    }
+
     fn draft(&mut self, diagnostics: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
@@ -1090,6 +1250,7 @@ impl Item for Browser {
         })))
     }
     fn deactivated(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.capture_revision += 1;
         self.hidden = true;
         self.op("hide");
     }
@@ -1119,6 +1280,83 @@ mod tests {
         ] {
             assert!(address(input).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn local_routes_with_queries_stay_on_the_development_server() -> Result<()> {
+        for (input, expected) in [
+            ("localhost?debug=1", "http://localhost/?debug=1"),
+            ("LOCALHOST:5173#preview", "http://localhost:5173/#preview"),
+            ("127.0.0.1#section", "http://127.0.0.1/#section"),
+            (
+                "localhost:3000/login?next=https://example.org/",
+                "http://localhost:3000/login?next=https://example.org/",
+            ),
+            ("[::1]:8080/app#preview", "http://[::1]:8080/app#preview"),
+        ] {
+            assert_eq!(address(input)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intranet_routes_never_become_search_queries() -> Result<()> {
+        for (input, expected) in [
+            (
+                "intranet?doc=private.pdf",
+                "https://intranet/?doc=private.pdf",
+            ),
+            ("intranet#report.v1", "https://intranet/#report.v1"),
+            ("intranet/team/report", "https://intranet/team/report"),
+            (
+                "team-wiki/docs?q=weekly#notes",
+                "https://team-wiki/docs?q=weekly#notes",
+            ),
+            ("intranet/staff/Team A", "https://intranet/staff/Team%20A"),
+        ] {
+            assert_eq!(address(input)?, expected);
+        }
+        for path in [
+            "/team/report",
+            "//intranet/team",
+            r"\\intranet\team",
+            "/team?doc=private.pdf",
+        ] {
+            assert!(address(path).is_err());
+        }
+        assert_eq!(
+            address("how to use CSS?")?,
+            "https://duckduckgo.com/?q=how+to+use+CSS%3F"
+        );
+        assert_eq!(
+            address("C# basics")?,
+            "https://duckduckgo.com/?q=C%23+basics"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn draft_screenshot_requires_the_same_visible_page_and_access() -> Result<()> {
+        let capture = DraftScreenshot {
+            target: gpui::EntityId::from(7),
+            generation: 2,
+            revision: 5,
+            url: "http://localhost:5173/example".into(),
+        };
+        let result = json!({"data": "image-data"});
+        let page = capture.url.as_str();
+        assert_eq!(capture.data(&result, page, 2, 5, true)?, "image-data");
+        assert!(capture.data(&result, page, 2, 6, true).is_err());
+        assert!(capture.data(&result, page, 3, 5, true).is_err());
+        assert!(capture.data(&result, page, 2, 5, false).is_err());
+        assert!(
+            capture
+                .data(&result, "http://localhost:5173/other", 2, 5, true)
+                .is_err()
+        );
+        assert!(capture.data(&json!({"data":""}), page, 2, 5, true).is_err());
+        assert!(capture.data(&json!({}), page, 2, 5, true).is_err());
         Ok(())
     }
 

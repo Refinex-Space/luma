@@ -159,6 +159,27 @@ impl LanguageModelProvider for OpenAiSubscribedProvider {
         self.state.read(cx).is_authenticated()
     }
 
+    fn quota_generation(&self, cx: &App) -> Option<u64> {
+        Some(self.state.read(cx).quota_generation())
+    }
+
+    fn account_quota(
+        &self,
+        cx: &mut App,
+    ) -> Task<Result<language_model::AccountQuota, language_model::QuotaError>> {
+        use language_model::QuotaError;
+        let request = openai_subscribed::account_quota(&self.state, cx);
+        cx.spawn(async move |_| {
+            request.await.map_err(|error| match error {
+                SubscriptionError::Http(StatusCode::UNAUTHORIZED)
+                | SubscriptionError::NoCredentials
+                | SubscriptionError::SessionExpired => QuotaError::SignInRequired,
+                SubscriptionError::TimedOut => QuotaError::TimedOut,
+                _ => QuotaError::Unavailable,
+            })
+        })
+    }
+
     fn authenticate(&self, cx: &mut App) -> Task<Result<(), AuthenticateError>> {
         if self.is_authenticated(cx) {
             return Task::ready(Ok(()));

@@ -1242,7 +1242,7 @@ fn appearance_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Buffer Font Family",
-                description: "Font family for user messages in the agent panel. Falls back to the regular buffer font family.",
+                description: "Font for messages and code. By default, messages use the Agent UI font and code uses the buffer font.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("agent_buffer_font_family"),
@@ -1251,7 +1251,8 @@ fn appearance_page() -> SettingsPage {
                             .theme
                             .agent_buffer_font_family
                             .as_ref()
-                            .or(settings_content.theme.buffer_font_family.as_ref())
+                            .or(settings_content.theme.agent_ui_font_family.as_ref())
+                            .or(settings_content.theme.ui_font_family.as_ref())
                     },
                     write: |settings_content, value, _| {
                         settings_content.theme.agent_buffer_font_family = value;
@@ -9637,7 +9638,9 @@ fn ai_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "External Agents".into(),
-                r#type: Default::default(),
+                r#type: crate::SubPageType::AgentCatalog(
+                    crate::pages::AgentCatalogKind::ExternalAgents,
+                ),
                 json_path: Some("agent_servers"),
                 description: Some(
                     "View, add, and remove agents connected through the Agent Client Protocol."
@@ -9658,6 +9661,8 @@ fn ai_page(cx: &App) -> SettingsPage {
                     "grok build",
                     "junie",
                     "opencode",
+                    "Plugins",
+                    "ACP Registry",
                 ],
                 in_json: false,
                 files: USER,
@@ -9665,12 +9670,20 @@ fn ai_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "MCP Servers".into(),
-                r#type: Default::default(),
+                r#type: crate::SubPageType::AgentCatalog(
+                    crate::pages::AgentCatalogKind::McpServers,
+                ),
                 json_path: Some("context_servers"),
                 description: Some(
                     "View, add, configure, and remove Model Context Protocol servers.".into(),
                 ),
-                search_aliases: &["context server", "mcp", "model context protocol"],
+                search_aliases: &[
+                    "context server",
+                    "mcp",
+                    "model context protocol",
+                    "Extensions",
+                    "MCP Plugins",
+                ],
                 in_json: false,
                 files: USER,
                 render: render_mcp_servers_page,
@@ -9684,7 +9697,7 @@ fn ai_page(cx: &App) -> SettingsPage {
         items.extend([
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Skills".into(),
-                r#type: Default::default(),
+                r#type: crate::SubPageType::AgentCatalog(crate::pages::AgentCatalogKind::Skills),
                 json_path: Some(zed_actions::AGENT_SKILLS_SETTINGS_PATH),
                 description: Some("View and manage agent skills installed globally or in project worktrees.".into()),
                 search_aliases: &["agent skill", "agent skills", "custom instructions", "skill", "skills"],
@@ -9715,10 +9728,10 @@ fn ai_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Tool Permissions".into(),
-                r#type: Default::default(),
+                r#type: crate::SubPageType::AgentCatalog(crate::pages::AgentCatalogKind::ToolPermissions),
                 json_path: Some("agent.tool_permissions"),
                 description: Some("Set up regex patterns to auto-allow, auto-deny, or always request confirmation, for specific tool inputs.".into()),
-                search_aliases: &[],
+                search_aliases: &["Always Allow", "Always Confirm", "Always Deny", "Default Permission", "Invalid rules"],
                 in_json: true,
                 files: USER,
                 render: render_tool_permissions_setup_page,

@@ -983,8 +983,13 @@ impl Pane {
             return None;
         }
 
-        let split = self.workspace.upgrade()?.read(cx).panes().len() > 1;
-        if !split && project.read(cx).visible_worktrees(cx).next().is_none() {
+        let workspace = self.workspace.upgrade()?;
+        let workspace = workspace.read(cx);
+        let split = workspace.panes().len() > 1;
+        let tools = workspace
+            .is_agent_mode()
+            .then(|| workspace.agent_editor_tools(window, cx));
+        if tools.is_none() && !split && project.read(cx).visible_worktrees(cx).next().is_none() {
             let welcome = self.welcome_page.get_or_insert_with(|| {
                 cx.new(|cx| {
                     crate::welcome::WelcomePage::new(self.workspace.clone(), true, window, cx)
@@ -1004,7 +1009,7 @@ impl Pane {
                 .any(|entry| history.paths_by_item.contains_key(&entry.item.id()))
         };
         Some(
-            crate::welcome::idle_actions(self.focus_handle.clone(), split, can_reopen, cx)
+            crate::welcome::idle_actions(self.focus_handle.clone(), split, can_reopen, tools, cx)
                 .into_any_element(),
         )
     }

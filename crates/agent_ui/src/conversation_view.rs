@@ -207,25 +207,94 @@ pub fn share_browser_tab(
     agent::browser::share(&thread, handler, cx)
 }
 
+fn focus_browser_draft(
+    workspace: &Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<Entity<ConversationView>> {
+    let conversation = browser_conversation(workspace, cx)?;
+    conversation.read(cx).browser_thread(workspace, cx)?;
+    if !workspace.read(cx).agent_conversation_visible() {
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.focus_panel::<AgentPanel>(window, cx)
+            })
+            .context(ui::t(
+                "Open an editable Agent conversation in this trusted local workspace.",
+            ))?;
+    }
+    anyhow::ensure!(
+        browser_conversation(workspace, cx)? == conversation,
+        ui::t("Open an editable Agent conversation in this trusted local workspace.")
+    );
+    Ok(conversation)
+}
+
+fn browser_image_editor(workspace: &Entity<Workspace>, cx: &App) -> Result<Entity<MessageEditor>> {
+    let conversation = browser_conversation(workspace, cx)?;
+    let view = conversation.read(cx);
+    let thread = view.browser_thread(workspace, cx)?;
+    anyhow::ensure!(
+        thread
+            .read(cx)
+            .session_capabilities
+            .read()
+            .supports_images(),
+        "{}",
+        crate::mention_set::unsupported_image_message()
+    );
+    view.browser_draft_editor(workspace, cx)
+}
+
+/// Capture the editor identity before requesting pixels from the browser process.
+pub fn browser_image_target(workspace: &Entity<Workspace>, cx: &App) -> Result<gpui::EntityId> {
+    Ok(browser_image_editor(workspace, cx)?.entity_id())
+}
+
+/// Adds an explicit user capture without reading the clipboard or submitting a message.
+pub fn append_browser_image(
+    workspace: &Entity<Workspace>,
+    target: gpui::EntityId,
+    base64_png: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    use base64::Engine as _;
+    let changed = ui::t("Browser tab or conversation changed. Capture the page again.");
+    let invalid = ui::t("Cannot capture this page.");
+    anyhow::ensure!(browser_image_target(workspace, cx)? == target, changed);
+    anyhow::ensure!(base64_png.len() <= 6 * 1024 * 1024, invalid);
+    let bytes = base64::prelude::BASE64_STANDARD
+        .decode(base64_png)
+        .map_err(|_| anyhow::anyhow!(invalid))?;
+    let (width, height) =
+        image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
+            .into_dimensions()
+            .map_err(|_| anyhow::anyhow!(invalid))?;
+    anyhow::ensure!(
+        (1..=2048).contains(&width) && (1..=2048).contains(&height),
+        invalid
+    );
+    focus_browser_draft(workspace, window, cx)?;
+    let editor = browser_image_editor(workspace, cx)?;
+    anyhow::ensure!(editor.entity_id() == target, changed);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes);
+    editor.update(cx, |editor, cx| {
+        let end = editor.editor().read(cx).buffer().read(cx).len(cx).0;
+        editor.set_cursor_offset(end, window, cx);
+        editor.paste_item(&ClipboardItem::new_image(&image), window, cx);
+    });
+    editor.focus_handle(cx).focus(window, cx);
+    Ok(())
+}
+
 pub fn append_browser_context(
     workspace: &Entity<Workspace>,
     context: &str,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
-    let conversation = browser_conversation(workspace, cx)?;
-    conversation.read(cx).browser_thread(workspace, cx)?;
-    workspace
-        .update(cx, |workspace, cx| {
-            workspace.focus_panel::<AgentPanel>(window, cx)
-        })
-        .context(ui::t(
-            "Open an editable Agent conversation in this trusted local workspace.",
-        ))?;
-    anyhow::ensure!(
-        browser_conversation(workspace, cx)? == conversation,
-        ui::t("Open an editable Agent conversation in this trusted local workspace.")
-    );
+    let conversation = focus_browser_draft(workspace, window, cx)?;
     conversation.update(cx, |view, cx| {
         view.append_browser_draft(workspace, context, window, cx)
     })
@@ -3206,6 +3275,7 @@ impl ConversationView {
         let id = self.thread_id;
         let owner = self.root_thread(cx)?.downgrade();
         Some(ContextMenuEntry::new(ui::t("Close Thread"))
+            .icon(IconName::Close)
             .disabled(self.as_connected()?.closing)
             .documentation_aside(crate::ui::documentation_aside_side(cx), |_| {
                 Label::new(ui::t("Keeps the thread in history. The agent may stop background terminals for this thread."))
@@ -4283,13 +4353,11 @@ impl ConversationView {
             .context(unavailable)
     }
 
-    fn append_browser_draft(
+    fn browser_draft_editor(
         &self,
         workspace: &Entity<Workspace>,
-        context: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Result<()> {
+        cx: &App,
+    ) -> Result<Entity<MessageEditor>> {
         let thread = self.browser_thread(workspace, cx)?;
         let thread = thread.read(cx);
         let editor = thread.message_editor.clone();
@@ -4301,6 +4369,17 @@ impl ConversationView {
                 && !editor.read(cx).editor().read(cx).read_only(cx),
             ui::t("Open an editable Agent conversation in this trusted local workspace.")
         );
+        Ok(editor)
+    }
+
+    fn append_browser_draft(
+        &self,
+        workspace: &Entity<Workspace>,
+        context: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        let editor = self.browser_draft_editor(workspace, cx)?;
         let invalid = ui::t("Browser context is empty or too large. Select fewer items.");
         anyhow::ensure!(context.len() <= 64 * 1024, invalid);
         let context = crate::ExternalSourcePrompt::new(context.trim()).context(invalid)?;
@@ -4744,7 +4823,8 @@ impl Render for ConversationView {
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .when(agent_workspace, |this| {
-                this.max_w(px(796.)).mx_auto().px_4().pb_2().bg(cx.theme().colors().editor_background)
+                this.when(self.active_thread().is_none(),|this| this.max_w(px(796.)).mx_auto())
+                    .px_1().pb_3().bg(cx.theme().colors().editor_background)
             })
             .child(v_flex().flex_1().min_h_0().child(content))
             .when(self.has_saved_input(), |this| {
@@ -6807,7 +6887,7 @@ pub(crate) mod tests {
             editor.set_text("manual", window, cx);
         });
         cx.run_until_parked();
-        let button = cx.debug_bounds("ICON-Send").expect("manual send button");
+        let button = cx.debug_bounds("agent-submit").expect("manual send button");
         cx.simulate_click(button.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         assert_eq!(
@@ -22233,6 +22313,13 @@ pub(crate) mod tests {
             .debug_bounds(second_selector)
             .expect("second same-subject request");
         assert!(first.top() < second.top());
+        let viewport = cx
+            .debug_bounds("standalone-generic-permissions")
+            .expect("approval list");
+        assert!(
+            second.bottom() <= viewport.bottom(),
+            "{second:?} outside {viewport:?}"
+        );
         click_generic_permission(second_id, Some("custom"), cx);
         let acp_v2::RequestPermissionOutcome::Selected(outcome) = second_response.await else {
             panic!("explicit unknown-kind option must return a selection");

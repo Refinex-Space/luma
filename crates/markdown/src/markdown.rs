@@ -566,6 +566,8 @@ pub struct MarkdownOptions {
     pub parse_links_only: bool,
     pub parse_html: bool,
     pub document_extensions: bool,
+    /// Accept an opening bold sentence ending in Chinese punctuation immediately before Han text.
+    pub allow_cjk_strong: bool,
     pub render_mermaid_diagrams: bool,
     pub parse_heading_slugs: bool,
     pub render_metadata_blocks: bool,
@@ -1353,6 +1355,7 @@ impl Markdown {
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_html = self.options.parse_html;
         let document_extensions = self.options.document_extensions;
+        let allow_cjk_strong = self.options.allow_cjk_strong;
         let previous_formulas = self.parsed_markdown.formulas.clone();
         let should_render_mermaid_diagrams = self.options.render_mermaid_diagrams;
         let should_parse_heading_slugs = self.options.parse_heading_slugs;
@@ -1392,7 +1395,10 @@ impl Markdown {
                 should_parse_metadata_blocks,
                 document_extensions,
             );
-            let events = parsed.events;
+            let mut events = parsed.events;
+            if allow_cjk_strong && source.contains("**") {
+                inline_styles::resolve_cjk_strong(&mut events, &source);
+            }
             let table_columns = if document_extensions {
                 document_layout::column_spans(&source, &events)
             } else {
@@ -6483,6 +6489,73 @@ mod tests {
                 assert!(!markdown.has_pending_render());
             });
         }
+    }
+
+    #[gpui::test]
+    fn test_agent_strong_after_chinese_punctuation(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let sentence = "Luma 是一个基于 Zed 独立演进的 AI 原生桌面开发工作台。";
+        let suffix = "它主要用 Rust 和 GPUI 构建。";
+        let prefix = format!("**{sentence}**");
+        let source = format!("{prefix}{suffix}");
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                prefix.clone().into(),
+                None,
+                None,
+                MarkdownOptions {
+                    allow_cjk_strong: true,
+                    defer_parsing: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        markdown.update(cx, |markdown, cx| markdown.ensure_parsed(cx));
+        cx.run_until_parked();
+        markdown.update(cx, |markdown, cx| markdown.append(suffix, cx));
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            let parsed = markdown.parsed_markdown();
+            assert_eq!(parsed.source().as_ref(), source);
+            assert!(
+                parsed
+                    .events()
+                    .contains(&(0..prefix.len(), MarkdownEvent::Start(MarkdownTag::Strong))),
+                "{:?}",
+                parsed.events()
+            );
+            assert_eq!(
+                parsed.rebalanced_markdown_for_selection(2..2 + sentence.len()),
+                prefix
+            );
+        });
+        let rendered =
+            render_markdown_entity_in_view(markdown, MarkdownStyle::default(), None, None, cx);
+        assert_eq!(
+            rendered.text_for_range(0..source.len()),
+            format!("{sentence}{suffix}")
+        );
+        assert_eq!(rendered.text_for_range(prefix.len()..source.len()), suffix);
+        assert_mappings(
+            &rendered,
+            vec![vec![
+                (0, 2),
+                (sentence.len(), prefix.len()),
+                (source.len() - 4, source.len()),
+            ]],
+        );
+        let standard = render_markdown_with_options(
+            &source,
+            None,
+            MarkdownOptions {
+                document_extensions: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(standard.text_for_range(0..source.len()), source);
     }
 
     #[gpui::test]

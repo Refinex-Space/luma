@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use context_server::ContextServerId;
 use extension::ExtensionManifest;
+use extension_host::ExtensionStore;
 use fs::Fs;
 use gpui::WeakEntity;
 use language::LanguageRegistry;
-use settings::update_settings_file;
+use project::context_server_store::registry::ContextServerDescriptorRegistry;
+use settings::{ContextServerSettingsContent, update_settings_file};
 use ui::prelude::*;
 use util::ResultExt;
 use workspace::{MultiWorkspace, Workspace};
@@ -58,11 +60,26 @@ fn remove_context_server_settings(
     fs: Arc<dyn Fs>,
     cx: &mut App,
 ) {
-    update_settings_file(fs, cx, move |settings, _| {
-        settings
-            .project
-            .context_servers
-            .retain(|server_id, _| !context_server_ids.contains(server_id));
+    if context_server_ids.is_empty() {
+        return;
+    }
+    let registry = ContextServerDescriptorRegistry::default_global(cx);
+    update_settings_file(fs, cx, move |settings, cx| {
+        // The provider can change between the uninstall event and the settings write.
+        // Removing a live provider's disabled override would enable it again.
+        let store = ExtensionStore::try_global(cx);
+        settings.project.context_servers.retain(|id, config| {
+            !matches!(config, ContextServerSettingsContent::Extension { .. })
+                || !context_server_ids.contains(id)
+                || registry.read(cx).context_server_descriptor(id).is_some()
+                || store.as_ref().is_some_and(|store| {
+                    store
+                        .read(cx)
+                        .installed_extensions()
+                        .values()
+                        .any(|entry| entry.manifest.context_servers.contains_key(id))
+                })
+        });
     });
 }
 
@@ -105,12 +122,82 @@ fn show_configure_mcp_modal(
 mod tests {
     use super::*;
     use context_server::ContextServerCommand;
-    use gpui::TestAppContext;
+    use gpui::{Entity, TestAppContext};
     use project::{
         FakeFs, Project,
         project_settings::{ContextServerSettings, ProjectSettings},
     };
     use settings::Settings as _;
+
+    #[gpui::test]
+    async fn mcp_removal_event_preserves_replacements(cx: &mut TestAppContext) {
+        use project::context_server_store::registry::ContextServerDescriptor;
+        use project::worktree_store::WorktreeStore;
+
+        struct Replacement;
+        impl ContextServerDescriptor for Replacement {
+            fn command(
+                &self,
+                _: Entity<WorktreeStore>,
+                _: &gpui::AsyncApp,
+            ) -> gpui::Task<anyhow::Result<ContextServerCommand>> {
+                gpui::Task::ready(Err(anyhow::anyhow!("test server must stay disabled")))
+            }
+
+            fn configuration(
+                &self,
+                _: Entity<WorktreeStore>,
+                _: &gpui::AsyncApp,
+            ) -> gpui::Task<anyhow::Result<Option<extension::ContextServerConfiguration>>>
+            {
+                gpui::Task::ready(Ok(None))
+            }
+        }
+
+        crate::test_support::init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.create_dir(paths::settings_file().parent().expect("settings directory"))
+            .await
+            .expect("fake directory");
+        let original = serde_json::json!({"context_servers": {
+            "custom": {"command": "local", "enabled": false},
+            "shared": {"enabled": false, "settings": {"mode": "test"}},
+            "removed": {"enabled": false, "settings": {}}
+        }});
+        fs.insert_file(paths::settings_file(), original.to_string().into_bytes())
+            .await;
+        let manifest = serde_json::from_value(serde_json::json!({
+            "id": "old", "name": "Old", "version": "1.0.0", "schema_version": 1,
+            "context_servers": {"custom": {}, "shared": {}, "removed": {}}
+        }))
+        .expect("manifest");
+        let languages = Arc::new(LanguageRegistry::test(cx.executor()));
+        cx.update(|cx| {
+            extension::init(cx);
+            init(languages, fs.clone(), cx);
+            let events = extension::ExtensionEvents::try_global(cx).expect("extension events");
+            events.update(cx, |events, cx| {
+                events.emit(
+                    extension::Event::ExtensionUninstalled(Arc::new(manifest)),
+                    cx,
+                );
+            });
+            ContextServerDescriptorRegistry::default_global(cx).update(cx, |registry, cx| {
+                registry.register_context_server_descriptor(
+                    "shared".into(),
+                    Arc::new(Replacement),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let saved = fs.load(paths::settings_file()).await.expect("settings");
+        let saved: serde_json::Value = serde_json::from_str(&saved).expect("valid settings");
+        let servers = &saved["context_servers"];
+        assert!(servers.get("removed").is_none());
+        assert_eq!(servers["custom"], original["context_servers"]["custom"]);
+        assert_eq!(servers["shared"], original["context_servers"]["shared"]);
+    }
 
     #[gpui::test]
     async fn test_configure_extension_only_opens_modal_in_active_workspace(

@@ -77,8 +77,8 @@ pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;
 pub use conversation_view::{ConversationView, ExternalDatabaseDraft, StateChange};
 pub use conversation_view::{
-    SshContextMenu, append_browser_context, append_ssh_server, browser_thread_id,
-    share_browser_tab, ssh_thread_id,
+    SshContextMenu, append_browser_context, append_browser_image, append_ssh_server,
+    browser_image_target, browser_thread_id, share_browser_tab, ssh_thread_id,
 };
 pub use external_source_prompt::ExternalSourcePrompt;
 pub(crate) use mode_selector::ModeSelector;

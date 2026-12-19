@@ -47,6 +47,41 @@ struct Packet {
 }
 
 impl Session {
+    pub fn remember(&self, url: String) {
+        let mut closed = self.closed.borrow_mut();
+        if closed.len() >= 16 {
+            closed.remove(0);
+        }
+        closed.push(url);
+    }
+
+    pub fn take_closed(&self, url: Option<&str>) -> Option<String> {
+        let mut closed = self.closed.borrow_mut();
+        if let Some(url) = url {
+            // Another pane may have closed or reopened a page since this row rendered.
+            let index = closed.iter().rposition(|entry| entry == url)?;
+            Some(closed.remove(index))
+        } else {
+            closed.pop()
+        }
+    }
+
+    pub fn reopen(self: &Rc<Self>, active: Option<Rc<Self>>) -> Option<(Rc<Self>, String)> {
+        // An isolated Agent preview may have siblings created by splitting it.
+        // Never fall back to a different session just because its history is empty.
+        let session = active.unwrap_or_else(|| self.clone());
+        let url = session.take_closed(None)?;
+        Some((session, url))
+    }
+
+    pub fn notify_tabs(&self, cx: &mut App) {
+        if let Some(engine) = self.current.borrow().upgrade() {
+            for tab in engine.tabs.borrow().values() {
+                cx.notify(tab.entity_id());
+            }
+        }
+    }
+
     pub fn engine(self: &Rc<Self>, window: &mut Window, cx: &mut App) -> Rc<Engine> {
         if let Some(engine) = self
             .current
@@ -338,6 +373,59 @@ fn read_packet(reader: &mut impl BufRead) -> Result<Option<Packet>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_tabs_are_bounded_by_session_and_reopen_by_url() {
+        let manual = Session::default();
+        let preview = Session::default();
+        for page in 0..17 {
+            manual.remember(format!("http://localhost:5173/{page}"));
+        }
+        assert!(preview.take_closed(None).is_none());
+        assert!(
+            manual
+                .take_closed(Some("http://localhost:5173/0"))
+                .is_none()
+        );
+        assert_eq!(
+            manual
+                .take_closed(Some("http://localhost:5173/2"))
+                .as_deref(),
+            Some("http://localhost:5173/2")
+        );
+        assert!(
+            manual
+                .take_closed(Some("http://localhost:5173/2"))
+                .is_none()
+        );
+        assert_eq!(
+            manual.take_closed(None).as_deref(),
+            Some("http://localhost:5173/16")
+        );
+        assert_eq!(
+            manual.take_closed(None).as_deref(),
+            Some("http://localhost:5173/15")
+        );
+    }
+
+    #[test]
+    fn reopen_from_a_preview_never_consumes_a_manual_tab() {
+        let manual = Rc::new(Session::default());
+        let preview = Rc::new(Session::default());
+        manual.remember("http://localhost:3000/manual".into());
+        assert!(manual.reopen(Some(preview.clone())).is_none());
+        preview.remember("http://localhost:3000/preview".into());
+        assert!(
+            manual
+                .reopen(Some(preview.clone()))
+                .is_some_and(|(session, url)| {
+                    Rc::ptr_eq(&session, &preview) && url == "http://localhost:3000/preview"
+                })
+        );
+        assert!(manual.reopen(None).is_some_and(|(session, url)| {
+            Rc::ptr_eq(&session, &manual) && url == "http://localhost:3000/manual"
+        }));
+    }
 
     fn install_fixture(root: &Path) -> Result<PathBuf> {
         let executable = root.join(EXECUTABLE);

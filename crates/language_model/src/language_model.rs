@@ -489,7 +489,42 @@ pub trait LanguageModelClient: 'static {
     }
 }
 
+/// Provider-reported subscription limits, independent of a thread's token usage.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountQuota {
+    pub plan: Option<String>,
+    pub windows: Vec<QuotaWindow>,
+    pub exhausted: bool,
+    pub credits: Option<f64>,
+    pub unlimited_credits: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaWindow {
+    pub name: Option<String>,
+    pub duration_seconds: Option<u64>,
+    pub used_percent: f64,
+    /// Unix seconds, when provided by the account service.
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaError {
+    SignInRequired,
+    TimedOut,
+    Unavailable,
+}
+
 pub trait LanguageModelProvider: LanguageModelClient {
+    /// An opaque revision for the current login. Never put a user or account ID here.
+    fn quota_generation(&self, _cx: &App) -> Option<u64> {
+        None
+    }
+
+    fn account_quota(&self, _cx: &mut App) -> Task<Result<AccountQuota, QuotaError>> {
+        Task::ready(Err(QuotaError::Unavailable))
+    }
+
     fn id(&self) -> LanguageModelProviderId;
     fn name(&self) -> LanguageModelProviderName;
     fn icon(&self) -> IconOrSvg {

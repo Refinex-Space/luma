@@ -25,6 +25,9 @@ struct FakeProviderState {
     models: Vec<LanguageModel>,
     pending_completions: Vec<PendingCompletion>,
     forbid_requests: bool,
+    quota: Option<crate::AccountQuota>,
+    quota_generation: u64,
+    quota_requests: usize,
     input_token_counts: VecDeque<u64>,
     input_token_count_requests: Vec<LanguageModelRequest>,
 }
@@ -72,6 +75,17 @@ impl LanguageModelProvider for FakeLanguageModelProvider {
 
     fn provided_models(&self, _: &App) -> Vec<LanguageModel> {
         self.state.lock().models.clone()
+    }
+
+    fn quota_generation(&self, _: &App) -> Option<u64> {
+        let state = self.state.lock();
+        state.quota.as_ref().map(|_| state.quota_generation)
+    }
+
+    fn account_quota(&self, _: &mut App) -> Task<Result<crate::AccountQuota, crate::QuotaError>> {
+        let mut state = self.state.lock();
+        state.quota_requests += 1;
+        Task::ready(state.quota.clone().ok_or(crate::QuotaError::Unavailable))
     }
 
     fn is_authenticated(&self, _: &App) -> bool {
@@ -136,6 +150,16 @@ impl FakeLanguageModelProvider {
             model.name = LanguageModelName::from("Fake".to_string())
         });
         provider
+    }
+
+    pub fn set_account_quota(&self, quota: Option<crate::AccountQuota>) {
+        let mut state = self.state.lock();
+        state.quota_generation += 1;
+        state.quota = quota;
+    }
+
+    pub fn quota_requests(&self) -> usize {
+        self.state.lock().quota_requests
     }
 
     /// The model this provider offers as `id`, adding it with default

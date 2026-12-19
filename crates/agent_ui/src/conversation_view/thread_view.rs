@@ -52,8 +52,8 @@ use notifications::status_toast::StatusToast;
 use project::ResolvedPath;
 use settings::update_settings_file_with_completion;
 use ui::{
-    ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
-    SplitButton, SplitButtonStyle, Tab, ToggleState,
+    ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SplitButton, SplitButtonStyle, Tab,
+    ToggleState,
 };
 use url::Url;
 use util::markdown::source_position_from_fragment;
@@ -197,42 +197,52 @@ impl ThreadFeedbackState {
     }
 }
 
-struct GeneratingSpinner {
-    variant: SpinnerVariant,
-}
+// Isolate the animation in its own view so a waiting turn never redraws the transcript.
+struct GeneratingMark;
 
-impl GeneratingSpinner {
-    fn new(variant: SpinnerVariant) -> Self {
-        Self { variant }
-    }
-}
-
-impl Render for GeneratingSpinner {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        SpinnerLabel::with_variant(self.variant).size(LabelSize::Small)
+impl Render for GeneratingMark {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let color = cx.theme().colors().icon_accent;
+        if cx.reduce_motion() {
+            return Icon::new(IconName::AgentStreaming)
+                .color(Color::Accent)
+                .into_any_element();
+        }
+        v_flex()
+            .size(px(16.))
+            .flex_none()
+            .justify_center()
+            .items_center()
+            .gap(px(2.))
+            .with_animation(
+                "agent-activity-wave",
+                Animation::new(Duration::from_millis(1350))
+                    .repeat_synced()
+                    .with_max_fps(24.),
+                move |mark, phase| {
+                    mark.children((0..3).map(|row| {
+                        h_flex().gap(px(2.)).children((0..3).map(|column| {
+                            let offset = (row + column) as f32 * 0.12;
+                            let wave = ((phase - offset) * std::f32::consts::TAU).cos() * 0.5 + 0.5;
+                            div()
+                                .size(px(3.))
+                                .rounded(px(1.))
+                                .bg(color.opacity(0.2 + 0.8 * wave * wave))
+                        }))
+                    }))
+                },
+            )
+            .into_any_element()
     }
 }
 
 #[derive(IntoElement)]
-struct GeneratingSpinnerElement {
-    variant: SpinnerVariant,
-}
+struct GeneratingMarkElement;
 
-impl GeneratingSpinnerElement {
-    fn new(variant: SpinnerVariant) -> Self {
-        Self { variant }
-    }
-}
-
-impl RenderOnce for GeneratingSpinnerElement {
+impl RenderOnce for GeneratingMarkElement {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = match self.variant {
-            SpinnerVariant::Dots => "generating-spinner-view",
-            SpinnerVariant::Sand => "confirmation-spinner-view",
-            _ => "spinner-view",
-        };
-        window.with_id(id, |window| {
-            window.use_state(cx, |_, _| GeneratingSpinner::new(self.variant))
+        window.with_id("generating-mark", |window| {
+            window.use_state(cx, |_, _| GeneratingMark)
         })
     }
 }
@@ -1197,6 +1207,7 @@ impl ThreadView {
                     &native_thread,
                     window,
                     |this: &mut Self, _thread, _event: &agent::ModelChanged, window, cx| {
+                        this.sync_quota_source(cx);
                         if matches!(this.thread_error, Some(ThreadError::NoModelSelected)) {
                             this.clear_thread_error(cx);
                         }
@@ -4200,6 +4211,11 @@ impl ThreadView {
             .render_main_agent_awaiting_permission(window, cx)
             .or_else(|| self.render_subagents_awaiting_permission(cx));
         let generic_permissions = self.render_generic_permissions(cx);
+        let only_approval_cards = generic_permissions.is_some()
+            && awaiting_permission.is_none()
+            && !has_plan
+            && changed_buffers.is_empty()
+            && queue_is_empty;
         let awaiting_permission = match (generic_permissions, awaiting_permission) {
             (Some(generic), Some(legacy)) => Some(
                 v_flex()
@@ -4241,6 +4257,7 @@ impl ThreadView {
         h_flex()
             .w_full()
             .px_2()
+            .when(agent_workspace, |this| this.px_5())
             .justify_center()
             .child(
                 v_flex()
@@ -4249,12 +4266,12 @@ impl ThreadView {
                     .flex_shrink_1()
                     .flex_grow_0()
                     .max_w_full()
-                    .bg(self.activity_bar_bg(cx))
-                    .border_1()
-                    .border_b_0()
-                    .border_color(cx.theme().colors().border)
-                    .rounded_t_md()
-                    .when(agent_workspace, |this| this.border_b_1().rounded_b_md())
+                    .when(!only_approval_cards, |this| {
+                        this.bg(self.activity_bar_bg(cx))
+                            .border_1()
+                            .border_color(cx.theme().colors().border_variant)
+                            .rounded_xl()
+                    })
                     .when(opaque_window, |this| {
                         this.shadow(vec![
                             gpui::BoxShadow::new(px(1.), px(-1.), gpui::black().opacity(0.12))
@@ -4637,6 +4654,7 @@ impl ThreadView {
         Some(
             v_flex()
                 .id("generic-permissions")
+                .gap_1p5()
                 .debug_selector(|| "standalone-generic-permissions".to_string())
                 .max_h(px(320.0))
                 .overflow_y_scroll()
@@ -4656,12 +4674,19 @@ impl ThreadView {
         let subject = match &request.subject {
             Some(acp_v2::RequestPermissionSubject::Command(command)) => Some(
                 v_flex()
-                    .gap_1()
+                    .min_w_0()
+                    .w_full()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(cx.theme().colors().editor_background)
                     .child(
                         div()
                             .debug_selector(|| {
                                 format!("generic-permission-command-{}", command.command)
                             })
+                            .font_buffer(cx)
                             .child(command.command.clone()),
                     )
                     .child(
@@ -4678,7 +4703,10 @@ impl ThreadView {
             Some(acp_v2::RequestPermissionSubject::Other(subject)) => Some(
                 v_flex()
                     .debug_selector(|| format!("generic-permission-unknown-{}", subject.type_))
-                    .child(format!("Unknown permission subject: {}", subject.type_)),
+                    .child(
+                        ui::t("Unknown permission subject: {kind}")
+                            .replace("{kind}", &subject.type_),
+                    ),
             ),
             Some(_) => Some(v_flex().child(ui::t("Unknown permission subject"))),
             None => None,
@@ -4686,27 +4714,55 @@ impl ThreadView {
         v_flex()
             .id(format!("generic-permission-{request_id:?}"))
             .debug_selector(|| format!("generic-permission-{request_id:?}"))
-            .rounded_md()
+            .rounded_xl()
             .border_1()
-            .border_color(cx.theme().status().warning.opacity(0.45))
-            .bg(cx.theme().colors().editor_background)
-            .p_2()
-            .gap_2()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().elevated_surface_background)
+            .px_3()
+            .py_2()
+            .gap_1p5()
             .w_full()
             .min_w_0()
             .text_ui_sm(cx)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .size_7()
+                            .justify_center()
+                            .rounded_lg()
+                            .bg(cx.theme().status().warning_background)
+                            .child(
+                                Icon::new(IconName::AgentApproval)
+                                    .size(IconSize::Medium)
+                                    .color(Color::Warning),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| {
+                                format!("generic-permission-title-{}", request.title)
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(request.title.clone()),
+                    )
+                    .child(
+                        Label::new(ui::t("Approval required"))
+                            .size(LabelSize::Small)
+                            .color(Color::Warning),
+                    ),
+            )
             .children(source.map(|source| {
                 div()
                     .debug_selector(|| format!("generic-permission-source-{session_id}"))
                     .text_color(cx.theme().colors().text_muted)
                     .child(source)
             }))
-            .child(
-                div()
-                    .debug_selector(|| format!("generic-permission-title-{}", request.title))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(request.title.clone()),
-            )
             .children(request.description.as_ref().map(|description| {
                 div()
                     .debug_selector(|| format!("generic-permission-description-{description}"))
@@ -4718,9 +4774,26 @@ impl ThreadView {
                     .w_full()
                     .min_w_0()
                     .gap_1()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .justify_end()
                     .flex_wrap()
                     .children(request.options.iter().map(|option| {
                         let option_id = option.option_id.clone();
+                        let (icon, style) = match option.kind {
+                            acp_v2::PermissionOptionKind::AllowOnce => {
+                                (IconName::Check, ButtonStyle::Tinted(ui::TintColor::Accent))
+                            }
+                            acp_v2::PermissionOptionKind::AllowAlways => {
+                                (IconName::AgentShield, ButtonStyle::OutlinedGhost)
+                            }
+                            acp_v2::PermissionOptionKind::RejectOnce
+                            | acp_v2::PermissionOptionKind::RejectAlways => {
+                                (IconName::Close, ButtonStyle::Subtle)
+                            }
+                            _ => (IconName::AgentHand, ButtonStyle::Subtle),
+                        };
                         let session_id = session_id.clone();
                         div()
                             .min_w_0()
@@ -4734,6 +4807,10 @@ impl ThreadView {
                                     option.name.clone(),
                                 )
                                 .label_size(LabelSize::Small)
+                                .size(ButtonSize::Medium)
+                                .style(style)
+                                .start_icon(Icon::new(icon).size(IconSize::Small))
+                                .tab_index(0isize)
                                 .full_width()
                                 .truncate(true)
                                 .tooltip(Tooltip::text(option.name.clone()))
@@ -4760,6 +4837,8 @@ impl ThreadView {
                                     format!("generic-permission-cancel-{request_id:?}"),
                                     ui::t("Cancel"),
                                 )
+                                .size(ButtonSize::Medium)
+                                .tab_index(0isize)
                                 .label_size(LabelSize::Small)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
@@ -4948,10 +5027,9 @@ impl ThreadView {
                 h_flex()
                     .gap_1p5()
                     .child(
-                        h_flex()
-                            .w_2()
-                            .justify_center()
-                            .child(GeneratingSpinnerElement::new(SpinnerVariant::Sand)),
+                        Icon::new(IconName::AgentApproval)
+                            .size(IconSize::Medium)
+                            .color(Color::Warning),
                     )
                     .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
             )
@@ -5778,21 +5856,33 @@ impl ThreadView {
         }
 
         let focus_handle = self.message_editor.focus_handle(cx);
+        let focused = focus_handle.contains_focused(window, cx);
         let agent_workspace = self.in_agent_workspace(cx);
-        let editor_bg_color = cx.theme().colors().editor_background;
-        let composer_border = if focus_handle.contains_focused(window, cx) {
-            cx.theme().colors().border_focused
+        let colors = cx.theme().colors();
+        let surface = colors.elevated_surface_background;
+        let background = if agent_workspace {
+            colors.editor_background
         } else {
-            cx.theme().colors().border
+            colors.panel_background
         };
-
+        let tray_background = if cx.theme().appearance().is_light() {
+            surface.blend(colors.text.opacity(0.045))
+        } else {
+            surface.blend(gpui::black().opacity(0.24))
+        };
+        let border = if focused {
+            colors.border_focused.opacity(0.68)
+        } else {
+            colors.border.opacity(0.76)
+        };
+        let shadow =
+            cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
         let editor_expanded = self.editor_expanded;
         let (expand_icon, expand_tooltip) = if editor_expanded {
             (IconName::Minimize, ui::t("Minimize Message Editor"))
         } else {
             (IconName::Maximize, ui::t("Expand Message Editor"))
         };
-
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let composer_is_read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
         let discard_draft_button = composer_is_read_only.then(|| {
@@ -5801,6 +5891,7 @@ impl ThreadView {
                 .child(
                     Button::new("discard-protected-draft", ui::t("Discard draft"))
                         .label_size(LabelSize::Small)
+                        .tab_index(0isize)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this._draft_resolve_task.take();
                             this.message_editor.update(cx, |editor, cx| {
@@ -5812,11 +5903,160 @@ impl ThreadView {
                 )
         });
 
+        let field = v_flex()
+            .debug_selector(|| "agent-composer-field".into())
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .when(editor_expanded, |this| this.flex_1())
+            .rounded(rems_from_px(17_f32))
+            .bg(surface)
+            .border_1()
+            .border_color(border)
+            .when(shadow, |this| {
+                this.shadow(vec![
+                    gpui::BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.065))
+                        .blur_radius(px(2.)),
+                    gpui::BoxShadow::new(px(0.), px(3.), gpui::black().opacity(0.045))
+                        .blur_radius(px(9.)),
+                ])
+            })
+            .px_2p5()
+            .pt_3()
+            .pb_2()
+            .gap_2()
+            .child(
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .min_h_0()
+                    .when(editor_expanded, |this| this.flex_1())
+                    .pl_1()
+                    .pr_7()
+                    .child(self.message_editor.clone())
+                    .child(
+                        div().absolute().top_0().right_0().child(
+                            IconButton::new("toggle-height", expand_icon)
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .aria_label(expand_tooltip)
+                                .tab_index(0isize)
+                                .tooltip(move |_window, cx| {
+                                    Tooltip::for_action_in(
+                                        expand_tooltip,
+                                        &ExpandMessageEditor,
+                                        &focus_handle,
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.expand_message_editor(&ExpandMessageEditor, window, cx);
+                                })),
+                        ),
+                    ),
+            )
+            .children(self.render_enhancement_notice(cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap_y_1()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_0p5()
+                            .child(self.render_add_context_button(cx))
+                            .child(self.render_enhance_button(cx))
+                            .children(self.render_full_access_control(cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .ml_auto()
+                            .min_w_0()
+                            .max_w_full()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_1()
+                            .children(self.render_activity_status_label(cx))
+                            .children(discard_draft_button)
+                            .map(|row| match self.config_options_view.clone() {
+                                Some(config) => row.child(config),
+                                None => row.children(self.model_selector.clone()),
+                            })
+                            .child(self.render_send_button(cx)),
+                    ),
+            );
+
+        // Keep thread-level choices mounted when the draft expands or the provider
+        // changes. Several of these views own the focus and popover handles.
+        let tray = h_flex()
+            .debug_selector(|| "agent-composer-tray".into())
+            .flex_none()
+            .min_w_0()
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .px_2()
+            .py_1()
+            .gap_y_1()
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .min_w_0()
+                    .flex_wrap()
+                    .child(
+                        Button::new("session-details-toggle", ui::t("Session details"))
+                            .start_icon(
+                                Icon::new(IconName::AgentContext)
+                                    .size(IconSize::Medium)
+                                    .color(Color::Muted),
+                            )
+                            .size(ButtonSize::Medium)
+                            .label_size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .aria_label(ui::t("Session details"))
+                            .aria_expanded(self.details.is_some())
+                            .tab_index(0isize)
+                            .toggle_state(self.details.is_some())
+                            .tooltip(Tooltip::text(ui::t("Session details")))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))),
+                    )
+                    .child(self.render_follow_toggle(cx))
+                    .children(self.render_token_usage(cx))
+                    .children(self.render_thread_only_indicator(cx)),
+            )
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_end()
+                    .ml_auto()
+                    .gap_0p5()
+                    .children(self.profile_selector.clone())
+                    .map(|row| match self.config_options_view.clone() {
+                        Some(config) => row.children(config.read(cx).response_controls(cx)),
+                        None => row
+                            .children(self.mode_selector.clone())
+                            .children(self.render_fast_mode_control(cx))
+                            .children(self.render_thinking_control(cx)),
+                    }),
+            );
+
         h_flex()
             .debug_selector(|| "agent-composer".into())
-            .p(DynamicSpacing::Base08.rems(cx))
-            .bg(cx.theme().colors().panel_background)
-            .when(agent_workspace, |this| this.bg(editor_bg_color))
+            .w_full()
+            .min_w_0()
+            .py(DynamicSpacing::Base08.rems(cx))
+            .px(if agent_workspace {
+                rems(1.25)
+            } else {
+                DynamicSpacing::Base08.rems(cx) * 2.
+            })
+            .bg(background)
             .justify_center()
             .on_action(cx.listener(Self::handle_message_editor_move_up))
             .on_action(cx.listener(Self::expand_message_editor))
@@ -5826,124 +6066,13 @@ impl ThreadView {
                     .when_some(max_content_width, |this, max_w| this.flex_basis(max_w))
                     .when(max_content_width.is_none(), |this| this.w_full())
                     .min_w_0()
-                    .when(editor_expanded, |this| this.h_full())
-                    .bg(editor_bg_color)
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(composer_border)
-                    .px_2()
-                    .py_1p5()
-                    .when(agent_workspace, |this| {
-                        this.bg(cx.theme().colors().elevated_surface_background)
-                            .rounded_xl()
-                            .px_3()
-                            .py_2()
-                            .when(!editor_expanded, |this| this.min_h(rems_from_px(120_f32)))
-                    })
                     .flex_shrink_1()
                     .flex_grow_0()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .relative()
-                            .w_full()
-                            .min_h_0()
-                            .when(editor_expanded, |this| this.flex_1())
-                            .pt_1()
-                            .pr_2p5()
-                            .when(agent_workspace, |this| this.pt_2().pr_5())
-                            .child(self.message_editor.clone())
-                            .child(
-                                h_flex()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .opacity(0.5)
-                                    .hover(|s| s.opacity(1.0))
-                                    .child(
-                                        IconButton::new("toggle-height", expand_icon)
-                                            .icon_size(IconSize::Small)
-                                            .icon_color(Color::Muted)
-                                            .tooltip({
-                                                move |_window, cx| {
-                                                    Tooltip::for_action_in(
-                                                        expand_tooltip,
-                                                        &ExpandMessageEditor,
-                                                        &focus_handle,
-                                                        cx,
-                                                    )
-                                                }
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.expand_message_editor(
-                                                    &ExpandMessageEditor,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .children(self.render_enhancement_notice(cx))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .flex_none()
-                            .flex_wrap()
-                            .justify_between()
-                            .when(agent_workspace, |this| this.gap_y_1())
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .gap_0p5()
-                                    .when(agent_workspace, |this| this.gap_1p5())
-                                    .child(self.render_add_context_button(cx))
-                                    .child(self.render_enhance_button(cx))
-                                    .child(self.render_follow_toggle(cx))
-                                    .child(
-                                        IconButton::new("session-details-toggle", IconName::Info)
-                                            .icon_size(IconSize::Small)
-                                            .icon_color(Color::Muted)
-                                            .toggle_state(self.details.is_some())
-                                            .tooltip(Tooltip::text(ui::t("Session details")))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_details(cx)
-                                            })),
-                                    )
-                                    .children(self.render_full_access_control(cx))
-                                    .map(|this| match &self.config_options_view {
-                                        Some(config_view) => this
-                                            .children(config_view.read(cx).response_controls(cx)),
-                                        None => this
-                                            .children(self.render_fast_mode_control(cx))
-                                            .children(self.render_thinking_control(cx)),
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .when(agent_workspace, |this| {
-                                        this.ml_auto().justify_end().gap_1p5()
-                                    })
-                                    .children(self.render_activity_status_label(cx))
-                                    .children(discard_draft_button)
-                                    .children(self.render_token_usage(cx))
-                                    .children(self.render_thread_only_indicator(cx))
-                                    .children(self.profile_selector.clone())
-                                    .map(|this| match self.config_options_view.clone() {
-                                        Some(config_view) => this.child(config_view),
-                                        None => this
-                                            .children(self.mode_selector.clone())
-                                            .children(self.model_selector.clone()),
-                                    })
-                                    .child(self.render_send_button(cx)),
-                            ),
-                    ),
+                    .when(editor_expanded, |this| this.h_full())
+                    .rounded(rems_from_px(18_f32))
+                    .bg(tray_background)
+                    .child(field)
+                    .child(tray),
             )
             .into_any()
     }
@@ -6895,7 +7024,7 @@ impl ThreadView {
         let focus_handle = self.message_editor.focus_handle(cx);
 
         let thinking_toggle = IconButton::new("thinking-mode", icon)
-            .icon_size(IconSize::Small)
+            .icon_size(IconSize::Medium).size(ButtonSize::Medium).width(rems_from_px(28_f32)).tab_index(0isize)
             .icon_color(color)
             .map(|this| {
                 if let Some(tooltip_label) = tooltip_label {
@@ -7086,6 +7215,14 @@ impl ThreadView {
                 .into_any_element()
         } else if (is_generating || is_unconfirmed) && is_editor_empty {
             IconButton::new("stop-generation", IconName::Stop)
+                .size(ButtonSize::Medium)
+                .width(rems_from_px(28_f32))
+                .tab_index(0isize)
+                .aria_label(if is_unconfirmed {
+                    ui::t("Request Stop (Activity Unconfirmed)")
+                } else {
+                    ui::t("Stop Generation")
+                })
                 .icon_color(Color::Error)
                 .style(ButtonStyle::Tinted(TintColor::Error))
                 .tooltip(move |_window, cx| {
@@ -7102,33 +7239,24 @@ impl ThreadView {
                 .on_click(cx.listener(|this, _event, _, cx| this.cancel_generation(cx)))
                 .into_any_element()
         } else {
-            let agent_workspace = self.in_agent_workspace(cx);
             let send_icon = if is_generating {
                 IconName::QueueMessage
-            } else if agent_workspace {
-                IconName::ArrowUp
             } else {
-                IconName::Send
+                IconName::ArrowUp
             };
             let button = IconButton::new("send-message", send_icon)
-                .map(|this| {
-                    if is_editor_empty && !is_generating {
-                        this.style(ButtonStyle::Filled)
-                            .disabled(true)
-                            .icon_color(Color::Muted)
-                    } else {
-                        this.style(ButtonStyle::Tinted(TintColor::Accent))
-                            .icon_color(Color::Accent)
-                    }
-                })
-                .when(agent_workspace, |this| {
-                    this.size(ButtonSize::Medium)
-                        .style(ButtonStyle::Transparent)
-                        .aria_label(if is_generating {
-                            ui::t("Queue and Send")
-                        } else {
-                            ui::t("Send Message")
-                        })
+                .disabled(is_editor_empty && !is_generating)
+                .size(ButtonSize::Medium)
+                .width(rems_from_px(28_f32))
+                .tab_index(0isize)
+                .style(ButtonStyle::Transparent)
+                .icon_color(Color::Custom(
+                    cx.theme().colors().elevated_surface_background,
+                ))
+                .aria_label(if is_generating {
+                    ui::t("Queue and Send")
+                } else {
+                    ui::t("Send Message")
                 })
                 .tooltip(move |_window, cx| {
                     if is_editor_empty && !is_generating {
@@ -7169,23 +7297,24 @@ impl ThreadView {
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.send(window, cx);
                 }));
-            if agent_workspace {
-                h_flex()
-                    .flex_none()
-                    .size_7()
-                    .rounded_full()
-                    .overflow_hidden()
-                    .justify_center()
-                    .bg(if is_editor_empty {
-                        cx.theme().colors().element_background
-                    } else {
-                        cx.theme().colors().text_accent.opacity(0.16)
-                    })
-                    .child(button)
-                    .into_any_element()
-            } else {
-                button.into_any_element()
-            }
+            let colors = cx.theme().colors();
+            h_flex()
+                .debug_selector(|| "agent-submit".into())
+                .flex_none()
+                .size_7()
+                .rounded_lg()
+                .overflow_hidden()
+                .justify_center()
+                .bg(if is_editor_empty {
+                    colors.text.opacity(0.07)
+                } else {
+                    colors.text
+                })
+                .when(!is_editor_empty, |this| {
+                    this.hover(|s| s.bg(colors.text_accent))
+                })
+                .child(button)
+                .into_any_element()
         }
     }
 
@@ -7196,7 +7325,11 @@ impl ThreadView {
         PopoverMenu::new("add-context-menu")
             .trigger_with_tooltip(
                 IconButton::new("add-context", IconName::Plus)
-                    .icon_size(IconSize::Small)
+                    .icon_size(IconSize::Medium)
+                    .size(ButtonSize::Medium)
+                    .width(rems_from_px(28_f32))
+                    .tab_index(0isize)
+                    .aria_label(ui::t("Add Context"))
                     .icon_color(Color::Muted),
                 {
                     move |_window, cx| {
@@ -7406,9 +7539,9 @@ impl ThreadView {
         let skill = skill.clone();
 
         ContextMenuEntry::new(label)
-            .icon(IconName::Sparkle)
+            .icon(IconName::AgentSkill)
             .icon_color(Color::Muted)
-            .icon_size(IconSize::XSmall)
+            .icon_size(IconSize::Medium)
             .handler(move |window, cx| {
                 message_editor.focus_handle(cx).focus(window, cx);
                 message_editor.update(cx, |editor, cx| {
@@ -7421,22 +7554,19 @@ impl ThreadView {
         let following = self.is_following(cx);
 
         let tooltip_label = if following {
-            if self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
-                format!("Stop Following the {}", self.agent_id)
-            } else {
-                format!("Stop Following {}", self.agent_id)
-            }
+            ui::t("Stop Following {agent}")
         } else {
-            if self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
-                format!("Follow the {}", self.agent_id)
-            } else {
-                format!("Follow {}", self.agent_id)
-            }
-        };
+            ui::t("Follow {agent}")
+        }
+        .replace("{agent}", &self.agent_display_name);
 
         IconButton::new("follow-agent", IconName::Crosshair)
-            .icon_size(IconSize::Small)
+            .icon_size(IconSize::Medium)
+            .size(ButtonSize::Medium)
+            .width(rems_from_px(28_f32))
+            .tab_index(0isize)
             .icon_color(Color::Muted)
+            .aria_label(tooltip_label.clone())
             .toggle_state(following)
             .selected_icon_color(Some(Color::Custom(cx.theme().players().agent().cursor)))
             .tooltip(move |_window, cx| {
@@ -8097,6 +8227,7 @@ impl ThreadView {
                     .w_full()
                     .items_end()
                     .px_4()
+                    .when(self.in_agent_workspace(cx), |this| this.px_5())
                     .pt_2()
                     .when(is_first_indented, |this| this.pt_0p5())
                     .pb_1()
@@ -9272,34 +9403,27 @@ impl ThreadView {
             .gap_2()
             .map(|this| {
                 if confirmation {
-                    this.when(!cx.reduce_motion(), |row| {
-                        row.child(
-                            h_flex()
-                                .w_2()
-                                .justify_center()
-                                .child(GeneratingSpinnerElement::new(SpinnerVariant::Sand)),
-                        )
-                    })
+                    this.child(
+                        Icon::new(IconName::AgentApproval)
+                            .size(IconSize::Medium)
+                            .color(Color::Warning),
+                    )
                     .child(
                         Label::new(ui::t("Awaiting Confirmation"))
                             .size(LabelSize::Small)
-                            .color(Color::Warning)
-                            .single_line(),
+                            .color(Color::Warning),
                     )
                 } else if is_blocked_on_terminal_command || self.streaming_tail(cx).is_some() {
                     this
-                } else if cx.reduce_motion() {
-                    this.child(
-                        Label::new(ui::t("Generating"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
                 } else {
-                    this.child(
-                        h_flex()
-                            .w_2()
-                            .justify_center()
-                            .child(GeneratingSpinnerElement::new(SpinnerVariant::Dots)),
+                    this.child(GeneratingMarkElement).child(
+                        Label::new(if is_waiting {
+                            ui::t("Running tools")
+                        } else {
+                            ui::t("Generating")
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
                     )
                 }
             })
@@ -10386,7 +10510,7 @@ impl ThreadView {
                 .border_t_1()
                 .when(tool_failed || command_failed, |card| card.border_dashed())
                 .border_color(border_color)
-                .rounded_b_md()
+                .rounded_b_lg()
                 .text_ui_sm(cx)
                 .h_full()
                 .child(
@@ -10409,7 +10533,7 @@ impl ThreadView {
                     .border_1()
                     .when(tool_failed || command_failed, |card| card.border_dashed())
                     .border_color(border_color)
-                    .rounded_md()
+                    .rounded_xl()
             })
             .overflow_hidden()
             .map(|this| {
@@ -10903,7 +11027,7 @@ impl ThreadView {
                             })
                             .when(use_card_layout, |this| {
                                 this.p_0p5()
-                                    .rounded_t(rems_from_px(5_f32))
+                                    .rounded_t(rems_from_px(11_f32))
                                     .bg(self.tool_card_header_bg(cx))
                             })
                             .child(self.render_tool_call_label(
@@ -11064,7 +11188,7 @@ impl ThreadView {
                     this
                 } else if use_card_layout {
                     this.my_1p5()
-                        .rounded_md()
+                        .rounded_xl()
                         .border_1()
                         .border_color(match tool_call.status() {
                             ToolCallStatus::Failed => cx.theme().status().error.opacity(0.55),
@@ -11073,7 +11197,7 @@ impl ThreadView {
                             }
                             _ => self.tool_card_border_color(cx),
                         })
-                        .bg(cx.theme().colors().editor_background)
+                        .bg(cx.theme().colors().elevated_surface_background)
                         .overflow_hidden()
                 } else {
                     this.my_0p5()
@@ -11819,21 +11943,27 @@ impl ThreadView {
         h_flex()
             .w_full()
             .debug_selector(permission_buttons_selector)
-            .p_1()
+            .px_2p5()
+            .py_2()
             .gap_2()
+            .flex_wrap()
             .justify_between()
             .border_t_1()
             .border_color(self.tool_card_border_color(cx))
             .child(
                 h_flex()
-                    .gap_0p5()
+                    .gap_1()
+                    .flex_wrap()
                     .child(
                         Button::new(("allow-btn", entry_ix), ui::t("Allow"))
+                            .size(ButtonSize::Medium)
+                            .tab_index(0isize)
+                            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
                             .disabled(allow_disabled)
                             .start_icon(
                                 Icon::new(IconName::Check)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Success),
+                                    .size(IconSize::Small)
+                                    .color(Color::Accent),
                             )
                             .label_size(LabelSize::Small)
                             .when(is_first && !allow_disabled, |this| {
@@ -11861,9 +11991,11 @@ impl ThreadView {
                     )
                     .child(
                         Button::new(("deny-btn", entry_ix), ui::t("Deny"))
+                            .size(ButtonSize::Medium)
+                            .tab_index(0isize)
                             .start_icon(
                                 Icon::new(IconName::Close)
-                                    .size(IconSize::XSmall)
+                                    .size(IconSize::Small)
                                     .color(Color::Error),
                             )
                             .label_size(LabelSize::Small)
@@ -12160,7 +12292,7 @@ impl ThreadView {
         let mut seen_kinds: ArrayVec<acp_v2::PermissionOptionKind, 3, u8> = ArrayVec::new();
 
         div()
-            .p_1()
+            .p_2()
             .border_t_1()
             .border_color(self.tool_card_border_color(cx))
             .w_full()
@@ -12169,6 +12301,8 @@ impl ThreadView {
             .children(options.iter().map(move |option| {
                 let option_id = SharedString::from(option.option_id.0.clone());
                 Button::new((option_id, entry_ix), option.name.clone())
+                    .size(ButtonSize::Medium)
+                    .tab_index(0isize)
                     .map(|this| {
                         // The sandbox-fallback prompt offers a "Retry" option
                         // that re-attempts creating the sandbox; it isn't an
@@ -12179,7 +12313,7 @@ impl ThreadView {
                         let (icon, action) = if is_retry {
                             (
                                 Icon::new(IconName::RotateCcw)
-                                    .size(IconSize::XSmall)
+                                    .size(IconSize::Small)
                                     .color(Color::Muted),
                                 None,
                             )
@@ -12187,13 +12321,13 @@ impl ThreadView {
                             match &option.kind {
                                 acp_v2::PermissionOptionKind::AllowOnce => (
                                     Icon::new(IconName::Check)
-                                        .size(IconSize::XSmall)
+                                        .size(IconSize::Small)
                                         .color(Color::Success),
                                     Some(&AllowOnce as &dyn Action),
                                 ),
                                 acp_v2::PermissionOptionKind::AllowAlways => (
                                     Icon::new(IconName::CheckDouble)
-                                        .size(IconSize::XSmall)
+                                        .size(IconSize::Small)
                                         .color(Color::Success),
                                     if option.option_id.0.as_ref()
                                         == acp_thread::SandboxPermission::AllowThread.as_id()
@@ -12205,13 +12339,13 @@ impl ThreadView {
                                 ),
                                 acp_v2::PermissionOptionKind::RejectOnce => (
                                     Icon::new(IconName::Close)
-                                        .size(IconSize::XSmall)
+                                        .size(IconSize::Small)
                                         .color(Color::Error),
                                     Some(&RejectOnce as &dyn Action),
                                 ),
                                 acp_v2::PermissionOptionKind::RejectAlways | _ => (
                                     Icon::new(IconName::Close)
-                                        .size(IconSize::XSmall)
+                                        .size(IconSize::Small)
                                         .color(Color::Error),
                                     None,
                                 ),
@@ -12227,7 +12361,11 @@ impl ThreadView {
                         ) && !is_retry;
                         let disabled = allow_disabled && is_allow;
 
-                        let this = this.start_icon(icon).disabled(disabled);
+                        let this = this.start_icon(icon).disabled(disabled).when(
+                            matches!(option.kind, acp_v2::PermissionOptionKind::AllowOnce)
+                                && !is_retry,
+                            |button| button.style(ButtonStyle::Tinted(ui::TintColor::Accent)),
+                        );
 
                         let Some(action) = action else {
                             return this;
@@ -13189,8 +13327,9 @@ impl ThreadView {
                     .size(IconSize::Small)
                     .color(Color::Accent)
                     .into_any_element(),
-                SubagentStatus::Running => SpinnerLabel::new()
-                    .size(LabelSize::Small)
+                SubagentStatus::Running => div()
+                    .id(("subagent-working", entry_ix))
+                    .child(GeneratingMarkElement)
                     .into_any_element(),
                 SubagentStatus::Canceled => {
                     div()
@@ -13618,10 +13757,7 @@ impl ThreadView {
     }
 
     fn tool_card_header_bg(&self, cx: &Context<Self>) -> Hsla {
-        cx.theme()
-            .colors()
-            .element_background
-            .blend(cx.theme().colors().editor_foreground.opacity(0.025))
+        cx.theme().colors().elevated_surface_background
     }
 
     fn tool_card_border_color(&self, cx: &Context<Self>) -> Hsla {
@@ -14946,7 +15082,27 @@ impl Render for ThreadView {
         // current availability of feedback/sharing, which can change between
         // renders (settings, connection state, feature flags).
         self.sync_local_commands(cx);
+        if self.details.is_some() && self.in_agent_workspace(cx) {
+            // A narrow conversation beside an editor can live in a very wide window.
+            return gpui::container_query(cx.processor(
+                |view, size: gpui::Size<Pixels>, window, cx| {
+                    view.render_thread_layout(size.width >= px(920.), window, cx)
+                },
+            ))
+            .into_any_element();
+        }
+        self.render_thread_layout(false, window, cx)
+            .into_any_element()
+    }
+}
 
+impl ThreadView {
+    fn render_thread_layout(
+        &mut self,
+        side_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let has_messages = self.has_visible_conversation(cx);
         let list_state = self.list_state.clone();
         let agent_workspace = self.in_agent_workspace(cx);
@@ -15303,67 +15459,83 @@ impl Render for ThreadView {
                 }
             }))
             .size_full()
-            .children(self.render_subagent_titlebar(cx))
-            .when_some(
-                self.thread_search_visible
-                    .then(|| self.thread_search_bar.clone())
-                    .flatten(),
-                |this, bar| this.child(bar),
+            .when(side_panel, |this| this.flex_row())
+            .child(
+                v_flex().flex_1().min_w_0().min_h_0().child(
+                    v_flex()
+                        .size_full()
+                        .min_h_0()
+                        .when(agent_workspace, |content| content.mx_auto().max_w(px(788.)))
+                        .children(self.render_subagent_titlebar(cx))
+                        .when_some(
+                            self.thread_search_visible
+                                .then(|| self.thread_search_bar.clone())
+                                .flatten(),
+                            |this, bar| this.child(bar),
+                        )
+                        .child(conversation)
+                        .when(centered_draft, |this| {
+                            this.when_some(self.project.upgrade(), |this, project| {
+                                this.child(agent_workspace::render_heading(
+                                    project.read(cx),
+                                    &self.message_editor,
+                                    cx,
+                                ))
+                            })
+                        })
+                        .when(!side_panel, |panel| {
+                            panel.children(self.render_session_details(false, cx))
+                        })
+                        .children(self.render_checks(cx))
+                        .children(self.render_work_plan(cx))
+                        .children(self.render_multi_root_callout(cx))
+                        .children(self.render_activity_bar(window, cx))
+                        .when_some(
+                            self.render_recoverable_submissions(cx),
+                            |this, submissions| this.child(submissions),
+                        )
+                        .when_some(self.render_session_notices(cx), |this, notices| {
+                            this.child(notices)
+                        })
+                        .when(self.show_external_source_prompt_warning, |this| {
+                            this.child(self.render_external_source_prompt_warning(cx))
+                        })
+                        .when(self.show_codex_windows_warning, |this| {
+                            this.child(self.render_codex_windows_warning(cx))
+                        })
+                        .children(self.render_skill_loading_issues(cx))
+                        .children(self.render_thread_retry_status_callout(cx))
+                        .children(self.render_thread_error(window, cx))
+                        .when_some(
+                            match has_messages {
+                                true => None,
+                                false => self.new_server_version_available.clone(),
+                            },
+                            |this, version| {
+                                this.child(self.render_new_version_callout(&version, cx))
+                            },
+                        )
+                        .children(self.render_token_limit_callout(cx))
+                        .children(self.render_request_elicitations(cx))
+                        .child(self.render_message_editor(window, cx))
+                        .when(centered_draft, |this| {
+                            this.when(
+                                !self.message_editor.read(cx).editor().read(cx).read_only(cx)
+                                    && !self.is_submitting_draft(),
+                                |this| {
+                                    this.child(agent_workspace::render_shortcuts(
+                                        &self.workspace,
+                                        &self.message_editor,
+                                        cx,
+                                    ))
+                                },
+                            )
+                            .child(div().flex_1().min_h_0())
+                        }),
+                ),
             )
-            .child(conversation)
-            .when(centered_draft, |this| {
-                this.when_some(self.project.upgrade(), |this, project| {
-                    this.child(agent_workspace::render_heading(
-                        project.read(cx),
-                        &self.message_editor,
-                        cx,
-                    ))
-                })
-            })
-            .children(self.render_session_details(cx))
-            .children(self.render_checks(cx))
-            .children(self.render_work_plan(cx))
-            .children(self.render_multi_root_callout(cx))
-            .children(self.render_activity_bar(window, cx))
-            .when_some(
-                self.render_recoverable_submissions(cx),
-                |this, submissions| this.child(submissions),
-            )
-            .when_some(self.render_session_notices(cx), |this, notices| {
-                this.child(notices)
-            })
-            .when(self.show_external_source_prompt_warning, |this| {
-                this.child(self.render_external_source_prompt_warning(cx))
-            })
-            .when(self.show_codex_windows_warning, |this| {
-                this.child(self.render_codex_windows_warning(cx))
-            })
-            .children(self.render_skill_loading_issues(cx))
-            .children(self.render_thread_retry_status_callout(cx))
-            .children(self.render_thread_error(window, cx))
-            .when_some(
-                match has_messages {
-                    true => None,
-                    false => self.new_server_version_available.clone(),
-                },
-                |this, version| this.child(self.render_new_version_callout(&version, cx)),
-            )
-            .children(self.render_token_limit_callout(cx))
-            .children(self.render_request_elicitations(cx))
-            .child(self.render_message_editor(window, cx))
-            .when(centered_draft, |this| {
-                this.when(
-                    !self.message_editor.read(cx).editor().read(cx).read_only(cx)
-                        && !self.is_submitting_draft(),
-                    |this| {
-                        this.child(agent_workspace::render_shortcuts(
-                            &self.workspace,
-                            &self.message_editor,
-                            cx,
-                        ))
-                    },
-                )
-                .child(div().flex_1().min_h_0())
+            .when(side_panel, |this| {
+                this.children(self.render_session_details(true, cx))
             })
     }
 }

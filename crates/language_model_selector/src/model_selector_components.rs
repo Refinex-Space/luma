@@ -1,7 +1,52 @@
-use gpui::{Action, ClickEvent, FocusHandle, prelude::*};
+use gpui::{Action, ClickEvent, FocusHandle, FontWeight, Role, prelude::*};
 use language_model::DisabledReason;
-use ui::{Chip, ElevationIndex, KeyBinding, ListItem, ListItemSpacing, Tooltip, prelude::*};
+use ui::{ButtonLike, Chip, HighlightedLabel, KeyBinding, LabelLike, Tooltip, prelude::*};
 use zed_actions::agent::{CycleFavoriteModels, ToggleModelSelector};
+
+pub fn selector_trigger(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Icon,
+    expanded: bool,
+    max_width: Pixels,
+    cx: &App,
+) -> ButtonLike {
+    let label = label.into();
+    let id = id.into();
+    let (chevron, foreground) = if expanded {
+        (IconName::ChevronUp, Color::Accent)
+    } else {
+        (IconName::ChevronDown, Color::Muted)
+    };
+    let colors = cx.theme().colors();
+    ButtonLike::new(id.clone())
+        .size(ButtonSize::None)
+        .height(px(28.).into())
+        .style(ButtonStyle::Transparent)
+        .aria_label(label.clone())
+        .aria_expanded(expanded)
+        .child(
+            h_flex()
+                .debug_selector(|| format!("selector-trigger-{id}"))
+                .h_full()
+                .max_w(max_width)
+                .min_w_0()
+                .rounded(px(7.))
+                .px(px(6.))
+                .gap_1()
+                .when(expanded, |this| this.bg(colors.ghost_element_selected))
+                .group_hover("", |style| style.bg(colors.ghost_element_hover))
+                .child(icon.size(IconSize::Medium))
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::Small)
+                        .weight(FontWeight::MEDIUM)
+                        .color(foreground)
+                        .truncate(),
+                )
+                .child(Icon::new(chevron).size(IconSize::XSmall).color(foreground)),
+        )
+}
 
 enum ModelIcon {
     Name(IconName),
@@ -25,19 +70,23 @@ impl ModelSelectorHeader {
 
 impl RenderOnce for ModelSelectorHeader {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        div()
-            .px_2()
-            .pb_1()
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_1()
             .when(self.has_border, |this| {
                 this.mt_1()
                     .pt_2()
                     .border_t_1()
-                    .border_color(cx.theme().colors().border_variant)
+                    .border_color(cx.theme().colors().border_variant.opacity(0.7))
             })
             .child(
                 Label::new(self.title)
                     .size(LabelSize::XSmall)
-                    .color(Color::Muted),
+                    .weight(FontWeight::MEDIUM)
+                    .color(Color::Muted)
+                    .truncate(),
             )
     }
 }
@@ -46,12 +95,15 @@ impl RenderOnce for ModelSelectorHeader {
 pub struct ModelSelectorListItem {
     index: usize,
     title: SharedString,
+    highlights: Vec<usize>,
+    description: Option<AnyElement>,
     icon: Option<ModelIcon>,
     is_selected: bool,
     is_focused: bool,
     is_latest: bool,
     is_favorite: bool,
     disabled: Option<DisabledReason>,
+    warning: Option<SharedString>,
     on_toggle_favorite: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     cost_info: Option<SharedString>,
 }
@@ -61,15 +113,33 @@ impl ModelSelectorListItem {
         Self {
             index,
             title: title.into(),
+            highlights: Vec::new(),
+            description: None,
             icon: None,
             is_selected: false,
             is_focused: false,
             is_latest: false,
             is_favorite: false,
             disabled: None,
+            warning: None,
             on_toggle_favorite: None,
             cost_info: None,
         }
+    }
+
+    pub fn highlights(mut self, positions: Vec<usize>) -> Self {
+        self.highlights = positions;
+        self
+    }
+
+    pub fn description(mut self, description: impl IntoElement) -> Self {
+        self.description = Some(description.into_any_element());
+        self
+    }
+
+    pub fn warning(mut self, warning: impl Into<SharedString>) -> Self {
+        self.warning = Some(warning.into());
+        self
     }
 
     pub fn icon(mut self, icon: IconName) -> Self {
@@ -122,91 +192,176 @@ impl ModelSelectorListItem {
 }
 
 impl RenderOnce for ModelSelectorListItem {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.theme().colors();
         let is_disabled = self.disabled.is_some();
-
-        let model_icon_color = if self.is_selected {
-            Color::Accent
-        } else if is_disabled {
+        let icon_color = if is_disabled {
             Color::Disabled
+        } else if self.is_selected || self.is_focused {
+            Color::Accent
         } else {
             Color::Muted
         };
 
-        let is_favorite = self.is_favorite;
+        let icon = match self.icon {
+            Some(ModelIcon::Name(name)) => Icon::new(name),
+            Some(ModelIcon::Path(path)) => Icon::from_external_svg(path),
+            None => Icon::new(IconName::AgentModel),
+        };
 
-        ListItem::new(self.index)
-            .inset(true)
-            .spacing(ListItemSpacing::Sparse)
-            .toggle_state(self.is_focused)
-            .when_some(self.disabled, |this, disabled_reason| {
-                this.disabled(true)
-                    .tooltip(Tooltip::text(disabled_reason.0))
-            })
+        let description = match &self.disabled {
+            Some(reason) => Some(reason.0.clone().into_any_element()),
+            None => self.description,
+        };
+        let index = self.index;
+        let title = h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_1()
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_1p5()
-                    .when_some(self.icon, |this, icon| {
-                        this.child(
-                            match icon {
-                                ModelIcon::Name(icon_name) => Icon::new(icon_name),
-                                ModelIcon::Path(icon_path) => Icon::from_external_svg(icon_path),
-                            }
-                            .color(model_icon_color)
-                            .size(IconSize::Small),
-                        )
-                    })
-                    .child(
-                        Label::new(self.title)
-                            .when(is_disabled, |this| this.color(Color::Disabled))
-                            .truncate(),
+                HighlightedLabel::new(self.title.clone(), self.highlights)
+                    .weight(FontWeight::MEDIUM)
+                    .when(is_disabled, |this| this.color(Color::Disabled))
+                    .truncate(),
+            )
+            .when(self.is_selected, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| format!("selector-current-{index}"))
+                        .child(Icon::new(IconName::Check).color(Color::Accent)),
+                )
+            })
+            .when(self.is_latest, |this| {
+                this.child(
+                    Chip::new(ui::t("Latest"))
+                        .label_color(Color::Muted)
+                        .border_color(colors.border_variant),
+                )
+            });
+
+        let text = v_flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .child(title)
+            .when_some(description, |this, description| {
+                this.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_h(rems(1.35))
+                        .overflow_hidden()
+                        .child(
+                            LabelLike::new()
+                                .size(LabelSize::Small)
+                                .color(if is_disabled {
+                                    Color::Warning
+                                } else {
+                                    Color::Muted
+                                })
+                                .truncate()
+                                .child(description),
+                        ),
+                )
+            });
+
+        div().px_1().child(
+            h_flex()
+                .id(index)
+                .debug_selector(|| format!("selector-row-{index}"))
+                .role(Role::ListBoxOption)
+                .aria_label(self.title.clone())
+                .aria_selected(self.is_selected)
+                .group("selector-row")
+                .w_full()
+                .min_w_0()
+                .min_h(px(36.))
+                .rounded(px(7.))
+                .px_2()
+                .py_1()
+                .gap_2()
+                .when(self.is_focused, |this| {
+                    this.aria_active_descendant()
+                        .bg(colors.ghost_element_selected)
+                })
+                .when_some(self.disabled, |this, reason| {
+                    this.cursor_not_allowed()
+                        .aria_description(reason.0.clone())
+                        .tooltip(Tooltip::text(reason.0))
+                })
+                .when(!is_disabled, |this| {
+                    this.hover(|style| style.bg(colors.ghost_element_hover))
+                        .active(|style| style.bg(colors.ghost_element_active))
+                })
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .justify_center()
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .bg(colors.elevated_surface_background)
+                        .border_1()
+                        .border_color(colors.border_variant)
+                        .child(icon.size(IconSize::Medium).color(icon_color)),
+                )
+                .child(text)
+                .when_some(self.cost_info, |this, cost| {
+                    let caption = if cost.ends_with('×') {
+                        ui::t("Cost multiplier")
+                    } else if cost.contains('$') {
+                        ui::t("Cost per million tokens")
+                    } else {
+                        ui::t("Cost")
+                    };
+
+                    this.child(
+                        h_flex().max_w(rems(6.)).child(
+                            Chip::new(cost.clone())
+                                .truncate()
+                                .label_color(Color::Muted)
+                                .border_color(colors.border_variant)
+                                .tooltip(Tooltip::text(format!("{caption} · {cost}"))),
+                        ),
                     )
-                    .when(self.is_latest, |parent| parent.child(Chip::new("Latest")))
-                    .when_some(self.cost_info, |this, cost_info| {
-                        let tooltip_text = if cost_info.ends_with('×') {
-                            format!("Cost Multiplier: {}", cost_info)
-                        } else if cost_info.contains('$') {
-                            format!("Cost per Million Tokens: {}", cost_info)
+                })
+                .when_some(self.warning, |this, warning| {
+                    this.aria_description(warning)
+                        .child(Icon::new(IconName::Warning).color(Color::Warning))
+                })
+                .when(is_disabled, |this| {
+                    this.child(
+                        Icon::new(if self.is_favorite {
+                            IconName::StarFilled
                         } else {
-                            format!("Cost: {}", cost_info)
+                            IconName::Info
+                        })
+                        .color(Color::Muted),
+                    )
+                })
+                .when_some(
+                    self.on_toggle_favorite.filter(|_| !is_disabled),
+                    |this, handler| {
+                        let (icon, color, tooltip) = if self.is_favorite {
+                            (IconName::StarFilled, Color::Accent, ui::t("Unfavorite"))
+                        } else {
+                            (IconName::Star, Color::Muted, ui::t("Favorite"))
                         };
 
-                        this.child(Chip::new(cost_info).tooltip(Tooltip::text(tooltip_text)))
-                    }),
-            )
-            .end_slot(
-                h_flex()
-                    .pr_2()
-                    .gap_1p5()
-                    .when(self.is_selected, |this| {
-                        this.child(Icon::new(IconName::Check).color(Color::Accent))
-                    })
-                    .when(is_disabled, |this| {
-                        this.child(Icon::new(IconName::Info).color(Color::Muted))
-                    }),
-            )
-            .when(!is_disabled, |this| {
-                this.end_slot_on_hover(div().pr_1p5().when_some(self.on_toggle_favorite, {
-                    |this, handle_click| {
-                        let (icon, color, tooltip) = if is_favorite {
-                            (IconName::StarFilled, Color::Accent, "Unfavorite Model")
-                        } else {
-                            (IconName::Star, Color::Default, "Favorite Model")
-                        };
                         this.child(
-                            IconButton::new(("toggle-favorite", self.index), icon)
-                                .layer(ElevationIndex::ElevatedSurface)
+                            IconButton::new(("toggle-favorite", index), icon)
                                 .icon_color(color)
-                                .icon_size(IconSize::Small)
+                                .icon_size(IconSize::Medium)
+                                .aria_label(format!("{tooltip} · {}", self.title))
+                                .when(!self.is_favorite && !self.is_focused, |button| {
+                                    button.visible_on_hover("selector-row")
+                                })
                                 .tooltip(Tooltip::text(tooltip))
-                                .on_click(move |event, window, cx| {
-                                    (handle_click)(event, window, cx)
-                                }),
+                                .on_click(handler),
                         )
-                    }
-                }))
-            })
+                    },
+                ),
+        )
     }
 }
 
@@ -214,6 +369,7 @@ impl RenderOnce for ModelSelectorListItem {
 pub struct ModelSelectorFooter {
     action: Box<dyn Action>,
     focus_handle: FocusHandle,
+    detail: Option<SharedString>,
 }
 
 impl ModelSelectorFooter {
@@ -221,7 +377,13 @@ impl ModelSelectorFooter {
         Self {
             action,
             focus_handle,
+            detail: None,
         }
+    }
+
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 }
 
@@ -229,19 +391,41 @@ impl RenderOnce for ModelSelectorFooter {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let action = self.action;
         let focus_handle = self.focus_handle;
+        let has_detail = self.detail.is_some();
 
         h_flex()
             .w_full()
-            .p_1p5()
+            .min_w_0()
+            .gap_2()
+            .p_1()
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
+            .when_some(self.detail, |this, detail| {
+                this.child(
+                    div()
+                        .id("candidate")
+                        .debug_selector(|| "selector-detail".into())
+                        .flex_1()
+                        .min_w_0()
+                        .pl_2()
+                        .tooltip(Tooltip::text(detail.clone()))
+                        .child(
+                            Label::new(detail)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate(),
+                        ),
+                )
+            })
             .child(
                 Button::new("configure", ui::t("Configure"))
-                    .full_width()
-                    .style(ButtonStyle::Outlined)
+                    .when(!has_detail, |this| this.full_width())
+                    .size(ButtonSize::Medium)
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::Settings).color(Color::Muted))
                     .key_binding(
                         KeyBinding::for_action_in(action.as_ref(), &focus_handle, cx)
-                            .map(|kb| kb.size(rems_from_px(12_f32))),
+                            .size(rems_from_px(12_f32)),
                     )
                     .on_click(move |_, window, cx| {
                         window.dispatch_action(action.boxed_clone(), cx);
@@ -253,13 +437,20 @@ impl RenderOnce for ModelSelectorFooter {
 #[derive(IntoElement)]
 pub struct ModelSelectorTooltip {
     show_cycle_row: bool,
+    current_model: Option<SharedString>,
 }
 
 impl ModelSelectorTooltip {
     pub fn new() -> Self {
         Self {
             show_cycle_row: true,
+            current_model: None,
         }
+    }
+
+    pub fn current_model(mut self, model: impl Into<SharedString>) -> Self {
+        self.current_model = Some(model.into());
+        self
     }
 
     pub fn show_cycle_row(mut self, show: bool) -> Self {
@@ -272,6 +463,10 @@ impl RenderOnce for ModelSelectorTooltip {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         v_flex()
             .gap_1()
+            .max_w(rems(24.))
+            .when_some(self.current_model, |this, model| {
+                this.child(Label::new(model).weight(FontWeight::MEDIUM).line_clamp(3))
+            })
             .child(
                 h_flex()
                     .gap_2()

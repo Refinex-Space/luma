@@ -6265,7 +6265,12 @@ impl AgentPanel {
         PopoverMenu::new("agent-options-menu")
             .trigger_with_tooltip(
                 IconButton::new("agent-options-menu", IconName::Ellipsis)
-                    .icon_size(IconSize::Small),
+                    .aria_label(ui::t("Toggle Agent Menu"))
+                    .tab_index(0isize)
+                    .icon_color(Color::Muted)
+                    .icon_size(IconSize::Medium)
+                    .size(ButtonSize::Medium)
+                    .width(rems_from_px(28_f32)),
                 move |_window, cx| {
                     Tooltip::for_action_in(
                         ui::t("Toggle Agent Menu"),
@@ -6291,50 +6296,61 @@ impl AgentPanel {
 
                             if let Some(conversation_view) = conversation_view.as_ref() {
                                 if can_regenerate_thread_title {
-                                    menu = menu.entry(ui::t("Regenerate Thread Title"), None, {
-                                        let conversation_view = conversation_view.clone();
-                                        let workspace = workspace.clone();
-                                        move |_, cx| {
-                                            Self::handle_regenerate_thread_title(
-                                                conversation_view.clone(),
-                                                workspace.clone(),
-                                                cx,
-                                            );
-                                        }
-                                    });
+                                    menu = menu.item(
+                                        ContextMenuEntry::new(ui::t("Regenerate Thread Title"))
+                                            .icon(IconName::RefreshTitle)
+                                            .handler({
+                                                let conversation_view = conversation_view.clone();
+                                                let workspace = workspace.clone();
+                                                move |_, cx| {
+                                                    Self::handle_regenerate_thread_title(
+                                                        conversation_view.clone(),
+                                                        workspace.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                    );
                                 }
 
                                 let root_thread_view =
                                     conversation_view.read(cx).root_thread_view();
                                 if let Some(thread_view) = root_thread_view {
                                     let workspace = workspace.clone();
-                                    menu = menu.entry(ui::t("Open Thread as Markdown"), None, {
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                thread_view.update(cx, |thread_view, cx| {
-                                                    thread_view
-                                                        .open_thread_as_markdown(
-                                                            workspace, window, cx,
-                                                        )
-                                                        .detach_and_log_err(cx);
-                                                });
-                                            }
-                                        }
-                                    });
+                                    menu = menu.item(
+                                        ContextMenuEntry::new(ui::t("Open Thread as Markdown"))
+                                            .icon(IconName::FileMarkdown)
+                                            .handler({
+                                                move |window, cx| {
+                                                    if let Some(workspace) = workspace.upgrade() {
+                                                        thread_view.update(
+                                                            cx,
+                                                            |thread_view, cx| {
+                                                                thread_view
+                                                                    .open_thread_as_markdown(
+                                                                        workspace, window, cx,
+                                                                    )
+                                                                    .detach_and_log_err(cx);
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                            }),
+                                    );
                                 }
 
                                 if can_fork_thread {
                                     let agent_panel = agent_panel.clone();
-                                    menu = menu.entry(
-                                        ui::t("Fork Thread"),
-                                        None,
-                                        move |window, cx| {
-                                            agent_panel
-                                                .update(cx, |agent_panel, cx| {
-                                                    agent_panel.fork_thread(window, cx)
-                                                })
-                                                .log_err();
-                                        },
+                                    menu = menu.item(
+                                        ContextMenuEntry::new(ui::t("Fork Thread"))
+                                            .icon(IconName::GitBranch)
+                                            .handler(move |window, cx| {
+                                                agent_panel
+                                                    .update(cx, |agent_panel, cx| {
+                                                        agent_panel.fork_thread(window, cx)
+                                                    })
+                                                    .log_err();
+                                            }),
                                     );
                                 }
 
@@ -6349,15 +6365,17 @@ impl AgentPanel {
                         if !showing_terminal {
                             menu = menu
                                 .header(ui::t("MCP Servers"))
-                                .action(
+                                .action_with_icon(
                                     ui::t("Add Server…"),
+                                    IconName::AgentMcp,
                                     Box::new(zed_actions::OpenSettingsAt {
                                         path: "context_servers".to_string(),
                                         target: None,
                                     }),
                                 )
-                                .action(
+                                .action_with_icon(
                                     ui::t("Install New Servers…"),
+                                    IconName::AgentPlugin,
                                     Box::new(zed_actions::Extensions {
                                         category_filter: Some(
                                             zed_actions::ExtensionCategoryFilter::ContextServers,
@@ -6367,7 +6385,24 @@ impl AgentPanel {
                                 )
                                 .separator()
                                 .header(ui::t("Context"))
-                                .action(ui::t("Skills"), Box::new(ManageSkills));
+                                .action_with_icon(
+                                    ui::t("Extensions"),
+                                    IconName::Blocks,
+                                    Box::new(zed_actions::Extensions::default()),
+                                )
+                                .action_with_icon(
+                                    ui::t("Tool Permissions"),
+                                    IconName::AgentShield,
+                                    Box::new(zed_actions::OpenSettingsAt {
+                                        path: "agent.tool_permissions".to_string(),
+                                        target: None,
+                                    }),
+                                )
+                                .action_with_icon(
+                                    ui::t("Skills"),
+                                    IconName::AgentSkill,
+                                    Box::new(ManageSkills),
+                                );
 
                             if project_agents_md_path.is_some() || global_agents_md_loaded {
                                 if global_agents_md_loaded {
@@ -6378,6 +6413,11 @@ impl AgentPanel {
                                             h_flex()
                                                 .w_full()
                                                 .gap_1()
+                                                .child(
+                                                    Icon::new(IconName::AgentMemory)
+                                                        .size(IconSize::Medium)
+                                                        .color(Color::Muted),
+                                                )
                                                 .child(Label::new(ui::t("Open Global Rules")))
                                                 .child(
                                                     Label::new("(AGENTS.md)")
@@ -6403,6 +6443,11 @@ impl AgentPanel {
                                             h_flex()
                                                 .w_full()
                                                 .gap_1()
+                                                .child(
+                                                    Icon::new(IconName::Book)
+                                                        .size(IconSize::Medium)
+                                                        .color(Color::Muted),
+                                                )
                                                 .child(Label::new(ui::t("Open Project Rules")))
                                                 .child(
                                                     Label::new("(AGENTS.md)")
@@ -6422,16 +6467,23 @@ impl AgentPanel {
                                 }
                             }
 
-                            menu = menu
-                                .separator()
-                                .action(ui::t("Profiles"), Box::new(ManageProfiles::default()));
+                            menu = menu.separator().action_with_icon(
+                                ui::t("Profiles"),
+                                IconName::UserGroup,
+                                Box::new(ManageProfiles::default()),
+                            );
                         }
 
                         menu = menu
-                            .action(ui::t("Settings"), Box::new(OpenSettings))
+                            .action_with_icon(
+                                ui::t("Settings"),
+                                IconName::Settings,
+                                Box::new(OpenSettings),
+                            )
                             .separator()
-                            .action(
+                            .action_with_icon(
                                 ui::t("Toggle Threads Sidebar"),
+                                IconName::ThreadsSidebarLeftOpen,
                                 Box::new(ToggleWorkspaceSidebar),
                             );
 
@@ -6446,22 +6498,36 @@ impl AgentPanel {
                                 .embedded_view(cx.new(|cx| AgentAccountLabels::new(status, cx)));
                         }
                         if has_auth_methods {
-                            menu =
-                                menu.action(ui::t("Reauthenticate"), Box::new(ReauthenticateAgent))
+                            menu = menu.action_with_icon(
+                                ui::t("Reauthenticate"),
+                                IconName::RotateCw,
+                                Box::new(ReauthenticateAgent),
+                            )
                         }
                         if supports_logout {
-                            menu = menu.action(ui::t("Log Out"), Box::new(LogoutAgent))
+                            menu = menu.action_with_icon(
+                                ui::t("Log Out"),
+                                IconName::Exit,
+                                Box::new(LogoutAgent),
+                            )
                         }
 
                         if let Some(conversation_view) = conversation_view.as_ref() {
-                            menu = menu.entry(ui::t("Reload Agent"), None, {
-                                let conversation_view = conversation_view.clone();
-                                move |window, cx| {
-                                    conversation_view.update(cx, |conversation_view, cx| {
-                                        conversation_view.retry_connection(window, cx);
-                                    });
-                                }
-                            });
+                            menu = menu.item(
+                                ContextMenuEntry::new(ui::t("Reload Agent"))
+                                    .icon(IconName::RefreshTitle)
+                                    .handler({
+                                        let conversation_view = conversation_view.clone();
+                                        move |window, cx| {
+                                            conversation_view.update(
+                                                cx,
+                                                |conversation_view, cx| {
+                                                    conversation_view.retry_connection(window, cx);
+                                                },
+                                            );
+                                        }
+                                    }),
+                            );
                         }
 
                         menu
@@ -6495,54 +6561,33 @@ impl AgentPanel {
             return None;
         }
         let editor_open = workspace.agent_editor_open();
-        let active_path = workspace
-            .active_item(cx)
-            .and_then(|item| item.project_path(cx));
-        let label = if editor_open {
-            ui::t("Focus conversation").to_owned()
+        let (icon, label) = if editor_open {
+            (IconName::PanelRightClose, ui::t("Focus conversation"))
         } else {
-            active_path
-                .as_ref()
-                .and_then(|path| path.path.file_name())
-                .unwrap_or(ui::t("View editor"))
-                .to_owned()
-        };
-        let tooltip = if editor_open {
-            ui::t("Focus conversation")
-        } else {
-            ui::t("View editor")
-        };
-        let icon = if editor_open {
-            IconName::Minimize
-        } else {
-            IconName::ArrowUpRight
+            (IconName::PanelRightOpen, ui::t("View editor"))
         };
         let workspace = self.workspace.clone();
         Some(
             div()
                 .debug_selector(|| "agent-workspace-editor-toggle".into())
-                .max_w(rems_from_px(150_f32))
-                .overflow_hidden()
+                .flex_none()
                 .child(
-                    Button::new("agent-editor-toggle", label)
-                        .label_size(LabelSize::Small)
+                    IconButton::new("agent-editor-toggle", icon)
+                        .icon_size(IconSize::Medium)
+                        .icon_color(Color::Muted)
+                        .size(ButtonSize::Medium)
+                        .width(rems_from_px(28_f32))
+                        .aria_label(label)
+                        .aria_expanded(editor_open)
+                        .toggle_state(editor_open)
                         .tab_index(0isize)
-                        .truncate(true)
-                        .start_icon(active_path.as_ref().filter(|_| !editor_open).map(|path| {
-                            file_icons::FileIcons::get_icon(path.path.as_std_path(), cx)
-                                .map(Icon::from_path)
-                                .unwrap_or_else(|| Icon::new(IconName::File))
-                                .size(IconSize::Small)
-                        }))
-                        .end_icon(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-                        .style(ButtonStyle::Subtle)
-                        .tooltip(Tooltip::text(tooltip))
+                        .tooltip(Tooltip::text(label))
                         .on_click(move |_, window, cx| {
-                            if let Some(workspace) = workspace.upgrade() {
-                                workspace.update(cx, |workspace, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
                                     workspace.toggle_agent_editor(window, cx)
-                                });
-                            }
+                                })
+                                .log_err();
                         }),
                 )
                 .into_any_element(),
@@ -6702,10 +6747,24 @@ impl AgentPanel {
         let toolbar_content = {
             let new_thread_menu = PopoverMenu::new("new_thread_menu")
                 .trigger_with_tooltip(
-                    IconButton::new("new_thread_menu_btn", IconName::Plus)
-                        .aria_label(ui::t("New Thread"))
-                        .icon_color(Color::Muted)
-                        .icon_size(IconSize::Small),
+                    IconButton::new(
+                        "new_thread_menu_btn",
+                        if agent_workspace {
+                            IconName::Compose
+                        } else {
+                            IconName::Plus
+                        },
+                    )
+                    .aria_label(ui::t("New Thread"))
+                    .icon_color(Color::Muted)
+                    .icon_size(IconSize::Small)
+                    .when(agent_workspace, |button| {
+                        button
+                            .tab_index(0isize)
+                            .icon_size(IconSize::Medium)
+                            .size(ButtonSize::Medium)
+                            .width(rems_from_px(28_f32))
+                    }),
                     {
                         move |_window, cx| {
                             Tooltip::for_action_in(
@@ -6738,7 +6797,7 @@ impl AgentPanel {
                         .overflow_hidden()
                         .gap(DynamicSpacing::Base06.rems(cx))
                         .pl(DynamicSpacing::Base08.rems(cx))
-                        .when(agent_workspace, |this| this.pl_3())
+                        .when(agent_workspace, |this| this.pl_4().gap_2())
                         .child(selected_agent.into_any_element())
                         .child(match empty_thread_title {
                             Some(title) => title,
@@ -6763,15 +6822,16 @@ impl AgentPanel {
         h_flex()
             .id("agent-panel-toolbar")
             .h(Tab::container_height(cx))
-            .when(agent_workspace, |this| this.h(px(40.)))
             .flex_shrink_0()
             .max_w_full()
             .bg(cx.theme().colors().panel_background)
             .when(agent_workspace, |this| {
-                this.bg(cx.theme().colors().editor_background)
+                this.h(px(44.)).bg(cx.theme().colors().editor_background)
             })
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
+            .when(!agent_workspace, |this| {
+                this.border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+            })
             .child(toolbar_content)
     }
 
@@ -8456,6 +8516,10 @@ mod tests {
         thread.read_with(&cx, |view, cx| {
             assert!(view.message_editor.read(cx).is_empty(cx))
         });
+        let editor_toggle = cx
+            .debug_bounds("agent-workspace-editor-toggle")
+            .expect("editor toggle with a file open");
+        assert!(editor_toggle.size.width <= px(32.));
         let explain = cx
             .debug_bounds("explain-current-file")
             .expect("file shortcut");
@@ -8467,6 +8531,70 @@ mod tests {
             assert!(text.ends_with(ui::t("Explain the purpose and main logic of this file.")));
             assert!(view.thread.read(cx).entries().is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn classic_composer_has_double_horizontal_inset(cx: &mut TestAppContext) {
+        let (_panel, mut cx) = setup_visible_panel_with_sidebar(cx, false).await;
+        cx.run_until_parked();
+        let expected = cx.update(|_, cx| ui::DynamicSpacing::Base08.px(cx) * 2.);
+        let frame = cx.debug_bounds("agent-composer").expect("composer");
+        let field = cx
+            .debug_bounds("agent-composer-field")
+            .expect("message field");
+        assert!((field.left() - frame.left() - expected).abs() <= px(1.));
+        assert!((frame.right() - field.right() - expected).abs() <= px(1.));
+    }
+
+    #[gpui::test]
+    async fn test_agent_workspace_session_inspector_tracks_conversation_width(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx);
+        });
+        cx.run_until_parked();
+        let thread = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let editor = thread.read_with(&cx, |view, _| view.message_editor.clone());
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("Keep this draft", window, cx)
+        });
+        cx.run_until_parked();
+        let tray = cx
+            .debug_bounds("agent-composer-tray")
+            .expect("session controls");
+        cx.simulate_click(
+            gpui::point(tray.left() + px(22.), tray.center().y),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        let inspector = cx
+            .debug_bounds("session-details-side")
+            .expect("wide inspector");
+        let field = cx.debug_bounds("agent-composer-field").expect("input");
+        assert!(inspector.left() > field.right());
+        for section in ["session-context", "session-usage", "session-overview"] {
+            let tab = cx.debug_bounds(section).expect(section);
+            cx.simulate_click(tab.center(), Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("agent-composer-field"), Some(field));
+        }
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.show_agent_editor(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-details-side").is_none());
+        let inline = cx.debug_bounds("session-details").expect("inline details");
+        let field = cx.debug_bounds("agent-composer-field").expect("input");
+        assert!(inline.bottom() <= field.top());
+        assert_eq!(
+            editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            "Keep this draft"
+        );
     }
 
     #[gpui::test]
@@ -8491,9 +8619,16 @@ mod tests {
         });
         let heading = cx.debug_bounds("agent-workspace-heading").expect("heading");
         let composer = cx.debug_bounds("agent-composer").expect("composer");
+        let field = cx.debug_bounds("agent-composer-field").expect("input");
+        let tray = cx
+            .debug_bounds("agent-composer-tray")
+            .expect("session controls");
+        assert!(tray.top() >= field.bottom());
+        assert_eq!(tray.center().x, field.center().x);
         let shortcut = cx.debug_bounds("review-workspace").expect("review draft");
         assert!(heading.bottom() <= composer.top());
         assert!(composer.size.width <= px(796.));
+        assert_eq!(field.center().x, composer.center().x);
         assert!(composer.bottom() <= shortcut.top() && shortcut.bottom() < px(800.));
         let editor = thread.read_with(&cx, |view, _| view.message_editor.clone());
         editor.update_in(&mut cx, |editor, window, cx| {
@@ -8503,6 +8638,19 @@ mod tests {
         });
         cx.simulate_click(shortcut.center(), Modifiers::default());
         cx.run_until_parked();
+        for expanded in [true, false] {
+            thread.update(&mut cx, |thread, cx| {
+                thread.set_editor_is_expanded(expanded, cx)
+            });
+            cx.run_until_parked();
+            let resized = cx.debug_bounds("agent-composer-field").expect("input");
+            assert_eq!(resized.size.width, field.size.width);
+            assert_eq!(resized.size.height > field.size.height, expanded);
+            assert_eq!(
+                cx.debug_bounds("agent-workspace-heading").is_none(),
+                expanded
+            );
+        }
         for open in [true, false] {
             let toggle = cx
                 .debug_bounds("agent-workspace-editor-toggle")
@@ -15989,6 +16137,102 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn subscription_quota_only_loads_in_usage_and_clears_after_account_change(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let workspace = panel.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("workspace")
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx)
+        });
+        provider.set_account_quota(Some(language_model::AccountQuota {
+            windows: vec![language_model::QuotaWindow {
+                name: Some("Studio".into()),
+                duration_seconds: Some(3600),
+                used_percent: 72.,
+                resets_at: None,
+            }],
+            ..Default::default()
+        }));
+        let native = panel.read_with(&cx, |panel, cx| {
+            panel.active_native_agent_thread(cx).expect("native")
+        });
+        native.update(&mut cx, |thread, cx| {
+            thread.set_model(provider.model("fake"), cx)
+        });
+        cx.run_until_parked();
+        let tray = cx.debug_bounds("agent-composer-tray").expect("tray");
+        cx.simulate_click(
+            gpui::point(tray.left() + px(22.), tray.center().y),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(provider.quota_requests(), 0);
+        let usage = cx.debug_bounds("session-usage").expect("usage");
+        cx.simulate_click(usage.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(provider.quota_requests(), 1);
+        assert!(cx.debug_bounds("quota-window-Studio · 1h").is_some());
+        provider.set_account_quota(None);
+        native.update(&mut cx, |thread, cx| {
+            thread.set_model(provider.model("fake"), cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("quota-window-Studio · 1h").is_none());
+        assert_eq!(provider.quota_requests(), 1);
+    }
+
+    #[gpui::test]
+    async fn permission_picker_requires_confirmation_before_granting(cx: &mut TestAppContext) {
+        use project::project_settings::ProjectSettings;
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.simulate_resize(size(px(1280.), px(840.)));
+        cx.update(|_, cx| {
+            project::trusted_worktrees::init(Default::default(), cx);
+            let mut settings = ProjectSettings::get_global(cx).clone();
+            settings.session.trust_all_worktrees = true;
+            ProjectSettings::override_global(settings, cx);
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx);
+        });
+        cx.run_until_parked();
+        let native = panel.read_with(&cx, |panel, cx| {
+            panel.active_native_agent_thread(cx).expect("native thread")
+        });
+        for (target, before, after) in [
+            ("access-full", false, true),
+            ("access-default", true, false),
+        ] {
+            let picker = cx
+                .debug_bounds("composer-permissions")
+                .expect("permissions");
+            cx.simulate_click(picker.center(), Modifiers::default());
+            cx.run_until_parked();
+            let option = cx.debug_bounds(target).expect("permission option");
+            assert_eq!(
+                native.read_with(&cx, |thread, cx| thread.full_access_enabled(cx)),
+                before
+            );
+            cx.simulate_click(option.center(), Modifiers::default());
+            cx.run_until_parked();
+            if after {
+                assert!(cx.has_pending_prompt());
+                assert!(!native.read_with(&cx, |thread, cx| thread.full_access_enabled(cx)));
+                cx.simulate_prompt_answer(ui::t("Enable Full Access"));
+                cx.run_until_parked();
+            }
+            assert_eq!(
+                native.read_with(&cx, |thread, cx| thread.full_access_enabled(cx)),
+                after
+            );
+            assert!(!cx.has_pending_prompt());
+        }
+    }
+
+    #[gpui::test]
     async fn full_access_requires_the_original_active_native_thread(cx: &mut TestAppContext) {
         use project::project_settings::ProjectSettings;
         let (panel, _, mut cx) = open_draft(cx).await;
@@ -16053,6 +16297,68 @@ mod tests {
             view.toggle_full_access(window, cx);
         });
         assert!(!cx.has_pending_prompt());
+    }
+
+    #[gpui::test]
+    async fn browser_screenshot_targets_only_the_selected_visual_draft(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let (workspace, view, native) = panel.read_with(&cx, |panel, cx| {
+            (
+                panel.workspace.upgrade().expect("workspace"),
+                panel.active_thread_view(cx).expect("draft"),
+                panel.active_native_agent_thread(cx).expect("thread"),
+            )
+        });
+        let editor = view.read_with(&cx, |view, _| view.message_editor.clone());
+        native.update(&mut cx, |thread, cx| {
+            thread.set_model(
+                provider.update_model("fake", |model| model.supports_images = true),
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx);
+            workspace.show_agent_editor(window, cx);
+        });
+        cx.run_until_parked();
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("Review the layout", window, cx)
+        });
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        cx.update(|window, cx| {
+            let target = crate::browser_image_target(&workspace, cx).expect("visual draft");
+            assert!(
+                crate::append_browser_image(&workspace, panel.entity_id(), png, window, cx)
+                    .is_err()
+            );
+            assert!(crate::append_browser_image(&workspace, target, "YWJj", window, cx).is_err());
+            assert_eq!(editor.read(cx).text(cx), "Review the layout");
+            crate::append_browser_image(&workspace, target, png, window, cx).expect("attach");
+        });
+        cx.run_until_parked();
+        assert!(workspace.read_with(&cx, |workspace, _| workspace.agent_editor_open()));
+        assert!(provider.pending_completions().is_empty());
+        let (blocks, _) = editor
+            .update(&mut cx, |editor, cx| editor.contents(false, cx))
+            .await
+            .expect("draft");
+        assert!(blocks.iter().any(|block| matches!(block, acp_v2::ContentBlock::Text(text) if text.text.contains("Review the layout"))));
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|block| matches!(block, acp_v2::ContentBlock::Image(_)))
+                .count(),
+            1
+        );
+        native.update(&mut cx, |thread, cx| {
+            thread.set_model(
+                provider.update_model("text", |model| model.supports_images = false),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(crate::browser_image_target(&workspace, cx).is_err()));
     }
 
     #[gpui::test]

@@ -1,4 +1,8 @@
-use crate::{DockPosition, Pane, PaneRenderContext, PanelHandle, Workspace, dock::PanelEvent};
+use crate::{
+    DockPosition, Pane, PaneRenderContext, PanelHandle, Workspace,
+    dock::{DOCK_GAP, PanelEvent},
+    workbench,
+};
 use agent_settings::{AgentSettings, WindowLayout};
 use db::kvp::KeyValueStore;
 use gpui::{
@@ -6,7 +10,7 @@ use gpui::{
     WeakFocusHandle, Window, deferred, relative,
 };
 use std::sync::Arc;
-use ui::{ContextMenu, PopoverMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, ContextMenuEntry, PopoverMenu, Tooltip, prelude::*};
 use util::ResultExt as _;
 
 pub(super) const AGENT_PANEL: &str = "AgentPanel";
@@ -208,7 +212,8 @@ impl AgentWorkspace {
         } else {
             !self.collapsed && !self.expanded
         };
-        let navigation_width = self.navigation_width.unwrap_or(px(236.)).clamp(
+        let default_navigation = (width * 0.2).clamp(px(236.), px(272.));
+        let navigation_width = self.navigation_width.unwrap_or(default_navigation).clamp(
             px(208.),
             if drawer {
                 px(420.).min((width - px(48.)).max(px(208.)))
@@ -536,7 +541,19 @@ impl Workspace {
             self.agent_workspace.drawer = false;
             panel.set_active(true, window, cx);
         }
+        self.refresh_agent_tool_rows(cx);
         cx.notify();
+    }
+
+    pub(super) fn refresh_agent_tool_rows(&self, cx: &mut App) {
+        // Empty panes are cached independently of the workspace and its side docks.
+        if self.agent_editor_open() {
+            for pane in self.panes() {
+                if pane.read(cx).items_len() == 0 {
+                    cx.notify(pane.entity_id());
+                }
+            }
+        }
     }
 
     fn close_agent_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -608,6 +625,34 @@ impl Workspace {
     }
 }
 
+pub(super) struct AgentTool {
+    pub(super) label: &'static str,
+    pub(super) icon: IconName,
+    pub(super) action: Box<dyn gpui::Action>,
+    pub(super) target: AgentToolTarget,
+}
+
+pub(super) enum AgentToolTarget {
+    Panel(AgentPanelToggle),
+    Command(&'static str),
+}
+
+pub(super) struct AgentPanelToggle {
+    pub(super) name: &'static str,
+    pub(super) active: bool,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl AgentPanelToggle {
+    pub(super) fn toggle(&self, window: &mut Window, cx: &mut App) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_agent_tool(self.name, window, cx)
+            })
+            .log_err();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Splitter {
     Navigation,
@@ -619,6 +664,26 @@ impl Render for Splitter {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         gpui::Empty
     }
+}
+
+// Keep the gutters inside each resizable slot so a splitter stays centered on
+// the pointer. The frame must paint above cached panels and the editor.
+fn agent_surface(
+    name: &'static str,
+    background: gpui::Hsla,
+    content: impl IntoElement,
+    cx: &App,
+) -> gpui::Div {
+    div().size_full().px(DOCK_GAP).child(
+        div()
+            .debug_selector(move || name.into())
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(background)
+            .child(content)
+            .child(workbench::frame(cx)),
+    )
 }
 
 impl Workspace {
@@ -675,101 +740,110 @@ impl Workspace {
         )
     }
 
-    pub fn render_agent_tool_controls(&self, show_label: bool, cx: &App) -> gpui::Div {
-        let active = self.agent_workspace.tool;
-        let workspace = self.weak_self.clone();
-        let files_open = active == Some(PROJECT_PANEL);
-        let label = ui::t("Files");
-        let files = ui::ButtonLike::new("agent-files")
-            .aria_label(label)
-            .aria_expanded(files_open)
-            .tab_index(0isize)
-            .toggle_state(files_open)
-            .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
-            .disabled(self.named_panel(PROJECT_PANEL, cx).is_none())
-            .child(
-                Icon::new(IconName::FileTree)
-                    .size(IconSize::Small)
-                    .color(if files_open {
-                        Color::Accent
-                    } else {
-                        Color::Muted
+    pub(super) fn agent_editor_tools(&self, window: &Window, cx: &App) -> Vec<AgentTool> {
+        let mut tools = Vec::new();
+        for dock in [&self.left_dock, &self.right_dock] {
+            for panel in dock.read(cx).panels() {
+                let name = panel.persistent_name();
+                if name == AGENT_PANEL || !panel.enabled(cx) {
+                    continue;
+                }
+                let (label, icon) = if name == PROJECT_PANEL {
+                    (ui::t("Files"), IconName::FileTree)
+                } else {
+                    (
+                        panel.icon_tooltip(window, cx).unwrap_or(name),
+                        panel.icon(window, cx).unwrap_or(IconName::Blocks),
+                    )
+                };
+                let tool = AgentTool {
+                    label,
+                    icon,
+                    action: panel.toggle_action(window, cx),
+                    target: AgentToolTarget::Panel(AgentPanelToggle {
+                        name,
+                        active: self.agent_workspace.tool == Some(name),
+                        workspace: self.weak_self.clone(),
                     }),
-            )
-            .when(show_label, |button| {
-                button.child(Label::new(label).size(LabelSize::Small))
-            })
-            .tooltip(Tooltip::for_action_title(
-                label,
-                &zed_actions::project_panel::ToggleFocus,
-            ))
-            .on_click(move |_, window, cx| {
-                workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.toggle_agent_tool(PROJECT_PANEL, window, cx)
-                    })
-                    .log_err();
-            });
+                };
+                if name == PROJECT_PANEL {
+                    tools.insert(0, tool);
+                } else {
+                    tools.push(tool);
+                }
+            }
+        }
+        tools.extend([
+            AgentTool {
+                label: ui::t("Project Search"),
+                icon: IconName::FolderSearch,
+                action: Box::new(crate::DeploySearch::default()),
+                target: AgentToolTarget::Command("idle-search"),
+            },
+            AgentTool {
+                label: ui::t("New browser tab"),
+                icon: IconName::ToolWeb,
+                action: Box::new(crate::pane::OpenBrowser),
+                target: AgentToolTarget::Command("idle-browser"),
+            },
+        ]);
+        tools
+    }
+
+    fn render_agent_tool_menu(&self) -> gpui::Div {
         let workspace = self.weak_self.clone();
+        let label = ui::t("Tool Windows");
         let tools = PopoverMenu::new("agent-tools-menu")
             .trigger_with_tooltip(
-                IconButton::new("agent-more-tools", IconName::Ellipsis)
+                IconButton::new("agent-more-tools", IconName::Blocks)
+                    .size(ButtonSize::Medium)
+                    .width(rems_from_px(28_f32))
                     .tab_index(0isize)
-                    .aria_label(ui::t("Tool Windows"))
-                    .icon_color(if active.is_some() && !files_open {
+                    .aria_label(label)
+                    .icon_color(if self.agent_workspace.tool.is_some() {
                         Color::Accent
                     } else {
                         Color::Muted
                     }),
-                Tooltip::text(ui::t("Tool Windows")),
+                Tooltip::text(label),
             )
             .anchor(gpui::Anchor::TopRight)
             .menu(move |window, cx| {
                 let owner = workspace.upgrade()?;
-                Some(ContextMenu::build(
-                    window,
-                    cx,
-                    move |mut menu, window, cx| {
-                        let state = owner.read(cx);
-                        for dock in state.all_docks() {
-                            let dock = dock.read(cx);
-                            if dock.position() == DockPosition::Bottom {
-                                continue;
+                Some(ContextMenu::build(window, cx, |menu, window, cx| {
+                    let workspace = owner.read(cx);
+                    let focus = workspace
+                        .active_item(cx)
+                        .map(|item| item.item_focus_handle(cx))
+                        .unwrap_or_else(|| workspace.active_pane.focus_handle(cx));
+                    let mut menu = menu.context(focus);
+                    let mut after_panels = false;
+                    for tool in workspace.agent_editor_tools(window, cx) {
+                        let entry = match tool.target {
+                            AgentToolTarget::Panel(panel) => {
+                                after_panels = true;
+                                ContextMenuEntry::new(tool.label)
+                                    .toggleable(IconPosition::End, panel.active)
+                                    .handler_for_action(tool.action, move |window, cx| {
+                                        panel.toggle(window, cx)
+                                    })
                             }
-                            for panel in dock.panels() {
-                                let name = panel.persistent_name();
-                                if matches!(name, AGENT_PANEL | PROJECT_PANEL) || !panel.enabled(cx)
-                                {
-                                    continue;
+                            AgentToolTarget::Command(_) => {
+                                if after_panels {
+                                    menu = menu.separator();
+                                    after_panels = false;
                                 }
-                                let handle = owner.downgrade();
-                                menu = menu.toggleable_entry(
-                                    panel.icon_tooltip(window, cx).unwrap_or(name),
-                                    active == Some(name),
-                                    IconPosition::Start,
-                                    Some(panel.toggle_action(window, cx)),
-                                    move |window, cx| {
-                                        handle
-                                            .update(cx, |workspace, cx| {
-                                                workspace.toggle_agent_tool(name, window, cx)
-                                            })
-                                            .log_err();
-                                    },
-                                );
+                                ContextMenuEntry::for_action(tool.label, tool.action)
                             }
-                        }
-                        menu.separator().action(
-                            ui::t("Project Search"),
-                            Box::new(crate::DeploySearch::default()),
-                        )
-                    },
-                ))
+                        };
+                        menu = menu.item(entry.icon(tool.icon));
+                    }
+                    menu
+                }))
             });
-        h_flex()
-            .debug_selector(|| "agent-tool-controls".into())
+        div()
+            .debug_selector(|| "agent-editor-tools".into())
             .flex_none()
-            .gap_0p5()
-            .child(files)
             .child(tools)
     }
 
@@ -784,10 +858,12 @@ impl Workspace {
             .h_full()
             .w(layout.navigation_width)
             .flex_none()
-            .border_r_1()
-            .border_color(cx.theme().colors().border)
-            .bg(cx.theme().colors().panel_background)
-            .child(div().size_full().overflow_hidden().children(threads));
+            .child(agent_surface(
+                "agent-navigation-surface",
+                cx.theme().colors().panel_background,
+                div().size_full().children(threads),
+                cx,
+            ));
         if layout.drawer {
             nav = nav
                 .absolute()
@@ -810,10 +886,12 @@ impl Workspace {
             .h_full()
             .w(layout.tool_width)
             .flex_none()
-            .border_l_1()
-            .border_color(cx.theme().colors().border)
-            .bg(cx.theme().colors().panel_background)
-            .child(div().size_full().overflow_hidden().child(panel.to_any()));
+            .child(agent_surface(
+                "agent-tool-surface",
+                cx.theme().colors().panel_background,
+                panel.to_any(),
+                cx,
+            ));
         Some(if layout.tool_overlay {
             area.absolute()
                 .right_0()
@@ -860,7 +938,7 @@ impl Workspace {
         };
         let fraction = state.split_fraction(width - nav_width - tool_width);
         let colors = cx.theme().colors();
-        let border = colors.border;
+        let border = colors.border_variant;
         let background = colors.editor_background;
         let header_background = colors.panel_background;
         let mut row = h_flex()
@@ -869,7 +947,7 @@ impl Workspace {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .bg(background)
+            .bg(colors.background)
             .when(
                 layout.tool_overlay || (layout.drawer && layout.navigation),
                 |row| {
@@ -925,12 +1003,15 @@ impl Workspace {
                     .when(layout.editor, |area| {
                         area.w(relative(fraction))
                             .flex_none()
-                            .border_r_1()
-                            .border_color(border)
                             .child(self.agent_splitter(Splitter::Conversation, cx))
                     })
                     .when(!layout.editor, |area| area.flex_1())
-                    .child(div().size_full().overflow_hidden().child(panel.to_any())),
+                    .child(agent_surface(
+                        "agent-conversation-surface",
+                        background,
+                        panel.to_any(),
+                        cx,
+                    )),
             );
         }
         if layout.editor {
@@ -942,7 +1023,7 @@ impl Workspace {
             let controls = h_flex()
                 .flex_none()
                 .px_2()
-                .h(px(40.))
+                .h(px(44.))
                 .w_full()
                 .gap_1()
                 .bg(header_background)
@@ -952,6 +1033,7 @@ impl Workspace {
                     row.child(
                         Button::new("agent-back", ui::t("Back to Conversation"))
                             .start_icon(Icon::new(IconName::ArrowLeft).size(IconSize::Small))
+                            .size(ButtonSize::Medium)
                             .tab_index(0isize)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.focus_agent_conversation(window, cx)
@@ -966,6 +1048,7 @@ impl Workspace {
                     )
                 })
                 .child(div().flex_1())
+                .child(self.render_agent_tool_menu())
                 .when(width >= px(850.), |row| {
                     row.child(
                         IconButton::new(
@@ -976,6 +1059,8 @@ impl Workspace {
                                 IconName::Maximize
                             },
                         )
+                        .size(ButtonSize::Medium)
+                        .width(rems_from_px(28_f32))
                         .tab_index(0isize)
                         .aria_label(expand_label)
                         .tooltip(Tooltip::text(expand_label))
@@ -988,6 +1073,8 @@ impl Workspace {
                 })
                 .child(
                     IconButton::new("agent-hide-editor", IconName::Close)
+                        .size(ButtonSize::Medium)
+                        .width(rems_from_px(28_f32))
                         .tab_index(0isize)
                         .aria_label(ui::t("Hide Editor"))
                         .tooltip(Tooltip::text(ui::t("Hide Editor")))
@@ -995,20 +1082,25 @@ impl Workspace {
                             this.focus_agent_conversation(window, cx)
                         })),
                 );
+            let editor = v_flex().size_full().child(controls).child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_center(render_cx, window, cx)),
+            );
             work = work.child(
                 v_flex()
                     .debug_selector(|| "agent-editor-region".into())
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(controls)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(self.render_center(render_cx, window, cx)),
-                    ),
+                    .child(agent_surface(
+                        "agent-editor-surface",
+                        background,
+                        editor,
+                        cx,
+                    )),
             );
         }
         row = row.child(work);
@@ -1043,18 +1135,10 @@ impl Workspace {
         }
         v_flex()
             .size_full()
-            .when(self.titlebar_item.is_none(), |column| {
-                column.child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .px_2()
-                        .py_1()
-                        .child(self.render_agent_tool_controls(true, cx)),
-                )
-            })
+            .py(DOCK_GAP)
+            .bg(cx.theme().colors().background)
             .child(row)
-            .child(div().w_full().children(self.render_dock(
+            .child(div().w_full().px(DOCK_GAP).children(self.render_dock(
                 DockPosition::Bottom,
                 &self.bottom_dock,
                 window,
@@ -1120,6 +1204,10 @@ mod tests {
     fn responsive_layout_preserves_explicit_choices() {
         let mut state = AgentWorkspace::default();
         assert!(state.layout(px(800.)).navigation);
+        assert_eq!(state.layout(px(800.)).navigation_width, px(236.));
+        assert_eq!(state.layout(px(1440.)).navigation_width, px(272.));
+        state.navigation_width = Some(px(250.));
+        assert_eq!(state.layout(px(1440.)).navigation_width, px(250.));
         assert!(!state.layout(px(590.)).navigation);
         state.editor = true;
         let wide = state.layout(px(1440.));
@@ -1268,6 +1356,142 @@ mod tests {
         assert!(second.read_with(cx, |workspace, _| workspace.is_agent_mode()));
     }
 
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn agent_workspace_editor_tools_track_available_side_panels(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let tool = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 1, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+            workspace.add_panel(agent, window, cx);
+            workspace.add_panel(tool.clone(), window, cx);
+            workspace.set_agent_mode(true, window, cx);
+            workspace.toggle_agent_editor(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("idle-browser").is_some());
+        assert!(cx.debug_bounds("idle-tool-TestPanel").is_none());
+        cx.update(|window, cx| tool.set_position(DockPosition::Right, window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("idle-tool-TestPanel").is_some());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.remove_panel(&tool, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("idle-tool-TestPanel").is_none());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_agent_mode(false, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("empty-welcome").is_some());
+        assert!(cx.debug_bounds("idle-browser").is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn agent_workspace_editor_tools_work_before_and_after_opening_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::pane::OpenBrowser;
+        use gpui::{Modifiers, VisualTestContext};
+        use util::path;
+
+        fn click(selector: &'static str, cx: &mut VisualTestContext) {
+            let bounds = cx.debug_bounds(selector).expect(selector);
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+            if selector == "agent-editor-tools" {
+                // PopoverMenu defers focus until the menu joins the dispatch tree.
+                for _ in 0..2 {
+                    cx.update(|window, cx| window.simulate_next_frame(cx));
+                    cx.run_until_parked();
+                }
+            }
+        }
+
+        crate::tests::init_test(cx);
+        cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("ctrl-u", OpenBrowser, None)]));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), serde_json::json!({})).await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| {
+                let mut workspace = Workspace::test_new(project, window, cx);
+                workspace.register_action(|workspace, _: &OpenBrowser, window, cx| {
+                    let item = cx.new(TestItem::new);
+                    workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+                });
+                workspace
+            });
+            crate::MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let tool = cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Left, 1, cx));
+        let pane = workspace.update_in(cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+            workspace.add_panel(agent, window, cx);
+            workspace.add_panel(tool.clone(), window, cx);
+            workspace.active_pane().clone()
+        });
+        cx.simulate_resize(size(px(1440.), px(800.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("idle-agent").is_some());
+        assert!(cx.debug_bounds("idle-browser").is_none());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx);
+            workspace.toggle_agent_editor(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-tool-controls").is_none());
+        assert!(cx.debug_bounds("idle-agent").is_none());
+        assert!(cx.debug_bounds("idle-find").is_some());
+        assert!(cx.debug_bounds("idle-search").is_some());
+        assert!(cx.debug_bounds("idle-new").is_some());
+        assert!(cx.debug_bounds("idle-tool-AgentPanel").is_none());
+        assert!(cx.debug_bounds("KEY_BINDING-u").is_some());
+        click("idle-tool-TestPanel", cx);
+        cx.update(|window, cx| {
+            assert!(tool.read(cx).active);
+            assert!(tool.activation_focus_handle(cx).is_focused(window));
+        });
+        click("agent-editor-tools", cx);
+        assert!(cx.debug_bounds("MENU_ICON-Blocks").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Project Search").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-AgentPanel").is_none());
+        assert!(cx.debug_bounds("MENU_ITEM-Files").is_none());
+        click("MENU_ITEM-TestPanel", cx);
+        assert!(cx.debug_bounds("agent-tools-right").is_none());
+        click("idle-browser", cx);
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 1);
+        assert!(cx.debug_bounds("idle-actions").is_none());
+
+        cx.simulate_resize(size(px(524.), px(640.)));
+        cx.run_until_parked();
+        click("agent-editor-tools", cx);
+        assert!(cx.debug_bounds("MENU_ICON-ToolWeb").is_some());
+        assert!(cx.debug_bounds("KEY_BINDING-u").is_some());
+        click("MENU_ITEM-New browser tab", cx);
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 2);
+        click("agent-editor-tools", cx);
+        cx.dispatch_action(menu::SelectLast);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 3);
+        click("agent-editor-tools", cx);
+        click("MENU_ITEM-TestPanel", cx);
+        assert!(cx.debug_bounds("agent-tools-right").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-tools-right").is_none());
+        assert!(cx.debug_bounds("agent-editor-tools").is_some());
+        cx.update(|window, cx| {
+            assert!(pane.focus_handle(cx).contains_focused(window, cx));
+        });
+    }
+
     #[gpui::test]
     async fn agent_workspace_tools_are_independent_of_threads_and_docks(cx: &mut TestAppContext) {
         crate::tests::init_test(cx);
@@ -1297,8 +1521,74 @@ mod tests {
         let editor = cx.debug_bounds("agent-editor-region").expect("editor");
         assert!(tool.left() >= editor.right() - px(1.));
         assert_eq!(tool.right(), px(1520.));
+        let surfaces = [
+            "agent-navigation-surface",
+            "agent-conversation-surface",
+            "agent-editor-surface",
+            "agent-tool-surface",
+        ]
+        .map(|selector| cx.debug_bounds(selector).expect(selector));
+        let [navigation, conversation, code, files] = surfaces;
+        cx.update(|window, _| {
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            for surface in surfaces {
+                assert!(
+                    quads.iter().any(|quad| {
+                        quad.bounds == surface.scale(scale)
+                            && quad.corner_radii == gpui::Corners::all(px(9.).scale(scale))
+                            && quad.border_widths.top == px(1.).scale(scale)
+                    }),
+                    "missing workbench frame at {surface:?}"
+                );
+            }
+        });
+        let gap = DOCK_GAP;
+        assert_eq!(navigation.left(), gap);
+        assert_eq!(files.right(), tool.right() - gap);
+        for (left, right) in [
+            (navigation, conversation),
+            (conversation, code),
+            (code, files),
+        ] {
+            assert_eq!(right.left() - left.right(), gap * 2.);
+            assert_eq!(left.top(), right.top());
+            assert_eq!(left.bottom(), right.bottom());
+        }
+        let handle = gpui::point(navigation.right() + gap, navigation.center().y);
+        let moved = handle + gpui::point(px(36.), px(0.));
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_mouse_down(handle, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(
+            handle + gpui::point(px(8.), px(0.)),
+            MouseButton::Left,
+            modifiers,
+        );
+        cx.simulate_mouse_move(moved, MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(moved, MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        let resized = cx
+            .debug_bounds("agent-navigation-surface")
+            .expect("resized navigation");
+        assert_eq!(resized.right() + gap, moved.x);
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: moved,
+            button: MouseButton::Left,
+            click_count: 2,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("agent-navigation-surface"),
+            Some(navigation)
+        );
         cx.simulate_resize(size(px(960.), px(800.)));
         cx.run_until_parked();
+        let overlay = cx.debug_bounds("agent-tool-surface").expect("tool drawer");
+        let editor = cx.debug_bounds("agent-editor-surface").expect("editor");
+        assert_eq!(overlay.right(), editor.right());
+        assert!(overlay.left() > editor.left());
+        assert!(cx.debug_bounds("agent-navigation-surface").is_none());
         workspace.update_in(cx, |workspace, window, cx| {
             assert!(workspace.agent_tool_visible());
             workspace.show_agent_editor(window, cx);

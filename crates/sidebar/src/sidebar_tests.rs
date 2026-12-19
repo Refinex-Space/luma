@@ -1618,6 +1618,231 @@ async fn test_import_threads_action_cancels_open_thread_switcher(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn agent_sidebar_menu_suppresses_pending_tooltip_until_dismissal(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_n_test_threads(1, &project, cx).await;
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Dev Server", true, window, cx)
+        })
+        .expect("terminal");
+    let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx)
+    });
+    cx.run_until_parked();
+
+    let rows = sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.compact_rows);
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                if matches!(entry, ListEntry::Thread(thread) if thread.draft.is_some()) {
+                    return None;
+                }
+                let bounds = sidebar
+                    .list_state
+                    .bounds_for_item(index)
+                    .expect("sidebar row");
+                Some((
+                    point(bounds.left() + px(60.), bounds.center().y),
+                    matches!(entry, ListEntry::ProjectHeader { .. }),
+                ))
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(rows.len(), 3);
+
+    for (position, project_header) in rows {
+        let probe = position + point(px(24.), px(20.));
+        let surfaces_at_pointer = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let probe = probe.scale(window.scale_factor());
+                let surface = cx.theme().colors().elevated_surface_background;
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| {
+                        quad.background.as_solid() == Some(surface) && quad.bounds.contains(&probe)
+                    })
+                    .count()
+            })
+        };
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.simulate_mouse_down(position, gpui::MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(position, gpui::MouseButton::Right, Modifiers::none());
+        simulate_frames(cx);
+        let selector = if project_header {
+            "MENU_ICON-SquareMinus"
+        } else {
+            "MENU_ICON-Pencil"
+        };
+        assert!(cx.debug_bounds(selector).is_some());
+        let before = surfaces_at_pointer(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        assert_eq!(
+            surfaces_at_pointer(cx),
+            before,
+            "a pending tooltip covered the open menu at {position:?}"
+        );
+
+        cx.dispatch_action(Cancel);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(selector).is_none());
+        cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+        let without_menu = surfaces_at_pointer(cx);
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        assert!(
+            surfaces_at_pointer(cx) > without_menu,
+            "the tooltip should return after dismissal at {position:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_project_menu_shortcut_moves_only_the_target_group(cx: &mut TestAppContext) {
+    let (fs, project) = init_multi_project_test(&["/first", "/second"], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    add_test_project("/second", &fs, &multi_workspace, cx).await;
+    let target = multi_workspace.read_with(cx, |multi, _| {
+        multi
+            .project_group_keys()
+            .first()
+            .expect("first group")
+            .clone()
+    });
+    let handle = project_menu_handle(&sidebar, &target, cx);
+    cx.update(|window, cx| handle.show(window, cx));
+    simulate_frames(cx);
+    let up = cx.debug_bounds("MENU_ICON-ArrowUp").expect("move up");
+    let down = cx.debug_bounds("MENU_ICON-ArrowDown").expect("move down");
+    let remove = cx.debug_bounds("MENU_ICON-SquareMinus").expect("remove");
+    assert_eq!(up.left(), down.left());
+    assert_eq!(up.left(), remove.left());
+    assert!(remove.top() - down.bottom() > down.top() - up.bottom());
+
+    cx.dispatch_action(MoveProjectUp);
+    cx.run_until_parked();
+    assert!(handle.is_deployed());
+    multi_workspace.read_with(cx, |multi, _| {
+        assert_eq!(multi.project_group_keys().first(), Some(&target));
+    });
+
+    cx.dispatch_action(MoveProjectDown);
+    cx.run_until_parked();
+    assert!(!handle.is_deployed());
+    multi_workspace.read_with(cx, |multi, _| {
+        assert_eq!(multi.project_group_keys().last(), Some(&target));
+        assert_eq!(multi.workspaces().count(), 2);
+    });
+}
+
+#[gpui::test]
+async fn thread_menu_aligns_icons_and_renames_the_right_clicked_thread(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_n_test_threads(2, &project, cx).await;
+    let (row, target) = sidebar.update(cx, |sidebar, _| {
+        sidebar.selection = Some(2);
+        (
+            sidebar.list_state.bounds_for_item(1).expect("thread row"),
+            sidebar
+                .contents
+                .entries
+                .get(1)
+                .and_then(RenameTarget::from_entry)
+                .expect("renamable thread")
+                .0,
+        )
+    });
+    focus_sidebar(&sidebar, cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "shift-r",
+            RenameSelectedThread,
+            Some("ThreadsSidebar && not_searching"),
+        )]);
+    });
+    cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    simulate_frames(cx);
+
+    let rename = cx.debug_bounds("MENU_ICON-Pencil").expect("rename");
+    let regenerate = cx
+        .debug_bounds("MENU_ICON-RefreshTitle")
+        .expect("regenerate");
+    let markdown = cx.debug_bounds("MENU_ICON-FileMarkdown").expect("Markdown");
+    let archive = cx.debug_bounds("MENU_ICON-Archive").expect("archive");
+    for icon in [regenerate, markdown, archive] {
+        assert_eq!(icon.left(), rename.left());
+        assert_eq!(icon.size, rename.size);
+    }
+    assert!(regenerate.top() > rename.bottom());
+    assert!(markdown.top() > regenerate.bottom());
+    assert!(archive.top() - markdown.bottom() > regenerate.top() - rename.bottom());
+
+    cx.simulate_keystrokes("shift-r");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ICON-Pencil").is_none());
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.rename_target, Some(target))
+    });
+}
+
+#[gpui::test]
+async fn terminal_menu_has_rename_and_close_and_can_be_dismissed(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Dev Server", true, window, cx)
+        })
+        .expect("terminal");
+    cx.run_until_parked();
+    let row = sidebar.read_with(cx, |sidebar, _| {
+        sidebar.list_state.bounds_for_item(1).expect("terminal row")
+    });
+    cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    simulate_frames(cx);
+    let rename = cx.debug_bounds("MENU_ICON-Pencil").expect("rename");
+    let close = cx.debug_bounds("MENU_ICON-Close").expect("close");
+    assert_eq!(close.left(), rename.left());
+    assert!(close.top() > rename.bottom());
+    cx.dispatch_action(SelectLast);
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ICON-Close").is_none());
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| panel.terminals(cx).len()),
+        1
+    );
+}
+
+#[gpui::test]
 async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
@@ -3808,6 +4033,20 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
         .expect("new thread");
     let search = cx.debug_bounds("sidebar-header-search").expect("search");
     assert!(search.top() > new_thread.bottom());
+    let projects = cx.debug_bounds("agent-add-project").expect("projects");
+    assert!(search.bottom() < projects.top());
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.run_until_parked();
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert!(sidebar.filter_editor.focus_handle(cx).is_focused(window));
+    });
+    cx.simulate_input("Dev");
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(sidebar.filter_editor.read(cx).text(cx), "Dev");
+    });
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
     assert!(new_thread.size.width < px(348.));
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
 

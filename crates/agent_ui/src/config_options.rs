@@ -11,13 +11,14 @@ use gpui::{
     App, BackgroundExecutor, Context, DismissEvent, Entity, Focusable as _, Subscription, Task,
     Window, prelude::*,
 };
+use language_model_selector::{ModelSelectorHeader, ModelSelectorListItem, selector_trigger};
 use menu::SelectParent;
 use picker::popover_menu::PickerPopoverMenu;
 use picker::{Picker, PickerDelegate};
 use settings::{AgentConfigOptionValue, SettingsStore};
 use ui::{
-    ContextMenu, ContextMenuEntry, ElevationIndex, IconButton, KeyBinding, LabelLike, ListItem,
-    ListItemSpacing, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*,
+    ContextMenu, ContextMenuEntry, IconButton, KeyBinding, LabelLike, PopoverMenu,
+    PopoverMenuHandle, Tooltip, prelude::*,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use util::ResultExt as _;
@@ -25,15 +26,24 @@ use workspace::Workspace;
 use zed_actions::agent::ToggleModelSelector;
 
 use crate::model_search;
-use crate::ui::{
-    description_tooltip, documentation_aside_side, fast_mode_button, thinking_effort_trigger,
-};
+use crate::ui::{description_tooltip, documentation_aside_side, fast_mode_button};
 use crate::{
     CycleFavoriteModels, CycleModeSelector, CycleThinkingEffort, ToggleFastMode,
     ToggleProfileSelector, ToggleThinkingEffortMenu,
 };
 
 const PICKER_THRESHOLD: usize = 5;
+
+fn option_icon(category: Option<&acp::SessionConfigOptionCategory>) -> IconName {
+    use acp::SessionConfigOptionCategory::*;
+    match category {
+        Some(Model) => IconName::AgentModel,
+        Some(ThoughtLevel) => IconName::ThinkingMode,
+        Some(Mode) => IconName::AgentHand,
+        Some(Speed) => IconName::FastForward,
+        _ => IconName::Settings,
+    }
+}
 
 fn toolbar_category(
     option: &acp::SessionConfigOption,
@@ -393,10 +403,13 @@ impl ConfigOptionsView {
                 let agent_server = self.agent_server.clone();
                 let fs = self.fs.clone();
                 let config_id = option.config_id.clone();
+                let icon = option_icon(option.category.as_ref());
 
                 match &option.kind {
                     acp::SessionConfigKind::Boolean(boolean) => {
                         let entry = ContextMenuEntry::new(option.name)
+                            .icon(icon)
+                            .icon_size(IconSize::Medium)
                             .toggleable(IconPosition::End, boolean.current_value)
                             .handler(move |window, cx| {
                                 toggle_boolean_config_option(
@@ -421,7 +434,7 @@ impl ConfigOptionsView {
                                 || option.name.clone(),
                                 |value| format!("{}: {}", option.name, truncate_value_name(&value)),
                             );
-                        menu = menu.submenu(label, move |menu, window, cx| {
+                        menu = menu.submenu_with_icon(label, icon, move |menu, window, cx| {
                             let Some(option) =
                                 config_options.config_options().into_iter().find(|option| {
                                     option.config_id == config_id
@@ -463,7 +476,8 @@ impl ConfigOptionsView {
         PopoverMenu::new("agent-options-menu")
             .trigger_with_tooltip(
                 IconButton::new("agent-options", IconName::Filter)
-                    .icon_size(IconSize::Small)
+                    .size(ButtonSize::Medium)
+                    .icon_size(IconSize::Medium)
                     .icon_color(Color::Muted)
                     .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
                     .aria_label(ui::t("Agent Options")),
@@ -588,6 +602,12 @@ impl Render for ConfigOptionSelector {
         };
 
         let format = self.config_options.description_format();
+        let icon = option_icon(option.category.as_ref());
+        let width = if icon == IconName::AgentModel {
+            px(154.)
+        } else {
+            px(128.)
+        };
         if self.config_options.is_read_only() {
             let value = match &option.kind {
                 acp::SessionConfigKind::Select(select) => {
@@ -607,16 +627,33 @@ impl Render for ConfigOptionSelector {
                 }
                 _ => return div().into_any_element(),
             };
-            return div()
+            return h_flex()
                 .id(ElementId::Name(
                     format!("config-option-{}", option.config_id.0).into(),
                 ))
+                .gap_1()
+                .min_w_0()
+                .max_w(width)
+                .h(px(28.))
                 .px_1()
-                .child(Label::new(value).size(LabelSize::Small).color(Color::Muted))
-                .map(|this| match option.description {
-                    Some(text) => this.tooltip(description_tooltip(text.into(), format)),
-                    None => this.tooltip(Tooltip::text(option.name)),
-                })
+                .child(Icon::new(icon).size(IconSize::Medium).color(Color::Muted))
+                .child(
+                    Label::new(value.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
+                .tooltip(Tooltip::element(move |_, _| {
+                    v_flex()
+                        .gap_1()
+                        .max_w(rems(24.))
+                        .child(Label::new(option.name.clone()))
+                        .child(Label::new(value.clone()).size(LabelSize::Small))
+                        .when_some(option.description.as_ref(), |this, description| {
+                            this.child(crate::ui::description(description, format))
+                        })
+                        .into_any()
+                }))
                 .into_any_element();
         }
 
@@ -636,11 +673,14 @@ impl Render for ConfigOptionSelector {
                 let menu_open = picker_handle.is_deployed();
 
                 let option_category = option.category.clone();
-                let option_name = option.name;
+                let option_name = aria_label.clone();
                 let option_description = option.description;
 
                 let tooltip = Tooltip::element(move |_window, cx| {
-                    let mut content = v_flex().gap_1().child(Label::new(option_name.clone()));
+                    let mut content = v_flex()
+                        .gap_1()
+                        .max_w(rems(24.))
+                        .child(Label::new(option_name.clone()).line_clamp(3));
                     if let Some(desc) = option_description.as_ref() {
                         content = content.child(
                             LabelLike::new()
@@ -702,40 +742,28 @@ impl Render for ConfigOptionSelector {
                     content.into_any()
                 });
 
-                if self.is_response_control {
-                    return PickerPopoverMenu::new(
-                        picker,
-                        thinking_effort_trigger(id, label, menu_open, true).aria_label(aria_label),
-                        tooltip,
-                        gpui::Anchor::BottomLeft,
-                        cx,
-                    )
-                    .with_handle(picker_handle)
-                    .render(window, cx)
-                    .into_any_element();
-                }
-
-                let (chevron, color) = if menu_open {
-                    (IconName::ChevronUp, Color::Accent)
-                } else {
-                    (IconName::ChevronDown, Color::Muted)
-                };
-                let trigger_button = Button::new(id, label)
-                    .label_size(LabelSize::Small)
-                    .aria_label(aria_label)
-                    .color(color)
-                    .end_icon(Icon::new(chevron).size(IconSize::XSmall).color(color))
-                    .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent));
-                PickerPopoverMenu::new(
-                    picker,
-                    trigger_button,
-                    tooltip,
-                    gpui::Anchor::BottomRight,
+                let trigger = selector_trigger(
+                    id,
+                    label,
+                    Icon::new(icon).color(if self.is_response_control || menu_open {
+                        Color::Accent
+                    } else {
+                        Color::Muted
+                    }),
+                    menu_open,
+                    width,
                     cx,
                 )
-                .with_handle(picker_handle)
-                .render(window, cx)
-                .into_any_element()
+                .aria_label(aria_label);
+                let anchor = if self.is_response_control {
+                    gpui::Anchor::BottomLeft
+                } else {
+                    gpui::Anchor::BottomRight
+                };
+                PickerPopoverMenu::new(picker, trigger, tooltip, anchor, cx)
+                    .with_handle(picker_handle)
+                    .render(window, cx)
+                    .into_any_element()
             }
             acp::SessionConfigKind::Boolean(boolean) => {
                 let (action, state) = if boolean.current_value {
@@ -810,17 +838,13 @@ fn build_config_option_picker(
 ) -> Entity<Picker<ConfigOptionPickerDelegate>> {
     let searchable = count_config_options(option) >= PICKER_THRESHOLD;
     cx.new(|cx| {
-        let mut delegate = ConfigOptionPickerDelegate::new(
-            config_options,
-            option.config_id.clone(),
-            agent_server,
-            fs,
-            window,
-            cx,
-        );
+        let mut delegate =
+            ConfigOptionPickerDelegate::new(config_options, option, agent_server, fs, window, cx);
         // Overflow pickers have no toolbar trigger to show the option's description.
         if embedded {
             delegate.option_description = option.description.clone().map(Into::into);
+        } else if !searchable {
+            delegate.heading = Some(option.name.clone().into());
         }
         let picker = if searchable {
             Picker::list(delegate, window, cx)
@@ -828,7 +852,13 @@ fn build_config_option_picker(
             Picker::nonsearchable_list(delegate, window, cx)
         }
         .show_scrollbar(true)
-        .initial_width(rems(20.));
+        .initial_width(
+            if option.category == Some(acp::SessionConfigOptionCategory::Model) {
+                rems(23.)
+            } else {
+                rems(20.)
+            },
+        );
         if embedded {
             picker.embedded().reopenable(false, cx)
         } else {
@@ -858,6 +888,8 @@ struct ConfigOptionPickerDelegate {
     fs: Arc<dyn Fs>,
     filtered_entries: Vec<ConfigOptionPickerEntry>,
     all_options: Vec<ConfigOptionValue>,
+    icon: IconName,
+    heading: Option<SharedString>,
     option_description: Option<SharedString>,
     selected_index: usize,
     selected_description: Option<(usize, SharedString)>,
@@ -868,12 +900,13 @@ struct ConfigOptionPickerDelegate {
 impl ConfigOptionPickerDelegate {
     fn new(
         config_options: Rc<dyn AgentSessionConfigOptions>,
-        config_id: acp::SessionConfigId,
+        option: &acp::SessionConfigOption,
         agent_server: Rc<dyn AgentServer>,
         fs: Arc<dyn Fs>,
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Self {
+        let config_id = option.config_id.clone();
         let favorites = agent_server.favorite_config_option_value_ids(&config_id, cx);
 
         let all_options = extract_options(&config_options, &config_id);
@@ -909,6 +942,8 @@ impl ConfigOptionPickerDelegate {
             fs,
             filtered_entries,
             all_options,
+            icon: option_icon(option.category.as_ref()),
+            heading: None,
             option_description: None,
             selected_index,
             selected_description: None,
@@ -962,6 +997,9 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
         _window: &mut Window,
         _cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
+        if let Some(heading) = &self.heading {
+            return Some(ModelSelectorHeader::new(heading.clone(), false).into_any_element());
+        }
         let description = self.option_description.clone()?;
         let format = self.config_options.description_format();
         Some(
@@ -1067,36 +1105,61 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         match self.filtered_entries.get(ix)? {
-            ConfigOptionPickerEntry::Separator(title) => Some(
-                div()
-                    .when(ix > 0, |this| this.mt_1())
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .text_color(cx.theme().colors().text_muted)
-                            .child(title.clone()),
-                    )
-                    .into_any_element(),
-            ),
+            ConfigOptionPickerEntry::Separator(title) => {
+                Some(ModelSelectorHeader::new(title.clone(), ix > 0).into_any_element())
+            }
             ConfigOptionPickerEntry::Option(option) => {
-                let current_value = self.current_value();
-                let is_selected = current_value.as_ref() == Some(&option.value);
-
+                let is_selected = self.current_value().as_ref() == Some(&option.value);
                 let is_favorite = self.favorites.contains(&option.value);
+                let config_id = self.config_id.clone();
+                let value_id = option.value.clone();
+                let agent_server = self.agent_server.clone();
+                let fs = self.fs.clone();
+                let config_options = self.config_options.clone();
+                let format = config_options.description_format();
+                let description = option
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
+                let item = ModelSelectorListItem::new(ix, option.name.clone())
+                    .icon(self.icon)
+                    .is_focused(selected)
+                    .is_selected(is_selected)
+                    .is_favorite(is_favorite)
+                    .map(|item| {
+                        if let Some(summary) = description.and_then(|text| text.lines().next()) {
+                            item.description(crate::ui::description(summary, format))
+                        } else if let Some(group) = &option.group {
+                            item.description(SharedString::from(group.clone()))
+                        } else {
+                            item
+                        }
+                    })
+                    .on_toggle_favorite(move |_, _, cx| {
+                        if !extract_options(&config_options, &config_id)
+                            .iter()
+                            .any(|current| current.value == value_id)
+                        {
+                            return;
+                        }
 
-                let option_name = option.name.clone();
-                let description = option.description.clone();
-
+                        agent_server.toggle_favorite_config_option_value(
+                            config_id.clone(),
+                            value_id.clone(),
+                            !is_favorite,
+                            fs.clone(),
+                            cx,
+                        );
+                    });
                 Some(
                     div()
                         .id(("config-option-picker-item", ix))
-                        .when_some(description, |this, desc| {
-                            let desc: SharedString = desc.into();
+                        .when_some(description, |this, description| {
+                            let description = SharedString::from(description.to_owned());
                             this.on_hover(cx.listener(move |menu, hovered, _, cx| {
                                 if *hovered {
-                                    menu.delegate.selected_description = Some((ix, desc.clone()));
+                                    menu.delegate.selected_description = Some((ix, description.clone()));
                                 } else if matches!(menu.delegate.selected_description, Some((id, _)) if id == ix)
                                 {
                                     menu.delegate.selected_description = None;
@@ -1104,51 +1167,7 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
                                 cx.notify();
                             }))
                         })
-                        .child(
-                            ListItem::new(ix)
-                                .inset(true)
-                                .spacing(ListItemSpacing::Sparse)
-                                .toggle_state(selected)
-                                .child(h_flex().w_full().child(Label::new(option_name).truncate()))
-                                .end_slot(div().pr_2().when(is_selected, |this| {
-                                    this.child(Icon::new(IconName::Check).color(Color::Accent))
-                                }))
-                                .end_slot_on_hover(div().pr_1p5().child({
-                                    let (icon, color, tooltip) = if is_favorite {
-                                        (IconName::StarFilled, Color::Accent, ui::t("Unfavorite"))
-                                    } else {
-                                        (IconName::Star, Color::Default, ui::t("Favorite"))
-                                    };
-
-                                    let config_id = self.config_id.clone();
-                                    let value_id = option.value.clone();
-                                    let agent_server = self.agent_server.clone();
-                                    let fs = self.fs.clone();
-                                    let config_options = self.config_options.clone();
-
-                                    IconButton::new(("toggle-favorite-config-option", ix), icon)
-                                        .layer(ElevationIndex::ElevatedSurface)
-                                        .icon_color(color)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(Tooltip::text(tooltip))
-                                        .on_click(move |_, _, cx| {
-                                            if !extract_options(&config_options, &config_id)
-                                                .iter()
-                                                .any(|current| current.value == value_id)
-                                            {
-                                                return;
-                                            }
-
-                                            agent_server.toggle_favorite_config_option_value(
-                                                config_id.clone(),
-                                                value_id.clone(),
-                                                !is_favorite,
-                                                fs.clone(),
-                                                cx,
-                                            );
-                                        })
-                                })),
-                        )
+                        .child(item)
                         .into_any_element(),
                 )
             }
@@ -1483,6 +1502,50 @@ mod tests {
             ids(overflow),
             ["extra-mode", "another-model", "fast-mode", "tools"]
         );
+    }
+
+    #[gpui::test]
+    fn long_model_labels_fit_the_toolbar_and_keep_the_full_selection(cx: &mut TestAppContext) {
+        cx.update(init_test_ui);
+        let long_label = "自定义模型🧑‍💻".repeat(16);
+        let config_options = Rc::new(TestSessionConfigOptions::new(vec![
+            acp::SessionConfigOption::select(
+                "model",
+                "Model",
+                "long",
+                vec![acp::SessionConfigSelectOption::new(
+                    "long",
+                    long_label.clone(),
+                )],
+            )
+            .category(acp::SessionConfigOptionCategory::Model),
+        ]));
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            ConfigOptionsView::new(
+                config_options,
+                Rc::new(TestAgentServer::default()),
+                fs,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let trigger = cx
+            .debug_bounds("selector-trigger-config-option-model")
+            .expect("model trigger");
+        assert_eq!(trigger.size.height, px(28.));
+        assert!(trigger.size.width <= px(154.));
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .selected_label(acp::SessionConfigOptionCategory::Model)),
+            Some(long_label)
+        );
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        draw_menu_frames(cx);
+        assert!(cx.debug_bounds("selector-current-0").is_some());
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
     }
 
     #[gpui::test]

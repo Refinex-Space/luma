@@ -1,6 +1,7 @@
 use crate::{
     NewFile, Open, OpenMode, PathList, RecentWorkspace, SerializedWorkspaceLocation,
     ToggleFileFinder, ToggleWorkspaceSidebar, Workspace, WorkspaceSettings,
+    agent_workspace::{AgentPanelToggle, AgentTool, AgentToolTarget},
     item::{Item, ItemEvent},
     pane::{DeploySearch, ReopenClosedItem},
     persistence::WorkspaceDb,
@@ -72,6 +73,7 @@ struct SectionButton {
     label: SharedString,
     icon: IconName,
     action: Box<dyn Action>,
+    panel: Option<AgentPanelToggle>,
     tab_index: usize,
     focus_handle: FocusHandle,
 }
@@ -88,6 +90,7 @@ impl SectionButton {
             label: label.into(),
             icon,
             action: action.boxed_clone(),
+            panel: None,
             tab_index,
             focus_handle,
         }
@@ -95,12 +98,23 @@ impl SectionButton {
 }
 
 impl RenderOnce for SectionButton {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = format!("onb-button-{}-{}", self.label, self.tab_index);
-        let action_ref: &dyn Action = &*self.action;
+        let binding = KeyBinding::for_action_in(&*self.action, &self.focus_handle, cx)
+            .size(rems_from_px(12_f32));
 
         ButtonLike::new(id)
             .aria_label(self.label.clone())
+            .when_some(
+                binding.keyboard_shortcut_text(window, cx),
+                |button, shortcut| button.aria_keyshortcuts(shortcut),
+            )
+            .when_some(self.panel.as_ref(), |button, panel| {
+                button
+                    .toggle_state(panel.active)
+                    .aria_expanded(panel.active)
+                    .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+            })
             .tab_index(self.tab_index as isize)
             .full_width()
             .size(ButtonSize::Medium)
@@ -121,13 +135,14 @@ impl RenderOnce for SectionButton {
                             )
                             .child(Label::new(self.label).truncate()),
                     )
-                    .child(
-                        KeyBinding::for_action_in(action_ref, &self.focus_handle, cx)
-                            .size(rems_from_px(12_f32)),
-                    ),
+                    .child(binding),
             )
             .on_click(move |_, window, cx| {
-                self.focus_handle.dispatch_action(&*self.action, window, cx)
+                if let Some(panel) = &self.panel {
+                    panel.toggle(window, cx);
+                } else {
+                    self.focus_handle.dispatch_action(&*self.action, window, cx)
+                }
             })
     }
 }
@@ -136,6 +151,7 @@ pub(super) fn idle_actions(
     focus: FocusHandle,
     split: bool,
     can_reopen: bool,
+    tools: Option<Vec<AgentTool>>,
     cx: &App,
 ) -> impl IntoElement {
     let mut rows = Vec::new();
@@ -149,7 +165,7 @@ pub(super) fn idle_actions(
         IconName::MagnifyingGlass,
         &ToggleFileFinder::default(),
     );
-    if !split {
+    if !split && tools.is_none() {
         add(
             "idle-search",
             "Find in Project",
@@ -173,7 +189,7 @@ pub(super) fn idle_actions(
             IconName::ListCollapse,
             &command_palette::Toggle,
         );
-        if AgentSettings::get_global(cx).enabled(cx) {
+        if tools.is_none() && AgentSettings::get_global(cx).enabled(cx) {
             add(
                 "idle-agent",
                 "Open Agent Panel",
@@ -181,6 +197,33 @@ pub(super) fn idle_actions(
                 &ToggleFocus,
             );
         }
+    }
+
+    let agent_mode = tools.is_some();
+    if let Some(tools) = tools {
+        let mut group = v_flex()
+            .w_full()
+            .gap_1()
+            .mt_2()
+            .child(SectionHeader::new(ui::t("Tool Windows")));
+        for (index, tool) in tools.into_iter().enumerate() {
+            let row = div().w_full().debug_selector(|| match &tool.target {
+                AgentToolTarget::Panel(panel) => format!("idle-tool-{}", panel.name),
+                AgentToolTarget::Command(id) => (*id).into(),
+            });
+            group = group.child(row.child(SectionButton {
+                label: tool.label.into(),
+                icon: tool.icon,
+                action: tool.action,
+                panel: match tool.target {
+                    AgentToolTarget::Panel(panel) => Some(panel),
+                    AgentToolTarget::Command(_) => None,
+                },
+                tab_index: rows.len() + index,
+                focus_handle: focus.clone(),
+            }));
+        }
+        rows.push(group);
     }
 
     v_flex()
@@ -199,14 +242,15 @@ pub(super) fn idle_actions(
                 .flex_none()
                 .gap_1()
                 .when(!split, |content| {
-                    content.pb_12().child(
+                    let logo_size = if agent_mode { 48_f32 } else { 88_f32 };
+                    content.when(!agent_mode, |content| content.pb_12()).child(
                         h_flex()
                             .debug_selector(|| "idle-logo".into())
                             .justify_center()
                             .mb_5()
                             .opacity(0.4)
                             .child(
-                                Vector::square(VectorName::LumaLogo, rems_from_px(88_f32))
+                                Vector::square(VectorName::LumaLogo, rems_from_px(logo_size))
                                     .color(Color::Muted),
                             ),
                     )

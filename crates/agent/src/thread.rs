@@ -3094,9 +3094,17 @@ impl Thread {
     }
 
     pub(crate) fn has_user_message(&self, id: &ClientUserMessageId) -> bool {
+        self.user_message(id).is_some()
+    }
+
+    pub(crate) fn user_message(&self, id: &ClientUserMessageId) -> Option<&UserMessage> {
         self.messages
             .iter()
-            .any(|message| matches!(message.as_ref(), Message::User(user) if &user.id == id))
+            .rev()
+            .find_map(|message| match message.as_ref() {
+                Message::User(user) if &user.id == id => Some(user),
+                _ => None,
+            })
     }
 
     pub fn send_existing(

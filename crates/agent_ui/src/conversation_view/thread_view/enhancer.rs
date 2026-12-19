@@ -493,13 +493,16 @@ impl ThreadView {
                 if pending {
                     IconName::Stop
                 } else {
-                    IconName::Sparkle
+                    IconName::AgentMagic
                 },
             )
-            .icon_size(IconSize::Small)
+            .size(ButtonSize::Medium)
+            .width(rems_from_px(28_f32))
+            .icon_size(IconSize::Medium)
             .icon_color(if pending { Color::Accent } else { Color::Muted })
             .disabled(disabled)
             .aria_label(label)
+            .tab_index(0isize)
             .tooltip(move |window, cx| {
                 let model = view.upgrade().and_then(|view| {
                     let target = view.read(cx).target_model(cx);

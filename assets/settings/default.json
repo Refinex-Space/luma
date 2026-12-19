@@ -82,10 +82,10 @@
   "agent_ui_font_family": null,
   // The default font size for agent responses in the agent panel. Falls back to the UI font size if unset.
   "agent_ui_font_size": null,
-  // The font family for user messages in the agent panel. Falls back to the buffer font family if unset.
+  // The font family for user messages and code. By default messages use the agent UI font and code uses the buffer font.
   "agent_buffer_font_family": null,
   // The default font size for user messages in the agent panel.
-  "agent_buffer_font_size": 12,
+  "agent_buffer_font_size": 14,
   // The default font size for the commit editor in the git panel and commit modal.
   "git_commit_buffer_font_size": 12,
   // The font family for Mermaid diagrams in the agent panel and markdown preview.
@@ -1458,8 +1458,8 @@
     "use_modifier_to_send": false,
     // Minimum number of lines to display in the agent message editor.
     //
-    // Default: 4
-    "message_editor_min_lines": 4,
+    // Default: 2
+    "message_editor_min_lines": 2,
     // Whether to show turn statistics (elapsed time during generation, final turn duration).
     //
     // Default: false

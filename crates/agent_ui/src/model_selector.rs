@@ -5,14 +5,14 @@ use acp_thread::{
 };
 
 use anyhow::Result;
-use collections::{HashSet, IndexMap};
+use collections::{HashMap, HashSet, IndexMap};
 use futures::FutureExt;
 use fuzzy_nucleo::StringMatchCandidate;
 use gpui::{
     Action, AsyncWindowContext, BackgroundExecutor, DismissEvent, FocusHandle, Subscription, Task,
     TaskExt, WeakEntity,
 };
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use picker::{Picker, PickerDelegate};
 use settings::SettingsStore;
 use ui::{DocumentationAside, IntoElement, prelude::*};
@@ -35,7 +35,7 @@ pub fn acp_model_selector(
     let delegate = ModelPickerDelegate::new(selector, focus_handle, window, cx);
     Picker::list(delegate, window, cx)
         .show_scrollbar(true)
-        .initial_width(rems(20.))
+        .initial_width(rems(23.))
 }
 
 enum ModelPickerEntry {
@@ -47,6 +47,8 @@ pub struct ModelPickerDelegate {
     selector: Rc<dyn AgentModelSelector>,
     filtered_entries: Vec<ModelPickerEntry>,
     models: Option<AgentModelList>,
+    model_groups: HashMap<AgentModelId, SharedString>,
+    load_failed: bool,
     selected_index: usize,
     selected_description: Option<(usize, SharedString)>,
     selected_model: Option<AgentModelInfo>,
@@ -83,6 +85,8 @@ impl ModelPickerDelegate {
                             futures::join!(models_task, selected_model_task);
 
                         this.update_in(cx, |this, window, cx| {
+                            this.delegate.load_failed = models.is_err();
+                            this.delegate.model_groups = model_groups(models.as_ref().ok());
                             this.delegate.models = models.ok();
                             this.delegate.selected_model = selected_model.ok();
                             this.refresh(window, cx)
@@ -116,6 +120,8 @@ impl ModelPickerDelegate {
             selector,
             filtered_entries: Vec::new(),
             models: None,
+            model_groups: HashMap::default(),
+            load_failed: false,
             selected_model: None,
             selected_index: 0,
             selected_description: None,
@@ -161,46 +167,31 @@ impl ModelPickerDelegate {
     }
 
     pub fn favorites_count(&self) -> usize {
-        self.favorites.len()
+        self.models.as_ref().map_or(0, |models| {
+            favorite_models(models, &self.favorites)
+                .filter(|model| model.disabled.is_none())
+                .count()
+        })
     }
 
     pub fn cycle_favorite_models(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if self.favorites.is_empty() {
-            return;
-        }
-
-        let Some(models) = &self.models else {
+        let Some(models) = &self.models else { return };
+        let favorites = favorite_models(models, &self.favorites).collect_vec();
+        let start = self
+            .active_model()
+            .and_then(|active| favorites.iter().position(|model| active.id == model.id))
+            .map_or(0, |index| index + 1);
+        let Some(next_model) = favorites
+            .iter()
+            .copied()
+            .cycle()
+            .skip(start)
+            .take(favorites.len())
+            .find(|model| model.disabled.is_none())
+            .cloned()
+        else {
             return;
         };
-
-        let all_models: Vec<&AgentModelInfo> = match models {
-            AgentModelList::Flat(list) => list.iter().collect(),
-            AgentModelList::Grouped(index_map) => index_map.values().flatten().collect(),
-        };
-
-        let favorite_models: Vec<_> = all_models
-            .into_iter()
-            .filter(|model| self.favorites.contains(&model.id))
-            .unique_by(|model| &model.id)
-            .collect();
-
-        if favorite_models.is_empty() {
-            return;
-        }
-
-        let current_id = self.selected_model.as_ref().map(|m| &m.id);
-
-        let current_index_in_favorites = current_id
-            .and_then(|id| favorite_models.iter().position(|m| &m.id == id))
-            .unwrap_or(usize::MAX);
-
-        let next_index = if current_index_in_favorites == usize::MAX {
-            0
-        } else {
-            (current_index_in_favorites + 1) % favorite_models.len()
-        };
-
-        let next_model = favorite_models[next_index].clone();
 
         self.selector
             .select_model(next_model.id.clone(), cx)
@@ -246,6 +237,16 @@ impl PickerDelegate for ModelPickerDelegate {
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
         ui::t("Select a model…").into()
+    }
+
+    fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        let text = match &self.models {
+            None if self.load_failed => ui::t("Models unavailable"),
+            None => ui::t("Loading models…"),
+            Some(models) if models.is_empty() => ui::t("No models available"),
+            Some(_) => ui::t("No matches"),
+        };
+        Some(text.into())
     }
 
     fn update_matches(
@@ -315,10 +316,26 @@ impl PickerDelegate for ModelPickerDelegate {
     ) -> Option<Self::ListItem> {
         match self.filtered_entries.get(ix)? {
             ModelPickerEntry::Separator(title) => {
-                Some(ModelSelectorHeader::new(title, ix > 1).into_any_element())
+                let title = if title == "Recommended" {
+                    ui::t("Recommended").into()
+                } else {
+                    title.clone()
+                };
+                Some(ModelSelectorHeader::new(title, ix > 0).into_any_element())
             }
             ModelPickerEntry::Model(model_info, is_favorite) => {
-                let is_selected = Some(model_info) == self.selected_model.as_ref();
+                let is_selected = self
+                    .active_model()
+                    .is_some_and(|active| active.id == model_info.id);
+                let description = model_info
+                    .description
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .or_else(|| self.model_groups.get(&model_info.id).cloned())
+                    .or_else(|| {
+                        (model_info.id.as_str() != model_info.name.as_ref())
+                            .then(|| model_info.id.to_string().into())
+                    });
 
                 let is_favorite = *is_favorite;
                 let handle_action_click = {
@@ -353,6 +370,7 @@ impl PickerDelegate for ModelPickerDelegate {
                                     Some(AgentModelIcon::Named(icon)) => this.icon(*icon),
                                     None => this,
                                 })
+                                .when_some(description, |this, description| this.description(description))
                                 .disabled(model_info.disabled.clone())
                                 .is_selected(is_selected)
                                 .is_focused(selected)
@@ -399,8 +417,54 @@ impl PickerDelegate for ModelPickerDelegate {
             return None;
         }
 
-        Some(ModelSelectorFooter::new(OpenSettings.boxed_clone(), focus_handle).into_any_element())
+        let candidate = self
+            .filtered_entries
+            .get(self.selected_index)
+            .and_then(|entry| {
+                let ModelPickerEntry::Model(model, _) = entry else {
+                    return None;
+                };
+                Some(match &model.disabled {
+                    Some(reason) => reason.0.clone(),
+                    None => model.id.to_string().into(),
+                })
+            });
+        Some(
+            ModelSelectorFooter::new(OpenSettings.boxed_clone(), focus_handle)
+                .when_some(candidate, |footer, detail| footer.detail(detail))
+                .into_any_element(),
+        )
     }
+}
+
+fn model_groups(models: Option<&AgentModelList>) -> HashMap<AgentModelId, SharedString> {
+    let Some(AgentModelList::Grouped(groups)) = models else {
+        return HashMap::default();
+    };
+    // The recommendation group can contain copies of models from several providers.
+    groups
+        .iter()
+        .filter(|(name, _)| name.0 != "Recommended")
+        .flat_map(|(group, models)| {
+            models
+                .iter()
+                .map(|model| (model.id.clone(), group.0.clone()))
+        })
+        .collect()
+}
+
+fn favorite_models<'a>(
+    models: &'a AgentModelList,
+    favorites: &'a HashSet<AgentModelId>,
+) -> impl Iterator<Item = &'a AgentModelInfo> {
+    let models = match models {
+        AgentModelList::Flat(list) => Either::Left(list.iter()),
+        AgentModelList::Grouped(groups) => Either::Right(groups.values().flatten()),
+    };
+    models
+        .filter(|model| favorites.contains(&model.id))
+        .unique_by(|model| &model.id)
+        .take(favorites.len())
 }
 
 fn info_list_to_picker_entries(
@@ -408,23 +472,13 @@ fn info_list_to_picker_entries(
     favorites: &HashSet<AgentModelId>,
 ) -> Vec<ModelPickerEntry> {
     let mut entries = Vec::new();
-
-    let all_models: Vec<_> = match &model_list {
-        AgentModelList::Flat(list) => list.iter().collect(),
-        AgentModelList::Grouped(index_map) => index_map.values().flatten().collect(),
-    };
-
-    let favorite_models: Vec<_> = all_models
-        .iter()
-        .filter(|m| favorites.contains(&m.id))
-        .unique_by(|m| &m.id)
-        .collect();
+    let favorite_models = favorite_models(&model_list, favorites).collect_vec();
 
     let has_favorites = !favorite_models.is_empty();
     if has_favorites {
         entries.push(ModelPickerEntry::Separator(ui::t("Favorite").into()));
         for model in favorite_models {
-            entries.push(ModelPickerEntry::Model((*model).clone(), true));
+            entries.push(ModelPickerEntry::Model(model.clone(), true));
         }
     }
 
@@ -579,6 +633,171 @@ mod tests {
     }
 
     #[gpui::test]
+    fn disabled_favorites_cannot_be_applied_to_a_session(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let mut selector = TestModelSelector::with_extra_models(1);
+        let manual = selector.models.get_mut(1).expect("manual model");
+        manual.disabled = Some(language_model::DisabledReason::new("Unavailable"));
+        let selector = Rc::new(selector);
+        let (picker, cx) = cx.add_window_view({
+            let selector = selector.clone();
+            move |window, cx| acp_model_selector(selector, cx.focus_handle(), window, cx)
+        });
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("selector-row-1")
+            .expect("unavailable model");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        picker.update_in(cx, |picker, window, cx| {
+            let delegate = &mut picker.delegate;
+            delegate.set_selected_index(1, window, cx);
+            delegate.confirm(false, window, cx);
+            delegate.confirm(true, window, cx);
+            delegate.favorites = create_favorites(vec!["manual"]);
+            delegate.cycle_favorite_models(window, cx);
+            assert!(selector.selected_models.borrow().is_empty());
+            assert_eq!(selector.thread_only_marks.get(), 0);
+            assert_eq!(
+                delegate.active_model().map(|model| model.id.as_ref()),
+                Some("auto")
+            );
+            delegate.favorites = create_favorites(vec!["auto", "manual", "extra-0"]);
+            assert_eq!(delegate.favorites_count(), 2);
+            delegate.cycle_favorite_models(window, cx);
+            delegate.cycle_favorite_models(window, cx);
+            assert_eq!(
+                selector.selected_models.borrow().as_slice(),
+                &[AgentModelId::new("extra-0"), AgentModelId::new("auto")]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn moving_to_a_candidate_and_favoriting_it_preserves_the_current_model(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let mut selector = TestModelSelector::new();
+        selector.models.first_mut().expect("auto model").description =
+            Some("Updated metadata for the same model".into());
+        let selector = Rc::new(selector);
+        let (picker, cx) = cx.add_window_view({
+            let selector = selector.clone();
+            move |window, cx| acp_model_selector(selector, cx.focus_handle(), window, cx)
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_selected_index(1, None, true, window, cx);
+        });
+        cx.run_until_parked();
+        let current = cx
+            .debug_bounds("selector-current-0")
+            .expect("current check");
+        let candidate = cx.debug_bounds("selector-row-1").expect("candidate");
+        assert!(current.bottom() <= candidate.top());
+        assert!(cx.debug_bounds("selector-current-1").is_none());
+
+        let star = cx.debug_bounds("ICON-Star").expect("favorite action");
+        assert!(candidate.contains(&star.center()));
+        cx.simulate_click(star.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            selector.favorite_changes.borrow().as_slice(),
+            &[(AgentModelId::new("manual"), true)]
+        );
+        assert!(selector.selected_models.borrow().is_empty());
+    }
+
+    #[test]
+    fn recommendations_keep_the_provider_of_each_model() {
+        let models = create_model_list(vec![
+            ("Recommended", vec!["first/model", "second/model"]),
+            ("First", vec!["first/model"]),
+            ("Second", vec!["second/model"]),
+        ]);
+        let groups = model_groups(Some(&models));
+        assert_eq!(
+            groups
+                .get(&AgentModelId::new("first/model"))
+                .map(|group| group.as_ref()),
+            Some("First")
+        );
+        assert_eq!(
+            groups
+                .get(&AgentModelId::new("second/model"))
+                .map(|group| group.as_ref()),
+            Some("Second")
+        );
+    }
+
+    #[gpui::test]
+    fn language_model_picker_reflects_saved_favorites_without_a_provider_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::UpdateGlobal as _;
+
+        let model = cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            language_model::LanguageModelRegistry::test(cx).model("fake")
+        });
+        let cx = cx.add_empty_window();
+        let picker = cx.new_window_entity(|window, cx| {
+            language_model_selector::language_model_picker(
+                |_| None,
+                |_, _| {},
+                |_, _, _| {},
+                true,
+                cx.focus_handle(),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("fake", window, cx)
+        });
+        cx.run_until_parked();
+        for favorite in [true, false] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        let agent = settings.agent.get_or_insert_default();
+                        let selection = agent_settings::language_model_to_selection(&model, None);
+                        if favorite {
+                            agent.add_favorite_model(selection);
+                        } else {
+                            agent.remove_favorite_model(&selection);
+                        }
+                    });
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                picker.read_with(cx, |picker, _| picker.delegate.favorites_count()),
+                usize::from(favorite)
+            );
+            assert_eq!(picker.read_with(cx, |picker, cx| picker.query(cx)), "fake");
+        }
+    }
+
+    #[gpui::test]
     fn confirming_model_selects_it_and_secondary_makes_the_thread_thread_only(
         cx: &mut TestAppContext,
     ) {
@@ -684,6 +903,7 @@ mod tests {
         models: Vec<AgentModelInfo>,
         selected_model: RefCell<AgentModelInfo>,
         selected_models: RefCell<Vec<AgentModelId>>,
+        favorite_changes: RefCell<Vec<(AgentModelId, bool)>>,
         thread_only_marks: Cell<usize>,
     }
 
@@ -727,12 +947,19 @@ mod tests {
                 selected_model: RefCell::new(models[0].clone()),
                 models,
                 selected_models: RefCell::new(Vec::new()),
+                favorite_changes: RefCell::default(),
                 thread_only_marks: Cell::new(0),
             }
         }
     }
 
     impl AgentModelSelector for TestModelSelector {
+        fn toggle_favorite_model(&self, model_id: AgentModelId, favorite: bool, _: &App) {
+            self.favorite_changes
+                .borrow_mut()
+                .push((model_id, favorite));
+        }
+
         fn list_models(&self, _cx: &mut App) -> Task<Result<AgentModelList>> {
             Task::ready(Ok(AgentModelList::Flat(self.models.clone())))
         }

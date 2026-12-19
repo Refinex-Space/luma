@@ -1754,6 +1754,7 @@ Folder	文件夹
 Folder Indicator	文件夹标记
 Folder to trust	要信任的文件夹
 Follow Display Language	跟随界面语言
+Follow {agent}	跟随 {agent}
 Font	字体
 Font Fallbacks	备用字体
 Font Family	字体系列
@@ -1768,7 +1769,7 @@ Font family for code blocks in the markdown preview. Falls back to the editor fo
 Font family for editor text.	编辑器文本使用的字体系列。
 Font family for terminal text. If not set, defaults to buffer font family.	终端文本的字体系列。未设置时使用编辑器字体系列。
 Font family for the markdown preview. Falls back to the UI font family.	Markdown 预览的字体系列。默认使用界面字体。
-Font family for user messages in the agent panel. Falls back to the regular buffer font family.	智能体面板中用户消息的字体系列。默认使用编辑器字体。
+Font for messages and code. By default, messages use the Agent UI font and code uses the buffer font.	用户消息和代码的字体。默认情况下，消息使用智能体界面字体，代码使用编辑器字体。
 Font features for terminal text.	终端文本的字体特性。
 Font size for UI elements.	界面元素的字号。
 Font size for agent response text in the agent panel. Falls back to the regular UI font size.	智能体面板中回复文本的字号。默认使用界面字号。
@@ -3937,6 +3938,7 @@ Stop	停止
 Stop All Servers	停止所有服务器
 Stop Auto Watching Screens	停止自动观看屏幕
 Stop Diagnostics Update	停止更新诊断
+Stop Following {agent}	停止跟随 {agent}
 Stop Generation	停止生成
 Stop Recording	停止录制
 Stop Searching	停止搜索
@@ -5698,3 +5700,71 @@ Waiting for completion	等待完成
 Submitted	已提交
 Declined	已拒绝
 Canceled	已取消
+Recent activity	最近活动
+Tool call	工具调用
+Open Again	再次打开
+Session skills	本次会话可用技能
+Permissions for this thread	本次会话的权限
+Use the configured tool rules and approval prompts.	遵循工具权限规则，需要时询问。
+Allow commands, file changes and network access for this thread. Deny rules still apply.	本次会话可以执行命令、修改文件和访问网络。拒绝规则仍然生效。
+Overview	概览
+Context tokens	上下文用量
+Approval required	需要授权
+Unknown permission subject: {kind}	未知授权类型：{kind}
+Input requested by {agent}	{agent} 请求输入
+Running tools	正在执行工具
+Cost multiplier	费用倍数
+Cost per million tokens	每百万词元费用
+Latest	最新
+Models unavailable	暂时无法获取模型
+No models available	暂无可用模型
+Click	单击
+Search skills…	搜索技能…
+Search MCP servers…	搜索 MCP 服务器…
+Search tools…	搜索工具…
+Model access	模型可调用
+Manual only	仅手动调用
+Warnings	有警告
+Needs attention	待处理
+Invalid rules	无效规则
+Not configured in user settings	用户设置中未配置
+Remove agent “{name}”?	要移除智能体“{name}”吗？
+This removes the agent and its configuration from your user settings.	将从用户设置中移除该智能体及其配置。
+MCP Plugins	MCP 插件
+Remote stdio	远程 stdio
+Client secret required	需要客户端密钥
+Manage Extension	管理扩展
+Remove MCP server “{name}”?	要移除 MCP 服务器“{name}”吗？
+This uninstalls the “{name}” extension and removes the server configuration.	将卸载扩展“{name}”并移除服务器配置。
+This removes the server configuration and its tools from your user settings.	将从用户设置中移除服务器配置，其提供的工具将不再可用。
+MCP Server	MCP 服务器
+No matching skills	没有匹配的技能
+Network and data	网络与数据
+No matching tools	没有匹配的工具
+Tool defaults	工具默认权限
+Input tokens	输入词元
+Output tokens	输出词元
+250k tokens · 30 min	25 万词元 · 30 分钟
+This model does not support images. Choose a model that supports images.	当前模型不支持图片，请切换到支持图片的模型。
+Could not attach this image. Choose a readable image in a supported format.	无法添加这张图片，请选择可读取且格式受支持的图片。
+Recently closed tabs	最近关闭的标签页
+Copy page URL	复制页面网址
+Page URL copied	已复制页面网址
+Remove from recently closed	从最近关闭中移除
+Session tokens	会话累计用量
+Weekly	每周
+5 hours	5 小时
+Usage window	用量周期
+Credits	积分
+Unlimited	无限制
+Usage appears after the first response.	首条回复后显示实际用量。
+This provider does not report account limits.	当前提供商未提供账户额度。
+Subscription plan	订阅方案
+Browser tab or conversation changed. Capture the page again.	浏览器标签页或会话已变化，请重新截取页面。
+Cannot capture this page.	无法截取此页面。
+Add screenshot to Agent draft	将截图添加到智能体草稿
+Capture would include a sensitive or filled input.	截图范围包含敏感字段、已填写的内容或嵌入页面，已阻止截图。
+Capture too large. Choose a smaller region.	截图过大，请选择更小的区域。
+Empty screenshot.	截图为空。
+Too many fields to validate capture.	字段过多，无法确认截图安全。
+Browser error	浏览器出错

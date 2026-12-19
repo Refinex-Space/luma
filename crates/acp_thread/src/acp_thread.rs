@@ -468,7 +468,13 @@ impl AssistantMessageChunk {
         Self::Message {
             identity: MessageIdentity::Legacy(None),
             meta: None,
-            block: MessageContent::new(chunk.into(), language_registry, path_style, cx),
+            block: MessageContent::from_block(
+                chunk.into(),
+                true,
+                language_registry,
+                path_style,
+                cx,
+            ),
         }
     }
 
@@ -2238,6 +2244,7 @@ fn elicitation_status_for_response(
 #[derive(Debug)]
 pub struct MessageContent {
     sent_at: Option<DateTime<Utc>>,
+    is_assistant_reply: bool,
     source_blocks: Vec<acp_v2::ContentBlock>,
     source_version: MessageContentVersion,
     blocks: Vec<RenderedMessageBlock>,
@@ -2258,6 +2265,7 @@ impl Default for MessageContent {
     fn default() -> Self {
         Self {
             sent_at: None,
+            is_assistant_reply: false,
             source_blocks: Vec::new(),
             source_version: MessageContentVersion::next(),
             blocks: Vec::new(),
@@ -2289,7 +2297,20 @@ impl MessageContent {
         path_style: PathStyle,
         cx: &mut App,
     ) -> Self {
-        let mut content = Self::default();
+        Self::from_block(block, false, language_registry, path_style, cx)
+    }
+
+    fn from_block(
+        block: acp_v2::ContentBlock,
+        is_assistant_reply: bool,
+        language_registry: &Arc<LanguageRegistry>,
+        path_style: PathStyle,
+        cx: &mut App,
+    ) -> Self {
+        let mut content = Self {
+            is_assistant_reply,
+            ..Self::default()
+        };
         content.append(block, language_registry, path_style, cx);
         content
     }
@@ -2452,7 +2473,12 @@ impl MessageContent {
         } else {
             self.blocks.push(RenderedMessageBlock {
                 render: RenderBlock::Markdown {
-                    markdown: ContentBlock::create_markdown(text.to_owned(), language_registry, cx),
+                    markdown: ContentBlock::create_message_markdown(
+                        text.to_owned(),
+                        self.is_assistant_reply,
+                        language_registry,
+                        cx,
+                    ),
                 },
                 source_index: None,
             });
@@ -2543,7 +2569,12 @@ impl MessageContent {
                                 update_markdown_in_place(markdown, &text, cx);
                                 markdown.clone()
                             }
-                            _ => ContentBlock::create_markdown(text, language_registry, cx),
+                            _ => ContentBlock::create_message_markdown(
+                                text,
+                                self.is_assistant_reply,
+                                language_registry,
+                                cx,
+                            ),
                         };
                         RenderedMessageBlock {
                             render: RenderBlock::Markdown { markdown },
@@ -2937,12 +2968,22 @@ impl ContentBlock {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) -> Entity<Markdown> {
+        Self::create_message_markdown(content, false, language_registry, cx)
+    }
+
+    fn create_message_markdown(
+        content: String,
+        is_assistant_reply: bool,
+        language_registry: &Arc<LanguageRegistry>,
+        cx: &mut App,
+    ) -> Entity<Markdown> {
         cx.new(|cx| {
             Markdown::new_with_options(
                 content.into(),
                 Some(language_registry.clone()),
                 None,
                 MarkdownOptions {
+                    allow_cjk_strong: is_assistant_reply,
                     render_mermaid_diagrams: true,
                     render_metadata_blocks: true,
                     defer_parsing: true,
@@ -5843,6 +5884,7 @@ impl AcpThread {
                         meta: None,
                         block: MessageContent {
                             sent_at,
+                            is_assistant_reply: true,
                             ..Default::default()
                         },
                     }
@@ -6096,7 +6138,13 @@ impl AcpThread {
                     block.append(chunk, &language_registry, path_style, cx)
                 }
                 _ => {
-                    let mut block = MessageContent::new(chunk, &language_registry, path_style, cx);
+                    let mut block = MessageContent::from_block(
+                        chunk,
+                        !is_thought,
+                        &language_registry,
+                        path_style,
+                        cx,
+                    );
                     block.sent_at = sent_at;
                     if is_thought {
                         chunks.push(AssistantMessageChunk::Thought {
@@ -6114,7 +6162,8 @@ impl AcpThread {
                 }
             }
         } else {
-            let mut block = MessageContent::new(chunk, &language_registry, path_style, cx);
+            let mut block =
+                MessageContent::from_block(chunk, !is_thought, &language_registry, path_style, cx);
             block.sent_at = sent_at;
             let chunk = if is_thought {
                 AssistantMessageChunk::Thought {
@@ -10420,6 +10469,57 @@ mod tests {
         drop(thread);
         cx.update(|_, _| {});
         assert!(!cx.read(|cx| image.is_asset_cached(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_agent_strong_only_applies_to_assistant_replies(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            let source = "**说明。**这是正文";
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("user").content(vec![source.into()]),
+                    cx,
+                )
+                .expect("user message");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("reply").content(vec![source.into()]),
+                    cx,
+                )
+                .expect("assistant snapshot");
+            thread.push_assistant_content_block(source.into(), true, cx);
+            thread.push_assistant_content_block(source.into(), false, cx);
+
+            let [
+                AgentThreadEntry::UserMessage(user),
+                AgentThreadEntry::AssistantMessage(assistant),
+            ] = thread.entries()
+            else {
+                panic!("expected a user and an assistant message");
+            };
+            let [
+                AssistantMessageChunk::Message {
+                    block: snapshot, ..
+                },
+                AssistantMessageChunk::Thought { block: thought, .. },
+                AssistantMessageChunk::Message { block: legacy, .. },
+            ] = assistant.chunks.as_slice()
+            else {
+                panic!("expected a keyed reply, a thought and a legacy reply");
+            };
+            for (content, expected) in [
+                (&user.content, false),
+                (snapshot, true),
+                (thought, false),
+                (legacy, true),
+            ] {
+                let markdown = content.trailing_text().expect("text content").read(cx);
+                assert_eq!(markdown.options().allow_cjk_strong, expected);
+                assert_eq!(content.to_markdown(cx), source);
+            }
+        });
     }
 
     #[gpui::test]

@@ -52,6 +52,7 @@ pub struct ThreadItem {
     selected: bool,
     focused: bool,
     hovered: bool,
+    tooltip_enabled: bool,
     rounded: bool,
     compact: bool,
     is_truncated: bool,
@@ -87,6 +88,7 @@ impl ThreadItem {
             selected: false,
             focused: false,
             hovered: false,
+            tooltip_enabled: true,
             rounded: false,
             compact: false,
             is_truncated: true,
@@ -207,6 +209,13 @@ impl ThreadItem {
 
     pub fn hovered(mut self, hovered: bool) -> Self {
         self.hovered = hovered;
+        self
+    }
+
+    /// Remove the tooltip builder while a popup covers the row. GPUI otherwise
+    /// still shows a pending tooltip under a stationary pointer.
+    pub fn tooltip_enabled(mut self, enabled: bool) -> Self {
+        self.tooltip_enabled = enabled;
         self
     }
 
@@ -408,10 +417,11 @@ impl RenderOnce for ThreadItem {
         let has_timestamp = !self.timestamp.is_empty();
         let timestamp = self.timestamp;
 
-        let show_tooltip = matches!(
-            self.status,
-            AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
-        );
+        let show_status_tooltip = self.tooltip_enabled
+            && matches!(
+                self.status,
+                AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
+            );
 
         let linked_worktrees: Vec<ThreadItemWorktreeInfo> = self
             .worktrees
@@ -422,20 +432,21 @@ impl RenderOnce for ThreadItem {
 
         let has_worktree = !linked_worktrees.is_empty();
         let show_inline_details = self.compact && !(self.hovered && self.action_slot.is_some());
-        let compact_tooltip = (self.compact && !show_tooltip).then(|| {
-            let meta = linked_worktrees
-                .iter()
-                .flat_map(|wt| wt.worktree_name.iter().chain(wt.branch_name.iter()))
-                .chain(has_timestamp.then_some(&timestamp))
-                .join(" · ");
-            move |_: &mut Window, cx: &mut App| {
-                if meta.is_empty() {
-                    Tooltip::simple(full_title.clone(), cx)
-                } else {
-                    Tooltip::with_meta(full_title.clone(), None, meta.clone(), cx)
+        let compact_tooltip =
+            (self.tooltip_enabled && self.compact && !show_status_tooltip).then(|| {
+                let meta = linked_worktrees
+                    .iter()
+                    .flat_map(|wt| wt.worktree_name.iter().chain(wt.branch_name.iter()))
+                    .chain(has_timestamp.then_some(&timestamp))
+                    .join(" · ");
+                move |_: &mut Window, cx: &mut App| {
+                    if meta.is_empty() {
+                        Tooltip::simple(full_title.clone(), cx)
+                    } else {
+                        Tooltip::with_meta(full_title.clone(), None, meta.clone(), cx)
+                    }
                 }
-            }
-        });
+            });
 
         let has_metadata = has_project_name
             || has_project_paths
@@ -460,7 +471,10 @@ impl RenderOnce for ThreadItem {
             .border_color(gpui::transparent_black())
             .when(self.focused, |s| s.border_color(color.panel_focused_border))
             .when(self.rounded, |s| s.rounded_sm())
-            .hover(|s| s.bg(color.ghost_element_hover))
+            .when(self.compact, |s| s.rounded_md())
+            .when(!self.compact || !self.selected, |row| {
+                row.hover(|s| s.bg(color.ghost_element_hover))
+            })
             .active(|s| s.bg(color.ghost_element_active))
             .on_hover(self.on_hover)
             .child(
@@ -658,7 +672,7 @@ impl RenderOnce for ThreadItem {
                 )
             })
             .when_some(compact_tooltip, |row, tooltip| row.tooltip(tooltip))
-            .when(show_tooltip, |this| {
+            .when(show_status_tooltip, |this| {
                 let status = self.status;
                 this.tooltip(Tooltip::element(move |_, _| match status {
                     AgentThreadStatus::Error => h_flex()

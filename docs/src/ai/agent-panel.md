@@ -22,7 +22,17 @@ Choose [Enhance Prompt](./prompt-enhancer.md) beside the attachment button to re
 
 ## Session details and local actions
 
-Use the **Session details** icon in the composer to check the current agent and model. The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. To work with the Codex runtime, open a Codex thread from the external agent menu or run its CLI in a terminal. Account quota is shown only when the connection reports it. Context use measures the current conversation.
+Select **Session details** below the composer. In the agentic workspace, details open beside a wide conversation or above the composer when space is limited.
+
+- **Overview** shows the current agent and model. Select a recent tool call to reveal it in the conversation.
+- **Context** lists available skills and tools. In a built-in agent thread, open **Project memory** to edit `.luma/memory.md` for the project. Saved notes can be included in future requests.
+- **Usage** shows the model's context limit, reported input and output tokens, cumulative usage for native threads, and cost when available. A fresh conversation can show the context limit before the first response arrives.
+
+Opening **Usage** with a ChatGPT subscription queries the current account for its plan, remaining quota by time window, and local reset times. Use **Refresh quota** for a new reading. A failed quota check leaves chat available. External agents report their own quota through ACP.
+
+Open the permissions menu in the built-in agent's composer to review the current mode or change the tool rules. **Full Access** requires confirmation. Choose **Default Permissions** to restore the configured rules for future tool calls.
+
+The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. To work with the Codex runtime, open a Codex thread from the external agent menu or run its CLI in a terminal.
 
 When an agent is waiting for web sign-in, choose **Cancel** or press Escape in the panel to stop waiting. You can choose a sign-in method again later. For a login running in a terminal, stop it in that terminal.
 
@@ -30,15 +40,15 @@ If an ACP connection drops, choose **Retry**. For agents that report submissions
 
 Type `/` in either composer size to search commands and skills. An agent command or skill takes precedence over a local shortcut with the same name. The details panel keeps local actions accessible in that case.
 
-| Action | Result |
-| --- | --- |
-| `/status` | Check session details and the tools available to the current model. |
-| `/review` | Compare the session's edited files with existing changes. Files with mixed edits need manual review. |
-| `/test` | Inspect terminal task results or open the task picker. |
-| `/debug` | Preview the current paused frame's project location without variable values. |
-| `/quality` | Inspect local code quality findings. After asking the agent to fix an issue, use **Recheck Fix** to rerun analysis. |
+| Action      | Result                                                                                                                                  |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `/status`   | Toggle session details to check activity, context, tools and usage.                                                                     |
+| `/review`   | Compare the session's edited files with existing changes. Files with mixed edits need manual review.                                    |
+| `/test`     | Inspect terminal task results or open the task picker.                                                                                  |
+| `/debug`    | Preview the current paused frame's project location without variable values.                                                            |
+| `/quality`  | Inspect local code quality findings. After asking the agent to fix an issue, use **Recheck Fix** to rerun analysis.                     |
 | `/database` | Open the database panel. Use the database icon if a skill owns the command. Only explicitly shared sources are available to Luma Agent. |
-| `/verify` | Check a local web page and inspect a screenshot. |
+| `/verify`   | Check a local web page and inspect a screenshot.                                                                                        |
 
 **Add to draft** inserts a summary for you to review before sending. Use the editor's selection and diagnostics context actions to add more detail.
 
@@ -199,7 +209,7 @@ It's also possible to attach images in your prompt for providers that support vi
 OpenAI GPT-4o and later, Anthropic Claude 3 and later, Google Gemini 1.5 and 2.0, and Bedrock vision models (Claude 3+, Amazon Nova Pro and Lite, Meta Llama 3.2 Vision, Mistral Pixtral) all support image inputs.
 
 To add an image, you can either search in your project's folder by @-mentioning it, or drag it from your file system directly into the Agent Panel message editor.
-Copying an image and pasting it is also supported.
+You can also paste an image or choose **Add screenshot to Agent draft** in [Luma Browser](../browser.md). The composer waits for pasted images to load before sending. If you switch to a text-only model, remove the image or select a model with image support to continue. A filename pasted as ordinary text does not attach the file.
 
 ## Token Usage and Compaction {#token-usage}
 

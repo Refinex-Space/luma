@@ -2033,11 +2033,6 @@ impl<'a> ElicitationCard<'a> {
 
     pub(crate) fn render(self, cx: &App) -> Div {
         let border_color = cx.theme().colors().border.opacity(0.8);
-        let header_background = cx
-            .theme()
-            .colors()
-            .element_background
-            .blend(cx.theme().colors().editor_foreground.opacity(0.025));
         let tool_name_font_size = rems_from_px(13_f32);
         let is_pending = matches!(&self.elicitation.status, ElicitationStatus::Pending { .. });
         let is_accepted_url = matches!(
@@ -2046,7 +2041,7 @@ impl<'a> ElicitationCard<'a> {
         );
         let (status_label, status_icon, status_color) = match &self.elicitation.status {
             ElicitationStatus::Pending { .. } => {
-                (ui::t("Waiting for input"), IconName::Info, Color::Info)
+                (ui::t("Waiting for input"), IconName::AgentHand, Color::Info)
             }
             ElicitationStatus::Accepted if is_accepted_url => {
                 (ui::t("Waiting for completion"), IconName::Info, Color::Info)
@@ -2077,7 +2072,8 @@ impl<'a> ElicitationCard<'a> {
             .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
             .mx_5()
             .my_1p5()
-            .rounded_md()
+            .rounded_xl()
+            .bg(cx.theme().colors().elevated_surface_background)
             .border_1()
             .border_color(if is_pending {
                 cx.theme().status().info.opacity(0.45)
@@ -2087,11 +2083,13 @@ impl<'a> ElicitationCard<'a> {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h_8()
-                    .p_1()
+                    .min_h_9()
+                    .px_3()
+                    .pt_2()
+                    .gap_1()
+                    .flex_wrap()
                     .w_full()
                     .justify_between()
-                    .bg(header_background)
                     .child(
                         h_flex()
                             .min_w_0()
@@ -2103,15 +2101,18 @@ impl<'a> ElicitationCard<'a> {
                                     .color(status_color),
                             )
                             .child(
-                                Label::new(format!("Input Requested by {}", self.requester_name))
-                                    .size(LabelSize::Custom(tool_name_font_size))
-                                    .truncate(),
+                                Label::new(
+                                    ui::t("Input requested by {agent}")
+                                        .replace("{agent}", &self.requester_name),
+                                )
+                                .size(LabelSize::Custom(tool_name_font_size))
+                                .truncate(),
                             ),
                     )
                     .child(
                         Label::new(status_label)
                             .size(LabelSize::Small)
-                            .color(Color::Muted),
+                            .color(status_color),
                     ),
             )
             .child(body)
@@ -2459,11 +2460,11 @@ impl<'a> ElicitationCard<'a> {
             open_url.is_some() && matches!(self.elicitation.status, ElicitationStatus::Accepted);
         let is_submitting = self.form_state.is_some_and(|state| state.is_submitting);
         let (accept_label, accept_icon, accept_icon_color) = if is_accepted_url {
-            ("Open Again", IconName::ArrowUpRight, Color::Muted)
+            (ui::t("Open Again"), IconName::ArrowUpRight, Color::Muted)
         } else if open_url.is_some() {
-            ("Open", IconName::ArrowUpRight, Color::Muted)
+            (ui::t("Open"), IconName::ArrowUpRight, Color::Muted)
         } else {
-            ("Submit", IconName::Check, Color::Success)
+            (ui::t("Submit"), IconName::Check, Color::Success)
         };
         let border_color = cx.theme().colors().border.opacity(0.8);
         let on_submit = self.handlers.on_submit.clone();
@@ -2478,17 +2479,20 @@ impl<'a> ElicitationCard<'a> {
 
         h_flex()
             .w_full()
-            .p_1()
+            .p_2()
+            .flex_wrap()
             .gap_1()
             .justify_end()
             .border_t_1()
             .border_color(border_color)
             .child(
                 Button::new(("elicitation-accept", self.entry_ix), accept_label)
+                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
                     .tab_index(0_isize)
+                    .size(ButtonSize::Medium)
                     .start_icon(
                         Icon::new(accept_icon)
-                            .size(IconSize::XSmall)
+                            .size(IconSize::Small)
                             .color(accept_icon_color),
                     )
                     .label_size(LabelSize::Small)
@@ -2506,11 +2510,12 @@ impl<'a> ElicitationCard<'a> {
             )
             .when(!is_accepted_url, |this| {
                 this.child(
-                    Button::new(("elicitation-decline", self.entry_ix), "Decline")
+                    Button::new(("elicitation-decline", self.entry_ix), ui::t("Decline"))
                         .tab_index(0_isize)
+                        .size(ButtonSize::Medium)
                         .start_icon(
                             Icon::new(IconName::Close)
-                                .size(IconSize::XSmall)
+                                .size(IconSize::Small)
                                 .color(Color::Error),
                         )
                         .label_size(LabelSize::Small)
@@ -2519,8 +2524,9 @@ impl<'a> ElicitationCard<'a> {
                         }),
                 )
                 .child(
-                    Button::new(("elicitation-cancel", self.entry_ix), "Cancel")
+                    Button::new(("elicitation-cancel", self.entry_ix), ui::t("Cancel"))
                         .tab_index(0_isize)
+                        .size(ButtonSize::Medium)
                         .label_size(LabelSize::Small)
                         .on_click(move |_, window, cx| {
                             on_cancel(cancel_id.clone(), window, cx);
@@ -2529,8 +2535,9 @@ impl<'a> ElicitationCard<'a> {
             })
             .when(is_accepted_url, |this| {
                 this.child(
-                    Button::new(("elicitation-dismiss-url", self.entry_ix), "Cancel")
+                    Button::new(("elicitation-dismiss-url", self.entry_ix), ui::t("Cancel"))
                         .tab_index(0_isize)
+                        .size(ButtonSize::Medium)
                         .label_size(LabelSize::Small)
                         .on_click(move |_, window, cx| {
                             on_dismiss_url(dismiss_id.clone(), window, cx);
