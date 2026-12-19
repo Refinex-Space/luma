@@ -10,7 +10,8 @@ use ui::{
 
 use crate::shape::Shape;
 use crate::{
-    ElementContainer, Picker, PickerDelegate, PickerEditorPosition, Preview, ToggleMultiSelect,
+    ElementContainer, Picker, PickerDelegate, PickerEditorPosition, Presentation, Preview,
+    ToggleMultiSelect,
     head::Head,
     preview::Layout,
     render::window_controls::{Bottom, Left, LeftCorner, Middle, Right, RightCorner},
@@ -81,6 +82,14 @@ impl<D: PickerDelegate> Render for Picker<D> {
         div()
             .relative()
             .child(content)
+            .when(matches!(self.presentation, Presentation::Popover), |this| {
+                // Blank workspace areas don't take focus, so blur alone can't dismiss the picker.
+                this.on_mouse_down_out(cx.listener(|picker, _, window, cx| {
+                    if !picker.has_open_menu(window, cx) {
+                        picker.cancel(&menu::Cancel, window, cx);
+                    }
+                }))
+            })
             .when(self.is_resizable(), |this| {
                 this.left(self.shape.horizontal_offset(window))
                     .child(self.render_resize(Left, window, cx))

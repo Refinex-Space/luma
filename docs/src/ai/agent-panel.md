@@ -22,13 +22,15 @@ Choose [Enhance Prompt](./prompt-enhancer.md) beside the attachment button to re
 
 ## Session details and local actions
 
-Select **Session details** below the composer. In the agentic workspace, details open beside a wide conversation or above the composer when space is limited.
+Select **Session details** below the composer. The inspector docks against the right edge of a wide conversation and scrolls independently. In a narrow pane it opens above the composer. Press Escape to dismiss it without clearing your draft.
 
-- **Overview** shows the current agent and model. Select a recent tool call to reveal it in the conversation.
-- **Context** lists available skills and tools. In a built-in agent thread, open **Project memory** to edit `.luma/memory.md` for the project. Saved notes can be included in future requests.
-- **Usage** shows the model's context limit, reported input and output tokens, cumulative usage for native threads, and cost when available. A fresh conversation can show the context limit before the first response arrives.
+- **Overview** shows the agent and model, quick actions and recent activity. Select a tool call to reveal it in the conversation.
+- **Context** lets you filter skills, commands and tools. Choose a skill or command to add it to the draft. Select a tool name to copy it. In a built-in agent thread, open **Project memory** to edit `.luma/memory.md`. Saved notes can be included in future requests.
+- **Usage** shows context occupancy, reported token counts and cost when available. Expand **Usage breakdown** for input and output. When multiple native turns have usage data, select a bar to revisit the corresponding prompt. Each bar represents the last reported request for that turn. A fresh conversation can show the model's capacity before it reports consumption.
 
-Opening **Usage** with a ChatGPT subscription queries the current account for its plan, remaining quota by time window, and local reset times. Use **Refresh quota** for a new reading. A failed quota check leaves chat available. External agents report their own quota through ACP.
+Hover over the context indicator below the composer to see the percentage used and token counts. Click it to open **Usage** directly. In the model picker, click outside the menu or press Escape to dismiss it without changing models.
+
+Opening **Usage** with a ChatGPT subscription queries the current account for its plan, remaining quota by time window, and local reset times. Use **Refresh quota** for a new reading. A failed quota check leaves chat available. External agents report their own quota through ACP. For supported five-hour and weekly windows, switch between **Remaining** and **Used** without refreshing. Other reported limits and balances appear below.
 
 Open the permissions menu in the built-in agent's composer to review the current mode or change the tool rules. **Full Access** requires confirmation. Choose **Default Permissions** to restore the configured rules for future tool calls.
 

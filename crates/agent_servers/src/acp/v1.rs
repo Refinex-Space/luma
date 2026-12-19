@@ -1817,7 +1817,7 @@ impl AgentConnection for AcpConnection {
         Some(self.auth_status.as_ref()?.receiver())
     }
 
-    fn quota_status(&self, cx: &App) -> Option<Task<Result<Vec<String>>>> {
+    fn quota_status(&self, cx: &App) -> Option<Task<Result<acp_thread::AgentQuotaStatus>>> {
         self.agent_capabilities.quota.as_ref()?;
         // Both protocol versions use the same quota wire schema. Keep v1 transport
         // and capability negotiation, and share the typed decoder with v2.
@@ -9743,6 +9743,66 @@ exit 7
         reloaded_thread.read_with(cx, |thread, _| assert!(thread.notices().is_empty()));
     }
 
+    #[gpui::test]
+    async fn v1_codex_replay_restores_only_legacy_attachment_chunks(cx: &mut gpui::TestAppContext) {
+        let (mut connection, project, _, _, updates, _, _keep_agent_alive) =
+            connect_fake_agent(None, cx).await;
+        let client = Rc::get_mut(&mut connection).expect("unique test connection");
+        client.id = AgentId::new(crate::CODEX_ID);
+        client.agent_version = Some("2.16.0".into());
+
+        let data = acp_thread::create_test_png_base64(3, 2, [20, 40, 80, 255]);
+        let link = format!("[@image](data:image/png;base64,{data})");
+        let prompt = format!(" 这是谁？\n`{link}`\n![image](data:image/png;base64,{data})");
+        *updates.lock().expect("replay updates") = [
+            "Before ".to_string(),
+            link,
+            prompt.clone(),
+            "[@image](data:image/png;base64,AA==)".into(),
+            "[@image](https://example.invalid/image.png)".into(),
+        ]
+        .into_iter()
+        .map(|text| {
+            acp::SessionUpdate::UserMessageChunk(
+                acp::ContentChunk::new(text.into()).message_id("history"),
+            )
+        })
+        .collect();
+        let thread = cx
+            .update(|cx| {
+                connection.load_session(
+                    "saved".into(),
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("load history");
+        thread.read_with(cx, |thread, _| {
+            let [acp_thread::AgentThreadEntry::UserMessage(message)] = thread.entries() else {
+                panic!("one user message");
+            };
+            assert_eq!(
+                message.content.source_blocks(),
+                &[
+                    "Before ".into(),
+                    acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(data, "image/png")),
+                    prompt.into(),
+                    "[@image](data:image/png;base64,AA==)".into(),
+                    "[@image](https://example.invalid/image.png)".into(),
+                ]
+            );
+            assert!(
+                message
+                    .content
+                    .blocks()
+                    .any(|block| block.image().is_some())
+            );
+        });
+    }
+
     // Regression test: per the ACP spec, an agent replays the entire conversation
     // history as `session/update` notifications *before* responding to the
     // `session/load` request. These notifications must be applied to the
@@ -10882,7 +10942,7 @@ fn handle_session_notification(
 ) {
     let session_id = acp_v2::SessionId::new(notification.session_id.0);
     // Extract everything we need from the session while briefly borrowing.
-    let (thread, session_modes, config_opts_data) = {
+    let (thread, session_modes, config_opts_data, replaying) = {
         let sessions = ctx.sessions.borrow();
         let Some(session) = sessions.get(&session_id) else {
             log::warn!(
@@ -10891,8 +10951,9 @@ fn handle_session_notification(
             );
             return;
         };
+        let replaying = session.is_replaying(&session_id);
         if session.subagent_root.is_some()
-            && session.is_replaying(&session_id)
+            && replaying
             && matches!(
                 notification.update,
                 acp::SessionUpdate::ConfigOptionUpdate(_)
@@ -10907,6 +10968,7 @@ fn handle_session_notification(
                 .config_options
                 .as_ref()
                 .map(|opts| (opts.config_options.clone(), opts.tx.clone())),
+            replaying,
         )
     };
     // Borrow is dropped here.
@@ -11010,7 +11072,22 @@ fn handle_session_notification(
     // Forward the update to the acp_thread as usual.
     if let Err(err) = thread
         .update(cx, |thread, cx| {
-            thread.handle_session_update(notification.update.clone(), cx)
+            let mut update = notification.update.clone();
+            if replaying
+                && let acp::SessionUpdate::UserMessageChunk(chunk) = &mut update
+                && chunk.message_id.is_some()
+                && let acp::ContentBlock::Text(text) = &chunk.content
+                && text.annotations.is_none()
+                && text.meta.is_none()
+                && let Some(image) =
+                    super::legacy_codex_replay_image(thread.connection().as_ref(), &text.text)
+            {
+                chunk.content = acp::ContentBlock::Image(acp::ImageContent::new(
+                    image.data,
+                    image.mime_type.0.to_string(),
+                ));
+            }
+            thread.handle_session_update(update, cx)
         })
         .flatten_acp()
     {

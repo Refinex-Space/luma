@@ -1450,7 +1450,8 @@ mod tests {
 
         open_layout_menu(cx);
         assert!(cx.debug_bounds("MENU_ITEM-Navigation").is_some());
-        assert!(cx.debug_bounds("MENU_ITEM-Editor").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Hide tool area").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Bottom dock").is_none());
         select_layout_mode("MENU_ITEM-Classic", cx);
         assert!(!workspace.read_with(cx, |workspace, _| workspace.is_agent_mode()));
         assert!(cx.debug_bounds("titlebar-agent-navigation").is_none());

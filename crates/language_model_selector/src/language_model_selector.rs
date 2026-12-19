@@ -204,7 +204,7 @@ impl LanguageModelPickerDelegate {
         entries
             .iter()
             .position(|entry| {
-                if let LanguageModelPickerEntry::Model(model) = entry {
+                if let LanguageModelPickerEntry::Model(model, _) = entry {
                     active_model
                         .as_ref()
                         .map(|active_model| active_model.is_same_as(&model.model))
@@ -289,34 +289,25 @@ impl GroupedModels {
 
     fn entries(&self) -> Vec<LanguageModelPickerEntry> {
         let mut entries = Vec::new();
-
-        if !self.favorites.is_empty() {
-            entries.push(LanguageModelPickerEntry::Separator(
-                ui::t("Favorite").into(),
-            ));
-            for info in &self.favorites {
-                entries.push(LanguageModelPickerEntry::Model(info.clone()));
-            }
-        }
-
-        if !self.recommended.is_empty() {
-            entries.push(LanguageModelPickerEntry::Separator(
-                ui::t("Recommended").into(),
-            ));
-            for info in &self.recommended {
-                entries.push(LanguageModelPickerEntry::Model(info.clone()));
-            }
-        }
-
+        let mut append_group = |title: SharedString, models: &[ModelInfo]| {
+            let Some(first) = models.first() else {
+                return;
+            };
+            let provider = first.model.provider_id();
+            let mixed = models
+                .iter()
+                .any(|info| info.model.provider_id() != provider);
+            entries.push(LanguageModelPickerEntry::Separator(title));
+            entries.extend(models.iter().map(|info| {
+                let source = mixed.then(|| info.model.provider_name().0);
+                LanguageModelPickerEntry::Model(info.clone(), source)
+            }));
+        };
+        append_group(ui::t("Favorite").into(), &self.favorites);
+        append_group(ui::t("Recommended").into(), &self.recommended);
         for models in self.all.values() {
-            if models.is_empty() {
-                continue;
-            }
-            entries.push(LanguageModelPickerEntry::Separator(
-                models[0].model.provider_name().0,
-            ));
-            for info in models {
-                entries.push(LanguageModelPickerEntry::Model(info.clone()));
+            if let Some(first) = models.first() {
+                append_group(first.model.provider_name().0, models);
             }
         }
 
@@ -325,7 +316,7 @@ impl GroupedModels {
 }
 
 enum LanguageModelPickerEntry {
-    Model(ModelInfo),
+    Model(ModelInfo, Option<SharedString>),
     Separator(SharedString),
 }
 
@@ -426,7 +417,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
 
     fn can_select(&self, ix: usize, _window: &mut Window, _cx: &mut Context<Picker<Self>>) -> bool {
         match self.filtered_entries.get(ix) {
-            Some(LanguageModelPickerEntry::Model(_)) => true,
+            Some(LanguageModelPickerEntry::Model(..)) => true,
             Some(LanguageModelPickerEntry::Separator(_)) | None => false,
         }
     }
@@ -499,7 +490,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
     }
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if let Some(LanguageModelPickerEntry::Model(model_info)) =
+        if let Some(LanguageModelPickerEntry::Model(model_info, _)) =
             self.filtered_entries.get(self.selected_index)
             && model_info.model.disabled_reason.is_none()
         {
@@ -528,7 +519,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
             LanguageModelPickerEntry::Separator(title) => {
                 Some(ModelSelectorHeader::new(title, ix > 1).into_any_element())
             }
-            LanguageModelPickerEntry::Model(model_info) => {
+            LanguageModelPickerEntry::Model(model_info, source) => {
                 let is_selected = self
                     .active_model(cx)
                     .is_some_and(|active| active.is_same_as(&model_info.model));
@@ -553,7 +544,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
                             IconOrSvg::Icon(icon_name) => this.icon(*icon_name),
                             IconOrSvg::Svg(icon_path) => this.icon_path(icon_path.clone()),
                         })
-                        .description(model_info.model.provider_name().0)
+                        .when_some(source.clone(), |this, source| this.description(source))
                         .disabled(model_info.model.is_disabled())
                         .is_selected(is_selected)
                         .is_focused(selected)
@@ -582,7 +573,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
             .filtered_entries
             .get(self.selected_index)
             .and_then(|entry| {
-                let LanguageModelPickerEntry::Model(info) = entry else {
+                let LanguageModelPickerEntry::Model(info, _) = entry else {
                     return None;
                 };
                 let model = &info.model;
@@ -953,6 +944,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn provider_subtitles_only_appear_in_mixed_sections(_cx: &mut TestAppContext) {
+        let models = vec![("ChatGPT Subscription", "Sol"), ("OpenAI", "Sol")];
+        let all = create_models_with_favorites(models.clone(), models.clone());
+        let grouped = GroupedModels::new(all, create_models(vec![("OpenAI", "Sol")]));
+        let entries = grouped.entries();
+        let subtitles = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                LanguageModelPickerEntry::Model(_, source) => Some(source.as_deref()),
+                LanguageModelPickerEntry::Separator(_) => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            subtitles,
+            [
+                Some("ChatGPT Subscription"),
+                Some("OpenAI"),
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    #[gpui::test]
     fn test_models_have_correct_actions(_cx: &mut TestAppContext) {
         let recommended_models =
             create_models_with_favorites(vec![("zed", "claude")], vec![("zed", "claude")]);
@@ -965,7 +981,7 @@ mod tests {
         let entries = grouped_models.entries();
 
         for entry in &entries {
-            if let LanguageModelPickerEntry::Model(info) = entry {
+            if let LanguageModelPickerEntry::Model(info, _) = entry {
                 if info.model.telemetry_id() == "zed/claude" {
                     assert!(info.is_favorite, "zed/claude should be a favorite");
                 } else {

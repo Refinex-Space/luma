@@ -1,4 +1,5 @@
 use super::*;
+mod usage;
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum SessionSection {
@@ -6,6 +7,13 @@ enum SessionSection {
     Overview,
     Context,
     Usage,
+}
+
+#[derive(Clone, Copy)]
+enum ResourceGroup {
+    Skills,
+    Commands,
+    Tools,
 }
 
 #[derive(Default)]
@@ -17,6 +25,12 @@ pub(super) struct SessionDetails {
     loading: Option<Task<()>>,
     auth_observer: Option<Task<()>>,
     can_refresh: bool,
+    scroll: ScrollHandle,
+    search: Option<Entity<Editor>>,
+    _search_watch: Option<Subscription>,
+    show_breakdown: bool,
+    show_used: bool,
+    show_commands: bool,
     show_tools: bool,
     show_skills: bool,
     section: SessionSection,
@@ -271,6 +285,26 @@ impl ThreadView {
         cx.notify();
     }
 
+    pub(super) fn open_session_usage(&mut self, cx: &mut Context<Self>) {
+        if self.details.is_none() {
+            self.toggle_details(cx);
+        }
+        self.select_session_section(SessionSection::Usage, cx);
+    }
+
+    fn select_session_section(&mut self, target: SessionSection, cx: &mut Context<Self>) {
+        if let Some(details) = &mut self.details
+            && details.section != target
+        {
+            details.section = target;
+            details.scroll.set_offset(Default::default());
+            if target == SessionSection::Usage {
+                self.refresh_quota(cx);
+            }
+            cx.notify();
+        }
+    }
+
     fn quota_source(&self, cx: &App) -> Option<QuotaSource> {
         let thread = self.as_native_thread(cx)?;
         let model = thread.read(cx).model()?;
@@ -368,8 +402,17 @@ impl ThreadView {
                     })
                 });
         details.loading = Some(cx.spawn(async move |this, cx| {
+            let mut account = None;
             let quota = match request.await {
-                Ok(lines) => lines,
+                Ok(status) => {
+                    if !status.windows.is_empty() {
+                        account = Some(language_model::AccountQuota {
+                            windows: status.windows,
+                            ..Default::default()
+                        });
+                    }
+                    status.lines
+                }
                 Err(error) if error.is::<acp_thread::AuthRequired>() => {
                     vec![ui::t("Authentication Required").to_owned()]
                 }
@@ -389,6 +432,7 @@ impl ThreadView {
             };
             this.update(cx, |this, cx| {
                 if let Some(details) = &mut this.details {
+                    details.account = account;
                     details.quota = quota;
                     details.loading = None;
                     cx.notify();
@@ -509,6 +553,10 @@ impl ThreadView {
     fn session_row(title: &'static str, value: String) -> Div {
         h_flex()
             .w_full()
+            .min_w_0()
+            .min_h_7()
+            .px_1p5()
+            .flex_none()
             .gap_2()
             .justify_between()
             .child(Label::new(title).size(LabelSize::Small).color(Color::Muted))
@@ -550,148 +598,257 @@ impl ThreadView {
         }
     }
 
+    fn section_heading(label: &'static str, cx: &App) -> Div {
+        h_flex()
+            .w_full()
+            .flex_none()
+            .mt_3()
+            .px(DynamicSpacing::Base04.rems(cx))
+            .mb_0p5()
+            .child(
+                Label::new(label)
+                    .size(LabelSize::Small)
+                    .weight(gpui::FontWeight::MEDIUM)
+                    .color(Color::Muted),
+            )
+    }
+
+    fn detail_action(
+        id: impl Into<gpui::ElementId>,
+        icon: IconName,
+        title: impl Into<SharedString>,
+        detail: impl Into<SharedString>,
+        trailing: IconName,
+    ) -> ButtonLike {
+        let title = title.into();
+        let detail = detail.into();
+        ButtonLike::new(id)
+            .height(rems_from_px(33_f32).into())
+            .full_width()
+            .tab_index(0isize)
+            .aria_label(title.clone())
+            .when(!detail.is_empty(), |button| {
+                button.aria_description(detail.clone())
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .group("session-row")
+                    .text_left()
+                    .child(Icon::new(icon).size(IconSize::Medium).color(Color::Muted))
+                    .child(div().flex_1().min_w_0().child(Label::new(title).truncate()))
+                    .when(!detail.is_empty(), |row| {
+                        row.child(
+                            div().min_w_0().max_w(relative(0.44)).child(
+                                Label::new(detail)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .when(trailing == IconName::Copy, |slot| {
+                                slot.opacity(0.)
+                                    .group_hover("session-row", |style| style.opacity(1.))
+                            })
+                            .child(
+                                Icon::new(trailing)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    ),
+            )
+    }
+
     fn render_overview(&self, content: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
         let thread = self.thread.read(cx);
         let connection = thread.connection();
         let native = self.as_native_thread(cx);
-        let executor = if native.is_some() {
-            self.agent_display_name.to_string()
-        } else {
-            let protocol = match connection.protocol_version() {
-                Some(ProtocolVersion::V2) => "ACP v2",
-                Some(ProtocolVersion::V1) => "ACP v1",
-                _ => "ACP",
-            };
-            format!("{} · {protocol}", self.agent_display_name)
-        };
         let selected = |category| {
             self.config_options_view
                 .as_ref()
                 .and_then(|config| config.read(cx).selected_label(category))
         };
-        let model = native
-            .as_ref()
-            .and_then(|thread| thread.read(cx).model())
-            .map(|model| format!("{} · {}", model.provider_name.0, model.name.0))
+        let model = native.as_ref().and_then(|thread| thread.read(cx).model());
+        let model_name = model
+            .map(|model| model.name.0.to_string())
             .or_else(|| selected(acp_v2::SessionConfigOptionCategory::Model))
             .or_else(|| self.current_model_id(cx));
+        let provider = model
+            .map(|model| model.provider_name.0.to_string())
+            .or_else(|| {
+                native.is_none().then(|| {
+                    match connection.protocol_version() {
+                        Some(ProtocolVersion::V1) => "ACP v1",
+                        Some(ProtocolVersion::V2) => "ACP v2",
+                        _ => "ACP",
+                    }
+                    .to_owned()
+                })
+            });
         let capabilities = self.session_capabilities.read();
+        let mode = selected(acp_v2::SessionConfigOptionCategory::Mode)
+            .or_else(|| self.current_mode_id(cx).map(|mode| mode.to_string()));
+        let changed = thread.action_log().read(cx).changed_buffers(cx).count();
+        let pending = self.message_queue.len();
+        let mut panel = content
+            .child(
+                h_flex()
+                    .gap_2()
+                    .px_1p5()
+                    .py_2()
+                    .min_w_0()
+                    .child(
+                        Icon::new(self.agent_icon)
+                            .size(IconSize::Medium)
+                            .color(Color::Accent),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(self.agent_display_name.clone())
+                                .weight(gpui::FontWeight::SEMIBOLD)
+                                .truncate(),
+                        ),
+                    )
+                    .when_some(connection.agent_version(), |row, version| {
+                        row.child(
+                            Label::new(version.to_string())
+                                .color(Color::Muted)
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        )
+                    }),
+            )
+            .when_some(provider, |panel, name| {
+                panel.child(Self::session_row(ui::t("Provider"), name))
+            })
+            .child(Self::session_row(
+                ui::t("Model"),
+                model_name.unwrap_or_else(|| ui::t("Not selected").to_owned()),
+            ))
+            .when_some(mode, |panel, mode| {
+                let profile = native.as_ref().and_then(|_| {
+                    let id = agent_settings::AgentProfileId(mode.as_str().into());
+                    AgentSettings::get_global(cx)
+                        .profiles
+                        .get(&id)
+                        .map(|profile| {
+                            crate::profile_selector::profile_display_name(&id, &profile.name)
+                                .to_string()
+                        })
+                });
+                panel.child(Self::session_row(ui::t("Mode"), profile.unwrap_or(mode)))
+            })
+            .child(div().px_1p5().child(self.render_enhancement_settings(cx)));
+        if native.is_none() {
+            let features = [
+                (connection.supports_load_session(), ui::t("History")),
+                (connection.supports_resume_session(), ui::t("Resume")),
+                (connection.supports_fork_session(), ui::t("Fork")),
+                (capabilities.supports_images(), ui::t("Images")),
+            ]
+            .into_iter()
+            .filter_map(|(enabled, name)| enabled.then_some(name))
+            .join(" · ");
+            if !features.is_empty() {
+                panel = panel.child(Self::session_row(ui::t("Capabilities"), features));
+            }
+        }
         let count = format!(
             "{} · {}",
             capabilities.available_commands().len(),
             capabilities.available_skills().len()
         );
-        let mut overview = content
+        panel
             .child(
-                h_flex()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        Icon::new(self.agent_icon)
-                            .color(Color::Accent)
-                            .size(IconSize::Medium),
-                    )
-                    .child(
-                        Label::new(executor)
-                            .weight(gpui::FontWeight::MEDIUM)
-                            .truncate(),
-                    ),
+                Self::detail_action(
+                    "session-resources",
+                    IconName::AgentSkill,
+                    ui::t("Commands · Skills"),
+                    count,
+                    IconName::ChevronRight,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_session_section(SessionSection::Context, cx)
+                })),
             )
-            .when_some(connection.agent_version(), |panel, version| {
-                panel.child(Self::session_row(
-                    ui::t("Agent version"),
-                    version.to_string(),
-                ))
+            .when(changed > 0, |panel| {
+                panel.child(
+                    Self::detail_action(
+                        "session-changes",
+                        IconName::FileDiff,
+                        ui::t("Review Changes"),
+                        changed.to_string(),
+                        IconName::ArrowUpRight,
+                    )
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenAgentDiff), cx)),
+                )
             })
-            .child(Self::session_row(
-                ui::t("Model"),
-                model.unwrap_or_else(|| ui::t("Not selected").to_owned()),
-            ))
-            .child(self.render_enhancement_settings(cx))
-            .when_some(
-                selected(acp_v2::SessionConfigOptionCategory::Mode)
-                    .or_else(|| self.current_mode_id(cx).map(|mode| mode.to_string())),
-                |panel, mode| {
-                    let mode = native
-                        .as_ref()
-                        .and_then(|_| {
-                            let id = agent_settings::AgentProfileId(mode.as_str().into());
-                            AgentSettings::get_global(cx)
-                                .profiles
-                                .get(&id)
-                                .map(|profile| {
-                                    crate::profile_selector::profile_display_name(
-                                        &id,
-                                        &profile.name,
-                                    )
-                                    .to_string()
-                                })
-                        })
-                        .unwrap_or(mode);
-                    panel.child(Self::session_row(ui::t("Mode"), mode))
-                },
-            );
-        if native.is_none() {
-            let mut features = Vec::new();
-            if connection.supports_load_session() {
-                features.push(ui::t("History"));
-            }
-            if connection.supports_resume_session() {
-                features.push(ui::t("Resume"));
-            }
-            if connection.supports_fork_session() {
-                features.push(ui::t("Fork"));
-            }
-            if capabilities.supports_images() {
-                features.push(ui::t("Images"));
-            }
-            if !features.is_empty() {
-                overview = overview.child(Self::session_row(
-                    ui::t("Capabilities"),
-                    features.join(" · "),
-                ));
-            }
-        }
-        overview
-            .child(Self::session_row(ui::t("Commands · Skills"), count))
-            .children(self.render_recent_activity(cx))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .children(
-                        [
-                            PromptLocalCommand::Review,
-                            PromptLocalCommand::Test,
-                            PromptLocalCommand::Debug,
-                            PromptLocalCommand::Quality,
-                            PromptLocalCommand::Database,
-                            PromptLocalCommand::Verify,
-                        ]
-                        .into_iter()
-                        .filter(|command| match command {
-                            PromptLocalCommand::Verify => self.browser_available(cx),
-                            PromptLocalCommand::Database => {
-                                cx.build_action("database::ToggleFocus", None).is_ok()
-                            }
-                            PromptLocalCommand::Quality => {
-                                cx.build_action("code_quality::ToggleFocus", None).is_ok()
-                            }
-                            _ => true,
-                        })
-                        .map(|command| {
-                            Button::new(command.keyword(), command.label())
-                                .start_icon(
-                                    Icon::new(command.icon())
-                                        .size(IconSize::Small)
-                                        .color(Color::Muted),
-                                )
-                                .label_size(LabelSize::Small)
-                                .tab_index(0isize)
-                                .on_click(cx.listener(move |this, _, window, cx| match command {
+            .when(pending > 0, |panel| {
+                panel.child(
+                    Self::detail_action(
+                        "session-queue",
+                        IconName::QueueMessage,
+                        ui::t("In Queue"),
+                        pending.to_string(),
+                        IconName::ChevronRight,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.queue_expanded = true;
+                        this.details = None;
+                        this.message_editor.focus_handle(cx).focus(window, cx);
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(Self::section_heading(ui::t("Quick actions"), cx))
+            .children(
+                [
+                    PromptLocalCommand::Review,
+                    PromptLocalCommand::Test,
+                    PromptLocalCommand::Debug,
+                    PromptLocalCommand::Quality,
+                    PromptLocalCommand::Database,
+                    PromptLocalCommand::Verify,
+                ]
+                .into_iter()
+                .filter(|command| match command {
+                    PromptLocalCommand::Verify => self.browser_available(cx),
+                    PromptLocalCommand::Database => {
+                        cx.build_action("database::ToggleFocus", None).is_ok()
+                    }
+                    PromptLocalCommand::Quality => {
+                        cx.build_action("code_quality::ToggleFocus", None).is_ok()
+                    }
+                    _ => true,
+                })
+                .map(|command| {
+                    let name = command.keyword();
+                    let shortcut = if capabilities.claims_keyword(name) {
+                        String::new()
+                    } else {
+                        format!("/{name}")
+                    };
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .debug_selector(move || format!("session-action-{name}"))
+                        .child(
+                            Self::detail_action(
+                                name,
+                                command.icon(),
+                                command.label(),
+                                shortcut,
+                                IconName::ChevronRight,
+                            )
+                            .tooltip(Tooltip::text(command.description()))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| match command {
                                     PromptLocalCommand::Database => {
                                         this.open_integration("database::ToggleFocus", window, cx)
                                     }
@@ -701,288 +858,100 @@ impl ThreadView {
                                         cx,
                                     ),
                                     _ => this.toggle_checks(command, window, cx),
-                                }))
-                        }),
-                    ),
+                                },
+                            )),
+                        )
+                }),
             )
+            .children(self.render_recent_activity(cx))
     }
 
-    fn quota_window(window: &language_model::QuotaWindow, cx: &App) -> Div {
-        let duration = match window.duration_seconds {
-            Some(18_000) => ui::t("5 hours").to_owned(),
-            Some(604_800) => ui::t("Weekly").to_owned(),
-            Some(seconds) if seconds % 86400 == 0 => format!("{}d", seconds / 86400),
-            Some(seconds) if seconds % 3600 == 0 => format!("{}h", seconds / 3600),
-            Some(seconds) if seconds % 60 == 0 => format!("{}m", seconds / 60),
-            Some(seconds) => format!("{seconds}s"),
-            None => ui::t("Usage window").to_owned(),
+    fn toggle_resource_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(details) = &mut self.details else {
+            return;
         };
-        let name = match &window.name {
-            Some(name) => format!("{name} · {duration}"),
-            None => duration,
-        };
-        let remaining = (100. - window.used_percent).clamp(0., 100.);
-        let reset = window
-            .resets_at
-            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-            .map(|time| {
-                time.with_timezone(&chrono::Local)
-                    .format("%m/%d %H:%M")
-                    .to_string()
-            });
-        let remaining_label = if remaining > 0. && remaining < 1. {
-            "<1%".to_owned()
+        if details.search.take().is_some() {
+            details._search_watch = None;
+            self.message_editor.focus_handle(cx).focus(window, cx);
         } else {
-            format!("{}%", remaining.floor())
-        };
-        v_flex()
-            .w_full()
-            .gap_1()
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_placeholder_text(
+                    ui::t("Search skills, commands and tools…"),
+                    window,
+                    cx,
+                );
+                editor
+            });
+            details._search_watch =
+                Some(cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
+                    if matches!(event, EditorEvent::BufferEdited)
+                        && let Some(details) = &this.details
+                    {
+                        details.scroll.set_offset(Default::default());
+                        cx.notify();
+                    }
+                }));
+            editor.focus_handle(cx).focus(window, cx);
+            details.search = Some(editor);
+        }
+        details.scroll.set_offset(Default::default());
+        cx.notify();
+    }
+
+    fn resource_search_field(
+        &self,
+        search: &Entity<Editor>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let search = search.clone();
+        let focus = search.focus_handle(cx);
+        h_flex()
+            .id("session-filter")
+            .debug_selector(|| "session-filter".into())
             .flex_none()
-            .debug_selector({
-                let name = name.clone();
-                move || format!("quota-window-{name}")
+            .gap_1p5()
+            .h_8()
+            .mx_3()
+            .mt_2()
+            .pl_2()
+            .pr_1()
+            .rounded_md()
+            .bg(cx.theme().colors().element_background.opacity(0.65))
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                focus.focus(window, cx)
             })
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.toggle_resource_search(window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .child(
-                h_flex()
-                    .justify_between()
-                    .gap_2()
-                    .child(Label::new(name).size(LabelSize::Small).truncate())
-                    .child(
-                        Label::new(format!("{} {remaining_label}", ui::t("Remaining")))
-                            .size(LabelSize::Small)
-                            .color(if remaining <= 10. {
-                                Color::Warning
-                            } else {
-                                Color::Default
-                            }),
-                    ),
+                Icon::new(IconName::MagnifyingGlass)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
             )
+            .child(div().flex_1().min_w_0().child(search.clone()))
             .child(
                 div()
-                    .w_full()
-                    .h_1p5()
-                    .rounded_full()
-                    .bg(cx.theme().colors().border_variant)
+                    .debug_selector(|| "resource-search-clear".into())
                     .child(
-                        div()
-                            .rounded_full()
-                            .h_full()
-                            .w(relative(remaining as f32 / 100.))
-                            .bg(if remaining <= 10. {
-                                cx.theme().status().warning
-                            } else {
-                                cx.theme().colors().icon_accent
-                            }),
-                    ),
-            )
-            .when_some(reset, |panel, time| {
-                panel.child(
-                    Label::new(format!("{} {time}", ui::t("Resets")))
-                        .color(Color::Muted)
-                        .size(LabelSize::Small),
-                )
-            })
-    }
-
-    fn render_usage(
-        &self,
-        content: Stateful<Div>,
-        details: &SessionDetails,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let thread = self.thread.read(cx);
-        let native = self.as_native_thread(cx);
-        let native = native.as_ref().map(|native| native.read(cx));
-        let model = native.and_then(|thread| thread.model());
-        let usage = thread.token_usage();
-        let cumulative = native
-            .map(|thread| thread.cumulative_token_usage().total_tokens())
-            .filter(|tokens| *tokens > 0);
-        let used = usage.and_then(|usage| usage.used_tokens);
-        let limit = usage
-            .and_then(|usage| usage.max_tokens)
-            .filter(|limit| *limit > 0)
-            .or_else(|| {
-                model
-                    .map(|model| model.max_token_count())
-                    .filter(|limit| *limit > 0)
-            });
-        let account = details.account.as_ref();
-        let quota = if details.loading.is_some() {
-            Some(ui::t("Loading…").to_owned())
-        } else if !details.quota.is_empty() {
-            Some(details.quota.join("\n"))
-        } else if !details.can_refresh {
-            Some(ui::t("This provider does not report account limits.").to_owned())
-        } else if account.is_some_and(|account| account.exhausted) {
-            Some(ui::t("Quota exceeded").to_owned())
-        } else if account.is_none_or(|account| {
-            account.windows.is_empty() && account.credits.is_none() && !account.unlimited_credits
-        }) {
-            Some(ui::t("Not reported").to_owned())
-        } else {
-            None
-        };
-        let token_count = |tokens: u64| ui::utils::format_number_with_commas(tokens.into());
-        let summary = match (used, limit) {
-            (Some(used), Some(max)) => format!("{} / {}", token_count(used), token_count(max)),
-            (Some(used), None) => token_count(used),
-            (None, Some(max)) => format!("— / {}", token_count(max)),
-            _ => ui::t("Not reported").to_string(),
-        };
-        content
-            .when_some(model, |panel, model| {
-                panel.child(
-                    h_flex()
-                        .gap_1p5()
-                        .min_w_0()
-                        .child(
-                            Icon::new(IconName::AgentUsage)
-                                .color(Color::Muted)
-                                .size(IconSize::Small),
-                        )
-                        .child(
-                            Label::new(format!("{} · {}", model.provider_name.0, model.name.0))
-                                .size(LabelSize::Small)
-                                .truncate(),
-                        ),
-                )
-            })
-            .child(Self::session_row(ui::t("Context tokens"), summary))
-            .when(
-                used.is_none() && model.is_some() && !self.has_visible_conversation(cx),
-                |panel| {
-                    panel.child(
-                        Label::new(ui::t("Usage appears after the first response."))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                },
-            )
-            .when_some(cumulative, |panel, total| {
-                panel.child(Self::session_row(
-                    ui::t("Session tokens"),
-                    token_count(total),
-                ))
-            })
-            .when_some(used.zip(limit), |panel, (used, max)| {
-                let fraction = (used as f32 / max as f32).clamp(0., 1.);
-                panel.child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .h_1p5()
-                                .rounded_full()
-                                .bg(cx.theme().colors().border_variant)
-                                .child(div().rounded_full().h_full().w(relative(fraction)).bg(
-                                    if fraction >= 0.9 {
-                                        cx.theme().status().warning
-                                    } else {
-                                        cx.theme().colors().icon_accent
-                                    },
-                                )),
-                        )
-                        .child(
-                            Label::new(format!("{:.0}%", fraction * 100.))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
-                )
-            })
-            .when_some(
-                usage.filter(|usage| usage.input_tokens != 0 || usage.output_tokens != 0),
-                |panel, usage| {
-                    panel.child(
-                        h_flex().w_full().gap_2().flex_wrap().children(
-                            [
-                                (ui::t("Input tokens"), IconName::ArrowUp, usage.input_tokens),
-                                (
-                                    ui::t("Output tokens"),
-                                    IconName::ArrowDown,
-                                    usage.output_tokens,
-                                ),
-                            ]
-                            .into_iter()
-                            .map(|(name, icon, tokens)| {
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .rounded_lg()
-                                    .p_2p5()
-                                    .bg(cx.theme().colors().surface_background)
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .child(
-                                                Icon::new(icon)
-                                                    .size(IconSize::Small)
-                                                    .color(Color::Muted),
-                                            )
-                                            .child(
-                                                Label::new(name)
-                                                    .size(LabelSize::Small)
-                                                    .color(Color::Muted),
-                                            ),
-                                    )
-                                    .child(
-                                        Label::new(token_count(tokens))
-                                            .weight(gpui::FontWeight::SEMIBOLD),
-                                    )
-                            }),
-                        ),
-                    )
-                },
-            )
-            .when_some(thread.cost(), |panel, cost| {
-                panel.child(Self::session_row(
-                    ui::t("Cost"),
-                    format!("{:.4} {}", cost.amount, cost.currency),
-                ))
-            })
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .rounded_lg()
-                    .p_2p5()
-                    .bg(cx.theme().colors().surface_background)
-                    .child(
-                        Label::new(ui::t("Account quota"))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .when_some(account, |card, account| {
-                        card.gap_2p5()
-                            .when_some(account.plan.as_ref(), |card, plan| {
-                                card.child(Self::session_row(
-                                    ui::t("Subscription plan"),
-                                    plan.replace('_', " ").to_uppercase(),
-                                ))
-                            })
-                            .children(
-                                account
-                                    .windows
-                                    .iter()
-                                    .map(|window| Self::quota_window(window, cx)),
-                            )
-                            .when_some(
-                                if account.unlimited_credits {
-                                    Some(ui::t("Unlimited").to_owned())
+                        IconButton::new("resource-search-clear", IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .tab_index(0isize)
+                            .aria_label(ui::t("Clear Search"))
+                            .tooltip(Tooltip::text(ui::t("Clear Search")))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if search.read(cx).text(cx).is_empty() {
+                                    this.toggle_resource_search(window, cx)
                                 } else {
-                                    account.credits.map(|credits| credits.to_string())
-                                },
-                                |card, credits| {
-                                    card.child(Self::session_row(ui::t("Credits"), credits))
-                                },
-                            )
-                    })
-                    .when_some(quota, |card, quota| {
-                        card.child(div().text_ui_sm(cx).child(quota))
-                    }),
+                                    search.update(cx, |editor, cx| editor.set_text("", window, cx));
+                                    search.focus_handle(cx).focus(window, cx);
+                                }
+                            })),
+                    ),
             )
     }
 
@@ -994,303 +963,495 @@ impl ThreadView {
     ) -> Stateful<Div> {
         let native = self.as_native_thread(cx);
         let capabilities = self.session_capabilities.read();
-        let tools = native
+        let query = details
+            .search
             .as_ref()
-            .map(|thread| thread.read(cx).available_tool_names(cx));
+            .map(|editor| editor.read(cx).text(cx).trim().to_lowercase())
+            .unwrap_or_default();
+        let searching = !query.is_empty();
+        let matches = |value: &str| !searching || value.to_lowercase().contains(&query);
         let mut area = content;
-        if let Some(native) = native {
+        if !searching && let Some(native) = native.as_ref() {
             let project = native.read(cx).project_context().read(cx);
-            let sources = project
-                .rules_files()
-                .chain(project.memory_file.iter())
-                .map(|rule| rule.path_in_worktree.as_unix_str())
-                .join(" · ");
-            if !sources.is_empty() {
-                area = area.child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            Label::new(ui::t("Instructions"))
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
+            let mut sources = project.rules_files().peekable();
+            if sources.peek().is_some() {
+                area = area.child(Self::section_heading(ui::t("Instructions"), cx));
+                for (index, file) in sources.enumerate() {
+                    let entry = ProjectEntryId::from_usize(file.project_entry_id);
+                    let path = file.path_in_worktree.as_unix_str().to_owned();
+                    let workspace = self.workspace.clone();
+                    area = area.child(
+                        Self::detail_action(
+                            ("source", index),
+                            IconName::FileTextOutlined,
+                            path.clone(),
+                            "",
+                            IconName::ArrowUpRight,
                         )
-                        .child(div().text_ui_sm(cx).child(sources)),
-                );
+                        .tooltip(Tooltip::text(path))
+                        .on_click(move |_, window, cx| {
+                            if let Some(workspace) = workspace.upgrade() {
+                                workspace.update(cx, |workspace, cx| {
+                                    let path =
+                                        workspace.project().read(cx).path_for_entry(entry, cx);
+                                    if let Some(path) = path {
+                                        workspace
+                                            .open_path(path, None, true, window, cx)
+                                            .detach_and_log_err(cx);
+                                    } else {
+                                        workspace
+                                            .show_error(anyhow!("{}", ui::t("File not found")), cx);
+                                    }
+                                });
+                            }
+                        }),
+                    );
+                }
             }
             if project.rules_root.is_some() {
-                let memory = project.memory_file.as_ref();
-                let label = if memory.is_some() {
-                    ui::t("Open")
-                } else {
-                    ui::t("Create")
-                };
-                let hint = ui::t(
-                    "Edit .luma/memory.md. Saved notes are included in future requests for this project.",
+                let detail = project.memory_file.as_ref().map_or_else(
+                    || ui::t("Create").to_owned(),
+                    |memory| {
+                        ui::t("{} lines").replace("{}", &memory.text.lines().count().to_string())
+                    },
                 );
-                area = area.child(
-                    v_flex()
-                        .gap_1p5()
-                        .p_2p5()
-                        .rounded_lg()
-                        .bg(cx.theme().colors().surface_background)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(Icon::new(IconName::AgentMemory).color(Color::Accent))
-                                .child(
-                                    Label::new(ui::t("Project memory"))
-                                        .weight(gpui::FontWeight::MEDIUM),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    Button::new("edit-agent-memory", label)
-                                        .aria_label(ui::t("Project memory"))
-                                        .size(ButtonSize::Medium)
-                                        .style(ButtonStyle::OutlinedGhost)
-                                        .tab_index(0isize)
-                                        .end_icon(
-                                            Icon::new(IconName::ArrowUpRight).size(IconSize::Small),
-                                        )
-                                        .tooltip(Tooltip::text(hint))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_project_memory(window, cx)
-                                        })),
-                                ),
-                        )
-                        .child(
-                            Label::new(".luma/memory.md")
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .when_some(memory, |card, file| {
-                            let line_count = file.text.lines().count();
-                            card.child(
-                                Label::new(
-                                    ui::t("{} lines").replace("{}", &line_count.to_string()),
-                                )
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
-                            )
-                        }),
-                );
+                area=area.child(Self::section_heading(ui::t("Project memory"), cx))
+                    .child(Self::detail_action("edit-agent-memory",IconName::AgentMemory,".luma/memory.md",detail,IconName::ArrowUpRight)
+                        .aria_label(ui::t("Project memory"))
+                        .tooltip(Tooltip::text(ui::t("Edit .luma/memory.md. Saved notes are included in future requests for this project.")))
+                        .on_click(cx.listener(|this,_,window,cx|this.open_project_memory(window,cx))));
             }
         }
         let skills = capabilities.available_skills();
-        area = area.child(
-            h_flex()
-                .w_full()
-                .flex_wrap()
-                .gap_1()
-                .children(
-                    [
-                        (
-                            "session-skills",
-                            ui::t("Skills"),
-                            IconName::AgentSkill,
-                            "agent.skills",
-                        ),
-                        (
-                            "session-mcp",
-                            ui::t("MCP Servers"),
-                            IconName::AgentMcp,
-                            "context_servers",
-                        ),
-                        (
-                            "session-permissions",
-                            ui::t("Tool Permissions"),
-                            IconName::AgentShield,
-                            "agent.tool_permissions",
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(id, title, icon, path)| {
-                        Button::new(id, title)
-                            .label_size(LabelSize::Small)
-                            .tab_index(0isize)
-                            .start_icon(Icon::new(icon).color(Color::Muted).size(IconSize::Small))
-                            .on_click(move |_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(zed_actions::OpenSettingsAt {
-                                        path: path.to_string(),
-                                        target: None,
-                                    }),
-                                    cx,
-                                )
-                            })
-                    }),
-                )
-                .child(
-                    Button::new("session-plugins", ui::t("Extensions"))
-                        .label_size(LabelSize::Small)
-                        .tab_index(0isize)
-                        .start_icon(
-                            Icon::new(IconName::AgentPlugin)
-                                .color(Color::Muted)
-                                .size(IconSize::Small),
-                        )
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(zed_actions::Extensions::default()), cx)
-                        }),
-                ),
-        );
-        if !skills.is_empty() {
-            area = area.child(
-                Button::new(
-                    "session-skill-list",
-                    format!("{} ({})", ui::t("Session skills"), skills.len()),
-                )
-                .start_icon(
-                    Icon::new(if details.show_skills {
-                        IconName::ChevronDown
+        let commands = capabilities.available_commands();
+        let mut tools = native
+            .as_ref()
+            .map(|thread| thread.read(cx).available_tool_names(cx))
+            .unwrap_or_default();
+        tools.sort_unstable();
+        let mut found = false;
+        let search_skills = skills
+            .iter()
+            .enumerate()
+            .filter(|(_, skill)| {
+                matches(&skill.name) || matches(&skill.description) || matches(&skill.source)
+            })
+            .collect::<Vec<_>>();
+        let search_commands = commands
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| matches(command.name()) || matches(command.description()))
+            .collect::<Vec<_>>();
+        tools.retain(|name| matches(name));
+        let read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
+        if !search_skills.is_empty() {
+            found = true;
+            area = area.child(self.resource_group(
+                ResourceGroup::Skills,
+                search_skills.len(),
+                details,
+                searching,
+                cx,
+            ));
+            if searching || details.show_skills {
+                area = area.children(search_skills.into_iter().map(|(index, skill)| {
+                    let editor = self.message_editor.clone();
+                    let skill = skill.clone();
+                    let detail = if skill.source.is_empty() {
+                        ui::t("Global").into()
                     } else {
-                        IconName::ChevronRight
+                        skill.source.clone()
+                    };
+                    Self::detail_action(
+                        ("session-skill", index),
+                        IconName::AgentSkill,
+                        skill.name.to_string(),
+                        detail,
+                        IconName::Plus,
+                    )
+                    .disabled(read_only)
+                    .tooltip(Tooltip::text(skill.description.to_string()))
+                    .on_click(move |_, window, cx| {
+                        if !editor.read(cx).editor().read(cx).read_only(cx) {
+                            editor.focus_handle(cx).focus(window, cx);
+                            editor.update(cx, |editor, cx| {
+                                editor.insert_skill_crease(&skill, window, cx)
+                            });
+                        }
                     })
-                    .size(IconSize::Small),
-                )
-                .label_size(LabelSize::Small)
-                .aria_expanded(details.show_skills)
-                .tab_index(0isize)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(details) = &mut this.details {
-                        details.show_skills = !details.show_skills;
-                        cx.notify();
-                    }
-                })),
-            );
-            if details.show_skills {
-                area = area.child(h_flex().flex_wrap().gap_1().children(
-                    skills.iter().enumerate().map(|(ix, skill)| {
-                        let editor = self.message_editor.clone();
-                        let skill = skill.clone();
-                        Button::new(("session-skill", ix), skill.name.clone())
-                            .tab_index(0isize)
-                            .style(ButtonStyle::Filled)
-                            .label_size(LabelSize::Small)
-                            .disabled(editor.read(cx).editor().read(cx).read_only(cx))
-                            .tooltip(Tooltip::text(skill.description.to_string()))
-                            .on_click(move |_, window, cx| {
-                                if !editor.read(cx).editor().read(cx).read_only(cx) {
-                                    editor.focus_handle(cx).focus(window, cx);
-                                    editor.update(cx, |editor, cx| {
-                                        editor.insert_skill_crease(&skill, window, cx)
-                                    });
-                                }
-                            })
-                    }),
-                ));
+                }));
             }
         }
-        area.when_some(tools, |panel, tools| {
-            panel
-                .child(
-                    Button::new(
-                        "available-tools",
-                        format!("{} ({})", ui::t("Available Tools"), tools.len()),
+        if !search_commands.is_empty() {
+            found = true;
+            area = area.child(self.resource_group(
+                ResourceGroup::Commands,
+                search_commands.len(),
+                details,
+                searching,
+                cx,
+            ));
+            if searching || details.show_commands {
+                area = area.children(search_commands.into_iter().map(|(index, command)| {
+                    let text = format!("/{}", command.name());
+                    let editor = self.message_editor.clone();
+                    Self::detail_action(
+                        ("session-command", index),
+                        IconName::Command,
+                        text.clone(),
+                        "",
+                        IconName::Plus,
                     )
-                    .start_icon(
-                        Icon::new(if details.show_tools {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size(IconSize::Small),
-                    )
-                    .label_size(LabelSize::Small)
-                    .tab_index(0isize)
-                    .aria_expanded(details.show_tools)
-                    .disabled(tools.is_empty())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(details) = &mut this.details {
-                            details.show_tools = !details.show_tools;
-                            cx.notify();
+                    .disabled(read_only)
+                    .tooltip(Tooltip::text(command.description().to_owned()))
+                    .on_click(move |_, window, cx| {
+                        if !editor.read(cx).editor().read(cx).read_only(cx) {
+                            editor.update(cx, |editor, cx| {
+                                editor.set_cursor_offset(0, window, cx);
+                                editor.insert_text(&format!("{text} "), window, cx)
+                            });
+                            editor.focus_handle(cx).focus(window, cx);
                         }
-                    })),
+                    })
+                }));
+            }
+        }
+        if !tools.is_empty() {
+            found = true;
+            area = area.child(self.resource_group(
+                ResourceGroup::Tools,
+                tools.len(),
+                details,
+                searching,
+                cx,
+            ));
+            if searching || details.show_tools {
+                area = area.children(tools.into_iter().enumerate().map(|(index, name)| {
+                    let icon = match name.as_ref() {
+                        "browser" | "fetch" => IconName::ToolWeb,
+                        "edit_file" | "write_file" | "apply_code_action" | "rename_symbol" => {
+                            IconName::ToolPencil
+                        }
+                        "database" => IconName::Database,
+                        "diagnostics" | "get_code_actions" => IconName::ToolDiagnostics,
+                        "terminal" => IconName::ToolTerminal,
+                        "ssh" => IconName::Server,
+                        "delete_path" => IconName::ToolDeleteFile,
+                        "read_file" | "copy_path" | "move_path" => IconName::File,
+                        "list_directory" | "create_directory" => IconName::Folder,
+                        "grep" | "find_path" | "find_references" | "go_to_definition" => {
+                            IconName::ToolSearch
+                        }
+                        "spawn_agent" | "create_thread" | "list_agents_and_models" => {
+                            IconName::Thread
+                        }
+                        "skill" => IconName::AgentSkill,
+                        _ => IconName::AgentMcp,
+                    };
+                    let hint = format!("{} · {name}", ui::t("Copy tool name"));
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .debug_selector({
+                            let name = name.clone();
+                            move || format!("session-tool-name-{name}")
+                        })
+                        .child(
+                            Self::detail_action(
+                                ("session-tool-name", index),
+                                icon,
+                                name.clone(),
+                                "",
+                                IconName::Copy,
+                            )
+                            .aria_description(ui::t("Copy tool name"))
+                            .tooltip(Tooltip::text(hint))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        name.to_string(),
+                                    ));
+                                    this.show_local_command_toast(ui::t("Tool name copied"), cx);
+                                },
+                            )),
+                        )
+                }));
+            }
+        }
+        if searching {
+            return area.when(!found, |panel| {
+                panel.child(
+                    div()
+                        .debug_selector(|| "session-no-matches".into())
+                        .p_3()
+                        .child(
+                            Label::new(ui::t("No matching resources"))
+                                .color(Color::Muted)
+                                .size(LabelSize::Small),
+                        ),
                 )
-                .when(details.show_tools, |panel| {
-                    panel.child(
-                        div()
-                            .text_ui_sm(cx)
-                            .text_color(cx.theme().colors().text_muted)
-                            .child(tools.iter().join(" · ")),
+            });
+        }
+        area.child(Self::section_heading(ui::t("Session configuration"), cx))
+            .children(
+                [
+                    (
+                        "session-skills",
+                        ui::t("Skills"),
+                        IconName::AgentSkill,
+                        "agent.skills",
+                    ),
+                    (
+                        "session-mcp",
+                        ui::t("MCP Servers"),
+                        IconName::AgentMcp,
+                        "context_servers",
+                    ),
+                    (
+                        "session-permissions",
+                        ui::t("Tool Permissions"),
+                        IconName::AgentShield,
+                        "agent.tool_permissions",
+                    ),
+                ]
+                .into_iter()
+                .map(|(id, title, icon, path)| {
+                    Self::detail_action(id, icon, title, "", IconName::ArrowUpRight).on_click(
+                        move |_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(zed_actions::OpenSettingsAt {
+                                    path: path.to_string(),
+                                    target: None,
+                                }),
+                                cx,
+                            )
+                        },
                     )
-                })
-        })
+                }),
+            )
+            .child(
+                Self::detail_action(
+                    "session-plugins",
+                    IconName::AgentPlugin,
+                    ui::t("Extensions"),
+                    "",
+                    IconName::ArrowUpRight,
+                )
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(zed_actions::Extensions::default()), cx)
+                }),
+            )
     }
 
-    pub(super) fn render_session_details(
+    fn resource_group(
+        &self,
+        group: ResourceGroup,
+        count: usize,
+        details: &SessionDetails,
+        searching: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (id, title, open) = match group {
+            ResourceGroup::Skills => (
+                "session-skill-list",
+                ui::t("Session skills"),
+                details.show_skills,
+            ),
+            ResourceGroup::Commands => (
+                "session-command-list",
+                ui::t("Session commands"),
+                details.show_commands,
+            ),
+            ResourceGroup::Tools => (
+                "available-tools",
+                ui::t("Available Tools"),
+                details.show_tools,
+            ),
+        };
+        let expanded = searching || open;
+        let chevron = div()
+            .flex_none()
+            .debug_selector(move || format!("{id}-chevron"))
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
+            );
+        let label = h_flex()
+            .gap_1p5()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .min_w_0()
+                    .debug_selector(move || format!("{id}-label"))
+                    .child(
+                        Label::new(title)
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                Label::new(count.to_string())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .when(!searching, |row| {
+                row.child(div().flex_1().min_w_0()).child(chevron)
+            });
+        div()
+            .w_full()
+            .mt_2()
+            .flex_none()
+            .debug_selector(|| id.into())
+            .map(|row| {
+                if searching {
+                    row.px(DynamicSpacing::Base04.rems(cx)).py_1().child(label)
+                } else {
+                    row.child(
+                        ButtonLike::new(id)
+                            .height(ButtonSize::Medium.rems().into())
+                            .full_width()
+                            .tab_index(0isize)
+                            .aria_label(format!("{title} ({count})"))
+                            .aria_expanded(expanded)
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(state) = &mut this.details {
+                                    let enabled = match group {
+                                        ResourceGroup::Skills => &mut state.show_skills,
+                                        ResourceGroup::Commands => &mut state.show_commands,
+                                        ResourceGroup::Tools => &mut state.show_tools,
+                                    };
+                                    *enabled = !*enabled;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                }
+            })
+    }
+
+    pub(crate) fn can_dock_session(width: Pixels, window: &Window) -> bool {
+        width >= window.rem_size() * 53.
+    }
+
+    pub(crate) fn render_session_tabs(
         &self,
         side_panel: bool,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let details = self.details.as_ref()?;
         let section = details.section;
+        let colors = cx.theme().colors();
         let heading = h_flex()
-            .w_full()
+            .debug_selector(|| "session-tabs".into())
+            .flex_none()
             .min_w_0()
-            .flex_wrap()
-            .gap_1()
-            .pb_1p5()
+            .when(side_panel, |header| {
+                header
+                    .w(rems(21.))
+                    .h_full()
+                    .border_l_1()
+                    .bg(colors.editor_background)
+            })
+            .when(!side_panel, |header| header.w_full().h_10())
+            .pl_2()
+            .pr_1p5()
+            .gap_0p5()
+            .border_b_1()
+            .border_color(colors.border_variant)
             .children(
                 [
                     (
                         SessionSection::Overview,
                         "session-overview",
                         ui::t("Overview"),
-                        IconName::AgentActivity,
                     ),
-                    (
-                        SessionSection::Context,
-                        "session-context",
-                        ui::t("Context"),
-                        IconName::AgentMemory,
-                    ),
-                    (
-                        SessionSection::Usage,
-                        "session-usage",
-                        ui::t("Usage"),
-                        IconName::AgentUsage,
-                    ),
+                    (SessionSection::Context, "session-context", ui::t("Context")),
+                    (SessionSection::Usage, "session-usage", ui::t("Usage")),
                 ]
                 .into_iter()
-                .map(|(target, id, title, icon)| {
-                    let active = section == target;
-                    div().debug_selector(move || id.to_owned()).child(
-                        Button::new(id, title)
-                            .size(ButtonSize::Medium)
-                            .tab_index(0isize)
-                            .label_size(LabelSize::Small)
-                            .toggle_state(active)
-                            .selected_style(ButtonStyle::Filled)
-                            .color(if active { Color::Default } else { Color::Muted })
-                            .start_icon(Icon::new(icon).size(IconSize::Small).color(if active {
-                                Color::Accent
-                            } else {
-                                Color::Muted
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(details) = &mut this.details {
-                                    let changed = details.section != target;
-                                    details.section = target;
-                                    if changed && target == SessionSection::Usage {
-                                        this.refresh_quota(cx);
+                .map(|(target, id, title)| {
+                    let active = target == section;
+                    h_flex()
+                        .min_w_0()
+                        .h_full()
+                        .px_0p5()
+                        .debug_selector(move || id.to_owned())
+                        .border_b_2()
+                        .border_color(if active {
+                            colors.icon_accent
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .child(
+                            ButtonLike::new(id)
+                                .size(ButtonSize::Medium)
+                                .aria_label(title)
+                                .tab_index(0isize)
+                                .child(
+                                    Label::new(title)
+                                        .size(LabelSize::Small)
+                                        .truncate()
+                                        .weight(if active {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::MEDIUM
+                                        })
+                                        .color(if active { Color::Default } else { Color::Muted }),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if target != SessionSection::Context
+                                        && this
+                                            .details
+                                            .as_ref()
+                                            .and_then(|details| details.search.as_ref())
+                                            .is_some_and(|search| {
+                                                search.focus_handle(cx).contains_focused(window, cx)
+                                            })
+                                    {
+                                        this.message_editor.focus_handle(cx).focus(window, cx);
                                     }
-                                    cx.notify();
-                                }
-                            })),
-                    )
+                                    this.select_session_section(target, cx)
+                                })),
+                        )
                 }),
             )
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
+            .when(section == SessionSection::Context, |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "resource-search-toggle".into())
+                        .flex_none()
+                        .child(
+                            IconButton::new("resource-search-toggle", IconName::MagnifyingGlass)
+                                .icon_color(Color::Muted)
+                                .icon_size(IconSize::Small)
+                                .tab_index(0isize)
+                                .toggle_state(details.search.is_some())
+                                .aria_label(ui::t("Search skills, commands and tools…"))
+                                .tooltip(Tooltip::text(ui::t("Search skills, commands and tools…")))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_resource_search(window, cx)
+                                })),
+                        ),
+                )
+            })
             .when(
-                section == SessionSection::Usage
-                    && details.can_refresh
-                    && details.loading.is_none(),
+                section == SessionSection::Usage && details.can_refresh,
                 |row| {
                     row.child(
                         IconButton::new("reload-quota", IconName::RotateCw)
+                            .icon_color(Color::Muted)
                             .icon_size(IconSize::Small)
                             .tab_index(0isize)
+                            .disabled(details.loading.is_some())
                             .aria_label(ui::t("Refresh quota"))
                             .tooltip(Tooltip::text(ui::t("Refresh quota")))
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_quota(cx))),
@@ -1298,25 +1459,51 @@ impl ThreadView {
                 },
             )
             .child(
-                IconButton::new("close-details", IconName::Close)
-                    .icon_size(IconSize::Small)
-                    .tab_index(0isize)
-                    .aria_label(ui::t("Close"))
-                    .tooltip(Tooltip::text(ui::t("Close")))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_details(cx);
-                        this.message_editor.focus_handle(cx).focus(window, cx);
-                    })),
+                div()
+                    .debug_selector(|| "session-close".into())
+                    .flex_none()
+                    .child(
+                        IconButton::new(
+                            "close-details",
+                            if side_panel {
+                                IconName::PanelRightClose
+                            } else {
+                                IconName::Close
+                            },
+                        )
+                        .icon_color(Color::Muted)
+                        .icon_size(IconSize::Small)
+                        .tab_index(0isize)
+                        .aria_label(ui::t("Close"))
+                        .tooltip(Tooltip::text(ui::t("Close")))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_details(cx);
+                            this.message_editor.focus_handle(cx).focus(window, cx);
+                        })),
+                    ),
             );
+        Some(heading.into_any_element())
+    }
 
+    pub(super) fn render_session_details(
+        &self,
+        side_panel: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let details = self.details.as_ref()?;
+        let section = details.section;
+        let colors = cx.theme().colors();
         let content = v_flex()
             .id(("session-section", section as usize))
+            .debug_selector(|| "session-content".into())
+            .track_scroll(&details.scroll)
             .w_full()
             .min_h_0()
-            .gap_2()
-            .px_1()
-            .py_1()
-            .overflow_y_scroll();
+            .px_3()
+            .when(side_panel, |area| area.flex_1())
+            .overflow_y_scroll()
+            .child(div().flex_none().h_2());
         let content = match section {
             SessionSection::Overview => self.render_overview(content, cx),
             SessionSection::Context => self.render_resources(content, details, cx),
@@ -1327,27 +1514,42 @@ impl ThreadView {
                 .id("session-details")
                 .debug_selector(|| "session-details".into())
                 .min_h_0()
+                .min_w_0()
                 .when(side_panel, |panel| {
                     panel
                         .debug_selector(|| "session-details-side".into())
                         .flex_none()
-                        .w(px(348.))
-                        .mr_2()
-                        .my_2()
+                        .w(rems(21.))
+                        .max_w(relative(0.41))
+                        .h_full()
+                        .border_l_1()
                 })
                 .when(!side_panel, |panel| {
                     panel
-                        .mx_2()
-                        .max_h(relative(0.42))
-                        .when(self.in_agent_workspace(cx), |panel| panel.mx_5())
+                        .w_full()
+                        .max_h(relative(0.44))
+                        .border_t_1()
+                        .border_b_1()
                 })
-                .rounded_xl()
-                .border_1()
-                .border_color(cx.theme().colors().border_variant)
-                .bg(cx.theme().colors().elevated_surface_background)
-                .p_2()
-                .child(heading)
-                .child(content)
+                .border_color(colors.border_variant)
+                .bg(if self.in_agent_workspace(cx) {
+                    colors.editor_background
+                } else {
+                    colors.panel_background
+                })
+                .when(!side_panel, |panel| {
+                    panel.children(self.render_session_tabs(false, cx))
+                })
+                .when(section == SessionSection::Context, |panel| {
+                    panel.when_some(details.search.as_ref(), |panel, search| {
+                        panel.child(self.resource_search_field(search, cx))
+                    })
+                })
+                .child(
+                    content
+                        .child(div().flex_none().h_4())
+                        .vertical_scrollbar_for(&details.scroll, window, cx),
+                )
                 .into_any_element(),
         )
     }

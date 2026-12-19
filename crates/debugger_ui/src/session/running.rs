@@ -556,7 +556,7 @@ fn render_debugger_tab_bar(
         .justify_between()
         .border_b_1()
         .border_color(cx.theme().colors().border)
-        .bg(cx.theme().colors().tab_bar_background)
+        .bg(pane.tab_bar_background(cx))
         .child(
             h_flex()
                 .w_full()

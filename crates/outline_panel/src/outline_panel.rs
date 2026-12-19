@@ -1453,6 +1453,17 @@ impl OutlinePanel {
         }
     }
 
+    fn shares_document_pane(&self, cx: &App) -> bool {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return false;
+        };
+        let workspace = workspace.read(cx);
+        workspace.agent_panel_tab_active(Self::persistent_name(), cx)
+            && self.active_item().is_some_and(|item| {
+                workspace.pane_for(item.as_ref()).as_ref() == Some(workspace.active_pane())
+            })
+    }
+
     fn scroll_editor_to_entry(
         &mut self,
         entry: &PanelEntry,
@@ -1520,6 +1531,14 @@ impl OutlinePanel {
         };
 
         if let Some(anchor) = scroll_target {
+            // Selecting with the keyboard must keep a same-pane outline on screen.
+            // Only an explicit jump should switch back to the document.
+            if self.shares_document_pane(cx) {
+                if !prefer_focus_change {
+                    return;
+                }
+                change_focus = true;
+            }
             let activate = self
                 .workspace
                 .update(cx, |workspace, cx| match self.active_item() {
@@ -3058,7 +3077,8 @@ impl OutlinePanel {
                         return;
                     }
 
-                    let change_focus = event.click_count() > 1;
+                    let change_focus =
+                        event.click_count() > 1 || outline_panel.shares_document_pane(cx);
                     outline_panel.select_entry(clicked_entry.clone(), true, window, cx);
                     outline_panel.scroll_editor_to_entry(
                         &clicked_entry,
@@ -5463,7 +5483,8 @@ impl OutlinePanel {
                         .tracked_scroll_handle(&self.scroll_handle)
                         .with_track_along(
                             ScrollAxes::Horizontal,
-                            cx.theme().colors().panel_background,
+                            Workspace::agent_surface_background(&self.workspace, cx)
+                                .unwrap_or(cx.theme().colors().panel_background),
                         )
                         .tracked_entity(cx.entity_id()),
                     window,
@@ -5589,7 +5610,7 @@ fn workspace_active_editor(
     workspace: &Workspace,
     cx: &App,
 ) -> Option<(Box<dyn ItemHandle>, Entity<Editor>)> {
-    let active_item = workspace.active_item(cx)?;
+    let active_item = workspace.active_document_item(cx)?;
     let active_editor = active_item
         .act_as::<Editor>(cx)
         .filter(|editor| editor.read(cx).mode().is_full())?;
@@ -8360,6 +8381,65 @@ two/  <==== selected
             ),
             cx,
         );
+    }
+
+    #[gpui::test]
+    async fn agent_outline_keyboard_preview_keeps_the_tool_visible_until_confirmed(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({"a.txt":"one","b.txt":"two"}))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/root"))], cx).await;
+        let (workspace, outline, mut cx) = active_outline_panel(&project, cx).await;
+        let first = open_buffer(&project, path!("/root/a.txt"), &mut cx).await;
+        let second = open_buffer(&project, path!("/root/b.txt"), &mut cx).await;
+        let editor = add_multi_buffer_editor(
+            &workspace,
+            &project,
+            &[(&first, Vec::new()), (&second, Vec::new())],
+            &mut cx,
+        );
+        flush_outline_tasks(&mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| workspace::dock::test::TestAgentPanel(cx.focus_handle()));
+            workspace.add_panel(agent, window, cx);
+            workspace.set_agent_mode(true, window, cx);
+            workspace.focus_panel::<OutlinePanel>(window, cx);
+        });
+        flush_outline_tasks(&mut cx);
+        let visible = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |ws, cx| {
+                ws.agent_panel_tab_active(OutlinePanel::persistent_name(), cx)
+            })
+        };
+        assert!(visible(&cx));
+        let file = outline.read_with(&cx, |panel, _| {
+            panel
+                .cached_entries
+                .iter()
+                .find(|row| matches!(row.entry, PanelEntry::Fs(FsEntry::File(_))))
+                .expect("outline still references the document")
+                .entry
+                .clone()
+        });
+        outline.update_in(&mut cx, |panel, window, cx| {
+            panel.scroll_editor_to_entry(&file, true, false, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            visible(&cx),
+            "navigating inside a tab must not replace the outline"
+        );
+        outline.update_in(&mut cx, |panel, window, cx| {
+            panel.scroll_editor_to_entry(&file, true, true, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(!visible(&cx));
+        editor.update_in(&mut cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).contains_focused(window, cx))
+        });
     }
 
     #[gpui::test]

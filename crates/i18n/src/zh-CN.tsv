@@ -5742,8 +5742,8 @@ No matching skills	没有匹配的技能
 Network and data	网络与数据
 No matching tools	没有匹配的工具
 Tool defaults	工具默认权限
-Input tokens	输入词元
-Output tokens	输出词元
+Input tokens	输入标记
+Output tokens	输出标记
 250k tokens · 30 min	25 万词元 · 30 分钟
 This model does not support images. Choose a model that supports images.	当前模型不支持图片，请切换到支持图片的模型。
 Could not attach this image. Choose a readable image in a supported format.	无法添加这张图片，请选择可读取且格式受支持的图片。
@@ -5768,3 +5768,31 @@ Capture too large. Choose a smaller region.	截图过大，请选择更小的区
 Empty screenshot.	截图为空。
 Too many fields to validate capture.	字段过多，无法确认截图安全。
 Browser error	浏览器出错
+Context window	上下文窗口
+{percent}% used	{percent}% 已用
+{used} tokens used / {total} total	已用 {used} 标记 / 共 {total}
+{count} project rule	{count} 条项目规则
+{count} project rules	{count} 条项目规则
+{count} token used	已用 {count} 标记
+{count} tokens used	已用 {count} 标记
+{count} token window	{count} 标记窗口
+Search skills, commands and tools…	搜索技能、命令和工具…
+Session commands	会话命令
+No matching resources	未找到匹配的资源
+Copy tool name	复制工具名称
+Tool name copied	已复制工具名称
+Usage breakdown	用量明细
+Session configuration	会话配置
+Quick actions	快捷操作
+Tokens remaining	剩余标记
+Latest requests	最近请求
+Global	全局
+File not found	未找到文件
+Used	已用
+Show tool area	显示工具区
+Hide tool area	隐藏工具区
+Maximize tool area	最大化工具区
+Restore tool area	还原工具区
+Maximize Pane	最大化当前分区
+Restore Pane	还原当前分区
+This session used {original}. It resumed with {current}.	此会话原用 {original}，本次恢复使用 {current}。

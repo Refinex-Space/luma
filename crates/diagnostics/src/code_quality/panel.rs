@@ -1193,7 +1193,8 @@ impl QualityPanel {
         }
         v_flex()
             .size_full()
-            .bg(cx.theme().colors().panel_background)
+            .bg(Workspace::agent_surface_background(&service.workspace, cx)
+                .unwrap_or(cx.theme().colors().panel_background))
             .child(self.toolbar(compact, cx))
             .when(compact, |this| this.child(self.filter_bar(true, cx)))
             .children(self.fix_status(cx))

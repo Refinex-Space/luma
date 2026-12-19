@@ -662,11 +662,13 @@ struct ItemColors {
     focused: Hsla,
 }
 
-fn get_item_color(is_sticky: bool, cx: &App) -> ItemColors {
+fn get_item_color(is_sticky: bool, workspace: &WeakEntity<Workspace>, cx: &App) -> ItemColors {
     let colors = cx.theme().colors();
 
     ItemColors {
-        default: if is_sticky {
+        default: if let Some(background) = Workspace::agent_surface_background(workspace, cx) {
+            background
+        } else if is_sticky {
             colors.panel_overlay_background
         } else {
             colors.panel_background
@@ -2557,10 +2559,11 @@ impl ProjectPanel {
         if self.state.edit_state.is_none()
             && self.context_menu.is_none()
             && self.marked_entries.len() <= 1
-            && self
-                .workspace
-                .upgrade()
-                .is_some_and(|workspace| workspace.read(cx).agent_tool_is_overlay(window))
+            && self.workspace.upgrade().is_some_and(|workspace| {
+                workspace
+                    .read(cx)
+                    .agent_panel_tab_active(Self::persistent_name(), cx)
+            })
         {
             cx.emit(PanelEvent::Close);
             return;
@@ -6411,7 +6414,7 @@ impl ProjectPanel {
         let diagnostic_mark = details.diagnostic_mark;
         let reserves_chevron_slot = details.reserves_chevron_slot;
         let diagnostic_count = details.diagnostic_count;
-        let item_colors = get_item_color(is_sticky, cx);
+        let item_colors = get_item_color(is_sticky, &self.workspace, cx);
 
         let canonical_path = details.canonical_path.clone();
         let path_style = self.project.read(cx).path_style(cx);
@@ -8514,7 +8517,8 @@ impl Render for ProjectPanel {
                                 if horizontal_scroll {
                                     scrollbars = scrollbars.with_track_along(
                                         ScrollAxes::Horizontal,
-                                        cx.theme().colors().panel_background,
+                                        Workspace::agent_surface_background(&self.workspace, cx)
+                                            .unwrap_or(cx.theme().colors().panel_background),
                                     );
                                 }
                                 scrollbars.notify_content()

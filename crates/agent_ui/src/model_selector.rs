@@ -40,7 +40,11 @@ pub fn acp_model_selector(
 
 enum ModelPickerEntry {
     Separator(SharedString),
-    Model(AgentModelInfo, bool),
+    Model {
+        info: AgentModelInfo,
+        is_favorite: bool,
+        source: Option<SharedString>,
+    },
 }
 
 pub struct ModelPickerDelegate {
@@ -162,7 +166,7 @@ impl ModelPickerDelegate {
     fn selected_model_index(&self) -> Option<usize> {
         let selected_model = self.selected_model.as_ref()?;
         self.filtered_entries.iter().position(|entry| {
-            matches!(entry, ModelPickerEntry::Model(model_info, _) if model_info.id == selected_model.id)
+            matches!(entry, ModelPickerEntry::Model { info: model_info, .. } if model_info.id == selected_model.id)
         })
     }
 
@@ -230,7 +234,7 @@ impl PickerDelegate for ModelPickerDelegate {
 
     fn can_select(&self, ix: usize, _window: &mut Window, _cx: &mut Context<Picker<Self>>) -> bool {
         match self.filtered_entries.get(ix) {
-            Some(ModelPickerEntry::Model(_, _)) => true,
+            Some(ModelPickerEntry::Model { .. }) => true,
             Some(ModelPickerEntry::Separator(_)) | None => false,
         }
     }
@@ -272,8 +276,11 @@ impl PickerDelegate for ModelPickerDelegate {
             };
 
             this.update_in(cx, |this, window, cx| {
-                this.delegate.filtered_entries =
-                    info_list_to_picker_entries(filtered_models, &favorites);
+                this.delegate.filtered_entries = info_list_to_picker_entries(
+                    filtered_models,
+                    &favorites,
+                    &this.delegate.model_groups,
+                );
                 let new_index = this.delegate.selected_model_index().unwrap_or(0);
                 this.set_selected_index(new_index, Some(picker::Direction::Down), true, window, cx);
                 cx.notify();
@@ -283,8 +290,9 @@ impl PickerDelegate for ModelPickerDelegate {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if let Some(ModelPickerEntry::Model(model_info, _)) =
-            self.filtered_entries.get(self.selected_index)
+        if let Some(ModelPickerEntry::Model {
+            info: model_info, ..
+        }) = self.filtered_entries.get(self.selected_index)
             && model_info.disabled.is_none()
         {
             if secondary {
@@ -323,19 +331,34 @@ impl PickerDelegate for ModelPickerDelegate {
                 };
                 Some(ModelSelectorHeader::new(title, ix > 0).into_any_element())
             }
-            ModelPickerEntry::Model(model_info, is_favorite) => {
+            ModelPickerEntry::Model {
+                info: model_info,
+                is_favorite,
+                source,
+            } => {
                 let is_selected = self
                     .active_model()
                     .is_some_and(|active| active.id == model_info.id);
-                let description = model_info
-                    .description
-                    .clone()
-                    .filter(|text| !text.trim().is_empty())
-                    .or_else(|| self.model_groups.get(&model_info.id).cloned())
-                    .or_else(|| {
-                        (model_info.id.as_str() != model_info.name.as_ref())
-                            .then(|| model_info.id.to_string().into())
-                    });
+                let provider = self.model_groups.get(&model_info.id);
+                let description = model_info.description.as_ref().filter(|text| {
+                    !text.trim().is_empty()
+                        && !provider.is_some_and(|provider| {
+                            provider.trim().eq_ignore_ascii_case(text.trim())
+                        })
+                });
+                let subtitle = match (source, description) {
+                    (Some(source), Some(description)) => {
+                        Some(format!("{source} · {description}").into())
+                    }
+                    (Some(source), None) => Some(source.clone()),
+                    (None, Some(description)) => Some(description.clone()),
+                    (None, None) => (provider.is_none()
+                        && !model_info
+                            .id
+                            .as_str()
+                            .eq_ignore_ascii_case(&model_info.name))
+                    .then(|| model_info.id.to_string().into()),
+                };
 
                 let is_favorite = *is_favorite;
                 let handle_action_click = {
@@ -352,7 +375,7 @@ impl PickerDelegate for ModelPickerDelegate {
                 Some(
                     div()
                         .id(("model-picker-menu-child", ix))
-                        .when_some(model_info.description.clone(), |this, description| {
+                        .when_some(description.cloned(), |this, description| {
                             this.on_hover(cx.listener(move |menu, hovered, _, cx| {
                                 if *hovered {
                                     menu.delegate.selected_description =
@@ -370,7 +393,7 @@ impl PickerDelegate for ModelPickerDelegate {
                                     Some(AgentModelIcon::Named(icon)) => this.icon(*icon),
                                     None => this,
                                 })
-                                .when_some(description, |this, description| this.description(description))
+                                .when_some(subtitle, |this, subtitle| this.description(subtitle))
                                 .disabled(model_info.disabled.clone())
                                 .is_selected(is_selected)
                                 .is_focused(selected)
@@ -421,7 +444,7 @@ impl PickerDelegate for ModelPickerDelegate {
             .filtered_entries
             .get(self.selected_index)
             .and_then(|entry| {
-                let ModelPickerEntry::Model(model, _) = entry else {
+                let ModelPickerEntry::Model { info: model, .. } = entry else {
                     return None;
                 };
                 Some(match &model.disabled {
@@ -470,16 +493,27 @@ fn favorite_models<'a>(
 fn info_list_to_picker_entries(
     model_list: AgentModelList,
     favorites: &HashSet<AgentModelId>,
+    providers: &HashMap<AgentModelId, SharedString>,
 ) -> Vec<ModelPickerEntry> {
     let mut entries = Vec::new();
-    let favorite_models = favorite_models(&model_list, favorites).collect_vec();
-
+    let rows = |models: Vec<AgentModelInfo>| {
+        let mixed = !models
+            .iter()
+            .map(|model| providers.get(&model.id))
+            .all_equal();
+        models.into_iter().map(move |info| ModelPickerEntry::Model {
+            source: providers.get(&info.id).filter(|_| mixed).cloned(),
+            is_favorite: favorites.contains(&info.id),
+            info,
+        })
+    };
+    let favorite_models = favorite_models(&model_list, favorites)
+        .cloned()
+        .collect_vec();
     let has_favorites = !favorite_models.is_empty();
     if has_favorites {
         entries.push(ModelPickerEntry::Separator(ui::t("Favorite").into()));
-        for model in favorite_models {
-            entries.push(ModelPickerEntry::Model(model.clone(), true));
-        }
+        entries.extend(rows(favorite_models));
     }
 
     match model_list {
@@ -487,18 +521,12 @@ fn info_list_to_picker_entries(
             if has_favorites {
                 entries.push(ModelPickerEntry::Separator(ui::t("All").into()));
             }
-            for model in list {
-                let is_favorite = favorites.contains(&model.id);
-                entries.push(ModelPickerEntry::Model(model, is_favorite));
-            }
+            entries.extend(rows(list));
         }
         AgentModelList::Grouped(index_map) => {
             for (group_name, models) in index_map {
                 entries.push(ModelPickerEntry::Separator(group_name.0));
-                for model in models {
-                    let is_favorite = favorites.contains(&model.id);
-                    entries.push(ModelPickerEntry::Model(model, is_favorite));
-                }
+                entries.extend(rows(models));
             }
         }
     }
@@ -622,11 +650,19 @@ mod tests {
         models.into_iter().map(AgentModelId::new).collect()
     }
 
+    fn entries_for_models(
+        models: AgentModelList,
+        favorites: &HashSet<AgentModelId>,
+    ) -> Vec<ModelPickerEntry> {
+        let groups = model_groups(Some(&models));
+        info_list_to_picker_entries(models, favorites, &groups)
+    }
+
     fn get_entry_model_ids(entries: &[ModelPickerEntry]) -> Vec<&str> {
         entries
             .iter()
             .filter_map(|entry| match entry {
-                ModelPickerEntry::Model(info, _) => Some(info.id.as_ref()),
+                ModelPickerEntry::Model { info, .. } => Some(info.id.as_ref()),
                 _ => None,
             })
             .collect()
@@ -729,6 +765,15 @@ mod tests {
             ("First", vec!["first/model"]),
             ("Second", vec!["second/model"]),
         ]);
+        let entries = entries_for_models(models.clone(), &create_favorites(vec!["first/model"]));
+        let sources = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ModelPickerEntry::Model { source, .. } => Some(source.as_deref()),
+                ModelPickerEntry::Separator(_) => None,
+            })
+            .collect_vec();
+        assert_eq!(sources, [None, Some("First"), Some("Second"), None, None]);
         let groups = model_groups(Some(&models));
         assert_eq!(
             groups
@@ -742,6 +787,51 @@ mod tests {
                 .map(|group| group.as_ref()),
             Some("Second")
         );
+    }
+
+    #[gpui::test]
+    fn provider_rows_are_compact_without_losing_model_descriptions(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+
+        let selector = Rc::new(TestModelSelector::new());
+        let (picker, cx) = cx.add_window_view(move |window, cx| {
+            acp_model_selector(selector, cx.focus_handle(), window, cx)
+        });
+        cx.run_until_parked();
+        let provider = "ChatGPT Subscription";
+        let mut models = create_model_list(vec![(
+            provider,
+            vec![
+                "subscription/sol",
+                "subscription/reasoner",
+                "subscription/fast",
+            ],
+        )]);
+        let AgentModelList::Grouped(groups) = &mut models else {
+            panic!("expected grouped models");
+        };
+        let rows = groups.values_mut().next().expect("provider");
+        rows.first_mut().expect("first model").name = "6.1 Sol".into();
+        rows.get_mut(1).expect("second model").description = Some("In-depth reasoning".into());
+        rows.get_mut(2).expect("third model").description = Some(provider.into());
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.model_groups = model_groups(Some(&models));
+            picker.delegate.models = Some(models);
+            picker.refresh(window, cx);
+        });
+        cx.run_until_parked();
+        let compact = cx.debug_bounds("selector-row-1").expect("provider row");
+        let described = cx.debug_bounds("selector-row-2").expect("described row");
+        let repeated = cx
+            .debug_bounds("selector-row-3")
+            .expect("repeated provider row");
+        assert!(compact.size.height < described.size.height);
+        assert_eq!(compact.size.height, repeated.size.height);
     }
 
     #[gpui::test]
@@ -892,7 +982,7 @@ mod tests {
                 );
                 assert!(matches!(
                     delegate.filtered_entries.get(delegate.selected_index),
-                    Some(ModelPickerEntry::Model(model, _)) if model.id == AgentModelId::new("auto")
+                    Some(ModelPickerEntry::Model { info: model, .. }) if model.id == AgentModelId::new("auto")
                 ));
                 assert_eq!(picker.logical_scroll_top_index(), 0);
             })
@@ -985,7 +1075,7 @@ mod tests {
         entries
             .iter()
             .map(|entry| match entry {
-                ModelPickerEntry::Model(info, _) => info.id.as_ref(),
+                ModelPickerEntry::Model { info, .. } => info.id.as_ref(),
                 ModelPickerEntry::Separator(s) => &s,
             })
             .collect()
@@ -1077,7 +1167,7 @@ mod tests {
         ]);
         let favorites = create_favorites(vec!["zed/gemini"]);
 
-        let entries = info_list_to_picker_entries(models, &favorites);
+        let entries = entries_for_models(models, &favorites);
 
         assert!(matches!(
             entries.first(),
@@ -1093,7 +1183,7 @@ mod tests {
         let models = create_model_list(vec![("zed", vec!["zed/claude", "zed/gemini"])]);
         let favorites = create_favorites(vec![]);
 
-        let entries = info_list_to_picker_entries(models, &favorites);
+        let entries = entries_for_models(models, &favorites);
 
         assert!(matches!(
             entries.first(),
@@ -1109,10 +1199,13 @@ mod tests {
         ]);
         let favorites = create_favorites(vec!["zed/claude"]);
 
-        let entries = info_list_to_picker_entries(models, &favorites);
+        let entries = entries_for_models(models, &favorites);
 
         for entry in &entries {
-            if let ModelPickerEntry::Model(info, is_favorite) = entry {
+            if let ModelPickerEntry::Model {
+                info, is_favorite, ..
+            } = entry
+            {
                 if info.id.as_ref() == "zed/claude" {
                     assert!(is_favorite, "zed/claude should be a favorite");
                 } else {
@@ -1130,7 +1223,7 @@ mod tests {
         ]);
         let favorites = create_favorites(vec!["zed/gemini", "openai/gpt-5"]);
 
-        let entries = info_list_to_picker_entries(models, &favorites);
+        let entries = entries_for_models(models, &favorites);
         let model_ids = get_entry_model_ids(&entries);
 
         assert_eq!(model_ids[0], "zed/gemini");
@@ -1151,7 +1244,7 @@ mod tests {
 
         let favorites = create_favorites(vec!["zed/claude"]);
 
-        let entries = info_list_to_picker_entries(models, &favorites);
+        let entries = entries_for_models(models, &favorites);
         let labels = get_entry_labels(&entries);
 
         assert_eq!(
@@ -1197,7 +1290,7 @@ mod tests {
         ]);
         let favorites = create_favorites(vec!["zed/gemini"]);
 
-        let entries = info_list_to_picker_entries(models, &favorites);
+        let entries = entries_for_models(models, &favorites);
 
         assert!(matches!(
             entries.first(),
@@ -1249,10 +1342,13 @@ mod tests {
         ]);
         let favorites = create_favorites(vec!["favorite-model"]);
 
-        let entries = info_list_to_picker_entries(models, &favorites);
+        let entries = entries_for_models(models, &favorites);
 
         for entry in &entries {
-            if let ModelPickerEntry::Model(info, is_favorite) = entry {
+            if let ModelPickerEntry::Model {
+                info, is_favorite, ..
+            } = entry
+            {
                 if info.id.as_ref() == "favorite-model" {
                     assert!(*is_favorite, "favorite-model should have is_favorite=true");
                 } else if info.id.as_ref() == "regular-model" {

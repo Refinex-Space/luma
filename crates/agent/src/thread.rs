@@ -2937,6 +2937,11 @@ impl Thread {
         Some(*tokens)
     }
 
+    /// Last reported request for this user turn. Retries replace the snapshot.
+    pub fn request_usage_for_message(&self, id: &ClientUserMessageId) -> Option<TokenUsage> {
+        self.request_token_usage.get(id).copied()
+    }
+
     pub fn cumulative_token_usage(&self) -> language_model::TokenUsage {
         self.cumulative_token_usage
     }

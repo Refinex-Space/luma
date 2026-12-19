@@ -3859,7 +3859,7 @@ async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
 }
 
 #[gpui::test]
-async fn agent_workspace_project_picker_is_visible_above_threads(cx: &mut TestAppContext) {
+async fn agent_workspace_project_actions_share_one_row_above_threads(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/studio", cx).await;
     let (multi, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
@@ -3870,12 +3870,24 @@ async fn agent_workspace_project_picker_is_visible_above_threads(cx: &mut TestAp
     cx.run_until_parked();
     let add = cx
         .debug_bounds("agent-add-project")
-        .expect("labelled add project button");
+        .expect("add project button");
     let new_thread = cx
         .debug_bounds("sidebar-agent-new-thread")
         .expect("new thread");
     assert!(add.top() >= new_thread.bottom());
-    assert!(add.size.width > px(60.));
+    assert!(add.size.width < px(36.), "icon-only add button: {add:?}");
+    let search = cx
+        .debug_bounds("agent-search-threads")
+        .expect("search button");
+    let history = cx
+        .debug_bounds("agent-thread-history")
+        .expect("history button");
+    assert_eq!(add.center().y, search.center().y);
+    assert_eq!(search.center().y, history.center().y);
+    assert!(add.right() <= search.left());
+    assert!(search.right() <= history.left());
+    assert!(history.right() <= new_thread.right());
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
     let first = sidebar.read_with(cx, |sidebar, _| {
         sidebar
             .list_state
@@ -3893,11 +3905,173 @@ async fn agent_workspace_project_picker_is_visible_above_threads(cx: &mut TestAp
     assert!(!sidebar.read_with(cx, |sidebar, _| {
         sidebar.recent_projects_popover_handle.is_deployed()
     }));
+    cx.simulate_click(add.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert!(sidebar.read_with(cx, |sidebar, _| {
+        sidebar.recent_projects_popover_handle.is_deployed()
+    }));
+    cx.simulate_click(point(px(1.), px(1.)), Modifiers::none());
+    cx.run_until_parked();
+    assert!(!sidebar.read_with(cx, |sidebar, _| {
+        sidebar.recent_projects_popover_handle.is_deployed()
+    }));
     workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(false, window, cx));
     multi.update(cx, |mw, cx| mw.open_sidebar(cx));
     cx.run_until_parked();
     assert!(cx.debug_bounds("agent-add-project").is_none());
     assert!(cx.debug_bounds("sidebar-header").is_some());
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+}
+
+#[gpui::test]
+async fn agent_workspace_compose_and_project_columns_align_at_all_densities(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/studio", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    for (width, density) in [
+        (1440., UiDensity::Default),
+        (604., UiDensity::Compact),
+        (604., UiDensity::Comfortable),
+    ] {
+        cx.simulate_resize(gpui::size(px(width), px(768.)));
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.theme.ui_density = Some(density);
+            });
+        });
+        for query in ["", "studio"] {
+            type_in_search(&sidebar, query, cx);
+            let compose = cx.debug_bounds("agent-compose-icon").expect("compose");
+            let title = cx
+                .debug_bounds("agent-compose-label")
+                .expect("new thread label");
+            let folder = cx.debug_bounds("agent-project-icon-0").expect("folder");
+            let name = cx
+                .debug_bounds("agent-project-label-0")
+                .expect("project name");
+            assert_eq!(compose.center().x, folder.center().x);
+            assert_eq!(title.left(), name.left());
+            assert!((compose.center().y - title.center().y).abs() <= px(0.5));
+            assert!((folder.center().y - name.center().y).abs() <= px(0.5));
+            if query.is_empty() {
+                let fold = cx.debug_bounds("ICON-FolderOpen").expect("fold button");
+                assert!((fold.center().x - compose.center().x).abs() <= px(0.5));
+            }
+            let history = cx.debug_bounds("agent-thread-history").expect("history");
+            let nav = cx
+                .debug_bounds("agent-conversation-navigation")
+                .expect("sidebar");
+            assert!(history.right() <= nav.right());
+        }
+    }
+}
+
+#[gpui::test]
+async fn agent_workspace_search_is_explicit_and_never_hides_active_filters(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/studio", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    focus_sidebar(&sidebar, cx);
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "ctrl-f",
+            FocusSidebarFilter,
+            Some("ThreadsSidebar"),
+        )]);
+    });
+    cx.simulate_keystrokes("ctrl-f");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert!(sidebar.filter_editor.read(cx).is_focused(window));
+    });
+    focus_sidebar(&sidebar, cx);
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+
+    let search = cx
+        .debug_bounds("agent-search-threads")
+        .expect("search button");
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+    cx.simulate_click(
+        point(search.left() - px(80.), search.center().y),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    cx.dispatch_action(FocusSidebarFilter);
+    cx.run_until_parked();
+    cx.simulate_input("no-match");
+    cx.run_until_parked();
+    focus_sidebar(&sidebar, cx);
+    assert!(visible_entries_as_strings(&sidebar, cx).is_empty());
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+    let clear = cx
+        .debug_bounds("sidebar-clear-search")
+        .expect("clear button");
+    cx.simulate_click(clear.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    assert!(!visible_entries_as_strings(&sidebar, cx).is_empty());
+    let history = cx
+        .debug_bounds("agent-thread-history")
+        .expect("history button");
+    cx.simulate_click(history.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("threads-archive-header-search").is_some());
+    cx.dispatch_action(ToggleThreadHistory);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    sidebar.update_in(cx, |sidebar, window, _| {
+        assert!(sidebar.focus_handle.is_focused(window));
+    });
+}
+
+#[gpui::test]
+async fn agent_workspace_without_projects_keeps_history_and_add_project(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs, [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    focus_sidebar(&sidebar, cx);
+    assert!(cx.debug_bounds("sidebar-agent-new-thread").is_none());
+    let add = cx.debug_bounds("agent-add-project").expect("add project");
+    let search = cx.debug_bounds("agent-search-threads").expect("search");
+    let history = cx.debug_bounds("agent-thread-history").expect("history");
+    assert_eq!(add.center().y, history.center().y);
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.dispatch_action(FocusSidebarFilter);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert!(!sidebar.filter_editor.read(cx).is_focused(window));
+    });
 }
 
 #[gpui::test]
@@ -4031,12 +4205,15 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     let new_thread = cx
         .debug_bounds("sidebar-agent-new-thread")
         .expect("new thread");
-    let search = cx.debug_bounds("sidebar-header-search").expect("search");
-    assert!(search.top() > new_thread.bottom());
-    let projects = cx.debug_bounds("agent-add-project").expect("projects");
-    assert!(search.bottom() < projects.top());
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    let search = cx.debug_bounds("agent-search-threads").expect("search");
+    assert!(search.top() >= new_thread.bottom());
     cx.simulate_click(search.center(), Modifiers::none());
     cx.run_until_parked();
+    let field = cx
+        .debug_bounds("sidebar-header-search")
+        .expect("search field");
+    assert!(field.top() > search.bottom());
     sidebar.update_in(cx, |sidebar, window, cx| {
         assert!(sidebar.filter_editor.focus_handle(cx).is_focused(window));
     });
@@ -4047,6 +4224,8 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     });
     cx.dispatch_action(Cancel);
     cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    assert!(!sidebar.read_with(cx, |sidebar, cx| sidebar.has_filter_query(cx)));
     assert!(new_thread.size.width < px(348.));
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
 
@@ -4069,6 +4248,12 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     cx.run_until_parked();
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
 
+    cx.simulate_click(picker.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_some());
+    cx.simulate_click(point(px(1.), px(1.)), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_none());
     cx.simulate_click(new_thread.center(), Modifiers::none());
     cx.run_until_parked();
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_some()));
@@ -4081,8 +4266,10 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     cx.dispatch_action(ToggleThreadHistory);
     cx.run_until_parked();
     assert!(cx.debug_bounds("threads-archive-header-search").is_some());
-    cx.dispatch_action(ToggleThreadHistory);
+    cx.dispatch_action(Cancel);
     cx.run_until_parked();
+    assert!(cx.debug_bounds("threads-archive-header-search").is_none());
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
 
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.set_agent_mode(false, window, cx);

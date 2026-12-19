@@ -11,6 +11,7 @@ pub struct TabBar {
     children: SmallVec<[AnyElement; 2]>,
     end_children: SmallVec<[AnyElement; 2]>,
     scroll_handle: Option<ScrollHandle>,
+    background: Option<gpui::Hsla>,
 }
 
 impl TabBar {
@@ -21,7 +22,13 @@ impl TabBar {
             children: SmallVec::new(),
             end_children: SmallVec::new(),
             scroll_handle: None,
+            background: None,
         }
+    }
+
+    pub fn background(mut self, color: Option<gpui::Hsla>) -> Self {
+        self.background = color;
+        self
     }
 
     pub fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
@@ -98,7 +105,9 @@ impl RenderOnce for TabBar {
             .flex_none()
             .w_full()
             .h(Tab::container_height(cx))
-            .bg(cx.theme().colors().tab_bar_background)
+            .bg(self
+                .background
+                .unwrap_or(cx.theme().colors().tab_bar_background))
             .when(!self.start_children.is_empty(), |this| {
                 this.child(
                     h_flex()

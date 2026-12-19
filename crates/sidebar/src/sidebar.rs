@@ -2642,7 +2642,9 @@ impl Sidebar {
         let key_for_focus = key.clone();
 
         let color = cx.theme().colors();
-        let sidebar_base_bg = if is_sticky {
+        let sidebar_base_bg = if embedded {
+            color.editor_background
+        } else if is_sticky {
             color.panel_background_for_overlay()
         } else {
             color.panel_background
@@ -2712,7 +2714,7 @@ impl Sidebar {
             .w_full()
             .pl_2()
             .pr_1p5()
-            .when(embedded, |row| row.pl_0p5().pr_0p5().rounded_md())
+            .when(embedded, |row| row.pl_0().pr_0p5().rounded_md())
             .justify_between()
             .border_1()
             .border_r_2()
@@ -2745,8 +2747,10 @@ impl Sidebar {
                         } else {
                             Color::Muted
                         };
+                        let icon = Self::agent_navigation_icon()
+                            .debug_selector(|| format!("{id_prefix}agent-project-icon-{ix}"));
                         if has_filter {
-                            return row.child(Icon::new(folder).size(IconSize::Small).color(tint));
+                            return row.child(icon.child(Icon::new(folder).color(tint)));
                         }
                         let key = key.clone();
                         let action = if is_collapsed {
@@ -2755,16 +2759,19 @@ impl Sidebar {
                             ui::t("Collapse")
                         };
                         row.child(
-                            IconButton::new(format!("{id_prefix}project-fold-{ix}"), folder)
-                                .icon_size(IconSize::Small)
-                                .icon_color(tint)
-                                .aria_label(format!("{action} {project_name}"))
-                                .aria_expanded(!is_collapsed)
-                                .when(!menu_open, |button| button.tooltip(Tooltip::text(action)))
-                                .on_click(cx.listener(move |sidebar, _, window, cx| {
-                                    cx.stop_propagation();
-                                    sidebar.toggle_collapse(&key, window, cx);
-                                })),
+                            icon.child(
+                                IconButton::new(format!("{id_prefix}project-fold-{ix}"), folder)
+                                    .icon_color(tint)
+                                    .aria_label(format!("{action} {project_name}"))
+                                    .aria_expanded(!is_collapsed)
+                                    .when(!menu_open, |button| {
+                                        button.tooltip(Tooltip::text(action))
+                                    })
+                                    .on_click(cx.listener(move |sidebar, _, window, cx| {
+                                        cx.stop_propagation();
+                                        sidebar.toggle_collapse(&key, window, cx);
+                                    })),
+                            ),
                         )
                     })
                     .map(|row| {
@@ -2772,6 +2779,9 @@ impl Sidebar {
                             row.child(
                                 div()
                                     .id(format!("{id_prefix}project-name-{ix}"))
+                                    .debug_selector(|| {
+                                        format!("{id_prefix}agent-project-label-{ix}")
+                                    })
                                     .min_w_0()
                                     .overflow_hidden()
                                     .child(label)
@@ -2903,7 +2913,7 @@ impl Sidebar {
 
         let header = div()
             .w_full()
-            .when(embedded, |row| row.px_2())
+            .when(embedded, |row| row.px_2p5())
             .child(header);
         if !is_collapsed && !has_threads {
             v_flex()
@@ -3901,7 +3911,11 @@ impl Sidebar {
             .unwrap_or(px(0.));
 
         let color = cx.theme().colors();
-        let background = color.panel_background_for_overlay();
+        let background = if self.compact_rows {
+            color.editor_background
+        } else {
+            color.panel_background_for_overlay()
+        };
 
         let element = v_flex()
             .absolute()
@@ -3975,7 +3989,7 @@ impl Sidebar {
             if !has_selection {
                 archive.update(cx, |view, cx| view.focus_filter_editor(window, cx));
             }
-        } else if self.selection.is_none() {
+        } else if self.selection.is_none() && !self.in_agent_workspace(cx) {
             self.filter_editor.focus_handle(cx).focus(window, cx);
         }
     }
@@ -3983,6 +3997,19 @@ impl Sidebar {
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if self.rename_target.is_some() {
             self.finish_entry_rename(window, cx);
+            return;
+        }
+
+        if self.in_agent_workspace(cx) {
+            if matches!(self.view, SidebarView::Archive(_)) {
+                self.show_thread_list(window, cx);
+            } else if self.filter_editor.read(cx).is_focused(window) || self.has_filter_query(cx) {
+                self.dismiss_agent_search(window, cx);
+            } else if self.selection.take().is_some() {
+                cx.notify();
+            } else {
+                cx.propagate();
+            }
             return;
         }
 
@@ -4024,10 +4051,19 @@ impl Sidebar {
                 view.clear_selection();
                 view.focus_filter_editor(window, cx);
             });
-        } else {
+        } else if self.contents.has_open_projects || !self.in_agent_workspace(cx) {
             self.filter_editor.focus_handle(cx).focus(window, cx);
         }
 
+        cx.notify();
+    }
+
+    fn dismiss_agent_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reset_filter_editor_text(window, cx) {
+            self.selection = None;
+            self.update_entries(cx);
+        }
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -6958,7 +6994,11 @@ impl Sidebar {
         let id = SharedString::from(format!("thread-entry-{}", ix));
 
         let color = cx.theme().colors();
-        let sidebar_bg = color.panel_background;
+        let sidebar_bg = if self.compact_rows {
+            color.editor_background
+        } else {
+            color.panel_background
+        };
         let button_hover_bg = color.element_background;
         let button_active_bg = color.element_active;
 
@@ -7357,7 +7397,11 @@ impl Sidebar {
         let timestamp = format_history_entry_timestamp(terminal.metadata.created_at);
         let is_hovered = self.hovered_thread_index == Some(ix);
         let color = cx.theme().colors();
-        let sidebar_bg = color.panel_background;
+        let sidebar_bg = if self.compact_rows {
+            color.editor_background
+        } else {
+            color.panel_background
+        };
         let button_hover_bg = color.element_background;
         let button_active_bg = color.element_active;
         let metadata = terminal.metadata.clone();
@@ -7481,44 +7525,86 @@ impl Sidebar {
             .child(self.filter_editor.clone())
     }
 
-    fn render_agent_projects_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_agent_projects_header(
+        &self,
+        search_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let total = self.contents.project_count;
         let count = if self.has_filter_query(cx) {
             format!("{}/{total}", self.contents.project_header_indices.len())
         } else {
             total.to_string()
         };
+        let search_label = ui::t("Search Thread");
         h_flex()
             .flex_none()
             .w_full()
             .pl_3()
             .pr_2()
-            .pt_2()
-            .gap_1p5()
-            .child(
-                Label::new(ui::t("Projects"))
-                    .size(LabelSize::Small)
-                    .weight(gpui::FontWeight::MEDIUM)
-                    .color(Color::Muted),
-            )
+            .py_1()
+            .gap_1()
             .child(
                 h_flex()
-                    .px_1p5()
-                    .rounded_md()
-                    .bg(cx.theme().colors().element_background)
-                    .child(Label::new(count).size(LabelSize::Small).color(Color::Muted)),
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        Label::new(ui::t("Projects"))
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .px_1p5()
+                            .rounded_md()
+                            .bg(cx.theme().colors().element_background)
+                            .child(Label::new(count).size(LabelSize::Small).color(Color::Muted)),
+                    ),
             )
-            .child(div().flex_1())
             .child(
                 div()
                     .debug_selector(|| "agent-add-project".into())
+                    .flex_none()
                     .child(self.render_recent_projects_button(true, cx)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "agent-search-threads".into())
+                    .flex_none()
+                    .child(
+                        IconButton::new("search-threads", IconName::MagnifyingGlass)
+                            .aria_label(search_label)
+                            .aria_expanded(search_visible)
+                            .toggle_state(search_visible)
+                            .disabled(!self.contents.has_open_projects)
+                            .tab_index(0isize)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::for_action_title(search_label, &FocusSidebarFilter))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.filter_editor.read(cx).is_focused(window) {
+                                    this.dismiss_agent_search(window, cx);
+                                } else {
+                                    this.focus_sidebar_filter(&FocusSidebarFilter, window, cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "agent-thread-history".into())
+                    .flex_none()
+                    .child(self.render_history_button(cx)),
             )
     }
 
     fn render_recent_projects_button(
         &self,
-        labelled: bool,
+        in_header: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let multi_workspace = self.multi_workspace.upgrade();
@@ -7540,7 +7626,7 @@ impl Sidebar {
 
         let popover_handle = self.recent_projects_popover_handle.clone();
 
-        let menu = PopoverMenu::new("sidebar-recent-projects-menu")
+        PopoverMenu::new("sidebar-recent-projects-menu")
             .with_handle(popover_handle)
             .menu(move |window, cx| {
                 workspace.as_ref().map(|ws| {
@@ -7552,39 +7638,24 @@ impl Sidebar {
                         cx,
                     )
                 })
-            });
-        if labelled {
-            return menu
-                .trigger_with_tooltip(
-                    Button::new("open-project", ui::t("Add Project"))
-                        .start_icon(
-                            Icon::new(IconName::FolderAdd)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .color(Color::Muted)
-                        .label_size(LabelSize::Small)
-                        .tab_index(0isize),
-                    Tooltip::for_action_title(
-                        ui::t("Open Project in This Window"),
-                        &OpenRecent::default(),
-                    ),
-                )
-                .anchor(gpui::Anchor::TopLeft);
-        }
-        menu.trigger_with_tooltip(
-            IconButton::new("open-project", IconName::FolderAdd)
-                .aria_label(ui::t("Add Project"))
-                .tab_index(0isize)
-                .icon_size(IconSize::Small)
-                .selected_style(ButtonStyle::Tinted(TintColor::Accent)),
-            |_window, cx| Tooltip::for_action(ui::t("Add Project"), &OpenRecent::default(), cx),
-        )
-        .offset(gpui::Point {
-            x: px(-2.0),
-            y: px(-2.0),
-        })
-        .anchor(gpui::Anchor::BottomRight)
+            })
+            .trigger_with_tooltip(
+                IconButton::new("open-project", IconName::FolderAdd)
+                    .aria_label(ui::t("Add Project"))
+                    .tab_index(0isize)
+                    .icon_size(IconSize::Small)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent)),
+                |_window, cx| Tooltip::for_action(ui::t("Add Project"), &OpenRecent::default(), cx),
+            )
+            .map(|menu| {
+                if in_header {
+                    menu.anchor(gpui::Anchor::TopRight)
+                        .offset(gpui::point(px(0.), px(2.)))
+                } else {
+                    menu.anchor(gpui::Anchor::BottomRight)
+                        .offset(gpui::point(px(-2.), px(-2.)))
+                }
+            })
     }
 
     fn new_thread_in_group(
@@ -8250,6 +8321,7 @@ impl Sidebar {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let has_query = self.has_filter_query(cx);
         row.child(
             div()
                 .debug_selector(|| "sidebar-header-search".into())
@@ -8267,19 +8339,67 @@ impl Sidebar {
                 && !self.filter_editor.focus_handle(cx).is_focused(window),
             |row| row.child(KeyBinding::for_action(&FocusSidebarFilter, cx)),
         )
-        .when(self.has_filter_query(cx), |row| {
-            row.child(
-                IconButton::new("clear_filter", IconName::Close)
-                    .icon_size(IconSize::Small)
-                    .aria_label(ui::t("Clear Search"))
-                    .tab_index(0isize)
-                    .tooltip(Tooltip::text(ui::t("Clear Search")))
-                    .on_click(cx.listener(|this, _, window, cx| {
+        .when(embedded || has_query, |row| {
+            let label = if has_query {
+                ui::t("Clear Search")
+            } else {
+                ui::t("Close Search")
+            };
+            let button = IconButton::new("clear_filter", IconName::Close)
+                .icon_size(IconSize::Small)
+                .aria_label(label)
+                .tab_index(0isize)
+                .tooltip(Tooltip::text(label))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if embedded {
+                        this.dismiss_agent_search(window, cx);
+                    } else {
                         this.reset_filter_editor_text(window, cx);
                         this.update_entries(cx);
-                    })),
+                    }
+                }));
+            row.child(
+                div()
+                    .debug_selector(|| "sidebar-clear-search".into())
+                    .child(button),
             )
         })
+    }
+
+    fn render_agent_search(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let field = h_flex()
+            .min_w_0()
+            .h_8()
+            .gap_1()
+            .px_1()
+            .rounded_md()
+            .bg(colors.editor_background)
+            .border_1()
+            .border_color(if self.filter_editor.focus_handle(cx).is_focused(window) {
+                colors.border_focused
+            } else {
+                colors.border_variant
+            })
+            .cursor_text()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    // The surrounding sidebar would otherwise take focus from the search icon.
+                    window.prevent_default();
+                    this.focus_sidebar_filter(&FocusSidebarFilter, window, cx);
+                }),
+            );
+        div()
+            .px_2p5()
+            .py_1()
+            .flex_none()
+            .child(self.with_sidebar_search(field, true, window, cx))
+    }
+
+    fn agent_navigation_icon() -> Div {
+        // Reserve the same column for a clickable folder and a plain icon while filtering.
+        h_flex().flex_none().w_7().justify_center()
     }
 
     fn render_agent_new_thread(
@@ -8294,19 +8414,28 @@ impl Sidebar {
             .aria_label(label)
             .tab_index(0isize)
             .style(ButtonStyle::Filled)
-            .size(ButtonSize::Large)
+            .size(ButtonSize::None)
+            .height(ButtonSize::Large.rems().into())
             .full_width()
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
-                    .pl_2()
-                    .gap_2()
-                    .child(Icon::new(IconName::Compose).size(IconSize::Medium))
+                    .gap_1()
                     .child(
-                        Label::new(label)
-                            .weight(gpui::FontWeight::MEDIUM)
-                            .truncate(),
+                        Self::agent_navigation_icon()
+                            .debug_selector(|| "agent-compose-icon".into())
+                            .child(Icon::new(IconName::Compose)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .debug_selector(|| "agent-compose-label".into())
+                            .child(
+                                Label::new(label)
+                                    .weight(gpui::FontWeight::MEDIUM)
+                                    .truncate(),
+                            ),
                     ),
             )
             .on_click(cx.listener(|this, _, window, cx| {
@@ -8434,76 +8563,40 @@ impl Sidebar {
             })
     }
 
-    fn render_sidebar_tools(
-        &self,
-        embedded: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_history_button(&self, cx: &mut Context<Self>) -> IconButton {
         let is_archive = matches!(self.view, SidebarView::Archive(..));
-        let on_right = !embedded && self.side(cx) == SidebarSide::Right;
-        let show_search = embedded && !is_archive && self.contents.has_open_projects;
         let history = if is_archive {
             ui::t("Hide Thread History")
         } else {
             ui::t("Show Thread History")
         };
 
+        IconButton::new("history", IconName::Clock)
+            .aria_label(history)
+            .tab_index(0isize)
+            .icon_size(IconSize::Small)
+            .toggle_state(is_archive)
+            .tooltip(Tooltip::for_action_title(history, &ToggleThreadHistory))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_archive(&ToggleThreadHistory, window, cx);
+            }))
+    }
+
+    fn render_sidebar_footer(&self, embedded: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_right = !embedded && self.side(cx) == SidebarSide::Right;
         h_flex()
             .p_1()
             .gap_1()
             .when(embedded, |row| row.flex_none().px_2p5().py_2())
             .when(on_right, |this| this.flex_row_reverse())
-            .when(!show_search, |row| {
-                row.border_t_1().border_color(cx.theme().colors().border)
-            })
+            .border_t_1()
+            .border_color(cx.theme().colors().border)
             .when(!embedded, |row| {
                 row.child(self.render_sidebar_toggle_button(cx))
             })
-            .when(show_search, |row| {
-                let filter = self.filter_editor.focus_handle(cx);
-                let colors = cx.theme().colors();
-                let field = h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_8()
-                    .gap_1()
-                    .px_1()
-                    .rounded_md()
-                    .bg(colors.editor_background)
-                    .border_1()
-                    .border_color(if filter.is_focused(window) {
-                        colors.border_focused
-                    } else {
-                        colors.border_variant
-                    })
-                    .cursor_text()
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            // The surrounding sidebar would otherwise take focus from the search icon.
-                            window.prevent_default();
-                            this.focus_sidebar_filter(&FocusSidebarFilter, window, cx);
-                        }),
-                    );
-                row.py_0()
-                    .child(self.with_sidebar_search(field, true, window, cx))
-            })
-            .child(
-                IconButton::new("history", IconName::Clock)
-                    .aria_label(history)
-                    .tab_index(0isize)
-                    .icon_size(IconSize::Small)
-                    .toggle_state(is_archive)
-                    .tooltip(Tooltip::for_action_title(history, &ToggleThreadHistory))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_archive(&ToggleThreadHistory, window, cx);
-                    })),
-            )
-            .when(!show_search, |row| row.child(div().flex_1()))
-            .when(!embedded || is_archive, |row| {
-                row.child(self.render_recent_projects_button(false, cx))
-            })
+            .child(self.render_history_button(cx))
+            .child(div().flex_1())
+            .child(self.render_recent_projects_button(false, cx))
     }
 
     fn in_agent_workspace(&self, cx: &App) -> bool {
@@ -8752,8 +8845,11 @@ impl Sidebar {
     fn show_thread_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view = SidebarView::ThreadList;
         self._subscriptions.clear();
-        let handle = self.filter_editor.read(cx).focus_handle(cx);
-        handle.focus(window, cx);
+        if self.in_agent_workspace(cx) {
+            self.focus_handle.focus(window, cx);
+        } else {
+            self.filter_editor.focus_handle(cx).focus(window, cx);
+        }
         self.serialize(cx);
         cx.notify();
     }
@@ -9000,7 +9096,11 @@ impl Render for Sidebar {
         let sticky_header = self.render_sticky_header(window, cx);
 
         let color = cx.theme().colors();
-        let bg = color.background.blend(color.panel_background);
+        let bg = if embedded {
+            color.editor_background
+        } else {
+            color.background.blend(color.panel_background)
+        };
 
         let no_open_projects = !self.contents.has_open_projects;
         let no_search_results = self.contents.entries.is_empty();
@@ -9098,11 +9198,14 @@ impl Render for Sidebar {
                     .when_some(thread_group, |this, key| {
                         this.child(self.render_agent_new_thread(key, window, cx))
                     })
-                    .when(embedded && !no_open_projects, |this| {
-                        this.child(self.render_sidebar_tools(true, window, cx))
-                    })
                     .when(embedded, |this| {
-                        this.child(self.render_agent_projects_header(cx))
+                        let search_visible = !no_open_projects
+                            && (self.filter_editor.focus_handle(cx).is_focused(window)
+                                || self.has_filter_query(cx));
+                        this.child(self.render_agent_projects_header(search_visible, cx))
+                            .when(search_visible, |this| {
+                                this.child(self.render_agent_search(window, cx))
+                            })
                     })
                     .children(self.render_activity(cx))
                     .map(|this| {
@@ -9153,8 +9256,8 @@ impl Render for Sidebar {
                 })
             })
             .when(
-                !embedded || no_open_projects || matches!(self.view, SidebarView::Archive(..)),
-                |this| this.child(self.render_sidebar_tools(embedded, window, cx)),
+                !embedded || matches!(self.view, SidebarView::Archive(..)),
+                |this| this.child(self.render_sidebar_footer(embedded, cx)),
             )
     }
 }

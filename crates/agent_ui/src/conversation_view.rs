@@ -1773,6 +1773,43 @@ impl ConversationView {
                 Ok(thread) => Ok(thread),
             };
 
+            if let Ok(thread) = &result
+                && resume_session_id.is_some()
+                && connection.agent_id().as_ref() == agent_servers::CODEX_ID
+            {
+                use gpui::FutureExt as _;
+
+                // Resolve the advisory before building the picker or restoring queued input.
+                let restore = cx
+                    .update(|_, cx| {
+                        let state = thread.read(cx);
+                        if state.notices().is_empty()
+                            || state.parent_session_id().is_some()
+                            || state.status() != ThreadStatus::Idle
+                            || state.is_waiting_for_confirmation()
+                        {
+                            return None;
+                        }
+                        let config = connection.session_config_options(state.session_id(), cx)?;
+                        let notices = state.notices().to_vec();
+                        crate::config_options::restore_codex_model(
+                            connection.agent_id().as_ref(),
+                            &notices,
+                            config.as_ref(),
+                            cx,
+                        )
+                    })
+                    .log_err()
+                    .flatten();
+                if let Some(restore) = restore
+                    && let Ok(Some(id)) = restore
+                        .with_timeout(Duration::from_secs(3), cx.background_executor())
+                        .await
+                {
+                    thread.update(cx, |thread, cx| thread.dismiss_notice(id, cx));
+                }
+            }
+
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(thread) => {
@@ -4823,8 +4860,9 @@ impl Render for ConversationView {
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .when(agent_workspace, |this| {
-                this.when(self.active_thread().is_none(),|this| this.max_w(px(796.)).mx_auto())
-                    .px_1().pb_3().bg(cx.theme().colors().editor_background)
+                this.when(!active_thread_renders_request_elicitations, |this| {
+                    this.px_1().pb_3().when(self.active_thread().is_none(), |this| this.max_w(px(796.)).mx_auto())
+                }).bg(cx.theme().colors().editor_background)
             })
             .child(v_flex().flex_1().min_h_0().child(content))
             .when(self.has_saved_input(), |this| {

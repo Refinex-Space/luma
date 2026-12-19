@@ -12,7 +12,7 @@ From a trusted Luma checkout matching your build, run this command with Node.js 
 node script/install-browser.mjs
 ```
 
-In the Agentic layout, select **View editor** and choose **New browser tab** on the empty page or in the **Tool Windows** menu. In Classic, click **+ → New browser tab** in a pane. In either layout, run {#action browser::OpenBrowser} from the command palette. Enter an HTTP(S) URL or a local address such as `localhost:5173`. Search terms go to DuckDuckGo. To open a terminal link, select the complete HTTP(S) URL, right-click and choose **Open in Luma Browser**.
+In the Agentic layout, select **Show tool area** and choose **New browser tab** on the empty page or in the **+** (**Tool Windows**) menu. In Classic, click **+ → New browser tab** in a pane. In either layout, run {#action browser::OpenBrowser} from the command palette. Enter an HTTP(S) URL or a local address such as `localhost:5173`. Search terms go to DuckDuckGo. To open a terminal link, select the complete HTTP(S) URL, right-click and choose **Open in Luma Browser**.
 
 | Task                                 | Command                            |
 | ------------------------------------ | ---------------------------------- |
@@ -49,7 +49,7 @@ Use **Revoke access** or close the tab to stop sharing. Completed actions cannot
 
 ## 简体中文 {#zh}
 
-在与当前构建匹配的可信 Luma 源码目录执行上方安装命令。运行时独立安装，自定义数据目录没有独立运行时时会查找 Luma 默认安装位置。在智能体模式下展开第三列，点击空白页或标题栏“工具窗口”菜单中的 **新建浏览器标签页**。经典模式下点击窗格 **+ → 新建浏览器标签页**。输入 `localhost:5173` 或完整网址。普通搜索词会发送给 DuckDuckGo。也可选中终端里的完整 HTTP(S) 地址，通过右键菜单打开。标签页可拖动、分屏，关闭最后一页后释放该工作区的浏览会话。
+在与当前构建匹配的可信 Luma 源码目录执行上方安装命令。运行时独立安装，自定义数据目录没有独立运行时时会查找 Luma 默认安装位置。在智能体模式下展开右侧工具区，在空白页或右上角的 **＋** 菜单中选择 **新建浏览器标签页**。经典模式下点击窗格 **+ → 新建浏览器标签页**。输入 `localhost:5173` 或完整网址。普通搜索词会发送给 DuckDuckGo。也可选中终端里的完整 HTTP(S) 地址，通过右键菜单打开。标签页可拖动、分屏，关闭最后一页后释放该工作区的浏览会话。
 
 点击十字准星，点选元素或拖动框选区域。输入批注后按回车，可继续添加其他目标。侧栏支持编辑、标记解决、删除，删除时会尝试恢复该批注的临时样式。在“临时样式”中选择或填写 CSS 属性，修改值后应用，使用撤销和重做对比。出现文件名时可跳至工作区源码，请核对开发元数据给出的位置。没有可靠位置时需结合 DOM 线索查找。页面刷新后重新选择目标，已失效的记录仅供参考。
 

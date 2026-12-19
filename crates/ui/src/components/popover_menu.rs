@@ -52,9 +52,17 @@ impl<M> Default for PopoverMenuHandle<M> {
     }
 }
 
+type MenuSlot<M> = Rc<RefCell<Option<Rc<OpenMenu<M>>>>>;
+
+struct OpenMenu<M> {
+    view: Entity<M>,
+    // Pickers can be reused across openings. Earlier subscriptions must not restore stale focus.
+    _dismiss_subscription: gpui::Subscription,
+}
+
 struct PopoverMenuHandleState<M> {
     menu_builder: Rc<dyn Fn(&mut Window, &mut App) -> Option<Entity<M>>>,
-    menu: Rc<RefCell<Option<Entity<M>>>>,
+    menu: MenuSlot<M>,
     on_open: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
@@ -75,7 +83,7 @@ impl<M: ManagedView> PopoverMenuHandle<M> {
         if let Some(state) = self.0.borrow().as_ref()
             && let Some(menu) = state.menu.borrow().as_ref()
         {
-            menu.update(cx, |_, cx| cx.emit(DismissEvent));
+            menu.view.update(cx, |_, cx| cx.emit(DismissEvent));
         }
     }
 
@@ -102,7 +110,7 @@ impl<M: ManagedView> PopoverMenuHandle<M> {
                 .menu
                 .borrow()
                 .as_ref()
-                .is_some_and(|model| model.focus_handle(cx).is_focused(window))
+                .is_some_and(|menu| menu.view.focus_handle(cx).is_focused(window))
         })
     }
 
@@ -130,7 +138,7 @@ pub struct PopoverMenu<M: ManagedView> {
     child_builder: Option<
         Box<
             dyn FnOnce(
-                    Rc<RefCell<Option<Entity<M>>>>,
+                    MenuSlot<M>,
                     Option<Rc<dyn Fn(&mut Window, &mut App) -> Option<Entity<M>> + 'static>>,
                 ) -> AnyElement
                 + 'static,
@@ -274,7 +282,7 @@ impl<M: ManagedView> PopoverMenu<M> {
 
 fn show_menu<M: ManagedView>(
     builder: &Rc<dyn Fn(&mut Window, &mut App) -> Option<Entity<M>>>,
-    menu: &Rc<RefCell<Option<Entity<M>>>>,
+    menu: &MenuSlot<M>,
     on_open: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     window: &mut Window,
     cx: &mut App,
@@ -283,19 +291,19 @@ fn show_menu<M: ManagedView>(
     let Some(new_menu) = (builder)(window, cx) else {
         return;
     };
-    let menu2 = menu.clone();
-
-    window
-        .subscribe(&new_menu, cx, move |modal, _: &DismissEvent, window, cx| {
+    let slot = Rc::downgrade(menu);
+    let dismiss_subscription =
+        window.subscribe(&new_menu, cx, move |modal, _: &DismissEvent, window, cx| {
             if modal.focus_handle(cx).contains_focused(window, cx)
                 && let Some(previous_focus_handle) = previous_focus_handle.as_ref()
             {
                 window.focus(previous_focus_handle, cx);
             }
-            *menu2.borrow_mut() = None;
+            if let Some(slot) = slot.upgrade() {
+                *slot.borrow_mut() = None;
+            }
             window.refresh();
-        })
-        .detach();
+        });
 
     // Since menus are rendered in a deferred fashion, their focus handles are
     // not linked in the dispatch tree until after the deferred draw callback
@@ -303,13 +311,19 @@ fn show_menu<M: ManagedView>(
     // calling `contains_focused` on the parent's focus handle returns `true`
     // when the menu is focused. This prevents the pane's tab bar buttons from
     // flickering when opening popover menus.
-    let focus_handle = new_menu.focus_handle(cx);
+    let open_menu = Rc::new(OpenMenu {
+        view: new_menu,
+        _dismiss_subscription: dismiss_subscription,
+    });
+    let pending_focus = Rc::downgrade(&open_menu);
     window.on_next_frame(move |window, _cx| {
         window.on_next_frame(move |window, cx| {
-            window.focus(&focus_handle, cx);
+            if let Some(menu) = pending_focus.upgrade() {
+                window.focus(&menu.view.focus_handle(cx), cx);
+            }
         });
     });
-    *menu.borrow_mut() = Some(new_menu);
+    *menu.borrow_mut() = Some(open_menu);
     window.refresh();
 
     if let Some(on_open) = on_open {
@@ -318,7 +332,7 @@ fn show_menu<M: ManagedView>(
 }
 
 pub struct PopoverMenuElementState<M> {
-    menu: Rc<RefCell<Option<Entity<M>>>>,
+    menu: MenuSlot<M>,
     child_bounds: Option<Bounds<Pixels>>,
 }
 
@@ -344,7 +358,7 @@ pub struct PopoverMenuFrameState<M: ManagedView> {
     child_layout_id: Option<LayoutId>,
     child_element: Option<AnyElement>,
     menu_element: Option<AnyElement>,
-    menu_handle: Rc<RefCell<Option<Entity<M>>>>,
+    menu_handle: MenuSlot<M>,
 }
 
 impl<M: ManagedView> Element for PopoverMenu<M> {
@@ -385,9 +399,10 @@ impl<M: ManagedView> Element for PopoverMenu<M> {
                             .offset(offset + offset),
                         None => anchored.offset(offset),
                     };
-                    let mut element = deferred(anchored.child(div().occlude().child(menu.clone())))
-                        .with_priority(1)
-                        .into_any();
+                    let mut element =
+                        deferred(anchored.child(div().occlude().child(menu.view.clone())))
+                            .with_priority(1)
+                            .into_any();
 
                     menu_layout_id = Some(element.request_layout(window, cx));
                     element
@@ -491,7 +506,7 @@ impl<M: ManagedView> Element for PopoverMenu<M> {
                 window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble && child_hitbox.is_hovered(window) {
                         if let Some(menu) = menu_handle.borrow().as_ref() {
-                            menu.update(cx, |_, cx| {
+                            menu.view.update(cx, |_, cx| {
                                 cx.emit(DismissEvent);
                             });
                         }

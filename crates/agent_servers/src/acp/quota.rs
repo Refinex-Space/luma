@@ -1,4 +1,4 @@
-use acp_thread::AuthRequired;
+use acp_thread::{AgentQuotaStatus, AuthRequired};
 use agent_client_protocol::{ErrorCode, v2::schema as acp};
 use anyhow::{Error, Result};
 use chrono::{DateTime, Local};
@@ -14,7 +14,7 @@ pub(super) fn query<Response>(
     mut auth: Option<watch::Receiver<Option<acp::AuthStatusResponse>>>,
     send: impl FnOnce() -> Response,
     cx: &App,
-) -> Task<Result<Vec<String>>>
+) -> Task<Result<AgentQuotaStatus>>
 where
     Response: Future<Output = agent_client_protocol::Result<acp::QuotaStatusResponse>> + 'static,
 {
@@ -48,7 +48,7 @@ where
         {
             return Err(Error::msg(t("Failed to load quota")));
         }
-        Ok(lines(status))
+        Ok(quota_snapshot(status))
     })
 }
 
@@ -56,8 +56,9 @@ fn authentication_required() -> Error {
     Error::new(AuthRequired::new()).context(t("Authentication Required"))
 }
 
-fn lines(status: acp::QuotaStatusResponse) -> Vec<String> {
+fn quota_snapshot(status: acp::QuotaStatusResponse) -> AgentQuotaStatus {
     let mut lines = Vec::new();
+    let mut windows = Vec::new();
     for pool in status.pools.into_iter().take(MAX_ROWS) {
         let name = label(pool.label.as_deref());
         let state = match pool.state {
@@ -77,7 +78,17 @@ fn lines(status: acp::QuotaStatusResponse) -> Vec<String> {
                     .join(" · "),
             );
         }
-        for meter in pool.meters.into_iter().take(MAX_ROWS - lines.len()) {
+        for meter in pool
+            .meters
+            .into_iter()
+            .take(MAX_ROWS - lines.len() - windows.len())
+        {
+            if matches!(pool.state, None | Some(acp::QuotaPoolState::Available))
+                && let Some(window) = quota_window(name.as_deref(), &meter)
+            {
+                windows.push(window);
+                continue;
+            }
             let mut details = meter_details(&meter);
             if let Some(state) = state
                 && (details.is_empty()
@@ -99,11 +110,53 @@ fn lines(status: acp::QuotaStatusResponse) -> Vec<String> {
                     .join(" · "),
             );
         }
-        if lines.len() == MAX_ROWS {
+        if lines.len() + windows.len() == MAX_ROWS {
             break;
         }
     }
-    lines
+    AgentQuotaStatus { windows, lines }
+}
+
+// Only convert periods with a fixed duration and no additional balance or warning
+// information. Calendar months, spend caps and unfamiliar units keep their full text.
+fn quota_window(
+    pool: Option<&str>,
+    meter: &acp::QuotaMeter,
+) -> Option<language_model::QuotaWindow> {
+    if meter.used.is_some()
+        || meter.limit.is_some()
+        || meter.remaining.is_some()
+        || meter.unit.is_some()
+        || !matches!(meter.status, None | Some(acp::QuotaMeterStatus::Ok))
+    {
+        return None;
+    }
+    let used_percent = meter
+        .used_percent
+        .filter(|value| (0.0..=100.).contains(value))?;
+    let duration = meter.window.as_deref()?;
+    let (seconds, generated_label) = match duration {
+        "P7D" | "P1W" => (604800, "Weekly limit"),
+        "PT5H" | "PT300M" => (18000, "5h limit"),
+        _ => return None,
+    };
+    let name =
+        label(meter.label.as_deref()).filter(|text| text != generated_label && text != duration);
+    let name = match (pool, name) {
+        (Some(pool), Some(text)) if pool != text => Some(format!("{pool} · {text}")),
+        (Some(pool), _) => Some(pool.to_owned()),
+        (None, text) => text,
+    };
+    Some(language_model::QuotaWindow {
+        name,
+        duration_seconds: Some(seconds),
+        used_percent,
+        resets_at: meter
+            .resets_at
+            .as_deref()
+            .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+            .map(|time| time.timestamp()),
+    })
 }
 
 fn label(value: Option<&str>) -> Option<String> {
@@ -173,6 +226,36 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn quota_windows_use_reported_periods_without_converting_balances_or_months() {
+        let status = serde_json::from_value(json!({"pools":[
+            {"poolId":"codex","meters":[
+                {"meterId":"week","window":"P7D","usedPercent":80,"resetsAt":"2026-12-22T02:30:00Z"},
+                {"meterId":"short","window":"PT5H","label":"5h limit","usedPercent":37.5},
+                {"meterId":"month","window":"P1M","usedPercent":12},
+                {"meterId":"invalid","window":"P7D","usedPercent":120},
+                {"meterId":"capacity","window":"PT5H","usedPercent":32,"limit":500}
+            ]},
+            {"poolId":"credits","label":"Credits","meters":[
+                {"meterId":"balance","unit":"credits","remaining":0,"status":"exceeded"}
+            ]}
+        ]})).expect("quota");
+        let snapshot = quota_snapshot(status);
+        let [week, short] = snapshot.windows.as_slice() else {
+            panic!("two valid time windows")
+        };
+        assert_eq!(week.duration_seconds, Some(604800));
+        assert_eq!(week.used_percent, 80.);
+        assert!(week.resets_at.is_some());
+        assert_eq!(short.duration_seconds, Some(18000));
+        assert_eq!(short.used_percent, 37.5);
+        assert_eq!(short.name, None);
+        assert_eq!(snapshot.lines.len(), 4);
+        for text in ["P1M", "120%", "500", t("Quota exceeded")] {
+            assert!(snapshot.lines.iter().any(|line| line.contains(text)));
+        }
+    }
+
+    #[test]
     fn quota_preserves_reported_values_and_limits_untrusted_text() {
         let meter = json!({
             "meterId":"private", "label":"5h\r\n\u{202e}window", "usedPercent":102.75,
@@ -184,7 +267,7 @@ mod tests {
             "meters":vec![meter; MAX_ROWS+1]
         }]}))
         .expect("quota status");
-        let rows = lines(status);
+        let rows = quota_snapshot(status).lines;
         assert_eq!(rows.len(), MAX_ROWS);
         for row in rows {
             assert!(row.chars().count() < 160);
@@ -208,7 +291,7 @@ mod tests {
         ]}))
         .expect("quota status");
         assert_eq!(
-            lines(status),
+            quota_snapshot(status).lines,
             [
                 t("Unavailable").to_owned(),
                 format!("{} 12.5 USD", t("Remaining"))
@@ -356,17 +439,12 @@ done
             let first = query();
             assert_eq!(first.is_some(), advertised, "v{version}, beta={beta}");
             if let Some(first) = first {
-                let lines = first.await.expect("quota");
+                let lines = first.await.expect("quota").lines;
                 assert_eq!(lines.len(), 1);
                 let line = lines.first().expect("meter");
                 assert!(line.contains("5h") && line.contains("37.5%") && line.contains("2026"));
-                assert!(
-                    query()
-                        .expect("query")
-                        .await
-                        .expect("empty status")
-                        .is_empty()
-                );
+                let empty = query().expect("query").await.expect("empty status");
+                assert!(empty.lines.is_empty() && empty.windows.is_empty());
                 let error = query().expect("query").await.expect_err("login required");
                 assert!(error.is::<acp_thread::AuthRequired>());
                 assert!(!format!("{error:?}").contains("private"));

@@ -494,6 +494,11 @@ impl Dock {
         .detach();
 
         cx.observe_in(&dock, window, move |workspace, dock, window, cx| {
+            // In Agent mode the same panel entity belongs to a tool tab. A dock
+            // notification must not also mount it as the window's zoomed content.
+            if workspace.is_agent_mode() {
+                return;
+            }
             if position != DockPosition::Bottom {
                 workspace.fit_side_docks(Some(position), window, cx);
             }
@@ -781,9 +786,7 @@ impl Dock {
                 })
             },
             cx.subscribe_in(&panel, window, move |this, panel, event, window, cx| {
-                if (this.position != DockPosition::Bottom
-                    || T::persistent_name() == crate::agent_workspace::AGENT_PANEL)
-                    && let Some(workspace) = workspace.upgrade()
+                if let Some(workspace) = workspace.upgrade()
                     && workspace.read(cx).is_agent_mode()
                 {
                     // Routing can read this dock, so finish its update first.
@@ -1492,9 +1495,6 @@ impl Render for PanelButtons {
         };
 
         let rail = dock_position == DockPosition::Left;
-        let labels = dock_position == DockPosition::Bottom
-            && window.viewport_size().width > window.rem_size() * 76.
-            && dock.panels_len() <= 4;
         let dock_entity = self.dock.clone();
         let workspace = dock.workspace.clone();
         let mut buttons: Vec<_> = dock
@@ -1664,17 +1664,6 @@ impl Render for PanelButtons {
                                     button
                                         .width(crate::workbench::tool_button_size())
                                         .height(crate::workbench::tool_button_size().into())
-                                })
-                                .when(labels, |button| {
-                                    button.child(
-                                        Label::new(icon_tooltip).size(LabelSize::Small).color(
-                                            if is_active_button {
-                                                Color::Accent
-                                            } else {
-                                                Color::Muted
-                                            },
-                                        ),
-                                    )
                                 });
 
                             div()
@@ -1733,6 +1722,7 @@ impl Render for PanelButtons {
                 .into_any_element();
         }
         h_flex()
+            .debug_selector(|| format!("status-tool-buttons-{dock_position:?}"))
             .gap_1()
             .when(
                 has_buttons && dock_position == DockPosition::Right,
@@ -1768,6 +1758,31 @@ impl StatusItemView for PanelButtons {
 pub mod test {
     use super::*;
     use gpui::{App, Context, Window, actions, div};
+
+    #[cfg(all(test, debug_assertions))]
+    #[gpui::test]
+    async fn agent_workspace_status_buttons_follow_layout(cx: &mut gpui::TestAppContext) {
+        crate::tests::init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = project::Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+            workspace.add_panel(agent, window, cx);
+        });
+        for active in [false, true, false] {
+            workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(active, window, cx));
+            cx.run_until_parked();
+            for name in ["status-tool-buttons-Bottom", "status-tool-buttons-Right"] {
+                assert_eq!(
+                    cx.debug_bounds(name).is_some(),
+                    !active,
+                    "{name} in agent mode {active}"
+                );
+            }
+        }
+    }
 
     pub struct TestAgentPanel(pub FocusHandle);
 

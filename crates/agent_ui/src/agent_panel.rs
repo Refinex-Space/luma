@@ -6562,9 +6562,9 @@ impl AgentPanel {
         }
         let editor_open = workspace.agent_editor_open();
         let (icon, label) = if editor_open {
-            (IconName::PanelRightClose, ui::t("Focus conversation"))
+            (IconName::PanelRightClose, ui::t("Hide tool area"))
         } else {
-            (IconName::PanelRightOpen, ui::t("View editor"))
+            (IconName::PanelRightOpen, ui::t("Show tool area"))
         };
         let workspace = self.workspace.clone();
         Some(
@@ -7192,94 +7192,126 @@ impl Render for AgentPanel {
         // - Font size works as expected and can be changed with cmd-+/cmd-
         // - Scrolling in all views works as expected
         // - Files can be dropped into the panel
-        let content = v_flex()
-            .key_context(self.key_context(cx))
-            .relative()
-            .size_full()
-            .justify_between()
-            .track_focus(&self.focus_handle)
-            .bg(cx.theme().colors().panel_background)
-            .when(self.agent_workspace_active, |this| {
-                this.bg(cx.theme().colors().editor_background)
-            })
-            .on_action(cx.listener(|this, action: &NewThread, window, cx| {
-                this.new_thread(action, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &NewTerminalThread, window, cx| {
-                cx.stop_propagation();
-                this.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &RenameSelectedThread, window, cx| {
-                let Some(terminal_id) = this.active_terminal_id() else {
-                    return;
-                };
-                this.edit_terminal_title(terminal_id, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.open_configuration(window, cx);
-            }))
-            .on_action(cx.listener(Self::open_active_thread_as_markdown))
-            .on_action(cx.listener(Self::manage_skills))
-            .on_action(cx.listener(Self::toggle_options_menu))
-            .on_action(cx.listener(Self::increase_font_size))
-            .on_action(cx.listener(Self::decrease_font_size))
-            .on_action(cx.listener(Self::reset_font_size))
-            .on_action(cx.listener(Self::toggle_zoom))
-            .on_action(cx.listener(Self::toggle_terminal_thread_search))
-            .on_action(cx.listener(|this, _: &ReauthenticateAgent, window, cx| {
-                if let Some(conversation_view) = this.active_conversation_view() {
-                    conversation_view.update(cx, |conversation_view, cx| {
-                        conversation_view.reauthenticate(window, cx)
-                    })
-                }
-            }))
-            .on_action(cx.listener(|this, _: &LogoutAgent, window, cx| {
-                if let Some(conversation_view) = this.active_conversation_view() {
-                    conversation_view.update(cx, |conversation_view, cx| {
-                        conversation_view.logout(window, cx)
-                    })
-                }
-            }))
-            .child(self.render_toolbar(window, cx))
-            .children(self.render_new_user_onboarding(window, cx))
-            .map(|parent| match self.visible_surface() {
-                VisibleSurface::Uninitialized if !self.has_open_project(cx) => {
-                    parent.child(self.render_no_project_state(cx))
-                }
-                VisibleSurface::Uninitialized => parent,
-                VisibleSurface::AgentThread(conversation_view) => parent
-                    .child(conversation_view.clone())
-                    .child(self.render_drag_target(cx)),
-                VisibleSurface::Terminal(terminal_view) => {
-                    let search_bar = self
-                        .active_terminal_id()
-                        .and_then(|terminal_id| self.terminals.get(&terminal_id))
-                        .and_then(|terminal| terminal.search_bar.clone());
-                    let terminal_content = v_flex()
-                        .size_full()
-                        .when_some(search_bar, |this, search_bar| {
-                            this.when(!search_bar.read(cx).is_dismissed(), |this| {
-                                this.child(
-                                    v_flex()
-                                        .group("toolbar")
-                                        .relative()
-                                        .py(DynamicSpacing::Base06.rems(cx))
-                                        .px(DynamicSpacing::Base08.rems(cx))
-                                        .border_b_1()
-                                        .border_color(cx.theme().colors().border_variant)
-                                        .bg(cx.theme().colors().toolbar_background)
-                                        .child(search_bar),
-                                )
-                            })
+        let content =
+            v_flex()
+                .key_context(self.key_context(cx))
+                .relative()
+                .size_full()
+                .justify_between()
+                .track_focus(&self.focus_handle)
+                .bg(cx.theme().colors().panel_background)
+                .when(self.agent_workspace_active, |this| {
+                    this.bg(cx.theme().colors().editor_background)
+                })
+                .on_action(cx.listener(|this, action: &NewThread, window, cx| {
+                    this.new_thread(action, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &NewTerminalThread, window, cx| {
+                    cx.stop_propagation();
+                    this.new_terminal(None, AgentThreadSource::AgentPanel, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &RenameSelectedThread, window, cx| {
+                    let Some(terminal_id) = this.active_terminal_id() else {
+                        return;
+                    };
+                    this.edit_terminal_title(terminal_id, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                    this.open_configuration(window, cx);
+                }))
+                .on_action(cx.listener(Self::open_active_thread_as_markdown))
+                .on_action(cx.listener(Self::manage_skills))
+                .on_action(cx.listener(Self::toggle_options_menu))
+                .on_action(cx.listener(Self::increase_font_size))
+                .on_action(cx.listener(Self::decrease_font_size))
+                .on_action(cx.listener(Self::reset_font_size))
+                .on_action(cx.listener(Self::toggle_zoom))
+                .on_action(cx.listener(Self::toggle_terminal_thread_search))
+                .on_action(cx.listener(|this, _: &ReauthenticateAgent, window, cx| {
+                    if let Some(conversation_view) = this.active_conversation_view() {
+                        conversation_view.update(cx, |conversation_view, cx| {
+                            conversation_view.reauthenticate(window, cx)
                         })
-                        .child(terminal_view.clone());
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &LogoutAgent, window, cx| {
+                    if let Some(conversation_view) = this.active_conversation_view() {
+                        conversation_view.update(cx, |conversation_view, cx| {
+                            conversation_view.logout(window, cx)
+                        })
+                    }
+                }))
+                .map(|parent| {
+                    if !self.agent_workspace_active {
+                        return parent.child(self.render_toolbar(window, cx));
+                    }
+                    parent.child(div().w_full().flex_none().h(px(44.)).child(
+                        gpui::container_query(cx.processor(
+                            |panel, size: gpui::Size<Pixels>, window, cx| {
+                                let tabs = panel
+                                    .active_conversation_view()
+                                    .and_then(|conversation| {
+                                        conversation.read(cx).active_thread().cloned()
+                                    })
+                                    .filter(|_| ThreadView::can_dock_session(size.width, window))
+                                    .and_then(|view| {
+                                        view.update(cx, |view, cx| {
+                                            view.render_session_tabs(true, cx)
+                                        })
+                                    });
+                                h_flex()
+                                    .size_full()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(panel.render_toolbar(window, cx)),
+                                    )
+                                    .children(tabs)
+                            },
+                        )),
+                    ))
+                })
+                .children(self.render_new_user_onboarding(window, cx))
+                .map(|parent| match self.visible_surface() {
+                    VisibleSurface::Uninitialized if !self.has_open_project(cx) => {
+                        parent.child(self.render_no_project_state(cx))
+                    }
+                    VisibleSurface::Uninitialized => parent,
+                    VisibleSurface::AgentThread(conversation_view) => parent
+                        .child(conversation_view.clone())
+                        .child(self.render_drag_target(cx)),
+                    VisibleSurface::Terminal(terminal_view) => {
+                        let search_bar = self
+                            .active_terminal_id()
+                            .and_then(|terminal_id| self.terminals.get(&terminal_id))
+                            .and_then(|terminal| terminal.search_bar.clone());
+                        let terminal_content = v_flex()
+                            .size_full()
+                            .when_some(search_bar, |this, search_bar| {
+                                this.when(!search_bar.read(cx).is_dismissed(), |this| {
+                                    this.child(
+                                        v_flex()
+                                            .group("toolbar")
+                                            .relative()
+                                            .py(DynamicSpacing::Base06.rems(cx))
+                                            .px(DynamicSpacing::Base08.rems(cx))
+                                            .border_b_1()
+                                            .border_color(cx.theme().colors().border_variant)
+                                            .bg(cx.theme().colors().toolbar_background)
+                                            .child(search_bar),
+                                    )
+                                })
+                            })
+                            .child(terminal_view.clone());
 
-                    parent
-                        .child(terminal_content)
-                        .child(self.render_drag_target(cx))
-                }
-            })
-            .children(self.render_trial_end_upsell(window, cx));
+                        parent
+                            .child(terminal_content)
+                            .child(self.render_drag_target(cx))
+                    }
+                })
+                .children(self.render_trial_end_upsell(window, cx));
 
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {
@@ -8577,6 +8609,19 @@ mod tests {
             .expect("wide inspector");
         let field = cx.debug_bounds("agent-composer-field").expect("input");
         assert!(inspector.left() > field.right());
+        let surface = cx
+            .debug_bounds("agent-conversation-surface")
+            .expect("workspace");
+        assert!((surface.right() - inspector.right()).abs() <= px(2.));
+        assert!((surface.bottom() - inspector.bottom()).abs() <= px(2.));
+        let tabs = cx.debug_bounds("session-tabs").expect("session tabs");
+        assert!((surface.top() - tabs.top()).abs() <= px(2.));
+        assert!((tabs.left() - inspector.left()).abs() <= px(1.));
+        let review = cx.debug_bounds("session-action-review").expect("review");
+        let tasks = cx.debug_bounds("session-action-test").expect("tasks");
+        assert!(review.bottom() <= tasks.top());
+        assert_eq!(review.left(), tasks.left());
+        assert!(review.size.width >= inspector.size.width - px(50.));
         for section in ["session-context", "session-usage", "session-overview"] {
             let tab = cx.debug_bounds(section).expect(section);
             cx.simulate_click(tab.center(), Modifiers::default());
@@ -8594,6 +8639,97 @@ mod tests {
         assert_eq!(
             editor.read_with(&cx, |editor, cx| editor.text(cx)),
             "Keep this draft"
+        );
+    }
+
+    #[gpui::test]
+    async fn session_inspector_filter_and_usage_do_not_change_the_draft(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        workspace.update_in(&mut cx, |ws, window, cx| {
+            ws.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let editor = view.read_with(&cx, |view, _| view.message_editor.clone());
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("untouched", window, cx)
+        });
+        let thread = view.read_with(&cx, |view, _| view.thread.clone());
+        thread.update(&mut cx, |thread, cx| {
+            thread.update_token_usage(
+                Some(acp_thread::TokenUsage {
+                    max_tokens: Some(828000),
+                    used_tokens: Some(502000),
+                    input_tokens: 480000,
+                    output_tokens: 22000,
+                    max_output_tokens: None,
+                }),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let tray = cx.debug_bounds("agent-composer-tray").expect("footer");
+        cx.simulate_click(
+            gpui::point(tray.left() + px(22.), tray.center().y),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        let click = |name: &'static str, cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds(name).expect(name);
+            cx.simulate_click(bounds.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        view.update(&mut cx, |view, cx| {
+            view.session_capabilities.write().set_available_skills(vec![
+                crate::completion_provider::AvailableSkill {
+                    name: "code-review".into(),
+                    description: "Review".into(),
+                    source: "test".into(),
+                    skill_file_path: "/test/code-review/SKILL.md".into(),
+                    warning: None,
+                },
+            ]);
+            cx.notify();
+        });
+        click("session-context", &mut cx);
+        let check_alignment = |cx: &mut VisualTestContext| {
+            let header = cx.debug_bounds("session-skill-list").expect("skills");
+            let title = cx.debug_bounds("session-skill-list-label").expect("title");
+            let arrow = cx
+                .debug_bounds("session-skill-list-chevron")
+                .expect("arrow");
+            let inset = cx.update(|_, cx| ui::DynamicSpacing::Base04.px(cx));
+            assert!((header.right() - arrow.right() - inset).abs() <= px(1.));
+            assert!((title.left() - header.left() - inset).abs() <= px(1.));
+            assert!(title.right() < arrow.left());
+        };
+        check_alignment(&mut cx);
+        click("session-skill-list", &mut cx);
+        check_alignment(&mut cx);
+        click("resource-search-toggle", &mut cx);
+        cx.simulate_keystrokes("c o d e");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-skill-list-label").is_some());
+        assert!(cx.debug_bounds("session-skill-list-chevron").is_none());
+        click("resource-search-clear", &mut cx);
+        check_alignment(&mut cx);
+        cx.simulate_keystrokes("z z z z z z z z");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-no-matches").is_some());
+        click("resource-search-clear", &mut cx);
+        assert!(cx.debug_bounds("session-no-matches").is_none());
+        click("session-usage", &mut cx);
+        assert!(cx.debug_bounds("context-window-map").is_some());
+        click("usage-breakdown", &mut cx);
+        assert!(cx.debug_bounds("usage-input").is_some());
+        click("session-close", &mut cx);
+        assert!(cx.debug_bounds("session-details-side").is_none());
+        assert_eq!(
+            editor.read_with(&cx, |editor, cx| editor.text(cx)),
+            "untouched"
         );
     }
 
@@ -16175,6 +16311,12 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(provider.quota_requests(), 1);
         assert!(cx.debug_bounds("quota-window-Studio · 1h").is_some());
+        for mode in ["quota-mode-true", "quota-mode-false"] {
+            let button = cx.debug_bounds(mode).expect(mode);
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(provider.quota_requests(), 1);
+        }
         provider.set_account_quota(None);
         native.update(&mut cx, |thread, cx| {
             thread.set_model(provider.model("fake"), cx)

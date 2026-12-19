@@ -33,6 +33,7 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
+    background: Option<gpui::Hsla>,
     position: TabPosition,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
@@ -48,12 +49,18 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
+            background: None,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
             start_slot: None,
             end_slot: None,
             children: SmallVec::new(),
         }
+    }
+
+    pub fn background(mut self, color: Option<gpui::Hsla>) -> Self {
+        self.background = color;
+        self
     }
 
     pub fn position(mut self, position: TabPosition) -> Self {
@@ -148,14 +155,15 @@ impl RenderOnce for Tab {
                     .rounded_t_md()
                     .border_1()
                     .when(self.selected, |tab| {
-                        tab.bg(colors.tab_active_background)
+                        tab.bg(self.background.unwrap_or(colors.tab_active_background))
                             .border_color(colors.border_variant)
                             .border_b_0()
                             .text_color(colors.text)
                     })
                     .when(!self.selected, |tab| {
-                        tab.bg(colors.tab_inactive_background)
-                            .border_color(colors.tab_inactive_background)
+                        let background = self.background.unwrap_or(colors.tab_inactive_background);
+                        tab.bg(background)
+                            .border_color(background)
                             .text_color(colors.text_muted)
                             .hover(|style| {
                                 style

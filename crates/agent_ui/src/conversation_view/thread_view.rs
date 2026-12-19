@@ -18,19 +18,19 @@ use agent::{
     SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
     SkillLoadingIssuesUpdated, ThreadSandbox, VerifiedSandboxStatus,
 };
-use agent_settings::UserAgentsMd;
 use agent_skills::MAX_SKILL_DESCRIPTION_LEN;
 mod activity;
 mod checks;
 mod enhancer;
 mod session_controls;
+mod token_usage;
 mod tool_summary;
 use editor::actions::OpenExcerpts;
 use sandbox::{SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 use session_controls::SessionDetails;
 use tool_summary::command_summary;
 
-use crate::completion_provider::{AvailableSkill, PromptLocalCommand, pluralize};
+use crate::completion_provider::{AvailableSkill, PromptLocalCommand};
 use crate::message_editor::SharedSessionCapabilities;
 use crate::ui::{
     SandboxGroup, SandboxRow, SandboxSection, SandboxStatusTooltip, TerminalSandboxWarning,
@@ -4752,9 +4752,16 @@ impl ThreadView {
                             .child(request.title.clone()),
                     )
                     .child(
-                        Label::new(ui::t("Approval required"))
-                            .size(LabelSize::Small)
-                            .color(Color::Warning),
+                        div()
+                            .rounded_md()
+                            .px_1p5()
+                            .py_0p5()
+                            .bg(cx.theme().status().warning_background)
+                            .child(
+                                Label::new(ui::t("Approval required"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Warning),
+                            ),
                     ),
             )
             .children(source.map(|source| {
@@ -4766,6 +4773,10 @@ impl ThreadView {
             .children(request.description.as_ref().map(|description| {
                 div()
                     .debug_selector(|| format!("generic-permission-description-{description}"))
+                    .border_l_2()
+                    .border_color(cx.theme().colors().border_variant)
+                    .pl_2()
+                    .my_1()
                     .child(markdown::MarkdownLabel(description.into()))
             }))
             .children(subject)
@@ -5078,9 +5089,26 @@ impl ThreadView {
             .child(
                 h_flex()
                     .id("queue_summary")
-                    .gap_1()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .px_1()
+                    .h_7()
+                    .rounded_md()
+                    .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+                    .child(
+                        Icon::new(IconName::QueueMessage)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(title)
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .truncate(),
+                    )
                     .child(Disclosure::new("queue_disclosure", self.queue_expanded))
-                    .child(Label::new(title).size(LabelSize::Small).color(Color::Muted))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.queue_expanded = !this.queue_expanded;
                         cx.notify();
@@ -5420,6 +5448,8 @@ impl ThreadView {
             .child(
                 Button::new(id, header_label)
                     .label_size(LabelSize::Small)
+                    .tab_index(0isize)
+                    .aria_expanded(is_expanded)
                     .color(if compaction.error.is_some() {
                         Color::Error
                     } else {
@@ -5840,7 +5870,7 @@ impl ThreadView {
 
     pub(crate) fn render_message_editor(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.is_subagent() {
@@ -5856,7 +5886,6 @@ impl ThreadView {
         }
 
         let focus_handle = self.message_editor.focus_handle(cx);
-        let focused = focus_handle.contains_focused(window, cx);
         let agent_workspace = self.in_agent_workspace(cx);
         let colors = cx.theme().colors();
         let surface = colors.elevated_surface_background;
@@ -5870,11 +5899,7 @@ impl ThreadView {
         } else {
             surface.blend(gpui::black().opacity(0.24))
         };
-        let border = if focused {
-            colors.border_focused.opacity(0.68)
-        } else {
-            colors.border.opacity(0.76)
-        };
+        let border = colors.border.opacity(0.76);
         let shadow =
             cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
         let editor_expanded = self.editor_expanded;
@@ -6262,11 +6287,20 @@ impl ThreadView {
                     })
                     .child(
                         div()
-                            .id("next_in_queue")
+                            .id(("queue-position", index))
                             .flex_none()
+                            .min_w_5()
+                            .text_center()
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(if is_next {
+                                cx.theme().colors().icon_accent.opacity(0.12)
+                            } else {
+                                cx.theme().colors().element_background
+                            })
                             .child(
-                                Icon::new(IconName::Circle)
-                                    .size(IconSize::Small)
+                                Label::new((index + 1).to_string())
+                                    .size(LabelSize::Small)
                                     .color(icon_color),
                             )
                             .tooltip(Tooltip::text(tooltip_text)),
@@ -6408,222 +6442,6 @@ impl ThreadView {
                     })
             }))
             .into_any_element()
-    }
-
-    fn supports_split_token_display(&self, cx: &App) -> bool {
-        self.as_native_thread(cx)
-            .and_then(|thread| thread.read(cx).model())
-            .is_some_and(|model| model.supports_split_token_display())
-    }
-
-    fn render_token_usage(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let thread = self.thread.read(cx);
-        let cost_label = thread.cost().map(|cost| {
-            let precision = if cost.amount > 0.0 && cost.amount < 0.01 {
-                4
-            } else {
-                2
-            };
-            format!("{:.prec$} {}", cost.amount, cost.currency, prec = precision)
-        });
-
-        let usage = thread.token_usage().cloned().unwrap_or_default();
-        let Some((used_tokens, max_tokens)) = usage
-            .used_tokens
-            .zip(usage.max_tokens.filter(|size| *size > 0))
-        else {
-            let label = [
-                usage.used_tokens.map(|count| {
-                    format!(
-                        "{} {} used",
-                        crate::humanize_token_count(count),
-                        pluralize("token", count as usize)
-                    )
-                }),
-                usage
-                    .max_tokens
-                    .map(|count| format!("{} token window", crate::humanize_token_count(count))),
-                cost_label,
-            ]
-            .into_iter()
-            .flatten()
-            .join(" · ");
-            return (!label.is_empty()).then(|| {
-                ui::LabelLike::new()
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .child(gpui::text!(label))
-                    .into_any_element()
-            });
-        };
-        let show_split = self.supports_split_token_display(cx);
-        let progress_color = |ratio: f32| -> Hsla {
-            if ratio >= 0.85 {
-                cx.theme().status().warning
-            } else {
-                cx.theme().colors().text_muted
-            }
-        };
-
-        let used = crate::humanize_token_count(used_tokens);
-        let max = crate::humanize_token_count(max_tokens);
-        let input_tokens_label = crate::humanize_token_count(usage.input_tokens);
-        let output_tokens_label = crate::humanize_token_count(usage.output_tokens);
-
-        let progress_ratio = used_tokens as f32 / max_tokens as f32;
-
-        let ring_size = px(16.0);
-        let stroke_width = px(2.);
-
-        let percentage = format!("{}%", (progress_ratio * 100.0).round() as u32);
-
-        let tooltip_separator_color = Color::Custom(cx.theme().colors().text_disabled.opacity(0.6));
-
-        let (project_rules_count, project_entry_ids) = self
-            .as_native_thread(cx)
-            .map(|thread| {
-                let project_context = thread.read(cx).project_context().read(cx);
-                let project_entry_ids = project_context
-                    .rules_files()
-                    .chain(project_context.memory_file.iter())
-                    .map(|rf| ProjectEntryId::from_usize(rf.project_entry_id))
-                    .collect::<Vec<_>>();
-                let project_rules_count = project_entry_ids.len();
-                (project_rules_count, project_entry_ids)
-            })
-            .unwrap_or_default();
-
-        let global_agents_md_loaded = UserAgentsMd::global(cx)
-            .and_then(|md| md.content())
-            .is_some();
-
-        let workspace = self.workspace.clone();
-
-        let (max_input_tokens, max_output_tokens) = self
-            .as_native_thread(cx)
-            .map(|thread| {
-                let thread = thread.read(cx);
-                (
-                    thread.input_token_capacity().unwrap_or(max_tokens),
-                    thread
-                        .model()
-                        .and_then(|model| model.max_output_tokens())
-                        .unwrap_or(0),
-                )
-            })
-            .unwrap_or((max_tokens, 0));
-        let input_max_label = crate::humanize_token_count(max_input_tokens);
-        let output_max_label = crate::humanize_token_count(max_output_tokens);
-
-        let build_tooltip = {
-            move |_window: &mut Window, cx: &mut App| {
-                let percentage = percentage.clone();
-                let used = used.clone();
-                let max = max.clone();
-                let input_tokens_label = input_tokens_label.clone();
-                let output_tokens_label = output_tokens_label.clone();
-                let input_max_label = input_max_label.clone();
-                let output_max_label = output_max_label.clone();
-                let project_entry_ids = project_entry_ids.clone();
-                let workspace = workspace.clone();
-                let cost_label = cost_label.clone();
-                cx.new(move |_cx| TokenUsageTooltip {
-                    percentage,
-                    used,
-                    max,
-                    input_tokens: input_tokens_label,
-                    output_tokens: output_tokens_label,
-                    input_max: input_max_label,
-                    output_max: output_max_label,
-                    show_split,
-                    cost_label,
-                    separator_color: tooltip_separator_color,
-                    global_agents_md_loaded,
-                    project_rules_count,
-                    project_entry_ids,
-                    workspace,
-                })
-                .into()
-            }
-        };
-
-        if show_split {
-            let input_max_raw = max_input_tokens;
-            let output_max_raw = max_output_tokens;
-
-            let input_ratio = if input_max_raw > 0 {
-                usage.input_tokens as f32 / input_max_raw as f32
-            } else {
-                0.0
-            };
-            let output_ratio = if output_max_raw > 0 {
-                usage.output_tokens as f32 / output_max_raw as f32
-            } else {
-                0.0
-            };
-
-            Some(
-                h_flex()
-                    .id("split_token_usage")
-                    .flex_shrink_0()
-                    .gap_1p5()
-                    .mr_1()
-                    .child(
-                        h_flex()
-                            .gap_0p5()
-                            .child(
-                                Icon::new(IconName::ArrowUp)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                CircularProgress::new(
-                                    usage.input_tokens as f32,
-                                    input_max_raw as f32,
-                                    ring_size,
-                                    cx,
-                                )
-                                .stroke_width(stroke_width)
-                                .progress_color(progress_color(input_ratio)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_0p5()
-                            .child(
-                                Icon::new(IconName::ArrowDown)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                CircularProgress::new(
-                                    usage.output_tokens as f32,
-                                    output_max_raw as f32,
-                                    ring_size,
-                                    cx,
-                                )
-                                .stroke_width(stroke_width)
-                                .progress_color(progress_color(output_ratio)),
-                            ),
-                    )
-                    .hoverable_tooltip(build_tooltip)
-                    .into_any_element(),
-            )
-        } else {
-            Some(
-                h_flex()
-                    .id("circular_progress_tokens")
-                    .mt_px()
-                    .mr_1()
-                    .child(
-                        CircularProgress::new(used_tokens as f32, max_tokens as f32, ring_size, cx)
-                            .stroke_width(stroke_width)
-                            .progress_color(progress_color(progress_ratio)),
-                    )
-                    .hoverable_tooltip(build_tooltip)
-                    .into_any_element(),
-            )
-        }
     }
 
     fn refresh_sandbox_status(&mut self, cx: &mut Context<Self>) -> Option<VerifiedSandboxStatus> {
@@ -7632,192 +7450,6 @@ impl Render for ResponseSpeedTooltip {
     }
 }
 
-struct TokenUsageTooltip {
-    percentage: String,
-    used: String,
-    max: String,
-    input_tokens: String,
-    output_tokens: String,
-    input_max: String,
-    output_max: String,
-    show_split: bool,
-    cost_label: Option<String>,
-    separator_color: Color,
-    global_agents_md_loaded: bool,
-    project_rules_count: usize,
-    project_entry_ids: Vec<ProjectEntryId>,
-    workspace: WeakEntity<Workspace>,
-}
-
-impl Render for TokenUsageTooltip {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let separator_color = self.separator_color;
-        let percentage = self.percentage.clone();
-        let used = self.used.clone();
-        let max = self.max.clone();
-        let input_tokens = self.input_tokens.clone();
-        let output_tokens = self.output_tokens.clone();
-        let input_max = self.input_max.clone();
-        let output_max = self.output_max.clone();
-        let show_split = self.show_split;
-        let cost_label = self.cost_label.clone();
-        let global_agents_md_loaded = self.global_agents_md_loaded;
-        let project_rules_count = self.project_rules_count;
-        let project_entry_ids = self.project_entry_ids.clone();
-        let workspace = self.workspace.clone();
-
-        ui::tooltip_container(cx, move |container, cx| {
-            container
-                .min_w_40()
-                .child(
-                    Label::new(ui::t("Context"))
-                        .color(Color::Muted)
-                        .size(LabelSize::Small),
-                )
-                .when(!show_split, |this| {
-                    this.child(
-                        h_flex()
-                            .gap_0p5()
-                            .child(Label::new(percentage.clone()))
-                            .child(Label::new("\u{2022}").color(separator_color).mx_1())
-                            .child(Label::new(used.clone()))
-                            .child(Label::new("/").color(separator_color))
-                            .child(Label::new(max.clone()).color(Color::Muted)),
-                    )
-                })
-                .when(show_split, |this| {
-                    this.child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .child(Label::new(ui::t("Input:")).color(Color::Muted).mr_0p5())
-                                    .child(Label::new(input_tokens))
-                                    .child(Label::new("/").color(separator_color))
-                                    .child(Label::new(input_max).color(Color::Muted)),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .child(Label::new(ui::t("Output:")).color(Color::Muted).mr_0p5())
-                                    .child(Label::new(output_tokens))
-                                    .child(Label::new("/").color(separator_color))
-                                    .child(Label::new(output_max).color(Color::Muted)),
-                            ),
-                    )
-                })
-                .when_some(cost_label, |this, cost_label| {
-                    this.child(
-                        v_flex()
-                            .mt_1p5()
-                            .pt_1p5()
-                            .gap_0p5()
-                            .border_t_1()
-                            .border_color(cx.theme().colors().border_variant)
-                            .child(
-                                Label::new(ui::t("Cost"))
-                                    .color(Color::Muted)
-                                    .size(LabelSize::Small),
-                            )
-                            .child(Label::new(cost_label)),
-                    )
-                })
-                .when(
-                    global_agents_md_loaded || project_rules_count > 0,
-                    move |this| {
-                        this.child(
-                            v_flex()
-                                .mt_1p5()
-                                .pt_1p5()
-                                .pb_0p5()
-                                .gap_0p5()
-                                .border_t_1()
-                                .border_color(cx.theme().colors().border_variant)
-                                .child(
-                                    Label::new(ui::t("Rules"))
-                                        .color(Color::Muted)
-                                        .size(LabelSize::Small),
-                                )
-                                .child(
-                                    v_flex()
-                                        .mx_neg_1()
-                                        .when(global_agents_md_loaded, {
-                                            let workspace = workspace.clone();
-                                            move |this| {
-                                                this.child(
-                                                    Button::new(
-                                                        "open-global-agents-md",
-                                                        ui::t("1 global rule"),
-                                                    )
-                                                    .end_icon(
-                                                        Icon::new(IconName::ArrowUpRight)
-                                                            .color(Color::Muted)
-                                                            .size(IconSize::XSmall),
-                                                    )
-                                                    .on_click(move |_, window, cx| {
-                                                        workspace
-                                                            .update(cx, |workspace, cx| {
-                                                                crate::agent_panel::open_global_rules(
-                                                                    workspace, window, cx,
-                                                                );
-                                                            })
-                                                            .log_err();
-                                                    }),
-                                                )
-                                            }
-                                        })
-                                        .when(project_rules_count > 0, move |this| {
-                                            let workspace = workspace.clone();
-                                            let project_entry_ids = project_entry_ids.clone();
-                                            this.child(
-                                                Button::new(
-                                                    "open-project-rules",
-                                                    format!(
-                                                        "{} {}",
-                                                        project_rules_count,
-                                                        pluralize(
-                                                            "project rule",
-                                                            project_rules_count
-                                                        )
-                                                    ),
-                                                )
-                                                .end_icon(
-                                                    Icon::new(IconName::ArrowUpRight)
-                                                        .color(Color::Muted)
-                                                        .size(IconSize::XSmall),
-                                                )
-                                                .on_click(move |_, window, cx| {
-                                                    let _ =
-                                                        workspace.update(cx, |workspace, cx| {
-                                                            let project =
-                                                                workspace.project().read(cx);
-                                                            let paths = project_entry_ids
-                                                                .iter()
-                                                                .flat_map(|id| {
-                                                                    project.path_for_entry(*id, cx)
-                                                                })
-                                                                .collect::<Vec<_>>();
-                                                            for path in paths {
-                                                                workspace
-                                                                    .open_path(
-                                                                        path, None, true, window,
-                                                                        cx,
-                                                                    )
-                                                                    .detach_and_log_err(cx);
-                                                            }
-                                                        });
-                                                }),
-                                            )
-                                        }),
-                                ),
-                        )
-                    },
-                )
-        })
-    }
-}
-
 /// A display-ready snapshot of a sandbox policy for the status tooltip.
 ///
 /// The opaque `HostFilesystemLocation`s in a policy are stringified up front,
@@ -8118,11 +7750,7 @@ impl ThreadView {
                         0.09
                     }))
                     .when(editing, |bubble| {
-                        bubble.border_1().border_color(if focused {
-                            colors.border_focused
-                        } else {
-                            colors.border
-                        })
+                        bubble.border_1().border_color(colors.border)
                     })
                     .child(editor.clone());
                 // Keep the editor mounted so an attachment-only message can still be edited.
@@ -8131,7 +7759,7 @@ impl ThreadView {
                 } else {
                     bubble
                 };
-                let actions = h_flex().h_6().gap_0p5().pr_1();
+                let actions = h_flex().h_7().gap_1().pr_1();
                 let actions = if editing {
                     actions
                         .child(
@@ -8910,10 +8538,10 @@ impl ThreadView {
 
         h_flex()
             .w_full()
-            .h_6()
+            .h_7()
             .mb_1p5()
             .px_4()
-            .gap_0p5()
+            .gap_1()
             .opacity(0.)
             .group_hover("agent-reply", |style| style.opacity(1.))
             .when_some(copy_response_button, |this, button| {
@@ -8924,6 +8552,15 @@ impl ThreadView {
                 )
             })
             .when_some(feedback_buttons, |this, buttons| this.child(buttons))
+            .when(response_index.is_some(), |row| {
+                row.child(
+                    div()
+                        .w_px()
+                        .h_3()
+                        .mx_0p5()
+                        .bg(cx.theme().colors().border_variant),
+                )
+            })
             .child(scroll_to_recent_user_prompt)
             .when_some(scroll_to_top, |this, button| this.child(button))
             .when_some(sent_at, |this, time| {
@@ -14412,6 +14049,21 @@ impl ThreadView {
                     let notice_id = *notice_id;
                     let thread = self.thread.clone();
                     let focus_handle = self.activation_focus_handle(cx);
+                    let translated;
+                    let notice = if self.agent_id.as_ref() == agent_servers::CODEX_ID
+                        && let Some((original, current)) =
+                            crate::config_options::codex_resume_models(notice)
+                    {
+                        translated = acp_v2::Notice::new(
+                            acp_v2::NoticeSeverity::Warning,
+                            ui::t("This session used {original}. It resumed with {current}.")
+                                .replace("{original}", original)
+                                .replace("{current}", current),
+                        );
+                        &translated
+                    } else {
+                        notice
+                    };
                     crate::ui::SessionNotice::new(
                         ("session-notice", notice_id),
                         notice,
@@ -15086,7 +14738,11 @@ impl Render for ThreadView {
             // A narrow conversation beside an editor can live in a very wide window.
             return gpui::container_query(cx.processor(
                 |view, size: gpui::Size<Pixels>, window, cx| {
-                    view.render_thread_layout(size.width >= px(920.), window, cx)
+                    view.render_thread_layout(
+                        Self::can_dock_session(size.width, window),
+                        window,
+                        cx,
+                    )
                 },
             ))
             .into_any_element();
@@ -15461,81 +15117,86 @@ impl ThreadView {
             .size_full()
             .when(side_panel, |this| this.flex_row())
             .child(
-                v_flex().flex_1().min_w_0().min_h_0().child(
-                    v_flex()
-                        .size_full()
-                        .min_h_0()
-                        .when(agent_workspace, |content| content.mx_auto().max_w(px(788.)))
-                        .children(self.render_subagent_titlebar(cx))
-                        .when_some(
-                            self.thread_search_visible
-                                .then(|| self.thread_search_bar.clone())
-                                .flatten(),
-                            |this, bar| this.child(bar),
-                        )
-                        .child(conversation)
-                        .when(centered_draft, |this| {
-                            this.when_some(self.project.upgrade(), |this, project| {
-                                this.child(agent_workspace::render_heading(
-                                    project.read(cx),
-                                    &self.message_editor,
-                                    cx,
-                                ))
-                            })
-                        })
-                        .when(!side_panel, |panel| {
-                            panel.children(self.render_session_details(false, cx))
-                        })
-                        .children(self.render_checks(cx))
-                        .children(self.render_work_plan(cx))
-                        .children(self.render_multi_root_callout(cx))
-                        .children(self.render_activity_bar(window, cx))
-                        .when_some(
-                            self.render_recoverable_submissions(cx),
-                            |this, submissions| this.child(submissions),
-                        )
-                        .when_some(self.render_session_notices(cx), |this, notices| {
-                            this.child(notices)
-                        })
-                        .when(self.show_external_source_prompt_warning, |this| {
-                            this.child(self.render_external_source_prompt_warning(cx))
-                        })
-                        .when(self.show_codex_windows_warning, |this| {
-                            this.child(self.render_codex_windows_warning(cx))
-                        })
-                        .children(self.render_skill_loading_issues(cx))
-                        .children(self.render_thread_retry_status_callout(cx))
-                        .children(self.render_thread_error(window, cx))
-                        .when_some(
-                            match has_messages {
-                                true => None,
-                                false => self.new_server_version_available.clone(),
-                            },
-                            |this, version| {
-                                this.child(self.render_new_version_callout(&version, cx))
-                            },
-                        )
-                        .children(self.render_token_limit_callout(cx))
-                        .children(self.render_request_elicitations(cx))
-                        .child(self.render_message_editor(window, cx))
-                        .when(centered_draft, |this| {
-                            this.when(
-                                !self.message_editor.read(cx).editor().read(cx).read_only(cx)
-                                    && !self.is_submitting_draft(),
-                                |this| {
-                                    this.child(agent_workspace::render_shortcuts(
-                                        &self.workspace,
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .when(agent_workspace, |area| area.px_1().pb_3())
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .min_h_0()
+                            .when(agent_workspace, |content| content.mx_auto().max_w(px(788.)))
+                            .children(self.render_subagent_titlebar(cx))
+                            .when_some(
+                                self.thread_search_visible
+                                    .then(|| self.thread_search_bar.clone())
+                                    .flatten(),
+                                |this, bar| this.child(bar),
+                            )
+                            .child(conversation)
+                            .when(centered_draft, |this| {
+                                this.when_some(self.project.upgrade(), |this, project| {
+                                    this.child(agent_workspace::render_heading(
+                                        project.read(cx),
                                         &self.message_editor,
                                         cx,
                                     ))
+                                })
+                            })
+                            .when(!side_panel, |panel| {
+                                panel.children(self.render_session_details(false, window, cx))
+                            })
+                            .children(self.render_checks(cx))
+                            .children(self.render_work_plan(cx))
+                            .children(self.render_multi_root_callout(cx))
+                            .children(self.render_activity_bar(window, cx))
+                            .when_some(
+                                self.render_recoverable_submissions(cx),
+                                |this, submissions| this.child(submissions),
+                            )
+                            .when_some(self.render_session_notices(cx), |this, notices| {
+                                this.child(notices)
+                            })
+                            .when(self.show_external_source_prompt_warning, |this| {
+                                this.child(self.render_external_source_prompt_warning(cx))
+                            })
+                            .when(self.show_codex_windows_warning, |this| {
+                                this.child(self.render_codex_windows_warning(cx))
+                            })
+                            .children(self.render_skill_loading_issues(cx))
+                            .children(self.render_thread_retry_status_callout(cx))
+                            .children(self.render_thread_error(window, cx))
+                            .when_some(
+                                match has_messages {
+                                    true => None,
+                                    false => self.new_server_version_available.clone(),
+                                },
+                                |this, version| {
+                                    this.child(self.render_new_version_callout(&version, cx))
                                 },
                             )
-                            .child(div().flex_1().min_h_0())
-                        }),
-                ),
+                            .children(self.render_token_limit_callout(cx))
+                            .children(self.render_request_elicitations(cx))
+                            .child(self.render_message_editor(window, cx))
+                            .when(centered_draft, |this| {
+                                this.when(
+                                    !self.message_editor.read(cx).editor().read(cx).read_only(cx)
+                                        && !self.is_submitting_draft(),
+                                    |this| {
+                                        this.child(agent_workspace::render_shortcuts(
+                                            &self.workspace,
+                                            &self.message_editor,
+                                            cx,
+                                        ))
+                                    },
+                                )
+                                .child(div().flex_1().min_h_0())
+                            }),
+                    ),
             )
             .when(side_panel, |this| {
-                this.children(self.render_session_details(true, cx))
+                this.children(self.render_session_details(true, window, cx))
             })
     }
 }

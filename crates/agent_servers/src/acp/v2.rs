@@ -1784,7 +1784,7 @@ impl AgentConnection for AcpV2Connection {
         Some(self.auth_status.as_ref()?.receiver())
     }
 
-    fn quota_status(&self, cx: &App) -> Option<Task<Result<Vec<String>>>> {
+    fn quota_status(&self, cx: &App) -> Option<Task<Result<acp_thread::AgentQuotaStatus>>> {
         self.initialize_response.capabilities.quota.as_ref()?;
         Some(super::quota::query(
             self.auth_status(),
@@ -2878,6 +2878,65 @@ mod tests {
             assert_eq!(
                 options.description_format(),
                 harness.client.description_format()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn v2_codex_replay_restores_images_before_replay_complete_only(cx: &mut TestAppContext) {
+        let mut harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+        let client = Rc::get_mut(&mut harness.client).expect("unique test connection");
+        let data = acp_thread::create_test_png_base64(3, 2, [20, 40, 80, 255]);
+        let link = format!("[@image](data:image/png;base64,{data})");
+        client.initialize_response.info.version = "2.15.0".into();
+        assert!(super::super::legacy_codex_replay_image(client, &link).is_none());
+        client.id = AgentId::new(crate::CODEX_ID);
+        for version in ["", "unknown", "2.16.1", "2.17.0", "3.0.0"] {
+            client.initialize_response.info.version = version.into();
+            assert!(super::super::legacy_codex_replay_image(client, &link).is_none());
+        }
+        client.initialize_response.info.version = "2.15.0".into();
+        let loading = harness.reopen(true, cx);
+        let (_, responder) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("resume");
+        let image_chunk = |id: &'static str| {
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(link.clone().into(), id))
+        };
+        for update in [
+            acp::SessionUpdate::UserMessage(acp::UserMessage::new("history").content(vec![])),
+            image_chunk("history"),
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(
+                " 这是谁？".into(),
+                "history",
+            )),
+            acp::SessionUpdate::ReplayComplete(acp::ReplayComplete::new()),
+            image_chunk("live"),
+        ] {
+            harness.send_update("saved", update);
+        }
+        responder
+            .respond(acp::ResumeSessionResponse::new())
+            .expect("resume response");
+        let thread = bounded(loading, cx).await.expect("replayed");
+        thread.read_with(cx, |thread, _| {
+            let [
+                acp_thread::AgentThreadEntry::UserMessage(history),
+                acp_thread::AgentThreadEntry::UserMessage(live),
+            ] = thread.entries()
+            else {
+                panic!("separate historical and live user messages");
+            };
+            assert_eq!(
+                history.content.source_blocks(),
+                &[
+                    acp::ContentBlock::Image(acp::ImageContent::new(data, "image/png")),
+                    " 这是谁？".into(),
+                ]
+            );
+            assert_eq!(
+                live.content.source_blocks(),
+                &[acp::ContentBlock::from(link)]
             );
         });
     }
