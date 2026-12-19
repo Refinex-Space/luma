@@ -1,6 +1,6 @@
 # Code Quality internals
 
-This document records the Luma development build evaluated on 2026-12-12. See the [user guide](../code-quality.md) and [offline bundle guide](./code-quality-bundle.md) for operation and upgrades.
+This document covers the offline analysis engine and Java project support. See the [user guide](../code-quality.md) and [offline bundle guide](./code-quality-bundle.md) for operation and upgrades.
 
 ## Engine choice
 
@@ -51,9 +51,36 @@ C-family and OmniSharp packages requiring credentials are excluded. No claims ar
 
 The [IntelliJ configurator](https://github.com/SonarSource/sonarlint-intellij/blob/bc5d71f/src/main/java/org/sonarlint/intellij/java/JavaAnalysisConfigurator.java) can query platform modules, SDKs, order entries and compiler settings. [VS Code’s client](https://github.com/SonarSource/sonarlint-vscode/blob/6.5.0%2B91377/src/java/java.ts) consults the Java extension. Luma does not own a full Java build model. A JDTLS classpath request can invoke a build integration. The bridge reads local descriptors and existing class files without invoking a project build.
 
-JavaModel selects the nearest module and reads simple Maven compiler options, one local parent, reactor module coordinates, literal Gradle levels and project dependencies, Eclipse preferences and .classpath entries. It rejects external paths, linked descriptors, external XML entities and oversized metadata. Main and test outputs are distinguished. The host infers a test from path components or a Java test filename. Dynamic Gradle evaluation, dependency resolution, generated-source discovery, full transitive dependencies, freshness checks and Spring-specific imports remain outside this model.
+For trusted local Java requests, the host supplies validated JDK homes and
+local repository roots. Only the selected platform is passed to SonarJava
+as `sonar.java.jdkHome`. The Java 21 engine keeps its isolated environment.
+The separate JDT LS process uses JDK 25 and receives project runtimes
+through `java.configuration.runtimes`. See [Java settings](../languages/java.md).
 
-The bundled Temurin 21 runs the analyzer. It is separate from the project target, build JDK and JDTLS JVM. The test suite verifies effective source levels 8, 17 and 21. Missing corresponding JDKs or class files are reported. The Maven test calls a deprecated method in a compiled sibling. With S1874 enabled the finding disappears and the context is marked incomplete when the dependency output is unavailable. The finding returns when the output returns. This demonstrates dependency-sensitive analysis, not general IDE equivalence.
+The bridge selects the nearest module. For Maven it follows local and
+cached parent POMs, properties, compiler levels, imported BOMs and nested
+reactor modules. It resolves compile and test paths separately, including
+transitive dependencies, exclusions and sibling outputs. Cache artifacts
+are read as analysis data. The bridge never puts them on its own JVM launch
+classpath. It rejects linked paths, unsafe coordinates, external entities
+and oversized or cyclic inputs. A new request reads current outputs.
+
+Gradle support covers literal compiler levels, project references and
+fixed versions in the local dependency cache. Gradle scripts are never
+evaluated, so transitive or dynamic classpaths can remain incomplete.
+Eclipse preferences and local `.classpath` entries are also supported.
+Active Maven profiles, custom plugins, generated sources, nonstandard
+output layouts and stale classes may require separate build validation.
+A successful scan does not guarantee that every type was resolved.
+
+The [Spring multi-module sample](https://github.com/spring-guides/gs-multi-module/tree/ef45093909f4997d25c7a25ce0300745cef7b8c0/complete)
+provides a Java 8 test for cross-module and JUnit types. After compiling
+the sample with its dependencies available locally, use absolute paths
+for `LUMA_TEST_SPRING_ROOT` (the complete directory), `JAVA_8_HOME` and
+`MAVEN_REPO_LOCAL`. The integration test checks both production and test
+sources in both directions, including the four expected S5786 locations.
+The offline engine suite can additionally check the Java 8 platform API
+against the Java 21 fallback by setting `LUMA_TEST_JDK_8`.
 
 ## Agent interaction and upstream comparisons
 
@@ -71,7 +98,10 @@ Run the [bundle tests](./code-quality-bundle.md), then the following commands fr
 
 ```sh
 cargo test --locked -p diagnostics -p settings_content -p settings_ui --lib
-LUMA_TEST_QUALITY_BUNDLE="$PWD/target/debug/code-quality" cargo test --locked -p diagnostics --lib code_quality_real -- --ignored
+LUMA_TEST_QUALITY_BUNDLE="$PWD/target/debug/code-quality" cargo test --locked -p diagnostics --lib code_quality_real_engine -- --ignored
+LUMA_TEST_QUALITY_BUNDLE="$PWD/target/debug/code-quality" cargo test --locked -p diagnostics --lib code_quality_real_java8_spring_modules -- --ignored
+python3 tooling/code_quality/test_maven.py
+python3 tooling/code_quality/test_packaging.py
 cargo test --locked -p agent_ui --lib quality_context
 cargo build --locked -p zed --bin zed
 ```

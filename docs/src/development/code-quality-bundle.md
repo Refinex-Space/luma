@@ -19,6 +19,14 @@ The second command runs real analysis requests against synthetic files.
 It also compiles a synthetic Java dependency. Use the same output folder
 as the editor binary if you use a custom Cargo target folder.
 
+To run the Java language server with the same JDK as packaged builds,
+prepare its separate directory next to the editor binary.
+
+```sh
+python3 script/prepare-code-quality --jdtls-jdk --output target/debug/jdtls-jdk
+python3 script/prepare-code-quality --jdtls-jdk --verify-only --output target/debug/jdtls-jdk
+```
+
 The build cache is `target/code-quality-cache`. To rebuild without network
 access, use the following command after populating the cache.
 
@@ -36,13 +44,19 @@ The platform bundle scripts run the preparation step by default. Both x86-64
 and ARM64 have pins for each platform. Select an explicit Rust target triple
 from `tooling/code_quality/runtimes.json` with `--target` for cross-packaging.
 
-| Script                      | Location inside the installation            |
-| --------------------------- | ------------------------------------------- |
-| `script/bundle-mac`         | `Contents/Resources/code-quality`           |
-| `script/bundle-linux`       | `libexec/code-quality`, beside `zed-editor` |
-| `script/bundle-windows.ps1` | `code-quality`, beside `Zed.exe`            |
+| Script                      | Location inside the installation             |
+| --------------------------- | -------------------------------------------- |
+| `script/bundle-mac`         | `Contents/Resources/code-quality`            |
+| `script/bundle-linux`       | `libexec/code-quality`, beside `luma-editor` |
+| `script/bundle-windows.ps1` | `code-quality`, beside `Luma.exe`            |
 
-Shipping builds include Eclipse Temurin 21 and Node.js 22. Windows ARM64
+The bundle scripts place `jdtls-jdk` alongside `code-quality`. JDT LS
+uses JDK 25.0.5.1 from the pins in `tooling/code_quality/jdtls-runtimes.json`.
+Windows ARM64 uses Zulu. The other targets use Temurin. The JDK has a
+separate manifest, license files and checksum verification. Update both
+directories on upgrades.
+
+The analyzer includes Eclipse Temurin 21 and Node.js 22. Windows ARM64
 uses Temurin 21.0.12.1+1. The other targets use 21.0.13.1+2. Review
 patch availability for each target before release. The Java bridge targets
 Java 17 bytecode. The JDK used by the project under analysis is independent
@@ -94,7 +108,8 @@ bundles out of distribution until review is complete.
 
 在仓库根目录使用 Python 3.8+、curl 和 JDK 17+ 执行上面的开发构建命令。
 首次构建下载锁定制品，后续可加 `--offline` 仅使用已校验缓存。
-macOS、Linux、Windows 的打包脚本默认带上 Java 和 Node。
+macOS、Linux、Windows 的打包脚本分别生成分析器的 `code-quality` 和 JDT LS 的
+`jdtls-jdk`。后者独立提供 JDK 25，支持单独构建和校验。
 交叉打包只检查包的内容，各平台仍需实机验证启动、签名、更新和回滚。
 
 升级时一起核对语言服务器内的 Core、分析器及运行时版本，检查来源、签名、

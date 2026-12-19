@@ -164,7 +164,9 @@ impl Job {
 }
 
 #[cfg(not(test))]
-pub(crate) static JOBS: LazyLock<[Job; 24]> = LazyLock::new(|| {
+pub(crate) use self::INSTALL_JOBS as JOBS;
+
+pub(crate) static INSTALL_JOBS: LazyLock<[Job; 26]> = LazyLock::new(|| {
     fn p(value: &str) -> &Path {
         Path::new(value)
     }
@@ -189,6 +191,7 @@ pub(crate) static JOBS: LazyLock<[Job; 24]> = LazyLock::new(|| {
         //
         Job::move_file(p("conpty.dll"), p("old\\conpty.dll")),
         Job::move_if_exists(p("code-quality"), p("old\\code-quality")),
+        Job::move_if_exists(p("jdtls-jdk"), p("old\\jdtls-jdk")),
         // Copy new files
         Job::move_file(p("install\\Luma.exe"), p("Luma.exe")),
         Job::move_file(p("install\\bin\\Luma.exe"), p("bin\\Luma.exe")),
@@ -207,6 +210,7 @@ pub(crate) static JOBS: LazyLock<[Job; 24]> = LazyLock::new(|| {
         //
         Job::move_file(p("install\\conpty.dll"), p("conpty.dll")),
         Job::move_file(p("install\\code-quality"), p("code-quality")),
+        Job::move_file(p("install\\jdtls-jdk"), p("jdtls-jdk")),
         // Cleanup installer and updates folder
         Job::rmdir_nofail(p("updates")),
         Job::rmdir_nofail(p("install")),
@@ -454,7 +458,56 @@ pub(crate) fn perform_update(
 mod test {
     use std::{ffi::OsString, path::Path};
 
-    use super::{luma_launch_command, perform_update};
+    use super::{INSTALL_JOBS, luma_launch_command, perform_update};
+
+    #[test]
+    fn test_update_jdtls_jdk() -> anyhow::Result<()> {
+        for existing_jdk in [false, true] {
+            for complete_update in [false, true] {
+                let temporary = tempfile::tempdir()?;
+                let root = temporary.path();
+                for directory in [root.to_owned(), root.join("install")] {
+                    std::fs::create_dir_all(directory.join("bin"))?;
+                    std::fs::create_dir(directory.join("code-quality"))?;
+                    for file in ["Luma.exe", "bin/Luma.exe", "bin/luma", "conpty.dll"] {
+                        std::fs::write(directory.join(file), "")?;
+                    }
+                }
+                let release = root.join("jdtls-jdk/release");
+                if existing_jdk {
+                    std::fs::create_dir(root.join("jdtls-jdk"))?;
+                    std::fs::write(&release, "previous")?;
+                }
+                if complete_update {
+                    std::fs::create_dir(root.join("install/jdtls-jdk"))?;
+                    std::fs::write(root.join("install/jdtls-jdk/release"), "next")?;
+                }
+
+                let mut installed = true;
+                for (index, job) in INSTALL_JOBS.iter().enumerate() {
+                    if let Err(error) = (job.apply)(root) {
+                        if complete_update {
+                            return Err(error);
+                        }
+                        for previous in INSTALL_JOBS.iter().take(index).rev() {
+                            (previous.rollback)(root)?;
+                        }
+                        installed = false;
+                        break;
+                    }
+                }
+                assert_eq!(installed, complete_update);
+                if complete_update {
+                    assert_eq!(std::fs::read_to_string(release)?, "next");
+                } else if existing_jdk {
+                    assert_eq!(std::fs::read_to_string(release)?, "previous");
+                } else {
+                    assert!(!release.exists());
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_luma_launch_command_preserves_arguments() {

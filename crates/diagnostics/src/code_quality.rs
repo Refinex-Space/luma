@@ -832,18 +832,16 @@ impl QualityService {
                     let version = snapshot.version().clone();
                     let request_path = path.clone();
                     let heap = config.heap_mb.unwrap_or(1024).clamp(384, 4096);
+                    let java_homes = (language == "java")
+                        .then(|| cx.update(|cx| project::java_runtime::JavaHomes::for_user(cx)));
                     let started = std::time::Instant::now();
                     let executor = cx.background_executor().clone();
                     let (engine, result) = cx
                         .background_spawn(async move {
-                            let test = request_path.components().any(|part| {
-                                matches!(
-                                    part.as_os_str().to_str(),
-                                    Some("test" | "tests" | "srcTest")
-                                )
-                            }) || request_path
-                                .file_name()
-                                .is_some_and(|name| name.to_string_lossy().ends_with("Test.java"));
+                            let test = is_test_file(&root, &request_path);
+                            let properties = java_homes
+                                .map(|homes| homes.analysis_properties(&root))
+                                .unwrap_or_default();
                             let request = serde_json::json!({
                                 "id": stamp,
                                 "root": root,
@@ -851,7 +849,7 @@ impl QualityService {
                                 "language": language,
                                 "text": snapshot.text(),
                                 "test": test,
-                                "properties": {},
+                                "properties": properties,
                                 "rules": config.rules.unwrap_or_default()
                             });
                             Engine::analyze(engine, heap, request, stamp, || {
@@ -1051,6 +1049,30 @@ fn lsp_range([start, line, end, column]: [u32; 4]) -> lsp::Range {
         lsp::Position::new(end, column),
     )
 }
+fn is_test_file(root: &Path, path: &Path) -> bool {
+    let java = language_for(path) == Some("java");
+    let source = if java {
+        path.strip_prefix(root).unwrap_or(path)
+    } else {
+        path
+    };
+    let mut components = source.iter().peekable();
+    let mut test = false;
+    while let Some(part) = components.next() {
+        if java && part == "src" {
+            match components.peek().and_then(|value| value.to_str()) {
+                Some("main") => return false,
+                Some("test") => return true,
+                _ => {}
+            }
+        }
+        test |= matches!(part.to_str(), Some("test" | "tests" | "srcTest"));
+    }
+    test || source
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().ends_with("Test.java"))
+}
+
 fn file_limit(config: &Config) -> usize {
     config.max_file_kb.unwrap_or(1024).clamp(1, 8192) as usize * 1024
 }
@@ -1058,6 +1080,21 @@ fn file_limit(config: &Config) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn code_quality_java_source_sets_override_filename_and_ancestor() {
+        let root = Path::new("test/demo");
+        for (name, expected) in [
+            ("app/src/main/java/WidgetTest.java", false),
+            ("app/src/main/java/test/Widget.java", false),
+            ("api/src/test/java/Support.java", true),
+            ("app/src/Widget.java", false),
+            ("tests/Support.java", true),
+            ("WidgetTest.java", true),
+        ] {
+            assert_eq!(is_test_file(root, &root.join(name)), expected, "{name}");
+        }
+    }
+
     #[test]
     fn code_quality_filters_before_launch() {
         let mut config = Config::default();

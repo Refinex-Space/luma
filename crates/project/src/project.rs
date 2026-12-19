@@ -8,6 +8,7 @@ pub mod debounced_delay;
 pub mod debugger;
 pub mod git_store;
 pub mod image_store;
+pub mod java_runtime;
 pub mod lsp_command;
 pub mod lsp_store;
 pub mod manifest_tree;

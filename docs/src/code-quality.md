@@ -55,7 +55,18 @@ This example enables an optional Python rule, changes its parameter, excludes ge
 
 The default bundle handles Java, JavaScript, TypeScript, CSS, Python, Kotlin, Go, PHP and XML. Optional evaluation builds also cover HTML and selected infrastructure templates. See the [tested language matrix](./development/code-quality.md#matrix). Local checks do not include server quality gates, connected profiles or a complete CI scan.
 
-Open the project root containing the aggregator POM or Gradle settings. Luma reads existing project metadata, declared source levels, local classpaths and compiled outputs without running project scripts. **Degraded** means some type-dependent issues may be missing. If appropriate, prepare dependencies and compile with your own trusted tools, then restart the analyzer. No project JDK upgrade is required. The bundled JVM is independent of your build JDK.
+Open the root containing your aggregator POM or Gradle settings. Luma
+uses existing class files and reads Maven dependencies from the local
+repository. It can also read literal Gradle dependencies from the Gradle
+cache. Code Quality never runs build scripts or downloads missing artifacts.
+
+If you see **Degraded**, open the finding for the missing context. For
+`matching JDK 8`, install a project JDK 8 or [map an existing one](./languages/java.md).
+For missing dependencies or compiled classes, prepare dependencies and
+compile the affected modules with your trusted build tools, then reanalyze.
+Maven defaults to `~/.m2/repository`. Set `MAVEN_REPO_LOCAL` in Luma's
+launch environment for another repository. Gradle uses `GRADLE_USER_HOME`
+or `~/.gradle`. Unresolved context can hide type-dependent findings.
 
 ## Troubleshooting
 
@@ -73,4 +84,6 @@ If you see no findings, check workspace trust, file type, scan coverage, active 
 
 在 **Settings → Languages & Tools → Code Quality** 关闭总开关会清除本来源诊断并停止进程。关闭自动检查后仍能手动扫描。上方 JSON 示例给出了文件后缀、排除模式、规则与参数、严重度、防抖、文件大小、扫描数量、堆内存和日志配置。项目设置可共享规则。用户级总开关关闭时项目不能重新启用。规则详情可按用户禁用，过滤菜单可重新开启。删除覆盖项恢复继承值。
 
-Java 请打开多模块工程的根目录。分析器读取已有的构建描述、类路径和编译输出，不自动执行项目脚本。出现 **Degraded** 表示类型信息可能不完整。按项目要求用可信工具准备依赖与编译产物，再重启分析。分析器自带的 JVM 不会改变项目 JDK。组件缺失或损坏时请重新安装完整包，源码开发参见[离线组件构建说明](./development/code-quality-bundle.md#zh)。
+Java 多模块工程请打开包含聚合 POM 或 Gradle 设置的根目录。JDT LS 使用独立的 JDK 25，Sonar 使用内置 Java 21，业务项目可以继续使用 Java 8。若出现 `matching JDK 8`，请检查已安装的 JDK 8 或在[用户设置中登记路径](./languages/java.md)。无需切换全局 `JAVA_HOME`。
+
+代码质量检查只读取已有的项目描述、依赖和编译产物。Maven 默认仓库为 `~/.m2/repository`，可通过启动 Luma 时的 `MAVEN_REPO_LOCAL` 指定其他位置。出现 **Degraded** 表示部分类型相关问题可能漏检。请用项目可信的构建工具准备依赖、编译所需模块后重新分析。组件缺失或损坏时请重新安装完整包，源码开发参见[离线组件构建说明](./development/code-quality-bundle.md#zh)。

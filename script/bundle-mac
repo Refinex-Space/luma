@@ -257,6 +257,7 @@ function sign_app_binaries() {
     fi
 
     python3 script/prepare-code-quality --verify-only --output "$app_path/Contents/Resources/code-quality"
+    python3 script/prepare-code-quality --jdtls-jdk --verify-only --target "$target_triple" --output "$app_path/Contents/Resources/jdtls-jdk"
     bundle_name=$(basename "$app_path")
 
     if [ "$local_install" = true ]; then
@@ -390,6 +391,7 @@ fi
 cp target/${target_triple}/${target_dir}/zed "${app_path}/Contents/MacOS/zed"
 cp target/${target_triple}/${target_dir}/cli "${app_path}/Contents/MacOS/cli"
 python3 script/prepare-code-quality --target "$target_triple" --output "$app_path/Contents/Resources/code-quality"
+python3 script/prepare-code-quality --jdtls-jdk --target "$target_triple" --output "$app_path/Contents/Resources/jdtls-jdk"
 sign_app_binaries
 
 sign_binary "target/$target_triple/release/remote-server"

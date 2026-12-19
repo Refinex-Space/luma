@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the pinned offline code quality bundle with Python 3.8+, curl and JDK 17+."""
+"""Prepare the offline analyzer (requires JDK 17+) or JDT LS JDK with Python 3.8+ and curl."""
 
 import argparse
 import hashlib
@@ -79,9 +79,7 @@ def runtime_path(name, runtime, target):
     return relative
 
 
-def unpack(runtime, archive, root, target):
-    destination = root / runtime
-
+def unpack(runtime, archive, destination, target):
     def write(relative, source, executable):
         path = destination / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -103,9 +101,9 @@ def unpack(runtime, archive, root, target):
                 relative = runtime_path(entry.name, runtime, target)
                 if relative and (entry.isfile() or entry.islnk() or entry.issym()):
                     write(relative, bundle.extractfile(entry), entry.mode & 0o111)
-    executable = "java" if runtime == "jre" else "node"
+    executable = "node" if runtime == "node" else "java"
     binary = destination / "bin" / (executable + (".exe" if windows else ""))
-    license_path = "legal/java.base/LICENSE" if runtime == "jre" else "LICENSE"
+    license_path = "LICENSE" if runtime == "node" else "legal/java.base/LICENSE"
     if not binary.is_file() or not (destination / license_path).is_file():
         raise SystemExit(f"Missing runtime files for {runtime} on {target}")
 
@@ -130,17 +128,29 @@ def bundle_files(root):
             yield path.relative_to(root).as_posix()
 
 
-def validate_output(root):
+def validate_output(root, jdtls_jdk):
     if root.is_symlink() or (root.exists() and not root.is_dir()):
         raise SystemExit(f"Invalid output path {root}")
     if not root.exists() or not any(root.iterdir()):
         return
     manifest = root / "manifest.json"
     if manifest.is_file() and not manifest.is_symlink():
-        files = json.loads(manifest.read_text())["files"]
-        if "bridge.jar" in files and set(bundle_files(root)) <= files.keys():
+        contents = json.loads(manifest.read_text())
+        files = contents["files"]
+        expected = "release" if jdtls_jdk else "bridge.jar"
+        if (("jdk" in contents) == jdtls_jdk and expected in files
+                and set(bundle_files(root)) <= files.keys()):
             return
     raise SystemExit(f"Refusing to replace unrelated output {root}")
+
+
+def write_manifest(root, components=(), **metadata):
+    files = {name: digest(root / name) for name in bundle_files(root)}
+    for component in components:
+        if files[component["output"]] != component["sha256"]:
+            raise SystemExit(f"Modified artifact {component['output']}")
+    manifest = dict(version=1, files=files, **metadata)
+    (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
 def build(args, root, runtimes):
@@ -165,45 +175,81 @@ def build(args, root, runtimes):
     selected = {} if args.local_runtime else runtimes[args.target]
     for runtime, package in selected.items():
         archive = artifact(package["url"], package["sha256"], args.offline)
-        unpack(runtime, archive, root, args.target)
+        unpack(runtime, archive, root / runtime, args.target)
     inventory = dict(components=included, runtimes=selected)
     (licenses / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
-    files = {name: digest(root / name) for name in bundle_files(root)}
-    for component in included:
-        if files[component["output"]] != component["sha256"]:
-            raise SystemExit(f"Modified artifact {component['output']}")
-    manifest = dict(version=1, files=files)
-    (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    write_manifest(root, included)
+
+
+def validate_jdtls_jdk(root, target):
+    # Cross-builds must check the release metadata without running target binaries.
+    architecture, system = target.split("-", 1)
+    system_name = {"apple-darwin": "Darwin", "unknown-linux-gnu": "Linux",
+                   "pc-windows-msvc": "Windows"}[system]
+    for tool in ("java", "javac"):
+        binary = root / "bin" / (tool + ".exe" if system_name == "Windows" else tool)
+        if not binary.is_file() or (system_name != "Windows" and not binary.stat().st_mode & 0o111):
+            raise SystemExit(f"Missing executable {binary}")
+    for name in ("release", "lib/modules", "legal/java.base/LICENSE"):
+        if not (root / name).is_file():
+            raise SystemExit(f"Missing {name} in JDT LS JDK for {target}")
+    release = {}
+    for line in (root / "release").read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition("=")
+        release[key] = value.strip('"')
+    if (release.get("JAVA_VERSION", "").split(".")[0] != "25"
+            or release.get("OS_ARCH") != architecture or release.get("OS_NAME") != system_name):
+        raise SystemExit(f"Expected JDK 25 for {target}")
 
 
 def main():
-    runtimes = json.loads((SOURCES / "runtimes.json").read_text())
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--target", choices=sorted(runtimes), default=host_target())
-    parser.add_argument("--local-runtime", action="store_true", help="Debug only, omit Java and Node")
+    parser.add_argument("--target", help="Target triple (defaults to the host)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--local-runtime", action="store_true", help="Debug only, omit Java and Node")
+    mode.add_argument("--jdtls-jdk", action="store_true", help="Prepare only the JDT LS JDK 25")
     parser.add_argument("--include-experimental", action="store_true",
                         help="Local evaluation only, include HTML, IaC and Text artifacts")
     parser.add_argument("--offline", action="store_true", help="Use only previously verified downloads")
     parser.add_argument("--verify-only", action="store_true", help="Check the installed files against their manifest")
     args = parser.parse_args()
-    if not args.local_runtime and args.target not in runtimes:
-        parser.error(f"Unsupported target {args.target}")
+    if args.jdtls_jdk and args.include_experimental:
+        parser.error("--include-experimental is only available for the code quality bundle")
+    pins = "jdtls-runtimes.json" if args.jdtls_jdk else "runtimes.json"
+    runtimes = json.loads((SOURCES / pins).read_text())
+    use_host = args.target is None
+    if use_host:
+        args.target = host_target()
+    if args.target not in runtimes and not (use_host and args.local_runtime):
+        parser.error(f"Unsupported target {args.target}, choose from {', '.join(sorted(runtimes))}")
     output = args.output.absolute()
-    validate_output(output)
+    validate_output(output, args.jdtls_jdk)
+    bundle = "jdtls-jdk" if args.jdtls_jdk else "code-quality"
     if args.verify_only:
         manifest = json.loads((output / "manifest.json").read_text())
         if manifest["version"] != 1 or set(bundle_files(output)) != manifest["files"].keys():
-            raise SystemExit("Unexpected code quality bundle contents")
+            raise SystemExit(f"Unexpected {bundle} bundle contents")
+        if args.jdtls_jdk:
+            if manifest["jdk"] != runtimes[args.target]:
+                raise SystemExit(f"Unexpected JDT LS JDK pin for {args.target}")
+            validate_jdtls_jdk(output, args.target)
         for name, expected in manifest["files"].items():
             if digest(output / name) != expected:
-                raise SystemExit(f"Code quality file changed after packaging: {name}")
+                raise SystemExit(f"{bundle} file changed after packaging: {name}")
         print(f"Verified {output}")
         return
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
-        root = Path(temp) / "code-quality"
-        build(args, root, runtimes)
+        root = Path(temp) / bundle
+        if args.jdtls_jdk:
+            package = runtimes[args.target]
+            archive = artifact(package["url"], package["sha256"], args.offline)
+            unpack(bundle, archive, root, args.target)
+            validate_jdtls_jdk(root, args.target)
+            write_manifest(root, jdk=package)
+        else:
+            build(args, root, runtimes)
         previous = Path(temp) / "previous"
         if output.exists():
             output.rename(previous)

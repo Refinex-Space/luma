@@ -1,26 +1,53 @@
 ---
 title: Java
-description: "Configure Java language support in Zed, including language servers, formatting, and debugging."
+description: "Configure Java language support in Luma, including language servers, formatting, and debugging."
 ---
 
 # Java
 
-Java language support in Zed is provided by:
+Luma uses these components for Java.
 
 - Zed Java: [zed-extensions/java](https://github.com/zed-extensions/java)
 - Tree-sitter: [tree-sitter/tree-sitter-java](https://github.com/tree-sitter/tree-sitter-java)
 - Language Server: [eclipse-jdtls/eclipse.jdt.ls](https://github.com/eclipse-jdtls/eclipse.jdt.ls)
 
-## Install OpenJDK
+## Java runtimes
 
-You will need to install a Java runtime (OpenJDK).
+Desktop packages include JDK 25 for the Eclipse Java language server (JDT LS).
+Keep the JDK required by your application installed. You can open a Java 8
+project without changing your shell's `JAVA_HOME`. Local Code Quality runs
+separately on its own Java 21 runtime.
 
-- macOS: `brew install openjdk`
-- Ubuntu: `sudo apt-get install openjdk-25-jdk`
-- Windows: `choco install openjdk`
-- Arch Linux: `sudo pacman -S jre-openjdk-headless`
+Install the Java extension, then open the folder with the top-level
+`pom.xml` or `settings.gradle`. Luma detects installed JDKs in standard
+system locations, `~/.jdks`, SDKMAN, asdf and mise, and from host variables
+such as `JAVA_HOME`, `JAVA_8_HOME` and `JAVA_17_HOME`. It maps their versions
+to JDT LS project runtimes. Your build still uses its own toolchain.
 
-Or manually download and install [OpenJDK 25](https://jdk.java.net/25/).
+For a JDK in a custom location, set the project runtime once in **user**
+settings. Both JDT LS and Code Quality can then find it. Use the JDK home
+containing `bin/java` and `bin/javac` (usually `Contents/Home` on macOS).
+
+```json [settings]
+{
+  "lsp": {
+    "jdtls": {
+      "initialization_options": {
+        "settings": {
+          "java": {
+            "configuration": {
+              "runtimes": [
+                { "name": "JavaSE-1.8", "path": "/path/to/jdk8" },
+                { "name": "JavaSE-17", "path": "/path/to/jdk17" }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
 
 ## Extension Install
 
@@ -28,24 +55,26 @@ You can install by opening {#action zed::Extensions}({#kb zed::Extensions}) and 
 
 ## Quick start and configuration
 
-For the majority of users, Java support should work out of the box.
-
-- It is generally recommended to open projects with the Zed-project root at the Java project root folder (where you would commonly have your `pom.xml` or `build.gradle` file).
-
-- By default the extension will download and run the latest official version of JDTLS for you, but this requires Java version 25 to be available on your system via either the `$JAVA_HOME` environment variable or as a `java(.exe)` executable on your `$PATH`. If your project requires a lower Java version in the environment, you can specify a different JDK to use for running JDTLS via the `java_home` configuration option.
+The Java extension may download JDT LS and its support tools on first use.
+Luma selects a complete JDK 25 from the user-level
+`lsp.jdtls.settings.java_home`, the desktop package, then installed JDKs.
+A worktree cannot override the launch JDK with `java_home`. For source builds,
+[prepare the runtime](../development/code-quality-bundle.md#prepare) or install
+JDK 25. If startup fails, check that your custom launcher honors `JAVA_HOME`
+and does not hard-code a different Java executable.
 
 - You can provide a **custom launch script for JDTLS**, by adding an executable named `jdtls` (or `jdtls.bat` on Windows) to your `$PATH` environment variable. If this is present, the extension will skip downloading and launching a managed instance and use the one from the environment.
 
 - To support [Lombok](https://projectlombok.org/), the lombok-jar must be downloaded and registered as a Java-Agent when launching JDTLS. By default the extension automatically takes care of that, but in case you don't want that you can set the `lombok_support` configuration-option to `false`.
 
-Here is a common `settings.json` including the above mentioned configurations:
+To override the bundled JDK, use these user settings.
 
 ```jsonc
 {
   "lsp": {
     "jdtls": {
       "settings": {
-        "java_home": "/path/to/your/JDK25+",
+        "java_home": "/path/to/your/JDK25",
         "lombok_support": true,
       },
     },
@@ -86,77 +115,73 @@ There is a fairly straightforward fix that you can apply to make it work on Wind
 
 ## Advanced Configuration/JDTLS initialization Options
 
-JDTLS provides many configuration options that can be passed via the `initialize` LSP-request. The extension will pass the JSON-object from `lsp.jdtls.settings.initialization_options` in your settings on to JDTLS. Please refer to the [JDTLS Configuration Wiki Page](https://github.com/eclipse-jdtls/eclipse.jdt.ls/wiki/Running-the-JAVA-LS-server-from-the-command-line#initialize-request) for the available options and values. Below is an example `settings.json` that would pass on the example configuration from the above wiki page to JDTLS:
+JDTLS provides many configuration options that can be passed via the `initialize` LSP-request. The extension will pass the JSON-object from `lsp.jdtls.initialization_options` in your settings on to JDTLS. Please refer to the [JDTLS Configuration Wiki Page](https://github.com/eclipse-jdtls/eclipse.jdt.ls/wiki/Running-the-JAVA-LS-server-from-the-command-line#initialize-request) for the available options and values. Below is an example `settings.json` that would pass on the example configuration from the above wiki page to JDTLS:
 
 ```jsonc
 {
   "lsp": {
     "jdtls": {
-      "settings": {
-        // this will be sent to JDTLS as initializationOptions:
-        "initialization_options": {
-          "bundles": [],
-          // use this if your zed project root folder is not the same as the java project root:
-          "workspaceFolders": ["file:///home/snjeza/Project"],
-          "settings": {
-            "java": {
-              "home": "/usr/local/jdk-9.0.1",
-              "errors": {
-                "incompleteClasspath": {
-                  "severity": "warning",
-                },
+      "initialization_options": {
+        "bundles": [],
+        // use this if your zed project root folder is not the same as the java project root:
+        "workspaceFolders": ["file:///home/snjeza/Project"],
+        "settings": {
+          "java": {
+            "errors": {
+              "incompleteClasspath": {
+                "severity": "warning",
               },
-              "configuration": {
-                "updateBuildConfiguration": "interactive",
-                "maven": {
-                  "userSettings": null,
-                },
+            },
+            "configuration": {
+              "updateBuildConfiguration": "interactive",
+              "maven": {
+                "userSettings": null,
               },
-              "import": {
-                "gradle": {
-                  "enabled": true,
-                },
-                "maven": {
-                  "enabled": true,
-                },
-                "exclusions": [
-                  "**/node_modules/**",
-                  "**/.metadata/**",
-                  "**/archetype-resources/**",
-                  "**/META-INF/maven/**",
-                  "/**/test/**",
-                ],
-              },
-              "referencesCodeLens": {
-                "enabled": false,
-              },
-              "signatureHelp": {
-                "enabled": false,
-              },
-              "implementationCodeLens": "all",
-              "format": {
+            },
+            "import": {
+              "gradle": {
                 "enabled": true,
               },
-              "saveActions": {
-                "organizeImports": false,
+              "maven": {
+                "enabled": true,
               },
-              "contentProvider": {
-                "preferred": null,
-              },
-              "autobuild": {
-                "enabled": false,
-              },
-              "completion": {
-                "favoriteStaticMembers": [
-                  "org.junit.Assert.*",
-                  "org.junit.Assume.*",
-                  "org.junit.jupiter.api.Assertions.*",
-                  "org.junit.jupiter.api.Assumptions.*",
-                  "org.junit.jupiter.api.DynamicContainer.*",
-                  "org.junit.jupiter.api.DynamicTest.*",
-                ],
-                "importOrder": ["java", "javax", "com", "org"],
-              },
+              "exclusions": [
+                "**/node_modules/**",
+                "**/.metadata/**",
+                "**/archetype-resources/**",
+                "**/META-INF/maven/**",
+                "/**/test/**",
+              ],
+            },
+            "referencesCodeLens": {
+              "enabled": false,
+            },
+            "signatureHelp": {
+              "enabled": false,
+            },
+            "implementationCodeLens": "all",
+            "format": {
+              "enabled": true,
+            },
+            "saveActions": {
+              "organizeImports": false,
+            },
+            "contentProvider": {
+              "preferred": null,
+            },
+            "autobuild": {
+              "enabled": false,
+            },
+            "completion": {
+              "favoriteStaticMembers": [
+                "org.junit.Assert.*",
+                "org.junit.Assume.*",
+                "org.junit.jupiter.api.Assertions.*",
+                "org.junit.jupiter.api.Assumptions.*",
+                "org.junit.jupiter.api.DynamicContainer.*",
+                "org.junit.jupiter.api.DynamicTest.*",
+              ],
+              "importOrder": ["java", "javax", "com", "org"],
             },
           },
         },

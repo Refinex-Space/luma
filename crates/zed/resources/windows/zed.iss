@@ -52,6 +52,7 @@ Type: filesandordirs; Name: "{app}\updates"
 ; Delete newer files which may not have been added by the initial installation
 Type: filesandordirs; Name: "{app}\x64"
 Type: filesandordirs; Name: "{app}\arm64"
+Type: filesandordirs; Name: "{app}\jdtls-jdk"
 
 
 [Tasks]
@@ -67,6 +68,7 @@ Name: "{app}"; AfterInstall: DisableAppDirInheritance
 [Files]
 Source: "{#ResourcesDir}\{#AppExeName}.exe"; DestDir: "{code:GetInstallDir}"; Flags: ignoreversion
 Source: "{#ResourcesDir}\code-quality\*"; DestDir: "{code:GetInstallDir}\code-quality"; Flags: ignoreversion recursesubdirs
+Source: "{#ResourcesDir}\jdtls-jdk\*"; DestDir: "{code:GetInstallDir}\jdtls-jdk"; Flags: ignoreversion recursesubdirs
 Source: "{#ResourcesDir}\bin\*"; DestDir: "{code:GetInstallDir}\bin"; Flags: ignoreversion
 Source: "{#ResourcesDir}\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#ResourcesDir}\appx\*"; DestDir: "{app}\appx";  BeforeInstall: RemoveAppxPackage; AfterInstall: AddAppxPackage; Flags: ignoreversion; Check: IsWindows11OrLater

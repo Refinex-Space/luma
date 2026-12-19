@@ -405,6 +405,10 @@ python "$PSScriptRoot\prepare-code-quality" --target $target --output "$innoDir\
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to prepare the code quality bundle"
 }
+python "$PSScriptRoot\prepare-code-quality" --jdtls-jdk --target $target --output "$innoDir\jdtls-jdk"
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to prepare the JDT LS JDK"
+}
 BuildInstaller
 
 if($env:CI) {

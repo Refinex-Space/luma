@@ -31,6 +31,7 @@ use self::document_links::DocumentLinksData;
 use self::document_symbols::DocumentSymbolsData;
 use self::dynamic_registration::DynamicRegistrations;
 use self::inlay_hints::BufferInlayHints;
+use crate::java_runtime::{self, JDTLS, JavaHomes};
 use crate::{
     CodeAction, Completion, CompletionDisplayOptions, CompletionResponse, CompletionSource,
     CoreCompletion, Hover, InlayHint, InlayId, LocationLink, LspAction, LspPullDiagnostics,
@@ -402,6 +403,16 @@ pub struct LocalLspStore {
     _background_diagnostics_worker: Shared<Task<()>>,
 }
 
+async fn wait_for_worktree_trust(mut receiver: watch::Receiver<bool>) -> Result<()> {
+    while !*receiver.borrow() {
+        receiver
+            .recv()
+            .await
+            .context("Worktree removed before it was trusted")?;
+    }
+    Ok(())
+}
+
 fn workspace_folder_uri(worktree: &Worktree, path: &RelPath) -> Option<Uri> {
     if !worktree.entry_for_path(path)?.is_dir() {
         return None;
@@ -660,6 +671,21 @@ impl LocalLspStore {
                         _ => {}
                     }
 
+                    if adapter.name == JDTLS
+                        && let Some(options) = initialization_options
+                            .get_or_insert_with(|| serde_json::json!({}))
+                            .as_object_mut()
+                        && let Some(runtimes) =
+                            workspace_config.pointer("/java/configuration/runtimes")
+                    {
+                        java_runtime::copy_runtimes(
+                            options
+                                .entry("settings")
+                                .or_insert_with(|| serde_json::json!({})),
+                            runtimes,
+                        );
+                    }
+
                     let initialization_params = cx.update(|cx| {
                         let mut params = language_server.default_initialize_params(
                             pull_diagnostics,
@@ -779,39 +805,24 @@ impl LocalLspStore {
         adapter: Arc<CachedLspAdapter>,
         settings: Arc<LspSettings>,
         toolchain: Option<Toolchain>,
-        delegate: Arc<dyn LspAdapterDelegate>,
+        delegate: Arc<LocalLspAdapterDelegate>,
         allow_binary_download: bool,
         wait_until_worktree_trust: Option<watch::Receiver<bool>>,
         cx: &mut App,
     ) -> Task<Result<LanguageServerBinary>> {
+        let java_homes = (adapter.name == JDTLS).then(|| JavaHomes::for_user(cx));
         if let Some(settings) = &settings.binary
             && let Some(path) = settings.path.as_ref().map(PathBuf::from)
         {
             let settings = settings.clone();
             return cx.background_spawn(async move {
-                if let Some(mut wait_until_worktree_trust) = wait_until_worktree_trust {
-                    let already_trusted =  *wait_until_worktree_trust.borrow();
-                    if !already_trusted {
-                        log::info!(
-                            "Waiting for worktree {worktree_abs_path:?} to be trusted, before starting language server {}",
-                            adapter.name(),
-                        );
-                        while let Some(worktree_trusted) = wait_until_worktree_trust.recv().await {
-                            if worktree_trusted {
-                                break;
-                            }
-                        }
-                        log::info!(
-                            "Worktree {worktree_abs_path:?} is trusted, starting language server {}",
-                            adapter.name(),
-                        );
-                    }
+                if let Some(receiver) = wait_until_worktree_trust {
+                    wait_for_worktree_trust(receiver).await?;
                     delegate.update_status(adapter.name(), BinaryStatus::Starting);
                 }
                 let mut env = delegate.shell_env().await;
                 env.extend(settings.env.unwrap_or_default());
-
-                Ok(LanguageServerBinary {
+                let mut binary = LanguageServerBinary {
                     path: delegate.resolve_relative_path(path),
                     env: Some(env),
                     arguments: settings
@@ -820,7 +831,13 @@ impl LocalLspStore {
                         .iter()
                         .map(Into::into)
                         .collect(),
-                })
+                };
+                if let Some(homes) = java_homes {
+                    homes
+                        .discover(&worktree_abs_path)
+                        .configure_binary(&mut binary)?;
+                }
+                Ok(binary)
             });
         }
 
@@ -828,27 +845,10 @@ impl LocalLspStore {
         if !adapter.adapter.is_extension() && self.languages.has_fake_lsp_server(&adapter.name) {
             let language_server_name = adapter.name.clone();
             return cx.spawn(async move |_| {
-                if let Some(mut wait_until_worktree_trust) = wait_until_worktree_trust {
-                    let already_trusted = *wait_until_worktree_trust.borrow();
-                    if !already_trusted {
-                        log::info!(
-                            "Waiting for worktree {worktree_abs_path:?} to be trusted, before starting language server {language_server_name}",
-                        );
-                        while let Some(worktree_trusted) = wait_until_worktree_trust.recv().await {
-                            if worktree_trusted {
-                                break;
-                            }
-                        }
-                        log::info!(
-                            "Worktree {worktree_abs_path:?} is trusted, starting language server {language_server_name}",
-                        );
-                    }
-                    delegate.update_status(
-                        language_server_name.clone(),
-                        BinaryStatus::Starting,
-                    );
+                if let Some(receiver) = wait_until_worktree_trust {
+                    wait_for_worktree_trust(receiver).await?;
+                    delegate.update_status(language_server_name.clone(), BinaryStatus::Starting);
                 }
-
                 Ok(LanguageServerBinary {
                     path: PathBuf::from(format!("/fake/lsp/{language_server_name}")),
                     arguments: Vec::new(),
@@ -879,25 +879,20 @@ impl LocalLspStore {
         };
 
         cx.spawn(async move |cx| {
-            if let Some(mut wait_until_worktree_trust) = wait_until_worktree_trust {
-                let already_trusted = *wait_until_worktree_trust.borrow();
-                if !already_trusted {
-                    log::info!(
-                        "Waiting for worktree {worktree_abs_path:?} to be trusted, \
-                        before starting language server {}",
-                        adapter.name(),
-                    );
-                    while let Some(worktree_trusted) = wait_until_worktree_trust.recv().await {
-                        if worktree_trusted {
-                            break;
-                        }
-                    }
-                    log::info!(
-                        "Worktree {worktree_abs_path:?} is trusted, starting language server {}",
-                        adapter.name(),
-                    );
-                }
+            if let Some(receiver) = wait_until_worktree_trust {
+                wait_for_worktree_trust(receiver).await?;
+                delegate.update_status(adapter.name(), BinaryStatus::Starting);
             }
+            let mut delegate = delegate;
+            let installations = if let Some(homes) = java_homes {
+                let installations = cx
+                    .background_spawn(async move { homes.discover(&worktree_abs_path) })
+                    .await;
+                delegate = delegate.for_jdtls(installations.launcher()?).await?;
+                Some(installations)
+            } else {
+                None
+            };
 
             let (existing_binary, maybe_download_binary) = adapter
                 .clone()
@@ -943,6 +938,9 @@ impl LocalLspStore {
             }
 
             binary.env = Some(shell_env);
+            if let Some(installations) = installations {
+                installations.configure_binary(&mut binary)?;
+            }
             Ok(binary)
         })
     }
@@ -4811,6 +4809,14 @@ impl LocalLspStore {
             }
         }
 
+        if adapter.name() == JDTLS {
+            let root = delegate.worktree_root_path().to_path_buf();
+            let homes = cx.update(|cx| JavaHomes::for_user(cx));
+            let installations = cx
+                .background_spawn(async move { homes.discover(&root) })
+                .await;
+            installations.merge_runtimes(&mut workspace_config);
+        }
         Ok(workspace_config)
     }
 
@@ -17433,6 +17439,7 @@ pub fn language_server_settings_for<'a>(
     ProjectSettings::get(Some(location), cx).lsp.get(language)
 }
 
+#[derive(Clone)]
 pub struct LocalLspAdapterDelegate {
     lsp_store: WeakEntity<LspStore>,
     worktree: worktree::Snapshot,
@@ -17444,6 +17451,14 @@ pub struct LocalLspAdapterDelegate {
 }
 
 impl LocalLspAdapterDelegate {
+    async fn for_jdtls(mut self: Arc<Self>, home: &Path) -> Result<Arc<Self>> {
+        let mut environment = self.shell_env().await;
+        java_runtime::configure_environment(&mut environment, home)?;
+        // Multiple adapters can share this delegate. Only JDT LS sees the launch VM.
+        Arc::make_mut(&mut self).load_shell_env_task = Task::ready(Some(environment)).shared();
+        Ok(self)
+    }
+
     pub fn new(
         language_registry: Arc<LanguageRegistry>,
         environment: &Entity<ProjectEnvironment>,
@@ -17981,6 +17996,79 @@ mod tests {
     use gpui::TestAppContext;
     use settings::SettingsStore;
     use text::Point;
+
+    #[test]
+    fn java_runtime_closed_trust_channel_does_not_start_server() {
+        let (sender, receiver) = postage::watch::channel::<bool>();
+        drop(sender);
+        assert!(smol::block_on(super::wait_for_worktree_trust(receiver)).is_err());
+    }
+
+    #[gpui::test]
+    async fn java_runtime_isolated_extension_lookup(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary JDK directory");
+        let launcher =
+            java_runtime::tests::jdk(&directory.path().join("jdk 25"), "25.0.5").expect("JDK 25");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("real workspace for discovery");
+        let old = java_runtime::tests::jdk(&directory.path().join("jdk 8"), "1.8.0_514")
+            .expect("project JDK");
+        cx.update(|cx| {
+            let mut store = SettingsStore::test(cx);
+            let user = serde_json::json!({"lsp":{"jdtls":{
+                "settings": {"java_home": launcher},
+                "initialization_options": {"settings":{"java":{"configuration":{"runtimes":[
+                    {"name":"JavaSE-1.8","path":old}
+                ]}}}}
+            }}});
+            store
+                .set_user_settings(&user.to_string(), cx)
+                .result()
+                .expect("user settings");
+            cx.set_global(store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(&workspace, serde_json::json!({"pom.xml": "<project/>"}))
+            .await;
+        let project = Project::test(fs, [workspace.as_path()], cx).await;
+        let (tree, store) = project.read_with(cx, |project, cx| {
+            (
+                project.worktrees(cx).next().expect("worktree"),
+                project.lsp_store(),
+            )
+        });
+        let mut delegate = store.update(cx, |store, cx| {
+            LocalLspAdapterDelegate::from_local_lsp(store.as_local().expect("local"), &tree, cx)
+        });
+        let original = HashMap::from_iter([
+            ("JAVA_HOME".to_owned(), old.display().to_string()),
+            ("PATH".to_owned(), old.join("bin").display().to_string()),
+        ]);
+        Arc::make_mut(&mut delegate).load_shell_env_task =
+            Task::ready(Some(original.clone())).shared();
+        let homes = cx.update(|cx| JavaHomes::for_user(cx)).discover(&workspace);
+        let scoped = delegate
+            .clone()
+            .for_jdtls(homes.launcher().expect("launcher"))
+            .await
+            .expect("server delegate");
+        let java = format!("java{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(
+            scoped.which(java.as_ref()).await,
+            Some(launcher.join("bin").join(&java))
+        );
+        assert_eq!(
+            delegate.which(java.as_ref()).await,
+            Some(old.join("bin").join(&java))
+        );
+        assert_eq!(delegate.shell_env().await, original);
+        let mut options = serde_json::json!({});
+        homes.merge_runtimes(&mut options);
+        assert_eq!(
+            options.pointer("/java/configuration/runtimes/0/path"),
+            Some(&serde_json::json!(old))
+        );
+    }
 
     #[gpui::test]
     fn test_inlay_hint_server_removal_retires_ids_and_resolves(cx: &mut TestAppContext) {
