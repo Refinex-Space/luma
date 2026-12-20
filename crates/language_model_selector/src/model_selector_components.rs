@@ -266,7 +266,7 @@ impl RenderOnce for ModelSelectorListItem {
                 )
             });
 
-        div().px_1().child(
+        div().px_1().py(px(1.)).child(
             h_flex()
                 .id(index)
                 .debug_selector(|| format!("selector-row-{index}"))
@@ -281,6 +281,9 @@ impl RenderOnce for ModelSelectorListItem {
                 .px_2()
                 .py_1()
                 .gap_2()
+                .when(self.is_selected && !self.is_focused, |row| {
+                    row.bg(colors.ghost_element_selected.opacity(0.65))
+                })
                 .when(self.is_focused, |this| {
                     this.aria_active_descendant()
                         .bg(colors.ghost_element_selected)

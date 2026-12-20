@@ -41,10 +41,7 @@ use command_palette_hooks::CommandPaletteFilter;
 use editor::{Editor, scroll::Autoscroll};
 use feature_flags::FeatureFlagAppExt as _;
 use fs::Fs;
-use gpui::{
-    Action, App, Context, Entity, ImageSource, ReadGlobal as _, Resource, SharedString, SharedUri,
-    TaskExt, Window, actions,
-};
+use gpui::{Action, App, Context, Entity, ReadGlobal as _, SharedString, TaskExt, Window, actions};
 use language::{
     LanguageRegistry,
     language_settings::{AllLanguageSettings, EditPredictionProvider},
@@ -90,33 +87,6 @@ pub use thread_import::{
 };
 pub use zed_actions::agent::CycleFavoriteModels;
 pub use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, SwitchWorktree};
-
-pub(crate) fn resolve_agent_image(
-    dest_url: &str,
-    worktree_roots: &[PathBuf],
-) -> Option<ImageSource> {
-    if dest_url.starts_with("http://") || dest_url.starts_with("https://") {
-        return Some(ImageSource::Resource(Resource::Uri(SharedUri::from(
-            dest_url.to_string(),
-        ))));
-    }
-
-    let path = Path::new(dest_url);
-    if path.is_absolute() && path.exists() {
-        return Some(ImageSource::Resource(Resource::Path(Arc::from(path))));
-    }
-
-    for root in worktree_roots {
-        let absolute_path = root.join(dest_url);
-        if absolute_path.exists() {
-            return Some(ImageSource::Resource(Resource::Path(Arc::from(
-                absolute_path.as_path(),
-            ))));
-        }
-    }
-
-    None
-}
 
 pub(crate) fn project_path_for_file_link(
     project: &Project,

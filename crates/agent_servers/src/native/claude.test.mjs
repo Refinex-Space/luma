@@ -933,3 +933,21 @@ test("sensitive instructions in question or schema text never ask for a plaintex
   turn.finish();
   await turn.done;
 });
+
+test("Claude history preserves user image and text without leaking bytes to raw diagnostics", async context => {
+  const { open, sdk } = fixture(context);
+  const session_id = randomUUID();
+  sdk.getSessionMessages = async () => [
+    { type:"user", session_id, uuid:randomUUID(), message:{content:[
+      {type:"image",source:{type:"base64",media_type:"image/png",data:"AQID"}},
+      {type:"text",text:"caption"},
+    ]} },
+  ];
+  const driver = await open({ sessionId:session_id });
+  assert.deepEqual(driver.history[0].content, [
+    {type:"image",mimeType:"image/png",data:"AQID"},
+    {type:"text",text:"caption"},
+  ]);
+  assert(!JSON.stringify(driver.history[0].raw ?? {}).includes("AQID"));
+  await driver.close();
+});

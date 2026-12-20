@@ -26,7 +26,11 @@ fn launch(scenario: &str) -> Result<launch::Launch> {
     })
 }
 
-async fn open(scenario: &str, resume: bool, fork: bool) -> Result<(runtime::Driver, SessionInfo)> {
+pub(super) async fn open(
+    scenario: &str,
+    resume: bool,
+    fork: bool,
+) -> Result<(runtime::Driver, SessionInfo)> {
     runtime::Driver::open(
         NativeProvider::Codex,
         launch(scenario)?,
@@ -103,7 +107,15 @@ fn capabilities_follow_the_selected_model() -> Result<()> {
         assert!(toggle("fast", acp::SessionConfigOptionValue::boolean(true)).is_err());
         assert!(toggle("sandbox", modes("danger-full-access")).is_err());
         assert!(Input::from_blocks(&[image], &config).is_err());
-        assert_eq!(config.config_options().len(), 2);
+        // The permissions picker is session-local. No sandbox option can
+        // be restored silently from saved model picker settings.
+        assert!(toggle("sandbox", modes("workspace-write")).is_err());
+        let options = config.config_options();
+        assert_eq!(options.len(), 1);
+        assert_eq!(
+            options.first().expect("model option").config_id.0.as_ref(),
+            "model"
+        );
         Ok(())
     })
 }
@@ -398,6 +410,25 @@ fn extension_data_is_bounded_and_authentication_fields_are_removed() {
 }
 
 #[test]
+fn image_bytes_do_not_enter_the_diagnostic_window() {
+    let log = domain::Journal::new(NativeProvider::Codex, "pictures".into());
+    for frame in [
+        json!({"type":"userMessage","content":[{"type":"image","url":"data:image/png;base64,sensitive"}]}),
+        json!({"type":"imageGeneration","id":"img","result":"sensitive"}),
+        json!({"type":"mcpToolCall","result":{"content":[{"type":"image","data":"sensitive"}]}}),
+        json!({"type":"dynamicToolCall","contentItems":[{"type":"inputImage","imageUrl":"sensitive"}]}),
+    ] {
+        log.record(Some("test"), &frame);
+    }
+    let events = log.snapshot();
+    assert_eq!(events.len(), 4);
+    for event in events {
+        assert!(!event.payload.to_string().contains("sensitive"));
+        assert!(event.payload["type"].is_string());
+    }
+}
+
+#[test]
 fn codex_fast_mode_recognizes_the_priority_tier() {
     let item = json!({"id":"test","serviceTiers":[{"id":"priority"}]});
     assert!(codex::model(item).expect("model").fast);
@@ -627,10 +658,9 @@ fn revised_codex_items_replace_the_draft_and_update_file_approval_targets() -> R
     Ok(())
 }
 
-#[gpui::test]
-async fn close_drains_the_owned_host_and_corrections_replace_keyed_text(
+pub(super) async fn trusted_fixture_project(
     cx: &mut gpui::TestAppContext,
-) {
+) -> (Entity<Project>, PathList, launch::Trust) {
     use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
     let fs = crate::e2e_tests::init_test(cx).await;
     let root = util::path!("/project");
@@ -655,6 +685,14 @@ async fn close_drains_the_owned_host_and_corrections_replace_keyed_text(
             });
         launch::Trust::new(&project, &dirs, cx).expect("lease")
     });
+    (project, dirs, trust)
+}
+
+#[gpui::test]
+async fn close_drains_the_owned_host_and_corrections_replace_keyed_text(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (project, dirs, trust) = trusted_fixture_project(cx).await;
     let dir = tempfile::tempdir().expect("temp");
     let marker = dir.path().join("closed");
     let script = r#"
@@ -690,6 +728,7 @@ async fn close_drains_the_owned_host_and_corrections_replace_keyed_text(
     let thread = cx
         .update(|cx| connection.attach(project, dirs, None, id.clone(), trust, driver, info, cx))
         .expect("attach");
+    cx.update(|cx| assert_eq!(NativeProvider::Claude.status(cx).connected, 1));
     thread.update(cx, |thread, cx| {
         Event::Text {
             id: Some("msg".into()),
@@ -714,6 +753,7 @@ async fn close_drains_the_owned_host_and_corrections_replace_keyed_text(
     cx.update(|cx| connection.close_session(&id, cx))
         .await
         .expect("close");
+    cx.update(|cx| assert_eq!(NativeProvider::Claude.status(cx).connected, 0));
     assert_eq!(
         std::fs::read_to_string(marker)
             .expect("SDK host should have finished closing before release"),
@@ -798,4 +838,332 @@ fn changed_patch_invalidates_the_old_permission_ticket_before_reply() -> Result<
             Err(anyhow!("Patch request did not settle"))
         },
     ))
+}
+
+#[test]
+fn codex_recovers_missing_completion_and_keeps_an_active_followup() -> Result<()> {
+    smol::block_on(smol::future::or(
+        async {
+            for scenario in ["settle", "active"] {
+                let (driver, info) = open(scenario, false, false).await?;
+                let config = Config::new(NativeProvider::Codex, info);
+                let (commands, receiver) = async_channel::bounded(8);
+                let (updates, incoming) = async_channel::bounded(16);
+                let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+                for index in 0..if scenario == "settle" { 3 } else { 1 } {
+                    let (reply, done) = oneshot::channel();
+                    let input = Input::from_blocks(
+                        &[
+                            acp::ContentBlock::Image(acp::ImageContent::new("AQ==", "image/png")),
+                            acp::ContentBlock::Text(acp::TextContent::new("question")),
+                        ],
+                        &config,
+                    )?;
+                    commands.send(Command::Prompt { input, reply }).await?;
+                    let mut text = String::new();
+                    let mut phases = Vec::new();
+                    let mut plan_changed = false;
+                    let mut saw_quota = false;
+                    loop {
+                        match incoming.recv().await? {
+                            Update::Progress(progress) => phases.push(progress),
+                            Update::Plan(plan) => {
+                                assert_eq!(plan.as_deref(), Some("pro"));
+                                plan_changed = true;
+                            }
+                            Update::Quota(quota) => {
+                                assert_eq!(
+                                    quota.plan.as_deref(),
+                                    Some(if index == 0 { "plus" } else { "pro" })
+                                );
+                                assert_eq!(
+                                    quota.windows.len(),
+                                    1,
+                                    "do not retain another plan's quota"
+                                );
+                                saw_quota = true;
+                            }
+                            Update::Event(Event::Text { text: delta, .. }) => text.push_str(&delta),
+                            Update::Settled(response, result) => {
+                                assert!(response.send(result).is_ok());
+                                break;
+                            }
+                            Update::Ask(..) | Update::Rejected(..) => {
+                                anyhow::bail!("unexpected request")
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(plan_changed, index == 1);
+                    assert_eq!(saw_quota, scenario == "settle");
+                    let mut expected = vec![Some(acp_thread::TurnProgress::Finalizing)];
+                    if scenario == "active" {
+                        expected.extend([
+                            Some(acp_thread::TurnProgress::RunningHook),
+                            Some(acp_thread::TurnProgress::Finalizing),
+                            Some(acp_thread::TurnProgress::Reconnecting),
+                            None,
+                        ]);
+                    }
+                    assert_eq!(phases, expected);
+                    assert_eq!(
+                        text,
+                        if scenario == "settle" {
+                            "done"
+                        } else {
+                            "donecontinued"
+                        }
+                    );
+                    match index {
+                        0 => assert_eq!(done.await??, v1::StopReason::EndTurn),
+                        1 => assert_eq!(done.await??, v1::StopReason::Cancelled),
+                        _ => assert!(done.await?.is_err()),
+                    }
+                }
+                commands.close();
+                worker.await?;
+            }
+            Ok(())
+        },
+        async {
+            executor().timer(Duration::from_secs(10)).await;
+            Err(anyhow!("Native final answer never settled"))
+        },
+    ))
+}
+
+#[test]
+fn codex_quota_keeps_distinct_windows_and_ignores_other_buckets() {
+    let mut limits = codex::RateLimits::default();
+    let first = limits.update(&json!({"limitId":"codex","primary":{"windowDurationMins":300,"usedPercent":26,"resetsAt":123}})).expect("first update");
+    assert_eq!(first.len(), 1);
+    assert!(
+        limits
+            .update(&json!({"limitId":"another","primary":{"usedPercent":60}}))
+            .is_none()
+    );
+    let updated = limits
+        .update(&json!({"secondary":{"windowDurationMins":10080,"usedPercent":42}}))
+        .expect("second update");
+    let values = updated
+        .iter()
+        .map(|window| {
+            (
+                window.duration_seconds,
+                window.used_percent,
+                window.resets_at,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        values,
+        [(Some(18000), 26., Some(123)), (Some(604800), 42., None)]
+    );
+    for invalid in [
+        json!({"primary":{"usedPercent":110}}),
+        json!({"primary":{"usedPercent":-5}}),
+        json!({"secondary":null}),
+    ] {
+        assert!(limits.update(&invalid).is_none());
+    }
+}
+
+#[test]
+fn stalled_status_probe_does_not_tear_down_the_native_turn() -> Result<()> {
+    smol::block_on(async {
+        let mut wire = wire::Wire::spawn(launch("slow-read")?)?;
+        codex::initialize(&mut wire, "test").await?;
+        let mut watch = codex::CompletionWatch::default();
+        watch.poll(&mut wire, "thread-1").await?;
+        // Drive the deadline path directly without waiting for a wall-clock timeout.
+        watch.poll(&mut wire, "thread-1").await?;
+        assert!(watch.deadline().is_some());
+        assert!(codex::account(&mut wire).await.is_ok());
+        wire.shutdown().await;
+        Ok(())
+    })
+}
+
+#[gpui::test]
+async fn native_stop_waits_for_interrupt_before_followup(cx: &mut gpui::TestAppContext) {
+    let (project, dirs, trust) = trusted_fixture_project(cx).await;
+    let (driver, info) = open("delayed-stop", false, false).await.expect("driver");
+    let provider = NativeProvider::Codex;
+    let connection = Rc::new(Connection {
+        provider,
+        auth: Vec::new(),
+        project: project.downgrade(),
+        sessions: RefCell::default(),
+        opening: Rc::default(),
+        closed: Cell::new(false),
+    });
+    let id = provider.session_key(&info.session_id).expect("key");
+    let thread = cx
+        .update(|cx| connection.attach(project, dirs, None, id.clone(), trust, driver, info, cx))
+        .expect("attach");
+    let first = thread.update(cx, |thread, cx| thread.send_raw("question", cx));
+    cx.run_until_parked();
+    let stop = thread.update(cx, |thread, cx| thread.cancel(cx));
+    assert_eq!(
+        thread.read_with(cx, |thread, _| thread.status()),
+        acp_thread::ThreadStatus::Generating
+    );
+    let second = thread.update(cx, |thread, cx| thread.send_raw("followup", cx));
+    stop.await.expect("interrupt");
+    assert_eq!(
+        first
+            .await
+            .expect("first turn")
+            .expect("receipt")
+            .stop_reason,
+        v1::StopReason::Cancelled
+    );
+    assert_eq!(
+        second
+            .await
+            .expect("followup")
+            .expect("receipt")
+            .stop_reason,
+        v1::StopReason::EndTurn
+    );
+    assert_eq!(
+        thread.read_with(cx, |thread, _| thread.status()),
+        acp_thread::ThreadStatus::Idle
+    );
+    assert_eq!(
+        thread.read_with(cx, |thread, _| thread.turn_progress()),
+        None
+    );
+    cx.update(|cx| connection.close_session(&id, cx))
+        .await
+        .expect("close");
+}
+
+#[cfg(all(target_os = "macos", feature = "e2e"))]
+mod codex_hooks;
+
+#[cfg(unix)]
+fn mask_child_signal(command: &mut Process) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: Only the child mask changes. This reproduces a dispatch queue
+    // worker without altering signals for other threads in the test process.
+    unsafe {
+        command.pre_exec(|| {
+            let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            if libc::sigemptyset(mask.as_mut_ptr()) != 0
+                || libc::sigaddset(mask.as_mut_ptr(), libc::SIGCHLD) != 0
+                || libc::sigprocmask(libc::SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn native_runtime_can_receive_child_exit_notifications() -> Result<()> {
+    const MARKER: &str = "LUMA_TEST_HOOK_SIGNAL_MASK";
+    if std::env::var_os(MARKER).is_some() {
+        let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: pthread_sigmask initializes the output set on success.
+        let blocked = unsafe {
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), mask.as_mut_ptr()),
+                0
+            );
+            libc::sigismember(mask.as_ptr(), libc::SIGCHLD)
+        };
+        std::fs::write("mask", blocked.to_string())?;
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut fixture = launch("unused")?;
+    let mut command = Process::new(std::env::current_exe()?);
+    command
+        .current_dir(dir.path())
+        .env_clear()
+        .env(MARKER, "1")
+        .args([
+            "--exact",
+            "native::tests::native_runtime_can_receive_child_exit_notifications",
+        ]);
+    mask_child_signal(&mut command);
+    fixture.command = command;
+    smol::block_on(wire::Wire::spawn(fixture)?.shutdown());
+    assert_eq!(std::fs::read_to_string(dir.path().join("mask"))?, "0");
+    Ok(())
+}
+
+#[gpui::test]
+async fn codex_replay_retains_image_blocks_and_never_prints_the_payload(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (project, dirs, trust) = trusted_fixture_project(cx).await;
+    let (driver, mut info) = open("images", true, false).await.expect("history");
+    let history = std::mem::take(&mut info.history);
+    let provider = NativeProvider::Codex;
+    let connection = Rc::new(Connection {
+        provider,
+        auth: Vec::new(),
+        project: project.downgrade(),
+        sessions: RefCell::default(),
+        opening: Rc::default(),
+        closed: Cell::new(false),
+    });
+    let id = provider.session_key(&info.session_id).expect("session");
+    let thread = cx
+        .update(|cx| connection.attach(project, dirs, None, id.clone(), trust, driver, info, cx))
+        .expect("attach");
+    thread.update(cx, |thread, cx| {
+        for event in history {
+            event.apply(thread, cx).expect("project history");
+        }
+        let message = thread
+            .entries()
+            .first()
+            .and_then(|entry| entry.user_message())
+            .expect("user");
+        let mut blocks = message.content.blocks();
+        assert!(blocks.next().and_then(|block| block.image()).is_some());
+        assert_eq!(
+            blocks.next().and_then(|block| block.text_content(cx)),
+            Some("before")
+        );
+        let assistant_images = thread
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                acp_thread::AgentThreadEntry::AssistantMessage(message) => Some(message),
+                _ => None,
+            })
+            .flat_map(|message| message.chunks.iter())
+            .filter_map(|chunk| match chunk {
+                acp_thread::AssistantMessageChunk::Message { block, .. } => Some(block),
+                _ => None,
+            })
+            .flat_map(|block| block.blocks())
+            .filter(|block| block.image().is_some())
+            .count();
+        assert_eq!(assistant_images, 1);
+        let markdown = thread.to_markdown(cx);
+        assert!(markdown.contains("rendered"));
+        assert!(!markdown.contains("iVBORw0KGgo") && !markdown.contains("[Attachment]"));
+    });
+    cx.update(|cx| connection.close_session(&id, cx))
+        .await
+        .expect("close");
+}
+
+#[test]
+fn codex_reads_image_history_in_order_across_pages() -> Result<()> {
+    smol::block_on(async {
+        let (driver, info) = open("paged-media", true, false).await?;
+        assert!(matches!(&info.history[..],
+            [Event::Message{user:true,content,..},Event::Text{text,..}]
+                if matches!(&content.0[..],[acp::ContentBlock::Image(_)]) && text=="next"));
+        driver.shutdown().await;
+        Ok(())
+    })
 }

@@ -9,6 +9,7 @@ use project::{
 use smol::lock::Mutex;
 use std::{
     env,
+    ffi::{OsStr, OsString},
     io::Write,
     path::{Path, PathBuf},
     process::Command,
@@ -121,7 +122,7 @@ pub(super) async fn open(
             NativeProvider::Codex => None,
             NativeProvider::Claude | NativeProvider::OpenCode => {
                 if provider == NativeProvider::Claude {
-                    ensure!(env::var_os("ANTHROPIC_API_KEY").is_some_and(|value| !value.is_empty()), "Claude Agent SDK requires ANTHROPIC_API_KEY. Claude subscriptions are not used.");
+                    ensure!(has_anthropic_key(), "Claude Agent SDK requires ANTHROPIC_API_KEY. Claude subscriptions are not used.");
                 }
                 Some(prepare_sdk(provider, project, &cwd, cx).await?)
             }
@@ -149,6 +150,116 @@ struct Sdk {
     source: &'static str,
 }
 
+struct SdkPackage {
+    provider: NativeProvider,
+    name: &'static str,
+    version: &'static str,
+    source: &'static str,
+}
+
+const CLAUDE_SDK: SdkPackage = SdkPackage {
+    provider: NativeProvider::Claude,
+    name: "@anthropic-ai/claude-agent-sdk",
+    version: "0.3.353",
+    source: include_str!("claude.mjs"),
+};
+const OPENCODE_CLIENT: SdkPackage = SdkPackage {
+    provider: NativeProvider::OpenCode,
+    name: "@opencode/client",
+    version: "2.6.4",
+    source: include_str!("opencode.mjs"),
+};
+
+impl SdkPackage {
+    fn directory(&self) -> PathBuf {
+        paths::external_agents_dir()
+            .join("native")
+            .join(self.provider.id().as_ref())
+            .join(self.version)
+    }
+
+    async fn status(&self, directory: &Path) -> NativeSdkStatus {
+        let modules = directory.join("node_modules");
+        let manifest = modules.join(self.name).join("package.json");
+        let manifest = match manifest.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return NativeSdkStatus::OnDemand;
+            }
+            Err(_) => return NativeSdkStatus::Unavailable,
+        };
+        if !directory
+            .canonicalize()
+            .is_ok_and(|root| manifest.starts_with(root))
+            || !manifest.is_file()
+        {
+            return NativeSdkStatus::Unavailable;
+        }
+        match node_runtime::read_package_installed_version(modules, self.name).await {
+            Ok(Some(installed)) if installed.to_string() == self.version => {
+                NativeSdkStatus::Installed
+            }
+            Ok(_) => NativeSdkStatus::OnDemand,
+            Err(_) => NativeSdkStatus::Unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeSdkStatus {
+    Installed,
+    OnDemand,
+    Unavailable,
+}
+
+pub struct NativeRuntimeDependencies {
+    pub codex_cli: bool,
+    pub codex_home_valid: bool,
+    pub anthropic_key_set: bool,
+    pub claude_sdk: NativeSdkStatus,
+    pub opencode_cli: bool,
+    pub opencode_client: NativeSdkStatus,
+}
+
+impl NativeRuntimeDependencies {
+    /// Do not acquire managed resources or ask a CLI for its version here.
+    /// Either operation can start a process or prompt for permission.
+    pub fn check(project: Option<&Project>, cx: &App) -> gpui::Task<Self> {
+        let root = project
+            .filter(|project| project.is_local())
+            .and_then(|project| {
+                let mut trees = project.visible_worktrees(cx);
+                let tree = trees.next()?;
+                let tree = tree.read(cx);
+                (!tree.is_single_file() && trees.next().is_none()).then(|| tree.abs_path())
+            });
+        cx.background_spawn(async move {
+            let cwd = root.and_then(|path| path.canonicalize().ok());
+            let cwd = cwd.as_deref();
+            let search = search_path(cwd).ok();
+            let available = |name| {
+                search
+                    .as_ref()
+                    .is_some_and(|path| resolve(name, path, cwd).is_ok())
+            };
+            let home = codex_home_path();
+            Self {
+                codex_cli: available("codex"),
+                codex_home_valid: cwd
+                    .map_or_else(|| home.is_absolute(), |cwd| codex_home(cwd, &home).is_ok()),
+                anthropic_key_set: has_anthropic_key(),
+                claude_sdk: CLAUDE_SDK.status(&CLAUDE_SDK.directory()).await,
+                opencode_cli: available("opencode"),
+                opencode_client: OPENCODE_CLIENT.status(&OPENCODE_CLIENT.directory()).await,
+            }
+        })
+    }
+}
+
+fn has_anthropic_key() -> bool {
+    env::var_os("ANTHROPIC_API_KEY").is_some_and(|value| !value.is_empty())
+}
+
 async fn prepare_sdk(
     provider: NativeProvider,
     project: &Entity<Project>,
@@ -156,15 +267,12 @@ async fn prepare_sdk(
     cx: &mut AsyncApp,
 ) -> Result<Sdk> {
     static INSTALL: Mutex<()> = Mutex::new(());
-    let (package, version, source) = match provider {
-        NativeProvider::Claude => (
-            "@anthropic-ai/claude-agent-sdk",
-            "0.3.353",
-            include_str!("claude.mjs"),
-        ),
-        NativeProvider::OpenCode => ("@opencode/client", "2.6.4", include_str!("opencode.mjs")),
+    let sdk = match provider {
+        NativeProvider::Claude => CLAUDE_SDK,
+        NativeProvider::OpenCode => OPENCODE_CLIENT,
         NativeProvider::Codex => anyhow::bail!("Codex does not use a Node SDK"),
     };
+    let (package, version, source) = (sdk.name, sdk.version, sdk.source);
     let resources = project
         .read_with(cx, |project, _| project.managed_resources().cloned())
         .context("Node runtime unavailable")?;
@@ -183,10 +291,7 @@ async fn prepare_sdk(
         cx,
     )
     .await??;
-    let directory = paths::external_agents_dir()
-        .join("native")
-        .join(provider.id().as_ref())
-        .join(version);
+    let directory = sdk.directory();
     let _guard = INSTALL.lock().await;
     smol::fs::create_dir_all(&directory).await?;
     let directory = smol::fs::canonicalize(directory).await?;
@@ -251,6 +356,12 @@ fn program(path: PathBuf, cwd: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
+fn codex_home_path() -> PathBuf {
+    env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths::home_dir().join(".codex"))
+}
+
 fn codex_home(cwd: &Path, home: &Path) -> Result<PathBuf> {
     ensure!(home.is_absolute(), "CODEX_HOME must be absolute");
     let canonical = if home.exists() {
@@ -269,6 +380,26 @@ fn codex_home(cwd: &Path, home: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+fn search_path(cwd: Option<&Path>) -> Result<OsString> {
+    Ok(env::join_paths(
+        env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|path| {
+            path.is_absolute()
+                && path
+                    .canonicalize()
+                    .is_ok_and(|entry| !cwd.is_some_and(|cwd| entry.starts_with(cwd)))
+        }),
+    )?)
+}
+
+fn resolve(name: &str, path: &OsStr, cwd: Option<&Path>) -> Result<PathBuf> {
+    let binary = which::which_in(name, Some(path), cwd.unwrap_or_else(|| paths::home_dir()))
+        .with_context(|| format!("Install {name} and make it available on PATH"))?;
+    match cwd {
+        Some(cwd) => program(binary, cwd),
+        None => Ok(binary),
+    }
+}
+
 fn prepare(
     provider: NativeProvider,
     cwd: PathBuf,
@@ -276,19 +407,7 @@ fn prepare(
     executor: gpui::BackgroundExecutor,
 ) -> Result<Launch> {
     ensure!(cwd.is_dir(), "Native project folder is unavailable");
-    let path = env::join_paths(
-        env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|path| {
-            path.is_absolute()
-                && path
-                    .canonicalize()
-                    .is_ok_and(|entry| !entry.starts_with(&cwd))
-        }),
-    )?;
-    let resolve = |name: &str| -> Result<PathBuf> {
-        let binary = which::which_in(name, Some(&path), &cwd)
-            .with_context(|| format!("Install {name} and make it available on PATH"))?;
-        program(binary, &cwd)
-    };
+    let path = search_path(Some(&cwd))?;
     let (mut command, module) = if let Some(sdk) = sdk {
         let mut file = tempfile::Builder::new()
             .suffix(".mjs")
@@ -298,7 +417,7 @@ fn prepare(
         node.current_dir(sdk.directory).arg(file.path());
         (node, Some(file))
     } else {
-        let mut codex = Command::new(resolve("codex")?);
+        let mut codex = Command::new(resolve("codex", &path, Some(&cwd))?);
         codex
             .current_dir(&cwd)
             .args(["app-server", "--listen", "stdio://"]);
@@ -339,10 +458,7 @@ fn prepare(
     let mut executable = None;
     match provider {
         NativeProvider::Codex => {
-            let home = env::var_os("CODEX_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| paths::home_dir().join(".codex"));
-            command.env("CODEX_HOME", codex_home(&cwd, &home)?);
+            command.env("CODEX_HOME", codex_home(&cwd, &codex_home_path())?);
         }
         NativeProvider::Claude => {
             let directory = paths::external_agents_dir().join("native/claude-config");
@@ -356,7 +472,7 @@ fn prepare(
                 env::var_os("ANTHROPIC_API_KEY").context("Claude API key unavailable")?,
             );
         }
-        NativeProvider::OpenCode => executable = Some(resolve("opencode")?),
+        NativeProvider::OpenCode => executable = Some(resolve("opencode", &path, Some(&cwd))?),
     }
     Ok(Launch {
         executor,
@@ -432,12 +548,55 @@ pub(super) fn login(project: WeakEntity<Project>, cx: &mut App) -> gpui::Task<Re
             },
         )
         .await
+        .inspect(|_| cx.update(super::status::NativeRuntimeActivity::signed_in))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_runtime_sdk_check_only_reports_the_pinned_installation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("sdk");
+        for sdk in [CLAUDE_SDK, OPENCODE_CLIENT] {
+            let package = directory.join("node_modules").join(sdk.name);
+            let status = || smol::block_on(sdk.status(&directory));
+            assert_eq!(status(), NativeSdkStatus::OnDemand);
+            assert!(!package.exists());
+            std::fs::create_dir_all(&package)?;
+            let manifest = package.join("package.json");
+            std::fs::write(&manifest, b"invalid")?;
+            assert_eq!(status(), NativeSdkStatus::Unavailable);
+            std::fs::write(&manifest, br#"{"version":"0.0.0"}"#)?;
+            assert_eq!(status(), NativeSdkStatus::OnDemand);
+            std::fs::write(
+                &manifest,
+                serde_json::json!({"version": sdk.version}).to_string(),
+            )?;
+            assert_eq!(status(), NativeSdkStatus::Installed);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_runtime_check_excludes_executables_inside_the_project() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        let project = root.join("project");
+        std::fs::create_dir(&project)?;
+        let executable = project.join("codex");
+        std::fs::write(&executable, b"does not run")?;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+        std::os::unix::fs::symlink(executable, root.join("codex"))?;
+        assert!(resolve("codex", root.as_os_str(), None).is_ok());
+        assert!(resolve("codex", root.as_os_str(), Some(&project)).is_err());
+        Ok(())
+    }
+
     #[test]
     fn codex_home_cannot_resolve_inside_project() -> Result<()> {
         let root = tempfile::tempdir()?;

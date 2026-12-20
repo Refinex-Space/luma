@@ -564,6 +564,7 @@ async fn insert_resolved_pasted_context_items(
                     vec![(image, name)],
                     editor.clone(),
                     mention_set.clone(),
+                    workspace.clone(),
                     cx,
                 )
                 .await
@@ -6013,6 +6014,15 @@ mod tests {
         assert_eq!(first.size.height, file.size.height);
         assert_eq!(first.size, last.size);
         assert!(file.size.width > first.size.width);
+        let before = message.read_with(&cx, |editor, cx| editor.text(cx));
+        cx.simulate_click(first.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("preview draft image");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        assert_eq!(before, message.read_with(&cx, |editor, cx| editor.text(cx)));
         for index in [0, 1] {
             let card = if index == 0 {
                 "attachment-0"
@@ -6032,6 +6042,7 @@ mod tests {
             cx.run_until_parked();
             cx.simulate_click(remove.center(), Default::default());
             cx.run_until_parked();
+            assert!(cx.debug_bounds("inspector-viewport").is_none());
             let current = message.read_with(&cx, |m, cx| m.text(cx));
             assert_eq!(current.matches("[@Image]").count(), 1 - index);
         }

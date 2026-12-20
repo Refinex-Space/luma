@@ -176,6 +176,15 @@ function usage(tokens, total) {
   return { type: "usage", used, total, input, output };
 }
 
+function historyImage(file) {
+  const inline = typeof file.uri === "string" && file.uri.startsWith("data:image/")
+    ? /^data:(image\/(?:png|jpeg|webp|gif));base64,(.+)$/i.exec(file.uri) : undefined;
+  const mimeType = file.mime ?? inline?.[1];
+  const data = file.data ?? inline?.[2];
+  return /^image\/(png|jpeg|webp|gif)$/.test(mimeType) && typeof data === "string" &&
+    data.length <= 16 * 1024 * 1024 ? { type: "image", mimeType, data } : { type:"unavailableImage" };
+}
+
 function tool(id, name, status, input, content) {
   const kind = /^(bash|shell|terminal|exec_command|codemode)$/.test(name) ? "execute"
     : /^(edit|write|apply_patch|multiedit)$/.test(name) ? "edit"
@@ -184,8 +193,10 @@ function tool(id, name, status, input, content) {
   const path = input?.filePath ?? input?.path;
   const output = name === "question" || name === "env-secret" ? undefined :
     content?.filter(item => item.type === "text").map(item => item.text).join("\n");
+  const images = output === undefined ? [] : content.filter(item => item.mime?.startsWith("image/")).map(historyImage);
   return {
     type: "tool", id, title: name, kind, status,
+    ...(images.length ? { images } : {}),
     output: output?.slice(0, 65536),
     path: typeof path === "string" ? path : undefined,
   };
@@ -193,7 +204,14 @@ function tool(id, name, status, input, content) {
 
 function* replay(message, limits) {
   if (message.type === "user") {
-    yield { type: "user", text: message.text || (message.files?.length ? "[Attachment]" : "") };
+    if (message.files?.length) {
+      const content = message.files.map(file => file.mime?.startsWith("image/") || file.uri?.startsWith("data:image/")
+        ? historyImage(file) : { type: "unavailableFile" });
+      if (message.text) content.push({ type: "text", text: message.text });
+      yield { type: "message", id: message.id, role: "user", content };
+    } else {
+      yield { type: "user", text: message.text ?? "" };
+    }
   } else if (message.type === "assistant") {
     for (const [index, item] of message.content.entries()) {
       const id = message.id + ":" + (item.id ?? index);

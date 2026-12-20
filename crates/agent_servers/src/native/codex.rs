@@ -2,10 +2,12 @@ use super::{
     domain::{Event, Model, NativeCommand, SessionInfo},
     wire::Wire,
 };
+use acp_thread::TurnProgress;
 use anyhow::{Context as _, Result, bail, ensure};
 use collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub(super) fn string(value: &Value, key: &str) -> Result<String> {
     value[key]
@@ -57,7 +59,7 @@ pub(super) fn login_details(result: &Value) -> Result<(String, String)> {
 #[derive(PartialEq)]
 pub(super) struct Account {
     identity: String,
-    plan: Option<String>,
+    pub(super) plan: Option<String>,
 }
 
 pub(super) async fn account(wire: &mut Wire) -> Result<Account> {
@@ -84,19 +86,22 @@ pub(super) async fn account(wire: &mut Wire) -> Result<Account> {
     })
 }
 
-async fn pages(wire: &mut Wire, method: &'static str, mut params: Value) -> Result<Vec<Value>> {
-    let mut data = Vec::new();
+async fn for_each_page(
+    wire: &mut Wire,
+    method: &'static str,
+    mut params: Value,
+    mut receive: impl FnMut(Vec<Value>) -> Result<()>,
+) -> Result<()> {
+    let mut count = 0;
     let mut seen = HashSet::default();
     loop {
         let mut page = wire.call(method, params.clone()).await?;
         let Value::Array(items) = page["data"].take() else {
             bail!("Invalid native {method} response")
         };
-        ensure!(
-            data.len() + items.len() <= 100_000,
-            "Native history exceeds the replay limit"
-        );
-        data.extend(items);
+        count += items.len();
+        ensure!(count <= 100_000, "Native history exceeds the replay limit");
+        receive(items)?;
         let Some(cursor) = page["nextCursor"].as_str() else {
             break;
         };
@@ -106,7 +111,7 @@ async fn pages(wire: &mut Wire, method: &'static str, mut params: Value) -> Resu
         );
         params["cursor"] = cursor.into();
     }
-    Ok(data)
+    Ok(())
 }
 
 pub(super) fn model(item: Value) -> Option<Model> {
@@ -167,15 +172,17 @@ pub(super) async fn open(
 ) -> Result<(Account, SessionInfo)> {
     let version = initialize(wire, version).await?;
     let account = account(wire).await?;
-    let models = pages(
+    let mut models = Vec::new();
+    for_each_page(
         wire,
         "model/list",
         json!({"modelProvider":"openai","limit":100}),
+        |page| {
+            models.extend(page.into_iter().filter_map(model));
+            Ok(())
+        },
     )
-    .await?
-    .into_iter()
-    .filter_map(model)
-    .collect::<Vec<_>>();
+    .await?;
     let mut commands = vec![NativeCommand {
         name: "compact".into(),
         description: ui::t("Context compaction").to_owned(),
@@ -231,15 +238,42 @@ pub(super) async fn open(
             && Path::new(&string(&response, "cwd")?) == cwd
             && response["approvalPolicy"] == "on-request"
             && response["sandbox"]["type"] == "readOnly"
-            && response["sandbox"]["networkAccess"] != true
-            && response["approvalsReviewer"]
-                .as_str()
-                .is_none_or(|reviewer| reviewer == "user"),
+            && response["sandbox"]["networkAccess"] == false
+            && response["approvalsReviewer"] == "user",
         "Unexpected Codex permission or provider settings"
     );
     let mut history = Vec::new();
     if original.is_some() {
-        let turns = if !response["turnsBackwardsCursor"].is_null()
+        // Release each page after projection. In particular, do not build a
+        // second complete copy of long conversations with image attachments.
+        let mut budget = super::media::Budget::default();
+        let mut project_turns = |turns: &[Value]| -> Result<()> {
+            for turn in turns {
+                ensure!(
+                    turn["status"] != "inProgress",
+                    "Codex thread is still active"
+                );
+                let mut projection = Projection {
+                    media: std::mem::take(&mut budget),
+                    ..Default::default()
+                };
+                for item in turn["items"]
+                    .as_array()
+                    .context("Missing Codex turn items")?
+                {
+                    if let Some(event) = projection.item(item, true, true)? {
+                        ensure!(
+                            history.len() < 100_000,
+                            "Native history exceeds the replay limit"
+                        );
+                        history.push(event);
+                    }
+                }
+                budget = projection.media;
+            }
+            Ok(())
+        };
+        if !response["turnsBackwardsCursor"].is_null()
             || !response["itemsBackwardsCursor"].is_null()
             || thread["turns"].as_array().is_some_and(|turns| {
                 turns.iter().any(|turn| {
@@ -247,33 +281,21 @@ pub(super) async fn open(
                         .as_str()
                         .is_some_and(|view| view != "full")
                 })
-            }) {
-            pages(
+            })
+        {
+            for_each_page(
                 wire,
                 "thread/turns/list",
                 json!({"threadId":session_id,"sortDirection":"asc","itemsView":"full","limit":32}),
+                |page| project_turns(&page),
             )
-            .await?
+            .await?;
         } else {
-            thread["turns"]
-                .as_array()
-                .context("Missing Codex thread history")?
-                .clone()
-        };
-        for turn in turns {
-            ensure!(
-                turn["status"] != "inProgress",
-                "Codex thread is still active"
-            );
-            let mut projection = Projection::default();
-            for item in turn["items"]
-                .as_array()
-                .context("Missing Codex turn items")?
-            {
-                if let Some(event) = projection.item(item, true, true)? {
-                    history.push(event);
-                }
-            }
+            project_turns(
+                thread["turns"]
+                    .as_array()
+                    .context("Missing Codex thread history")?,
+            )?;
         }
     }
     let mut capabilities = [
@@ -311,7 +333,9 @@ pub(super) async fn open(
         .map(str::to_owned);
     let fast = matches!(response["serviceTier"].as_str(), Some("fast" | "priority"))
         && models.iter().any(|entry| entry.id == model && entry.fast);
+    let permissions = super::permissions::load(wire, cwd, &session_id).await?;
     let info = SessionInfo {
+        permissions,
         fast,
         commands,
         session_id,
@@ -372,20 +396,234 @@ pub(super) fn turn_params(thread: &str, input: Value, steer: Option<&str>) -> Re
     if let Some(turn) = steer {
         return Ok(json!({"threadId":thread,"expectedTurnId":turn,"input":content}));
     }
-    let policy = if input["workspaceWrite"] == true {
-        json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true})
-    } else {
-        json!({"type":"readOnly","networkAccess":false})
-    };
-    Ok(
-        json!({"threadId":thread,"input":content,"model":input["model"],"effort":input["effort"],
+    let mut params = json!({
+        "threadId": thread, "input": content, "model": input["model"], "effort": input["effort"],
         "serviceTier": if input["fast"] == true { Some("fast") } else { None },
-        "approvalPolicy":"on-request","sandboxPolicy":policy}),
-    )
+    });
+    super::permissions::apply_turn(&input, &mut params)?;
+    Ok(params)
+}
+
+#[derive(Default)]
+pub(super) struct RateLimits {
+    windows: [Option<language_model::QuotaWindow>; 2],
+}
+
+impl RateLimits {
+    // Rolling notifications can omit one window or describe a different
+    // metered product. Keep only Codex's numeric counters for this process.
+    pub(super) fn update(&mut self, value: &Value) -> Option<Vec<language_model::QuotaWindow>> {
+        if !value["limitId"].is_null() && value["limitId"] != "codex" {
+            return None;
+        }
+        let mut changed = false;
+        for (window, key) in self.windows.iter_mut().zip(["primary", "secondary"]) {
+            let source = &value[key];
+            let Some(used_percent) = source["usedPercent"]
+                .as_f64()
+                .filter(|percent| (0.0..=100.).contains(percent))
+            else {
+                continue;
+            };
+            let next = language_model::QuotaWindow {
+                name: None,
+                used_percent,
+                duration_seconds: source["windowDurationMins"]
+                    .as_u64()
+                    .filter(|duration| *duration > 0)
+                    .and_then(|minutes| minutes.checked_mul(60)),
+                resets_at: source["resetsAt"].as_i64().filter(|seconds| *seconds > 0),
+            };
+            if window.as_ref() != Some(&next) {
+                *window = Some(next);
+                changed = true;
+            }
+        }
+        changed.then(|| self.windows.iter().flatten().cloned().collect())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CompletionWatch {
+    progress: Option<TurnProgress>,
+    sync_hooks: HashSet<String>,
+    probe: Option<Probe>,
+    deadline: Option<Instant>,
+    failed_reads: usize,
+}
+
+enum Probe {
+    Thread(u64),
+    LatestTurn(u64),
+}
+
+impl CompletionWatch {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    fn check_after(&mut self, delay: Duration) {
+        if self.probe.is_none() {
+            self.deadline = Some(Instant::now() + delay);
+        }
+    }
+
+    pub(super) fn observe(&mut self, method: &str, params: &Value) -> Option<Option<TurnProgress>> {
+        let previous = self.progress;
+        match method {
+            "thread/status/changed" => match params["status"]["type"].as_str() {
+                // Idle normally precedes turn/completed by a few milliseconds.
+                Some("idle" | "systemError") => self.check_after(Duration::from_millis(400)),
+                Some("active") if self.progress.is_none() => self.reset(),
+                _ => {}
+            },
+            "hook/started" if params["run"]["executionMode"] == "sync" => {
+                if let Some(id) = params["run"]["id"].as_str() {
+                    self.sync_hooks.insert(id.to_owned());
+                }
+            }
+            "hook/completed" => {
+                if let Some(id) = params["run"]["id"].as_str() {
+                    self.sync_hooks.remove(id);
+                }
+            }
+            "item/completed"
+                if params["item"]["type"] == "agentMessage"
+                    && params["item"]["phase"] == "final_answer" =>
+            {
+                self.progress = Some(TurnProgress::Finalizing);
+                self.check_after(Duration::from_secs(2));
+            }
+            "item/started"
+            | "item/agentMessage/delta"
+            | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/textDelta"
+            | "item/commandExecution/outputDelta"
+            | "item/fileChange/outputDelta"
+            | "turn/steer" => self.reset(),
+            "error" => {
+                if params["willRetry"] == true {
+                    self.progress = Some(TurnProgress::Reconnecting);
+                }
+                self.check_after(Duration::from_secs(2));
+            }
+            _ => {}
+        }
+        if self.progress == Some(TurnProgress::Finalizing) && !self.sync_hooks.is_empty() {
+            self.progress = Some(TurnProgress::RunningHook);
+        } else if self.progress == Some(TurnProgress::RunningHook) && self.sync_hooks.is_empty() {
+            self.progress = Some(TurnProgress::Finalizing);
+        }
+        (self.progress != previous).then_some(self.progress)
+    }
+
+    fn reset(&mut self) {
+        self.progress = None;
+        self.deadline = None;
+        // Wire still owns the old control ID and will consume its late reply.
+        self.probe = None;
+        self.failed_reads = 0;
+    }
+
+    fn retry(&mut self) {
+        self.failed_reads += 1;
+        if self.failed_reads < 3 {
+            self.check_after(Duration::from_secs(2));
+        } else {
+            log::warn!("Could not confirm Codex status. Waiting for the native turn result.");
+        }
+    }
+
+    pub(super) async fn poll(&mut self, wire: &mut Wire, thread: &str) -> Result<()> {
+        self.deadline = None;
+        if self.probe.take().is_some() || !wire.can_probe() {
+            // Status reads are advisory. In particular, a long Stop hook must
+            // not be killed just because a read went unanswered.
+            self.retry();
+            return Ok(());
+        }
+        let request = wire
+            .control(
+                "thread/read",
+                json!({"threadId":thread,"includeTurns":false}),
+            )
+            .await?;
+        self.probe = Some(Probe::Thread(request));
+        self.deadline = Some(Instant::now() + Duration::from_secs(15));
+        Ok(())
+    }
+
+    // Read metadata only. An answer, token count or thread-wide idle signal
+    // cannot distinguish a finished turn from an interruption or follow-up.
+    pub(super) async fn response(
+        &mut self,
+        wire: &mut Wire,
+        id: u64,
+        frame: &Value,
+        thread: &str,
+        turn: &str,
+    ) -> Result<Option<Value>> {
+        let Some(probe) = &self.probe else {
+            return Ok(None);
+        };
+        let (Probe::Thread(expected) | Probe::LatestTurn(expected)) = probe;
+        if id != *expected {
+            return Ok(None);
+        }
+        let checking_thread = matches!(probe, Probe::Thread(_));
+        self.probe = None;
+        self.deadline = None;
+        if frame.get("error").is_some() {
+            // An older server can still deliver the original turn/completed.
+            self.retry();
+            return Ok(None);
+        }
+        let result = &frame["result"];
+        if checking_thread {
+            let info = &result["thread"];
+            ensure!(
+                info["id"] == thread,
+                "Codex returned a different thread during recovery"
+            );
+            match info["status"]["type"].as_str() {
+                Some("active") => {
+                    self.failed_reads = 0;
+                    if self.progress.is_some() {
+                        self.check_after(Duration::from_secs(10));
+                    }
+                }
+                Some("idle" | "systemError") => {
+                    let request = wire.control("thread/turns/list", json!({
+                        "threadId":thread,"sortDirection":"desc","limit":1,"itemsView":"notLoaded"
+                    })).await?;
+                    self.probe = Some(Probe::LatestTurn(request));
+                    self.deadline = Some(Instant::now() + Duration::from_secs(15));
+                }
+                Some("notLoaded") => bail!("Codex unloaded the thread. Reopen it to resume."),
+                _ => self.retry(),
+            }
+        } else {
+            let latest = &result["data"][0];
+            if latest["id"] == turn
+                && latest["completedAt"].is_i64()
+                && matches!(
+                    latest["status"].as_str(),
+                    Some("completed" | "failed" | "interrupted")
+                )
+            {
+                return Ok(Some(latest.clone()));
+            }
+            // The history writer can trail the live thread. Never apply another
+            // turn's result to this prompt, even when that turn is now idle.
+            self.retry();
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Projection {
+    pub media: super::media::Budget,
     text: HashMap<String, String>,
     output: HashMap<String, String>,
     finished: HashSet<String>,
@@ -393,6 +631,13 @@ pub(super) struct Projection {
 }
 
 impl Projection {
+    pub fn already_finished(&self, params: &Value) -> bool {
+        params["itemId"]
+            .as_str()
+            .or_else(|| params["item"]["id"].as_str())
+            .is_some_and(|id| self.finished.contains(id))
+    }
+
     pub fn notification(&mut self, method: &str, params: &Value) -> Result<Option<Event>> {
         Ok(match method {
             "item/agentMessage/delta"
@@ -483,17 +728,26 @@ impl Projection {
             self.finished.insert(id.clone());
         }
         let mut output = self.output.remove(&id);
+        let mut media = super::media::Blocks::default();
         let mut path = None;
         let (title, tool_kind) = match kind.as_str() {
             "userMessage" if replay => {
-                let text = item["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let blocks = item["content"].as_array().context("Missing user content")?;
+                if blocks.iter().any(|block| {
+                    !matches!(block["type"].as_str(), Some("text" | "skill" | "mention"))
+                }) {
+                    return Ok(Some(Event::Message {
+                        id,
+                        user: true,
+                        content: self.media.blocks(blocks),
+                    }));
+                }
+                let text = blocks
+                    .iter()
                     .filter_map(|block| match block["type"].as_str()? {
                         "text" => block["text"].as_str(),
                         "skill" | "mention" => block["name"].as_str(),
-                        _ => Some("[Attachment]"),
+                        _ => None,
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -582,11 +836,30 @@ impl Projection {
                     "edit",
                 )
             }
+            "imageGeneration" if done && item["status"] == "completed" => {
+                return Ok(Some(Event::Message {
+                    id,
+                    user: false,
+                    content: self.media.blocks(std::slice::from_ref(item)),
+                }));
+            }
+            "imageGeneration" if !done => return Ok(None),
+            "imageGeneration" => {
+                return Ok(Some(Event::Extension {
+                    title: ui::t("Image generation failed.").to_owned(),
+                }));
+            }
             "mcpToolCall" => {
-                output = item
-                    .get("result")
-                    .filter(|result| !result.is_null())
-                    .map(Value::to_string);
+                if let Some(items) = item["result"]["content"].as_array()
+                    && items.iter().any(|block| block["type"] == "image")
+                {
+                    media = self.media.blocks(items);
+                } else {
+                    output = item
+                        .get("result")
+                        .filter(|value| !value.is_null())
+                        .map(Value::to_string);
+                }
                 (
                     format!("{} · {}", string(item, "server")?, string(item, "tool")?),
                     "other",
@@ -607,7 +880,12 @@ impl Projection {
                 ),
                 "other",
             ),
-            "dynamicToolCall" => (string(item, "tool")?, "other"),
+            "dynamicToolCall" => {
+                if let Some(items) = item["contentItems"].as_array() {
+                    media = self.media.blocks(items);
+                }
+                (string(item, "tool")?, "other")
+            }
             "webSearch" => (
                 item["query"].as_str().unwrap_or("Web search").to_owned(),
                 "search",
@@ -633,6 +911,7 @@ impl Projection {
             status: status.to_owned(),
             output,
             path,
+            media,
         }))
     }
 }

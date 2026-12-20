@@ -30,6 +30,14 @@ The separate [Sign in with ChatGPT host flow](https://developers.openai.com/siwc
 
 The driver checks the returned provider, working directory and initial policy. It resolves skill names against `skills/list` for that directory. Manual compaction uses `thread/compact/start` and waits for the corresponding turn to finish. `model/list` provides catalog metadata, including supported efforts, image modalities and speed tiers. Only successful inference proves access. `turn/start` includes the chosen policy. `turn/steer` names the expected turn, and `turn/interrupt` waits for a terminal event. The projector joins item deltas with final snapshots, preserves command output, file patches, MCP calls, subagent activity, usage and compaction, and checks terminal status.
 
+On Unix, `wire.rs` unblocks `SIGCHLD` in the child immediately before exec. macOS dispatch workers can start with this signal masked. Without it, App Server can miss child exit notifications and wait for an already exited Stop hook until its timeout. The launching thread keeps its mask. Hook execution and the provider’s stop decision stay intact.
+
+`permissions.rs` checks the runtime’s effective constraints, permission profiles and reviewer availability. The composer binds a selection to the live thread and rechecks trust and pending work after confirmation. Each `turn/start` explicitly sends all three fields, `approvalPolicy`, `approvalsReviewer` and `sandboxPolicy`, because overrides can survive across turns. A steering message belongs to the existing turn. Restoring model picker defaults cannot elevate a session.
+
+The driver normally settles a turn on `turn/completed`. A final message or a thread status change schedules a metadata check if the terminal event is missing. `thread/read` must report the same thread as idle or in error. `thread/turns/list` must then return the exact turn ID, a completion timestamp and an explicit terminal status. Both requests share the asynchronous control channel so approvals, interruptions and late completions remain usable. A slow read cannot by itself cancel a turn. Further output clears the progress hint.
+
+The Usage tab merges numeric windows from `account/rateLimits/updated` in memory for the attached process. Luma excludes these frames from the event journal. The global settings view counts live sessions by runtime and tracks dependency availability separately.
+
 ### Claude Code and OpenCode {#sdks}
 
 The Rust launcher installs exact package versions through Luma's managed npm resource, with install scripts disabled, outside the project. `host.mjs` and the selected driver run in one private module. A single instance receives an opening request, returns replay and capabilities, then handles isolated turns. Requests and notifications use bounded newline-delimited JSON. A host approval ID is unique for the process lifetime. The originating SDK stays responsible for executing the tool.
@@ -56,6 +64,8 @@ The SDK host assigns a fresh request ID to each approval and question. `approve`
 
 `runtime.rs` owns the active turn, outstanding requests and terminal acknowledgements. Unsupported requests fail closed. Normal approval grants one action. A Codex permission profile can instead apply through the rest of the turn and must say so. The UI renders native command details as literal text. A failed steering receipt leaves existing approvals intact. An ordinary close gives the SDK host a bounded opportunity to flush history and release child processes. A trust revocation revokes execution immediately. Unexpected disconnects invalidate pending actions. The in-memory recovery snapshot binds pending input to the original provider, session and working folder. Reopen the saved thread and inspect history before retrying any side effect.
 
+`media.rs` validates inline raster data against the MIME type and dimensions on a worker. The Codex driver projects each page before fetching the next. The limits cover encoded bytes, dimensions and the combined pixels of animation frames. It never resolves history paths through the local filesystem. The conversation and Markdown preview reuse the workspace image inspector.
+
 `domain.rs` maps model-specific capabilities, messages, tool calls, file changes, approvals, usage and extensions. A recent event window is scoped to a process instance and limited to 512 frames and 2 MiB. It excludes account exchanges, strips sensitive fields and limits OpenCode data to the projected event and native correlation metadata. Free text can contain private work. Never log, persist, export or hand off the window.
 
 The existing SQLite `sidebar_threads` table stores thread metadata. The native session key includes the provider, a format version and its opaque session ID. The driver validates the key and the original project on recovery. The provider supplies the transcript. Existing ACP and Luma keys are unchanged. Returning to an older build leaves native sessions in the provider store. Use a build that understands the native keys to reopen them.
@@ -70,7 +80,7 @@ Run from the repository root with Node.js 22 or newer on the path. The Rust prot
 
 ```sh
 cargo test --locked -p agent_servers --lib native::
-cargo test --locked -p agent_ui -p acp_thread -p sidebar -p ui --lib
+cargo test --locked -p agent_ui -p acp_thread -p sidebar -p ui -p settings_ui --lib
 node --test crates/agent_servers/src/native/*.test.mjs
 node script/check-i18n.mjs
 cargo build --locked -p zed --bin zed
@@ -93,7 +103,13 @@ cp crates/agent_servers/src/native/*.mjs "$work/"
 )
 ```
 
-For a macOS offscreen UI run with a simulated Codex process, use the visual test binary. Repeat with `LUMA_NATIVE_SIGNED_OUT=1` to inspect the sign-in prompt.
+On macOS, install the native Codex CLI and run the following check to exercise two turns through Luma’s actual transport with a local Responses fixture and a synchronous Stop hook. The test uses a temporary Codex home and restricts network access to its loopback server. It requires `/usr/bin/sandbox-exec`.
+
+```sh
+cargo test --locked -p agent_servers --features e2e --lib codex_finishes_two_turns_with_real_stop_hooks
+```
+
+For a macOS offscreen UI run with a simulated Codex process, use the visual test binary. Set `LUMA_NATIVE_GALLERY=1` to check immediate follow-up, image previews, the permission picker, thread menus and history replay. Repeat with `LUMA_NATIVE_SIGNED_OUT=1` to inspect the sign-in prompt. Set `LUMA_NATIVE_DETAILS=1` to exercise image input, a missing terminal notification, the resizable inspector, menus and runtime settings. Add `LUMA_NATIVE_LIGHT=1` to check Luma Light.
 
 ```sh
 cargo build --locked -p zed --bin zed-visual-test-runner --features visual-tests

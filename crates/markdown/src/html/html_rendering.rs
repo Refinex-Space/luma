@@ -480,22 +480,15 @@ impl MarkdownElement {
     }
 
     fn render_html_image(&self, image: &HtmlImage, builder: &mut MarkdownElementBuilder, cx: &App) {
-        let Some(source) = self
-            .image_resolver
-            .as_ref()
-            .and_then(|resolve| resolve(image.dest_url.as_ref(), cx))
-        else {
-            return;
-        };
-
         self.push_markdown_image(
             builder,
             &image.source_range,
-            source,
+            None,
             image.dest_url.clone(),
             image.alt_text.clone(),
             image.width,
             image.height,
+            cx,
         );
     }
 }

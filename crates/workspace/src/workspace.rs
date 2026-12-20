@@ -2,6 +2,7 @@ pub mod active_file_name;
 mod agent_workspace;
 pub mod dock;
 pub mod history_manager;
+mod image_inspector;
 pub mod invalid_item_view;
 pub mod item;
 mod modal_layer;
@@ -71,6 +72,7 @@ use gpui::{
     transparent_black,
 };
 pub use history_manager::*;
+pub use image_inspector::ImageInspector;
 use invalid_item_view::InvalidItemView;
 pub use item::{
     FollowableItem, FollowableItemHandle, Item, ItemHandle, ItemSettings, PreviewTabsSettings,

@@ -22,15 +22,17 @@ Choose [Enhance Prompt](./prompt-enhancer.md) beside the attachment button to re
 
 ## Session details and local actions
 
-Select **Session details** below the composer. The inspector docks against the right edge of a wide conversation and scrolls independently. In a narrow pane it opens above the composer. Press Escape to dismiss it without clearing your draft.
+In the Agentic layout, select the list icon beside **Show tool area** in the upper-right corner. Select the same icon again to hide session details. In the Classic layout, use **Session details** below the composer.
 
-- **Overview** shows the agent and model, quick actions and recent activity. Select a tool call to reveal it in the conversation.
+Drag the left edge of the inspector to resize it. Double-click the divider to restore the default width. Luma remembers the split while the thread view stays open. In a narrow pane the inspector moves above the composer. Press Escape to dismiss it without clearing your draft.
+
+- **Overview** shows the agent, model, workspace and quick actions. Select a recent tool call, image or linked resource to jump back to its message. When the agent exposes child threads, select one to open it.
 - **Context** lets you filter skills, commands and tools. Choose a skill or command to add it to the draft. Select a tool name to copy it. In a built-in agent thread, open **Project memory** to edit `.luma/memory.md`. Saved notes can be included in future requests.
 - **Usage** shows context occupancy, reported token counts and cost when available. Expand **Usage breakdown** for input and output. When multiple native turns have usage data, select a bar to revisit the corresponding prompt. Each bar represents the last reported request for that turn. A fresh conversation can show the model's capacity before it reports consumption.
 
 Hover over the context indicator below the composer to see the percentage used and token counts. Click it to open **Usage** directly. In the model picker, click outside the menu or press Escape to dismiss it without changing models.
 
-Opening **Usage** with a ChatGPT subscription queries the current account for its plan, remaining quota by time window, and local reset times. Use **Refresh quota** for a new reading. A failed quota check leaves chat available. External agents report their own quota through ACP. For supported five-hour and weekly windows, switch between **Remaining** and **Used** without refreshing. Other reported limits and balances appear below.
+With the ChatGPT subscription provider in **Luma Agent**, opening **Usage** queries the account for its plan, quota windows and local reset times. Use **Refresh quota** for a new reading. A failed quota check leaves chat available. **Codex · ChatGPT** shows the latest limits reported by its own App Server. Other external agents can report quota through ACP. For supported five-hour and weekly windows, switch between **Remaining** and **Used** without refreshing. Other reported limits and balances appear below.
 
 Open the permissions menu in the built-in agent's composer to review the current mode or change the tool rules. **Full Access** requires confirmation. Choose **Default Permissions** to restore the configured rules for future tool calls.
 
@@ -83,11 +85,11 @@ The sections below cover what you can do from here.
 
 By default, the Agent Panel uses Zed's first-party agent.
 
-Start a new thread with {#kb agent::NewThread}, or open the "New Thread…" menu using the agent selector button on the left (in the empty state) or the `+` icon in the top-right of the panel toolbar. You can also open that menu with {#kb agent::ToggleNewThreadMenu}.
+Start a new thread with {#kb agent::NewThread}. In the Agentic layout, hover over a project and select the compose icon, or right-click the project and choose **New Thread**. In the Classic layout, use the `+` icon on the panel toolbar. You can also open the menu with {#kb agent::ToggleNewThreadMenu}.
 
 From the "New Thread…" menu you can:
 
-- Pick **Zed Agent** or any installed [External Agent](./external-agents.md) to start a new thread with that agent.
+- Pick **Luma Agent**, a [native runtime](./native-runtimes.md) or an installed [ACP agent](./external-agents.md).
 - Choose **New From Summary** to start a fresh Zed Agent thread seeded with a summary of the current conversation — useful for compacting long threads as you approach the context window limit.
 - Choose **Terminal** to open a terminal thread directly in the Agent Panel — see [Terminal Threads](#terminal-threads) for details.
 
@@ -219,7 +221,7 @@ Zed surfaces how many tokens you are consuming for your currently active thread 
 
 Luma automatically compacts long threads near the configured token threshold. Eligible models can provide their own compacted context. Other configurations use a text summary. Changing models may require the original history. You can compact manually by typing `/compact` in the message editor.
 
-If the selected model's context window is too small for automatic compaction (less than 80000 tokens), a banner appears above the message editor as you approach the token limit. Use **Start New Thread** from that banner, or choose **New From Summary** from the New Thread menu (the `+` button on the top right), to continue in a new thread seeded with a summary. You can also @-mention a past thread in a new one.
+If the selected model's context window is too small for automatic compaction (less than 80000 tokens), a banner appears above the message editor as you approach the token limit. Use **Start New Thread** from that banner, or choose **New From Summary** from the New Thread menu, to continue in a new thread seeded with a summary. You can also @-mention a past thread in a new one.
 
 Configure automatic compaction with `agent.auto_compact`. See [Agent Settings](./agent-settings.md#automatic-compaction) for options.
 

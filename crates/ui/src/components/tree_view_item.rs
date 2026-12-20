@@ -166,48 +166,62 @@ impl RenderOnce for TreeViewItem {
                     .aria_level(if root_item { 1 } else { 2 })
                     .when(root_item, |this| this.aria_expanded(expanded))
                     .cursor_pointer()
-                    .size_full()
-                    .h(item_size)
-                    .pl_0p5()
-                    .pr_1()
-                    .gap_2()
-                    .rounded_sm()
+                    // The transparent focus border separates adjacent highlights
+                    // without introducing a dead strip between clickable rows.
+                    .w_full()
+                    .group("tree-item")
+                    .rounded_md()
                     .border_1()
                     .border_color(transparent_border)
                     .focus_visible(|s| s.border_color(focused_border))
-                    .when(self.selected, |this| {
-                        this.border_color(selected_border).bg(selected_bg)
-                    })
-                    .hover(|s| s.bg(cx.theme().colors().element_hover))
-                    .map(|this| {
-                        let label = self.label;
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(item_size)
+                            .pl_0p5()
+                            .pr_1()
+                            .gap_2()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(transparent_border)
+                            .when(self.selected, |this| {
+                                this.border_color(selected_border).bg(selected_bg)
+                            })
+                            .group_hover("tree-item", |s| s.bg(cx.theme().colors().element_hover))
+                            .map(|this| {
+                                let label = self.label;
 
-                        if self.root_item {
-                            this.child(
-                                Disclosure::new("toggle", self.expanded)
-                                    .when_some(self.on_toggle.clone(), |disclosure, on_toggle| {
-                                        disclosure.on_toggle_expanded(on_toggle)
-                                    })
-                                    .opened_icon(IconName::ChevronDown)
-                                    .closed_icon(IconName::ChevronRight),
-                            )
-                            .child(
-                                Label::new(label)
-                                    .when(!self.selected, |this| this.color(Color::Muted)),
-                            )
-                        } else {
-                            this.child(indentation_line).child(
-                                h_flex()
-                                    .id("nested_inner_tree_view_item")
-                                    .w_full()
-                                    .flex_grow_1()
+                                if self.root_item {
+                                    this.child(
+                                        Disclosure::new("toggle", self.expanded)
+                                            .when_some(
+                                                self.on_toggle.clone(),
+                                                |disclosure, on_toggle| {
+                                                    disclosure.on_toggle_expanded(on_toggle)
+                                                },
+                                            )
+                                            .opened_icon(IconName::ChevronDown)
+                                            .closed_icon(IconName::ChevronRight),
+                                    )
                                     .child(
                                         Label::new(label)
                                             .when(!self.selected, |this| this.color(Color::Muted)),
-                                    ),
-                            )
-                        }
-                    })
+                                    )
+                                } else {
+                                    this.child(indentation_line).child(
+                                        h_flex()
+                                            .id("nested_inner_tree_view_item")
+                                            .w_full()
+                                            .flex_grow_1()
+                                            .child(
+                                                Label::new(label).when(!self.selected, |this| {
+                                                    this.color(Color::Muted)
+                                                }),
+                                            ),
+                                    )
+                                }
+                            }),
+                    )
                     .when_some(self.focus_handle, |this, handle| this.track_focus(&handle))
                     .when_some(self.tab_index, |this, index| this.tab_index(index))
                     .when_some(self.on_hover, |this, on_hover| this.on_hover(on_hover))

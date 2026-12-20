@@ -38,6 +38,28 @@ pub(super) struct Wire {
 
 impl Wire {
     pub fn spawn(launch: Launch) -> Result<Self> {
+        #[cfg(unix)]
+        let launch = {
+            use std::os::unix::process::CommandExt as _;
+            let mut launch = launch;
+            // macOS dispatch workers block SIGCHLD. A runtime inheriting that
+            // mask can wait until the hook timeout even after its child exits.
+            // SAFETY: Only async-signal-safe functions run between fork and exec.
+            unsafe {
+                launch.command.pre_exec(|| {
+                    let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                    if libc::sigemptyset(mask.as_mut_ptr()) != 0
+                        || libc::sigaddset(mask.as_mut_ptr(), libc::SIGCHLD) != 0
+                        || libc::sigprocmask(libc::SIG_UNBLOCK, mask.as_ptr(), std::ptr::null_mut())
+                            != 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            launch
+        };
         // Child::spawn includes a debug rendering of the command on failure. Do not propagate it.
         let mut owner = Owner(
             Child::spawn(
@@ -124,6 +146,12 @@ impl Wire {
             );
         }
         Ok(frame)
+    }
+
+    // An optional read must never occupy the last slots needed for interactive
+    // controls. Keep timed-out IDs in the set so late replies are recognized.
+    pub fn can_probe(&self) -> bool {
+        self.controls.len() < 8
     }
 
     pub fn queued(&mut self) -> impl Iterator<Item = Value> + '_ {

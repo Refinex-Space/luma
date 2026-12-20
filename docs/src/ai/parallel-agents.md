@@ -9,13 +9,19 @@ Parallel Agents lets you run multiple agent threads and Terminal Threads at once
 
 Open the Threads Sidebar with {#kb multi_workspace::ToggleWorkspaceSidebar}.
 
+## Thread actions
+
+Right-click a thread in the sidebar or open the arrow beside its title. Pin a frequently used thread to its project or mark it unread to find it later. Luma saves these two choices with the sidebar in this window.
+
+The **Copy** submenu offers the title, the working directory and, when available, a Markdown copy of the conversation. Open a saved external thread first to access actions that require its live session. Depending on the runtime, you can fork a thread, create an editable handoff draft, open the conversation as Markdown or close the session. Check pending work and unsent drafts before archiving.
+
 ## Agentic workspace {#agentic-workspace}
 
 Choose **Layout → Agentic** in the title bar or run {#action workspace::UseAgenticLayout}. The left sidebar lists projects and threads. Beside **Projects**, use the folder, magnifier and clock to add a project, filter threads and open history. Press Escape to return from history. A nonempty filter remains visible when you move focus away.
 
 Choose **Show tool area** to open the right side. Select a tool on the empty page or open **+** (**Tool Windows**) to add another tab. The Agentic layout leaves the full height available for conversation and tools, with no bottom status bar. The same group can hold Files, Git, Outline, databases, servers, terminals, the Git log, code quality, debugging and [browser tabs](../browser.md). Available tools depend on your project and settings.
 
-1. Select a thread or choose **New Thread**. Use the arrow beside it to choose Luma Agent, a terminal or an available external agent. The **+** beside a project starts a thread in that project. The shortcuts below the composer add to your draft. You decide when to send it.
+1. Select a thread or choose **New Thread**. Use the arrow beside it to choose Luma Agent, a terminal, a [native runtime](./native-runtimes.md) or an ACP agent. To start in a specific project, click the compose icon on its row or right-click it and choose **New Thread**. The shortcuts below the composer add to your draft. You decide when to send it.
 2. Choose **Files** to replace the empty page with the file tree. Open a document and use the tabs to switch back to the tree. Drag a tab beside another tab to reorder it or to the edge of the pane to split the view. Drag a divider to resize the panes. Close a tool tab to remove it from the group.
 3. Choose **Review Changes** to inspect edits tracked in the conversation. Changes may include manual edits. **Mark as viewed** records reading progress in the open review without accepting or rejecting edits. Editing a file clears its viewed status.
 4. Use **Hide tool area** to keep the tabs and return to the conversation. In narrow windows the sidebar collapses first, then the tools take the full width. Choose **Back to Conversation** to return.
@@ -62,7 +68,7 @@ If you have External Agents installed, Zed will detect whether you have existing
 
 ## Running Multiple Threads {#running-multiple-threads}
 
-Each thread runs independently, so you can send a prompt, open a second thread, and give it a different task while the first continues working. To scope a new thread to a specific project, hover over that project's header in the Threads Sidebar and click the `+` button, or use {#action agents_sidebar::NewThreadInGroup} from the keyboard. See [Creating New Threads](./agent-panel.md#new-thread) for the other entry points.
+Each thread runs independently, so you can send a prompt, open a second thread, and give it a different task while the first continues working. To scope a new thread to a specific project, hover over the project in the Threads Sidebar and click its new thread button, or use {#action agents_sidebar::NewThreadInGroup} from the keyboard. See [Creating New Threads](./agent-panel.md#new-thread) for the other entry points.
 
 Each thread can use a different agent, so you can run Zed's built-in agent in one thread and an [External Agent](./external-agents.md) like Claude Code or Codex in another.
 

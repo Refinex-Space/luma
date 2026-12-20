@@ -12,7 +12,7 @@ use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
     SandboxAuthorizationDetails, SandboxFallbackAuthorizationDetails, SandboxNotAppliedReason,
     SessionMessageSide, SubmissionId, SubmissionResponse, SubmissionState, ToolCallLocation,
-    decode_path_escapes,
+    TurnProgress, decode_path_escapes,
 };
 use agent::{
     SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
@@ -696,6 +696,7 @@ pub struct ThreadView {
     pub last_token_limit_telemetry: Option<acp_thread::TokenUsageRatio>,
     thread_feedback: ThreadFeedbackState,
     details: Option<SessionDetails>,
+    details_fraction: Option<f32>,
     checks: checks::Checks,
     enhancer: enhancer::Enhancer,
     show_work_steps: bool,
@@ -744,6 +745,7 @@ pub struct ThreadView {
     /// Cloned from the parent `ConversationView` so the cache is shared and the
     /// snapshot stays in sync via the parent's project-event subscription.
     pub(crate) code_span_resolver: AgentCodeSpanResolver,
+    images: images::ImageCache,
     pub show_external_source_prompt_warning: bool,
     pub show_codex_windows_warning: bool,
     sandbox_status: Option<VerifiedSandboxStatus>,
@@ -1325,6 +1327,7 @@ impl ThreadView {
             enhancer: Default::default(),
             show_work_steps: false,
             details: None,
+            details_fraction: None,
             expanded_tool_call_raw_inputs: HashSet::default(),
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
@@ -1359,6 +1362,7 @@ impl ThreadView {
             fast_mode_menu_handle: PopoverMenuHandle::default(),
             project,
             code_span_resolver,
+            images: images::ImageCache::default(),
             show_external_source_prompt_warning,
             show_codex_windows_warning,
             sandbox_status: None,
@@ -6191,27 +6195,36 @@ impl ThreadView {
                     .gap_0p5()
                     .min_w_0()
                     .flex_wrap()
-                    .child(
-                        Button::new("session-details-toggle", ui::t("Session details"))
-                            .start_icon(
-                                Icon::new(IconName::AgentContext)
-                                    .size(IconSize::Medium)
-                                    .color(Color::Muted),
-                            )
-                            .size(ButtonSize::Medium)
-                            .label_size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .aria_label(ui::t("Session details"))
-                            .aria_expanded(self.details.is_some())
-                            .tab_index(0isize)
-                            .toggle_state(self.details.is_some())
-                            .tooltip(Tooltip::text(ui::t("Session details")))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))),
-                    )
+                    .when(!self.in_agent_workspace(cx), |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| "session-composer-toggle".into())
+                                .child(
+                                    Button::new("session-details-toggle", ui::t("Session details"))
+                                        .start_icon(
+                                            Icon::new(IconName::AgentContext)
+                                                .size(IconSize::Medium)
+                                                .color(Color::Muted),
+                                        )
+                                        .size(ButtonSize::Medium)
+                                        .label_size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .aria_label(ui::t("Session details"))
+                                        .aria_expanded(self.details.is_some())
+                                        .tab_index(0isize)
+                                        .toggle_state(self.details.is_some())
+                                        .tooltip(Tooltip::text(ui::t("Session details")))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.toggle_details(cx)),
+                                        ),
+                                ),
+                        )
+                    })
                     .when_some(runtime_summary, |row, summary| {
                         row.child(
                             h_flex()
                                 .id("native-runtime-info")
+                                .debug_selector(|| "native-runtime-info".into())
                                 .gap_1()
                                 .px_1()
                                 .child(
@@ -6375,7 +6388,30 @@ impl ThreadView {
                     ),
                 )
             }
-            ForegroundActivity::Running | ForegroundActivity::RequiresAction => return None,
+            ForegroundActivity::Running => match thread.turn_progress()? {
+                TurnProgress::Finalizing => (
+                    "answer-received",
+                    ui::t("Answer received").into(),
+                    ui::t(
+                        "Waiting for the runtime to finish. You can interrupt it or queue a follow-up.",
+                    ),
+                ),
+                TurnProgress::RunningHook => (
+                    "completion-hook",
+                    ui::t("Running a completion hook").into(),
+                    ui::t(
+                        "The answer is ready. The runtime is running a hook before ending this turn.",
+                    ),
+                ),
+                TurnProgress::Reconnecting => (
+                    "runtime-reconnecting",
+                    ui::t("Reconnecting").into(),
+                    ui::t(
+                        "The runtime is retrying the connection. You can interrupt it without resending.",
+                    ),
+                ),
+            },
+            ForegroundActivity::RequiresAction => return None,
         };
         Some(
             div()
@@ -7246,6 +7282,20 @@ impl ThreadView {
                 .child(loading_contents_spinner(IconSize::default()))
                 .into_any_element()
         } else if (is_generating || is_unconfirmed) && is_editor_empty {
+            if self.thread.read(cx).turn_progress().is_some() {
+                return IconButton::new("interrupt-turn", IconName::Stop)
+                    .size(ButtonSize::Medium)
+                    .width(rems_from_px(28_f32))
+                    .tab_index(0isize)
+                    .aria_label(ui::t("Interrupt turn"))
+                    .icon_color(Color::Muted)
+                    .hover_color(Color::Error)
+                    .tooltip(|_, cx| {
+                        Tooltip::for_action(ui::t("Interrupt turn"), &editor::actions::Cancel, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_generation(cx)))
+                    .into_any_element();
+            }
             let status = cx.theme().status();
             let style = if agent_servers::NativeProvider::from_id(&self.agent_id).is_some()
                 && status.error == status.error_background
@@ -9226,8 +9276,9 @@ impl ThreadView {
     pub(crate) fn sync_generating_indicator(&mut self, cx: &App) {
         let thread = self.thread.read(cx);
 
-        let is_generating =
-            matches!(thread.status(), ThreadStatus::Generating) && !thread.is_compacting();
+        let is_generating = matches!(thread.status(), ThreadStatus::Generating)
+            && !thread.is_compacting()
+            && thread.turn_progress().is_none();
 
         if is_generating && !self.generating_indicator_in_list {
             let entries_count = self.thread.read(cx).entries().len();
@@ -9437,6 +9488,7 @@ impl ThreadView {
         }
         let thread = self.thread.read(cx);
         if thread.status() != ThreadStatus::Generating
+            || thread.turn_progress().is_some()
             || thread.is_waiting_for_confirmation()
             || thread.has_in_progress_tool_calls()
         {
@@ -12808,7 +12860,14 @@ impl ThreadView {
             self.render_resource_link(resource_link, cx)
         } else if let Some((image, _)) = content.image() {
             let location = tool_call.and_then(|tool_call| tool_call.locations.first().cloned());
-            self.render_image_output(entry_ix, image.clone(), location, card_layout, cx)
+            self.render_image_output(
+                entry_ix,
+                context_ix,
+                image.clone(),
+                location,
+                card_layout,
+                cx,
+            )
         } else {
             Empty.into_any_element()
         }
@@ -13062,13 +13121,19 @@ impl ThreadView {
     fn render_image_output(
         &self,
         entry_ix: usize,
+        context_ix: usize,
         image: Arc<gpui::Image>,
         location: Option<ToolCallLocation>,
         card_layout: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if image.format() == gpui::ImageFormat::Svg {
+            return Label::new(ui::t("Invalid or unsupported image"))
+                .color(Color::Warning)
+                .into_any_element();
+        }
+        let workspace = self.workspace.clone();
         v_flex()
-            .debug_selector(|| "agent-output-image".into())
             .gap_2()
             .map(|this| {
                 if card_layout {
@@ -13093,6 +13158,9 @@ impl ThreadView {
             })
             .child(
                 div()
+                    .id(("image-output", context_ix))
+                    .debug_selector(|| "agent-output-image".into())
+                    .map(|frame| expandable_image(frame, workspace, image.clone().into()))
                     .w_full()
                     .max_w_96()
                     .rounded_md()
@@ -13100,8 +13168,14 @@ impl ThreadView {
                     .when(card_layout, |frame| frame.max_w_64())
                     .child(
                         img(image)
+                            .id("output-image")
                             .max_w_full()
                             .max_h(if card_layout { rems(12.) } else { rems(24.) })
+                            .with_fallback(|| {
+                                Label::new(ui::t("Image unavailable"))
+                                    .color(Color::Muted)
+                                    .into_any_element()
+                            })
                             .object_fit(ObjectFit::ScaleDown),
                     ),
             )
@@ -14166,7 +14240,7 @@ impl ThreadView {
         &self,
         markdown: Entity<Markdown>,
         style: MarkdownStyle,
-        cx: &App,
+        _cx: &App,
     ) -> MarkdownElement {
         let list_state = self.list_state.clone();
         render_agent_markdown(
@@ -14174,7 +14248,7 @@ impl ThreadView {
             style,
             &self.workspace,
             &self.code_span_resolver,
-            cx,
+            &self.images,
         )
         // Zooming a diagram grows/shrinks its block; pause tail-following so the
         // viewport stays put instead of snapping back to the bottom. The list
@@ -14982,16 +15056,12 @@ impl Render for ThreadView {
             // A narrow conversation beside an editor can live in a very wide window.
             return gpui::container_query(cx.processor(
                 |view, size: gpui::Size<Pixels>, window, cx| {
-                    view.render_thread_layout(
-                        Self::can_dock_session(size.width, window),
-                        window,
-                        cx,
-                    )
+                    view.render_thread_layout(view.session_width(size.width, window), window, cx)
                 },
             ))
             .into_any_element();
         }
-        self.render_thread_layout(false, window, cx)
+        self.render_thread_layout(None, window, cx)
             .into_any_element()
     }
 }
@@ -14999,11 +15069,12 @@ impl Render for ThreadView {
 impl ThreadView {
     fn render_thread_layout(
         &mut self,
-        side_panel: bool,
+        details_width: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let has_messages = self.has_visible_conversation(cx);
+        let rem_size = window.rem_size();
         let list_state = self.list_state.clone();
         let agent_workspace = self.in_agent_workspace(cx);
         self.update_workspace_placeholder(agent_workspace, has_messages, window, cx);
@@ -15360,7 +15431,18 @@ impl ThreadView {
                 }
             }))
             .size_full()
-            .when(side_panel, |this| this.flex_row())
+            .when(details_width.is_some(), |this| {
+                this.flex_row().on_drag_move(cx.listener(
+                    move |view,
+                          event: &gpui::DragMoveEvent<session_controls::ResizeDetails>,
+                          _window,
+                          cx| {
+                        let available = event.bounds.size.width;
+                        let desired = event.bounds.right() - event.event.position.x;
+                        view.resize_details(available, desired, rem_size, cx);
+                    },
+                ))
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -15389,8 +15471,8 @@ impl ThreadView {
                                     ))
                                 })
                             })
-                            .when(!side_panel, |panel| {
-                                panel.children(self.render_session_details(false, window, cx))
+                            .when(details_width.is_none(), |panel| {
+                                panel.children(self.render_session_details(None, window, cx))
                             })
                             .children(self.render_checks(cx))
                             .children(self.render_work_plan(cx))
@@ -15440,8 +15522,8 @@ impl ThreadView {
                             }),
                     ),
             )
-            .when(side_panel, |this| {
-                this.children(self.render_session_details(true, window, cx))
+            .when(details_width.is_some(), |this| {
+                this.children(self.render_session_details(details_width, window, cx))
             })
     }
 }

@@ -35,6 +35,9 @@
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 //!   LUMA_NATIVE_VISUAL - Capture the isolated native runtime scenario into this directory.
+//!   LUMA_NATIVE_GALLERY - Check inline images, turn boundaries, menus and permissions.
+//!   LUMA_NATIVE_DETAILS - Exercise the session inspector and native runtime settings.
+//!   LUMA_NATIVE_LIGHT - Use the bundled Luma Light theme in the native fixture.
 //!   LUMA_NATIVE_SIGNED_OUT - Capture only the sign-in prompt with the simulated server.
 
 // Stub main for non-macOS platforms
@@ -1996,11 +1999,24 @@ import { AiPaneTabContext } from 'context';
 }
 
 #[cfg(target_os = "macos")]
+fn visual_attachment() -> Result<String> {
+    use base64::Engine as _;
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::load_from_memory(EMBEDDED_TEST_IMAGE)?
+        .thumbnail(164, 164)
+        .write_to(&mut bytes, image::ImageFormat::Png)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()))
+}
+
+#[cfg(target_os = "macos")]
 fn native_runtime_fixture() -> Result<()> {
     use serde_json::{Value, json};
     use std::io::BufRead as _;
     let cwd = std::env::current_dir()?;
     let logged_out = cwd.ends_with("signed-out");
+    let details = cwd.ends_with("inspector");
+    let gallery = cwd.ends_with("gallery");
+    let mut turns = 0;
     let mut pending_steer = None;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
@@ -2034,19 +2050,56 @@ fn native_runtime_fixture() -> Result<()> {
             continue;
         }
         let result = match method {
-            "initialize" => json!({"userAgent":"fixture/1.0"}),
+            "initialize" => json!({"userAgent":"fixture/0.177.3"}),
+            "configRequirements/read" => json!({"requirements":null}),
+            "permissionProfile/list" => {
+                json!({"data":[{"id":":read-only","allowed":true},{"id":":workspace","allowed":true},{"id":":danger-full-access","allowed":true}],"nextCursor":null})
+            }
+            "experimentalFeature/list" => {
+                json!({"data":[{"name":"guardian_approval","enabled":true,"stage":"stable"}],"nextCursor":null})
+            }
             "initialized" => continue,
             "account/read" if logged_out => json!({"account":null}),
             "account/read" => {
                 json!({"account":{"type":"chatgpt","planType":"plus"},"userId":"sample"})
             }
+            "model/list" if details => {
+                let models = (1..=7).map(|index| json!({
+                    "model": if index == 1 {"test-model".to_string()} else {format!("model-{index}")},
+                    "displayName":format!("Codex Test {index}"),"inputModalities":["text","image"],
+                    "defaultReasoningEffort":"medium","supportedReasoningEfforts":
+                        (["minimal","low","medium","high","xhigh"].map(|level|json!({"reasoningEffort":level})))
+                })).collect::<Vec<_>>();
+                json!({"data":models})
+            }
             "model/list" => {
                 json!({"data":[{"model":"test-model","displayName":"Codex Test","inputModalities":["text","image"],"additionalSpeedTiers":["fast"],"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]}]})
             }
             "skills/list" => json!({"data":[{"cwd":cwd,"skills":[]}]}),
-            "thread/start" => {
+            "thread/read" if gallery => {
+                json!({"thread":{"id":"sample","cwd":cwd,"modelProvider":"openai","status":{"type":"idle"}}})
+            }
+            "thread/start" | "thread/resume" => {
+                let mut thread = json!({"id":"sample","cwd":cwd,"modelProvider":"openai"});
+                if method == "thread/resume" {
+                    anyhow::ensure!(gallery && request["params"]["threadId"] == "sample");
+                    let data = visual_attachment()?;
+                    thread["turns"] = json!([
+                        {"id":"turn-1","status":"completed","itemsView":"full","items":[
+                            {"type":"userMessage","id":"initial","content":[
+                                {"type":"image","url":format!("data:image/png;base64,{data}")},
+                                {"type":"text","text":"这是什么图标？"}]},
+                            {"type":"agentMessage","id":"answer-1","text":"这是 Luma 的图标。"}
+                        ]},
+                        {"id":"turn-2","status":"completed","itemsView":"full","items":[
+                            {"type":"userMessage","id":"request","content":[{"type":"text","text":"请展示这张图片。"}]},
+                            {"type":"agentMessage","id":"answer-2","text":"这是你要查看的图片。"},
+                            {"type":"imageGeneration","id":"picture","status":"completed","result":data}
+                        ]}
+                    ]);
+                }
                 json!({
-                    "thread":{"id":"sample","cwd":cwd,"modelProvider":"openai"},
+                    "thread":thread,
                     "model":"test-model",
                     "modelProvider":"openai",
                     "cwd":cwd,
@@ -2056,7 +2109,46 @@ fn native_runtime_fixture() -> Result<()> {
                     "sandbox":{"type":"readOnly","networkAccess":false}
                 })
             }
+            "turn/start" if gallery => {
+                turns += 1;
+                anyhow::ensure!(request["params"]["approvalsReviewer"] == "user");
+                anyhow::ensure!(request["params"]["sandboxPolicy"]["type"] == "readOnly");
+                let turn_id = format!("turn-{turns}");
+                println!(
+                    "{}",
+                    json!({"id":id,"result":{"turn":{"id":turn_id,"status":"inProgress"}}})
+                );
+                let mut items = vec![
+                    json!({"type":"agentMessage","id":format!("answer-{turns}"),"phase":"final_answer",
+                    "text":if turns==1 {"这是 Luma 的图标。"} else {"这是你要查看的图片。"}}),
+                ];
+                if turns == 2 {
+                    items.push(json!({"type":"imageGeneration","id":"picture","status":"completed","result":visual_attachment()?}));
+                }
+                for item in items {
+                    println!(
+                        "{}",
+                        json!({"method":"item/completed","params":{"threadId":"sample","turnId":turn_id,"item":item}})
+                    );
+                }
+                for phase in ["started", "completed"] {
+                    println!(
+                        "{}",
+                        json!({"method":format!("hook/{phase}"),"params":{"threadId":"sample","turnId":turn_id,
+                        "run":{"eventName":"stop","executionMode":"sync","id":turn_id,"status":phase}}})
+                    );
+                }
+                println!(
+                    "{}",
+                    json!({"method":"turn/completed","params":{"threadId":"sample","turn":{"id":turn_id,"status":"completed"}}})
+                );
+                continue;
+            }
             "turn/start" => json!({"turn":{"id":"turn"}}),
+            "thread/read" if details => json!({"thread":{"id":"sample","status":{"type":"idle"}}}),
+            "thread/turns/list" if details => {
+                json!({"data":[{"id":"turn","status":"completed","completedAt":1}]})
+            }
             "turn/steer" => {
                 anyhow::ensure!(request["params"]["expectedTurnId"] == "turn");
                 anyhow::ensure!(pending_steer.replace(id.clone()).is_none());
@@ -2083,7 +2175,35 @@ fn native_runtime_fixture() -> Result<()> {
             _ => anyhow::bail!("unexpected fixture method"),
         };
         println!("{}", json!({"id":id,"result":result}));
-        if method == "turn/start" {
+        if details && method == "turn/start" {
+            anyhow::ensure!(request["params"]["input"][0]["type"] == "image");
+            println!(
+                "{}",
+                json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+                    "limitId":"codex","primary":{"usedPercent":22,"windowDurationMins":300},
+                    "secondary":{"usedPercent":46,"windowDurationMins":10080}
+                }}})
+            );
+            for (method, data) in [
+                (
+                    "item/completed",
+                    json!({"item":{"type":"agentMessage","id":"final","phase":"final_answer","text":"图片为 PNG 格式，尺寸是 1 × 1 像素。"}}),
+                ),
+                (
+                    "thread/tokenUsage/updated",
+                    json!({"tokenUsage":{"last":{"totalTokens":23040,"inputTokens":20480,"outputTokens":2560},"modelContextWindow":64000}}),
+                ),
+                (
+                    "hook/started",
+                    json!({"run":{"id":"finish","executionMode":"sync","eventName":"stop","status":"running"}}),
+                ),
+            ] {
+                let mut params = data;
+                params["threadId"] = json!("sample");
+                params["turnId"] = json!("turn");
+                println!("{}", json!({"method":method,"params":params}));
+            }
+        } else if method == "turn/start" {
             println!(
                 "{}",
                 json!({"method":"item/completed","params":{"threadId":"sample","turnId":"turn","item":{"type":"commandExecution","id":"check","status":"completed","command":"cargo check","aggregatedOutput":"Finished"}}})
@@ -2114,8 +2234,25 @@ fn run_native_runtime_preview(
     };
     use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
     let logged_out = std::env::var_os("LUMA_NATIVE_SIGNED_OUT").is_some();
+    let details = std::env::var_os("LUMA_NATIVE_DETAILS").is_some();
+    let gallery = std::env::var_os("LUMA_NATIVE_GALLERY").is_some();
+    if std::env::var_os("LUMA_NATIVE_LIGHT").is_some() {
+        cx.update(|cx| -> Result<()> {
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/luma/luma.json"),
+            )?;
+            theme::GlobalTheme::update_theme(cx, registry.get("Luma Light")?);
+            Ok(())
+        })?;
+    }
     let root = if logged_out {
         project_path.join("signed-out")
+    } else if gallery {
+        project_path.join("gallery")
+    } else if details {
+        project_path.join("inspector")
     } else {
         project_path.to_owned()
     };
@@ -2245,10 +2382,332 @@ fn run_native_runtime_preview(
         capture("sign-in", cx)?;
         return cleanup_sidebar_test_window(handle, cx);
     }
+    if gallery {
+        let view = cx
+            .read(|cx| panel.read(cx).active_thread_view(cx))
+            .context("native draft")?;
+        let thread = cx.read(|cx| view.read(cx).thread.clone());
+        let click = |x, y, cx: &mut VisualTestAppContext| {
+            cx.simulate_click(handle.into(), point(px(x), px(y)), Modifiers::none())
+        };
+        let image = acp_v2::ImageContent::new(visual_attachment()?, "image/png");
+        let submitted = thread.update(cx, |thread, cx| {
+            thread.set_provisional_title("识别图标".into(), cx);
+            thread.send(
+                vec![acp_v2::ContentBlock::Image(image), "这是什么图标？".into()],
+                cx,
+            )
+        });
+        settle(cx, &|cx| {
+            thread.read(cx).status() == acp_thread::ThreadStatus::Idle
+        })?;
+        anyhow::ensure!(
+            submitted
+                .now_or_never()
+                .context("first prompt not acknowledged")??
+                .is_some()
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.message_editor.update(cx, |editor, cx| {
+                    editor.set_text("请展示这张图片。", window, cx);
+                })
+            })
+        })?;
+        capture("ready-to-send", cx)?;
+        click(1017., 737., cx);
+        settle(cx, &|cx| {
+            thread.read(cx).entries().len() >= 4
+                && thread.read(cx).status() == acp_thread::ThreadStatus::Idle
+        })?;
+        capture("second-turn", cx)?;
+        click(1000., 128., cx);
+        capture("user-image", cx)?;
+        anyhow::ensure!(
+            cx.read(|cx| workspace
+                .read(cx)
+                .active_modal::<workspace::ImageInspector>(cx)
+                .is_some()),
+            "user preview missing"
+        );
+        cx.simulate_keystrokes(handle.into(), "escape");
+        click(392., 510., cx);
+        capture("assistant-image", cx)?;
+        anyhow::ensure!(
+            cx.read(|cx| workspace
+                .read(cx)
+                .active_modal::<workspace::ImageInspector>(cx)
+                .is_some()),
+            "assistant preview missing"
+        );
+        cx.simulate_keystrokes(handle.into(), "escape");
+        click(365., 737., cx);
+        capture("permissions", cx)?;
+        click(655., 220., cx);
+        click(358., 58., cx);
+        capture("title-menu", cx)?;
+        click(655., 220., cx);
+        cx.simulate_mouse_down(
+            handle.into(),
+            point(px(108.), px(168.)),
+            gpui::MouseButton::Right,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            handle.into(),
+            point(px(108.), px(168.)),
+            gpui::MouseButton::Right,
+            Modifiers::none(),
+        );
+        capture("thread-menu", cx)?;
+        cx.simulate_mouse_move(
+            handle.into(),
+            point(px(205.), px(253.)),
+            None,
+            Modifiers::none(),
+        );
+        cx.advance_clock(Duration::from_millis(600));
+        capture("copy-menu", cx)?;
+        let original = cx
+            .read(|cx| panel.read(cx).active_thread_id(cx))
+            .context("missing thread id")?;
+        let dirs = cx.read(|cx| thread.read(cx).work_dirs().cloned());
+        click(655., 220., cx);
+        click(358., 58., cx);
+        click(417., 340., cx);
+        settle(cx, &|cx| {
+            panel
+                .read(cx)
+                .conversation_view_for_id(&original, cx)
+                .is_none()
+        })
+        .context("closing history fixture")?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.load_agent_thread(
+                    agent_ui::Agent::NativeRuntime(NativeProvider::Codex),
+                    original,
+                    dirs,
+                    None,
+                    true,
+                    AgentThreadSource::Sidebar,
+                    window,
+                    cx,
+                );
+            })
+        })?;
+        settle(cx, &|cx| {
+            panel
+                .read(cx)
+                .active_agent_thread(cx)
+                .is_some_and(|current| {
+                    current != thread
+                        && current
+                            .read(cx)
+                            .entries()
+                            .first()
+                            .and_then(|entry| entry.user_message())
+                            .is_some_and(|user| {
+                                user.content.blocks().any(|block| block.image().is_some())
+                            })
+                })
+        })
+        .context("recover image history")?;
+        capture("reopened", cx)?;
+        click(1000., 128., cx);
+        capture("restored-image", cx)?;
+        anyhow::ensure!(
+            cx.read(|cx| workspace
+                .read(cx)
+                .active_modal::<workspace::ImageInspector>(cx)
+                .is_some()),
+            "restored image did not open"
+        );
+        cx.simulate_keystrokes(handle.into(), "escape");
+        return cleanup_sidebar_test_window(handle, cx);
+    }
+    if details {
+        let click = |x, y, cx: &mut VisualTestAppContext| {
+            cx.simulate_click(handle.into(), point(px(x), px(y)), Modifiers::none());
+            cx.run_until_parked();
+        };
+        let hover = |x, y, cx: &mut VisualTestAppContext| {
+            cx.simulate_mouse_move(handle.into(), point(px(x), px(y)), None, Modifiers::none());
+            cx.advance_clock(Duration::from_millis(600));
+        };
+        let view = cx
+            .read(|cx| panel.read(cx).active_thread_view(cx))
+            .context("native draft")?;
+        let thread = cx.read(|cx| view.read(cx).thread.clone());
+        // Submissions and response streaming use the real connection. The isolated
+        // server deliberately withholds turn/completed on this path.
+        thread.update(cx, |thread, cx| {
+            thread.set_provisional_title("检查图片格式和尺寸".into(), cx)
+        });
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        let image = acp_v2::ImageContent::new(data, "image/png");
+        let submission = thread.update(cx, |thread, cx| {
+            thread.send(
+                vec![acp_v2::ContentBlock::Image(image), "检查这张图片。".into()],
+                cx,
+            )
+        });
+        settle(cx, &|cx| {
+            thread.read(cx).turn_progress() == Some(acp_thread::TurnProgress::RunningHook)
+        })?;
+        capture("finalizing", cx)?;
+        cx.advance_clock(Duration::from_secs(3));
+        settle(cx, &|cx| {
+            thread.read(cx).status() == acp_thread::ThreadStatus::Idle
+        })?;
+        anyhow::ensure!(
+            submission
+                .now_or_never()
+                .context("missing completion")??
+                .is_some()
+        );
+        capture("idle", cx)?;
+        hover(90., 136., cx);
+        capture("project-actions", cx)?;
+        cx.simulate_mouse_down(
+            handle.into(),
+            point(px(126.), px(136.)),
+            gpui::MouseButton::Right,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            handle.into(),
+            point(px(126.), px(136.)),
+            gpui::MouseButton::Right,
+            Modifiers::none(),
+        );
+        capture("project-context", cx)?;
+        click(410., 195., cx);
+        hover(90., 136., cx);
+        click(187., 136., cx);
+        capture("project-menu", cx)?;
+        click(410., 195., cx);
+        cx.simulate_mouse_down(
+            handle.into(),
+            point(px(140.), px(165.)),
+            gpui::MouseButton::Right,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            handle.into(),
+            point(px(140.), px(165.)),
+            gpui::MouseButton::Right,
+            Modifiers::none(),
+        );
+        hover(221., 245., cx);
+        capture("close-hint", cx)?;
+        click(410., 195., cx);
+        click(1040., 58., cx);
+        capture("overview", cx)?;
+        click(886., 58., cx);
+        capture("context", cx)?;
+        click(822., 148., cx);
+        capture("resources", cx)?;
+        click(956., 58., cx);
+        capture("usage", cx)?;
+        click(823., 313., cx);
+        capture("breakdown", cx)?;
+        click(985., 488., cx);
+        capture("quota-used", cx)?;
+        let drag = |x, y| point(px(x), px(y));
+        hover(746., 420., cx);
+        capture("divider", cx)?;
+        cx.simulate_mouse_down(
+            handle.into(),
+            drag(746., 420.),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        // Metal windows have no display link in the offscreen test. Paint
+        // between drag samples so each event sees the new hitboxes.
+        cx.capture_screenshot(handle.into())?;
+        for x in [735., 720., 696.] {
+            cx.simulate_mouse_move(
+                handle.into(),
+                drag(x, 420.),
+                gpui::MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            anyhow::ensure!(
+                cx.read(|cx| cx.has_active_drag()),
+                "session divider did not capture the drag at x={x}"
+            );
+            cx.capture_screenshot(handle.into())?;
+        }
+        cx.simulate_mouse_up(
+            handle.into(),
+            drag(696., 420.),
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        capture("resized", cx)?;
+        click(779., 58., cx);
+        capture("summary-wide", cx)?;
+        click(1040., 58., cx);
+        click(934., 738., cx);
+        cx.simulate_keystrokes(handle.into(), "down");
+        hover(750., 506., cx);
+        capture("models", cx)?;
+        click(620., 194., cx);
+        click(985., 779., cx);
+        cx.simulate_keystrokes(handle.into(), "down");
+        hover(860., 700., cx);
+        capture("reasoning", cx)?;
+        click(620., 194., cx);
+        let settings = open_visual_window(
+            cx,
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(900.), px(750.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| SettingsWindow::test_with_workspace(Some(handle), window, cx))
+            },
+        )?;
+        let capture_settings = |name: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(500));
+            cx.update_window(settings.into(), |_, window, _| window.refresh())?;
+            cx.run_until_parked();
+            cx.capture_screenshot(settings.into())?
+                .save(output.join(format!("{name}.png")))?;
+            println!("Captured {name}");
+            Ok(())
+        };
+        cx.simulate_mouse_move(
+            settings.into(),
+            point(px(93.), px(130.)),
+            None,
+            Modifiers::none(),
+        );
+        capture_settings("preferences", cx)?;
+        cx.simulate_click(settings.into(), point(px(78.), px(485.)), Modifiers::none());
+        capture_settings("ai", cx)?;
+        cx.simulate_click(
+            settings.into(),
+            point(px(830.), px(650.)),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        capture_settings("runtimes", cx)?;
+        settings.update(cx, |_, window, _| window.remove_window())?;
+        return cleanup_sidebar_test_window(handle, cx);
+    }
     capture("controls", cx)?;
     cx.simulate_click(
         handle.into(),
-        point(px(868.), px(495.)),
+        point(px(380.), px(495.)),
         Modifiers::default(),
     );
     capture("sandbox", cx)?;
@@ -2267,7 +2726,7 @@ fn run_native_runtime_preview(
     );
     cx.simulate_mouse_move(
         handle.into(),
-        point(px(460.), px(537.)),
+        point(px(367.), px(537.)),
         None,
         Modifiers::default(),
     );

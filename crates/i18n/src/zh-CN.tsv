@@ -5830,3 +5830,90 @@ Supported	支持
 Workspace write	工作区写入
 Sign in with ChatGPT	使用 ChatGPT 登录
 Allow for this turn, including subsequent actions	允许本轮及本轮后续操作
+Show session details	展开会话详情
+Hide session details	收起会话详情
+Finalizing	收尾中
+Answer received	已收到回复
+Waiting for the runtime to finish. You can interrupt it or queue a follow-up.	正在等待原生运行时结束本轮。可以中断，或把后续消息加入队列。
+Running a completion hook	正在执行结束钩子
+The answer is ready. The runtime is running a hook before ending this turn.	回复已生成。原生运行时正在执行本轮的结束钩子。
+Reconnecting	正在重连
+The runtime is retrying the connection. You can interrupt it without resending.	原生运行时正在尝试重新连接。可以中断，无需重复发送。
+Interrupt turn	中断本轮
+Session sources	会话来源
+Jump to message	转到消息
+Image {number}	图片 {number}
+View all {count} sources	查看全部 {count} 个来源
+Show fewer sources	收起来源
+Native Runtimes	原生运行时
+Check connections and setup for Codex, Claude Code, and OpenCode.	查看 Codex、Claude Code 和 OpenCode 的连接与配置。
+Connections across all Luma windows	所有 Luma 窗口的连接状态
+Check local dependencies without starting a runtime.	只检查本地依赖，不启动运行时。
+Start a thread in a trusted local folder to connect.	在受信任的本地文件夹中新建会话即可连接。
+Codex · ChatGPT	Codex · ChatGPT
+Claude Code · SDK	Claude Code · SDK
+OpenCode · Server	OpenCode · Server
+Codex CLI	Codex CLI
+CODEX_HOME	CODEX_HOME
+Invalid location	路径无效
+ChatGPT sign-in	ChatGPT 登录
+Sign in from a new thread	请在新会话中登录
+Verified by Codex	Codex 已验证
+Checked on connection	连接时验证
+ANTHROPIC_API_KEY	ANTHROPIC_API_KEY
+Set in environment	已设置环境变量
+Not set	未设置
+Claude Agent SDK	Claude Agent SDK
+OpenCode CLI (2.x required)	OpenCode CLI（需要 2.x）
+OpenCode client	OpenCode 客户端
+Provider credentials	服务商凭据
+Managed by OpenCode	由 OpenCode 管理
+Sign-in required	待登录
+Last connection failed	上次连接失败
+Not connected	未连接
+Found on PATH	已在 PATH 中找到
+Not found on PATH	未在 PATH 中找到
+Installs on connection	连接时安装
+Custom path	自定义路径
+Managed by Luma	由 Luma 管理
+Node.js 22+ required	需要 Node.js 22+
+Runtime settings	运行时设置
+Reported by the runtime	由原生运行时上报
+No commands or skills reported.	当前运行时没有上报命令或技能。
+The runtime did not include this attachment.	原生运行时未提供该附件。
+The runtime did not include this image.	原生运行时未提供该图片。
+This image is invalid or exceeds the preview limit.	图片格式无效或超出预览限制。
+Image generation failed.	图片生成失败。
+Image unavailable	图片不可用
+Image source blocked	已阻止访问该图片来源
+Project image unavailable	项目图片不可用
+Could not download image	无法下载图片
+Image exceeds the preview size limit	图片超出预览大小限制
+Invalid or unsupported image	图片已损坏或格式不受支持
+Load image	加载图片
+Allow commands, file changes anywhere and internet access.	可执行命令、修改任意文件并联网。
+Allow full access for this Codex session?	允许 Codex 在本次会话中完全访问电脑？
+Allow workspace edits. Ask before writing elsewhere or accessing the internet.	可编辑工作区，写入外部文件或联网前询问。
+Allow workspace edits. Codex reviews other requests for risk.	可编辑工作区，其他请求由 Codex 评估审批。
+Approve for me	帮我批准
+Ask before editing files or accessing the internet.	修改文件或联网前询问你。
+Ask for approval	请求批准
+Claude Code uses its default permission mode. Review individual requests here.	Claude Code 使用默认权限模式，你可以在会话中逐次审批请求。
+Codex can run commands, read, change or delete files outside the workspace, and send data over the internet without asking first. This applies to new turns in this session until you change permissions or close the session.	Codex 可以直接执行命令、读取、修改或删除工作区外的文件，还可以通过互联网发送数据，无需事先询问。此授权仅适用于本次会话的新轮次，直到你更改权限或关闭会话。
+Full access	完全访问
+Managed by Claude	由 Claude 管理
+OpenCode uses its own permission rules. Review individual requests here.	OpenCode 使用自己的权限规则，你可以在会话中逐次审批请求。
+Reopen this session to reconnect to Codex.	重新打开会话以连接 Codex。
+This session changed. Open the permissions menu again.	会话状态已更改，请重新打开权限菜单。
+Unavailable under the current Codex configuration.	当前 Codex 配置不支持此权限。
+Wait for the session and queue to finish.	请等本轮对话和队列处理完毕。
+Thread actions	会话操作
+Pin Thread	置顶会话
+Unpin Thread	取消置顶
+Copy Thread Title	复制会话标题
+Copy Working Directory	复制工作目录
+Mark as Unread	标记为未读
+Mark as Read	标记为已读
+Open Thread	打开会话
+The thread is no longer available.	此会话已不可用。
+Finish or stop pending work and save or clear unsent input before archiving.	请先完成或停止进行中的任务，并保存或清空尚未发送的输入，再归档会话。

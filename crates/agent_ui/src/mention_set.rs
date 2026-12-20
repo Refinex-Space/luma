@@ -1019,6 +1019,7 @@ pub(crate) async fn insert_images_as_context(
     images: Vec<(gpui::Image, SharedString)>,
     editor: Entity<Editor>,
     mention_set: Entity<MentionSet>,
+    workspace: WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<(), String> {
     for (image, name) in images {
@@ -1060,7 +1061,7 @@ pub(crate) async fn insert_images_as_context(
                 IconName::Image.path().into(),
                 None,
                 None,
-                None,
+                Some(workspace.clone()),
                 Some(Task::ready(Ok(image.clone())).shared()),
                 editor.clone(),
                 window,
@@ -1537,11 +1538,14 @@ impl LoadingContext {
             .when_some(
                 self.mention_uri.clone().zip(self.workspace.clone()),
                 |card, (uri, workspace)| {
-                    card.when(matches!(uri, MentionUri::File { .. }), |card| {
-                        card.cursor_pointer().on_click(move |_, window, cx| {
-                            crate::ui::open_mention_uri(uri.clone(), &workspace, window, cx);
-                        })
-                    })
+                    card.when(
+                        !self.is_image && matches!(uri, MentionUri::File { .. }),
+                        |card| {
+                            card.cursor_pointer().on_click(move |_, window, cx| {
+                                crate::ui::open_mention_uri(uri.clone(), &workspace, window, cx);
+                            })
+                        },
+                    )
                 },
             );
         if self.is_image {
@@ -1550,7 +1554,10 @@ impl LoadingContext {
                     .color(Color::Muted)
                     .into_any_element()
             };
-            let image = self.image.clone();
+            let image = self
+                .image
+                .clone()
+                .filter(|image| image.format() != ImageFormat::Svg);
             return card
                 .justify_center()
                 .map(|card| {
@@ -1562,6 +1569,13 @@ impl LoadingContext {
                                 .object_fit(ObjectFit::Cover)
                                 .with_fallback(fallback),
                         )
+                        .when_some(self.workspace.clone(), |card, workspace| {
+                            crate::conversation_view::expandable_image(
+                                card,
+                                workspace,
+                                image.clone().into(),
+                            )
+                        })
                         .tooltip(move |_, cx| cx.new(|_| ImageHover(image.clone())).into())
                         .tooltip_show_delay(std::time::Duration::from_millis(850))
                     } else {

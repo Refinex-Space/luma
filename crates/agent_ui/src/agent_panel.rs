@@ -1514,6 +1514,8 @@ impl BaseView {
     }
 }
 
+type ThreadMenuBuilder = dyn Fn(ThreadId, &mut Window, &mut App) -> Option<Entity<ContextMenu>>;
+
 pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
     /// Workspace id is used as a database key
@@ -1536,6 +1538,7 @@ pub struct AgentPanel {
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
+    thread_menu_builder: Option<Rc<ThreadMenuBuilder>>,
     _extension_subscription: Option<Subscription>,
     _project_subscription: Subscription,
     zoomed: bool,
@@ -1968,6 +1971,7 @@ impl AgentPanel {
             test_terminal_spawn_gate: None,
             new_thread_menu_handle: PopoverMenuHandle::default(),
             agent_panel_menu_handle: PopoverMenuHandle::default(),
+            thread_menu_builder: None,
 
             _extension_subscription: extension_subscription,
             _project_subscription,
@@ -6155,6 +6159,15 @@ impl AgentPanel {
             && !self.is_title_editor_focused(window, cx)
     }
 
+    pub fn set_thread_menu_builder(
+        &mut self,
+        builder: impl Fn(ThreadId, &mut Window, &mut App) -> Option<Entity<ContextMenu>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_menu_builder = Some(Rc::new(builder));
+        cx.notify();
+    }
+
     fn render_title_view(&self, window: &mut Window, cx: &Context<Self>) -> AnyElement {
         let content = match self.visible_surface() {
             VisibleSurface::AgentThread(conversation_view) => {
@@ -6298,6 +6311,73 @@ impl AgentPanel {
             }
         };
 
+        if let VisibleSurface::AgentThread(view) = self.visible_surface()
+            && let Some(builder) = self.thread_menu_builder.clone()
+            && let Some(root) = view.read(cx).root_thread_view()
+            && !self.is_title_editor_focused(window, cx)
+            && ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(view.read(cx).parent_id())
+                .is_some_and(|entry| !entry.archived && !entry.is_draft())
+        {
+            let thread_id = view.read(cx).parent_id();
+            let title: SharedString = root.read(cx).title_editor.read(cx).text(cx).into();
+            // Single-line editors expand to fill the toolbar. Keep the chevron beside short
+            // titles, leaving the editor its full width when the user starts typing.
+            let font = &ThemeSettings::get_global(cx).ui_font;
+            let style = gpui::TextStyle {
+                font_family: font.family.clone(),
+                font_features: font.features.clone(),
+                font_fallbacks: font.fallbacks.clone(),
+                font_weight: font.weight,
+                ..Default::default()
+            };
+            let width = if title.is_empty() || title.len() > 2048 {
+                window.viewport_size().width
+            } else {
+                window
+                    .text_system()
+                    .shape_line(
+                        title.clone(),
+                        rems(0.875).to_pixels(window.rem_size()),
+                        &[style.to_run(title.len())],
+                        None,
+                    )
+                    .width
+                    .ceil()
+                    + rems(0.75).to_pixels(window.rem_size())
+            };
+            let menu = PopoverMenu::new(("thread-title-menu", view.entity_id()))
+                .trigger_with_tooltip(
+                    IconButton::new("thread-title-menu-button", IconName::ChevronDown)
+                        .aria_label(ui::t("Thread actions"))
+                        .tab_index(0isize)
+                        .icon_size(IconSize::Small)
+                        .icon_color(Color::Muted),
+                    Tooltip::text(ui::t("Thread actions")),
+                )
+                .anchor(Anchor::TopLeft)
+                .menu(move |window, cx| builder(thread_id, window, cx));
+            return h_flex()
+                .min_w_0()
+                .max_w_full()
+                .child(
+                    h_flex()
+                        .key_context("TitleEditor")
+                        .min_w_0()
+                        .w(width)
+                        .overflow_x_hidden()
+                        .child(content),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "thread-title-menu".into())
+                        .child(menu),
+                )
+                .into_any_element();
+        }
+
         let toolbar_bg = if self.agent_workspace_active {
             cx.theme().colors().editor_background
         } else {
@@ -6375,8 +6455,83 @@ impl AgentPanel {
         }
     }
 
-    fn fork_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(conversation_view) = self.active_conversation_view() else {
+    pub fn thread_has_pending_work_or_input(&self, thread_id: ThreadId, cx: &App) -> bool {
+        self.conversation_view_for_id(&thread_id, cx)
+            .is_some_and(|view| view.read(cx).has_pending_work_or_input(cx))
+    }
+
+    pub fn add_thread_continuation_actions(
+        mut menu: ContextMenu,
+        panel: WeakEntity<Self>,
+        view: &Entity<ConversationView>,
+        cx: &App,
+    ) -> ContextMenu {
+        let conversation = view.read(cx);
+        let Some(root) = conversation.root_thread(cx) else {
+            return menu;
+        };
+        let thread = root.read(cx);
+        if !conversation.has_user_submitted_prompt(cx) {
+            return menu;
+        }
+        let can_handoff = native_runtime_available(thread.project().read(cx), cx);
+        let can_fork = (matches!(conversation.agent_key(), Agent::NativeRuntime(_))
+            || cx.has_flag::<AcpBetaFeatureFlag>())
+            && thread
+                .connection()
+                .supports_session_fork(thread.session_id());
+        if can_handoff || can_fork {
+            menu = menu.separator();
+        }
+        if can_handoff {
+            let source = view.downgrade();
+            menu = menu.submenu_with_icon(
+                ui::t("Create handoff draft"),
+                IconName::ArrowUpRight,
+                move |menu, window, cx| Self::handoff_menu(menu, source.clone(), window, cx),
+            );
+        }
+        if can_fork {
+            let thread_id = conversation.parent_id();
+            let source = view.downgrade();
+            menu = menu.item(
+                ContextMenuEntry::new(ui::t("Fork Thread"))
+                    .icon(IconName::GitBranch)
+                    .handler(move |window, cx| {
+                        let Some(panel) = panel.upgrade() else { return };
+                        if panel
+                            .read(cx)
+                            .conversation_view_for_id(&thread_id, cx)
+                            .is_none_or(|view| view.entity_id() != source.entity_id())
+                        {
+                            return;
+                        }
+                        if let Some(multi) = window.root::<MultiWorkspace>().flatten() {
+                            let Some(workspace) = panel.read(cx).workspace.upgrade() else {
+                                return;
+                            };
+                            if !multi
+                                .read(cx)
+                                .workspaces()
+                                .any(|candidate| candidate == &workspace)
+                            {
+                                return;
+                            }
+                            if multi.read(cx).workspace() != &workspace {
+                                multi.update(cx, |multi, cx| {
+                                    multi.activate(workspace, None, window, cx)
+                                });
+                            }
+                        }
+                        panel.update(cx, |panel, cx| panel.fork_thread(thread_id, window, cx));
+                    }),
+            );
+        }
+        menu
+    }
+
+    fn fork_thread(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conversation_view) = self.conversation_view_for_id(&thread_id, cx) else {
             return;
         };
         let conversation_view = conversation_view.read(cx);
@@ -6507,17 +6662,23 @@ impl AgentPanel {
             .flatten()
             .context(unavailable)?;
         let source = source.upgrade().context(unavailable)?;
-        let active = multi
-            .read(cx)
-            .workspace()
-            .read(cx)
-            .panel::<AgentPanel>(cx)
-            .context(unavailable)?;
+        let thread_id = source.read(cx).parent_id();
+        // A sidebar menu may refer to a retained conversation in another open project.
+        // Resolve by both the stable id and the original view before moving any text.
+        let source_available = multi.read(cx).workspaces().any(|workspace| {
+            workspace
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .is_some_and(|panel| {
+                    let panel = panel.read(cx);
+                    panel.conversation_view_for_id(&thread_id, cx) == Some(&source)
+                        && native_runtime_available(panel.project.read(cx), cx)
+                })
+        });
         let workspace = target.read(cx);
         let project = workspace.project().read(cx);
         anyhow::ensure!(
-            active.read(cx).active_conversation_view() == Some(&source)
-                && native_runtime_available(active.read(cx).project.read(cx), cx)
+            source_available
                 && multi
                     .read(cx)
                     .workspaces()
@@ -6600,20 +6761,6 @@ impl AgentPanel {
         });
 
         let runtime = matches!(self.selected_agent, Agent::NativeRuntime(_));
-        let can_handoff =
-            has_thread_messages && native_runtime_available(self.project.read(cx), cx);
-        let can_fork_thread = (runtime || cx.has_flag::<AcpBetaFeatureFlag>())
-            && conversation_view.as_ref().is_some_and(|conversation_view| {
-                conversation_view
-                    .read(cx)
-                    .root_thread(cx)
-                    .is_some_and(|thread| {
-                        let thread = thread.read(cx);
-                        thread
-                            .connection()
-                            .supports_session_fork(thread.session_id())
-                    })
-            });
         let agent_panel = cx.weak_entity();
 
         let has_auth_methods = match &self.base_view {
@@ -6667,16 +6814,6 @@ impl AgentPanel {
                             menu = menu.header(ui::t("Current Thread"));
 
                             if let Some(conversation_view) = conversation_view.as_ref() {
-                                if can_handoff {
-                                    let source = conversation_view.downgrade();
-                                    menu = menu.submenu_with_icon(
-                                        ui::t("Create handoff draft"),
-                                        IconName::ArrowUpRight,
-                                        move |menu, window, cx| {
-                                            Self::handoff_menu(menu, source.clone(), window, cx)
-                                        },
-                                    );
-                                }
                                 if can_regenerate_thread_title {
                                     menu = menu.item(
                                         ContextMenuEntry::new(ui::t("Regenerate Thread Title"))
@@ -6721,20 +6858,12 @@ impl AgentPanel {
                                     );
                                 }
 
-                                if can_fork_thread {
-                                    let agent_panel = agent_panel.clone();
-                                    menu = menu.item(
-                                        ContextMenuEntry::new(ui::t("Fork Thread"))
-                                            .icon(IconName::GitBranch)
-                                            .handler(move |window, cx| {
-                                                agent_panel
-                                                    .update(cx, |agent_panel, cx| {
-                                                        agent_panel.fork_thread(window, cx)
-                                                    })
-                                                    .log_err();
-                                            }),
-                                    );
-                                }
+                                menu = Self::add_thread_continuation_actions(
+                                    menu,
+                                    agent_panel.clone(),
+                                    conversation_view,
+                                    cx,
+                                );
 
                                 if let Some(entry) = close_thread {
                                     menu = menu.item(entry);
@@ -7101,8 +7230,7 @@ impl AgentPanel {
                 this.toggle_zoom(&ToggleZoom, window, cx);
             }));
 
-        let editor_toggle = self.render_agent_editor_toggle(cx);
-        let agent_workspace = editor_toggle.is_some();
+        let agent_workspace = self.agent_workspace_active;
         let max_content_width = AgentSettings::get_global(cx)
             .max_content_width
             .filter(|_| !agent_workspace);
@@ -7128,27 +7256,15 @@ impl AgentPanel {
         });
 
         let toolbar_content = {
+            // The shortcut still needs a mounted menu handle when the project
+            // sidebar owns the visible new-thread button.
             let new_thread_menu = PopoverMenu::new("new_thread_menu")
-                .trigger_with_tooltip(
-                    IconButton::new(
-                        "new_thread_menu_btn",
-                        if agent_workspace {
-                            IconName::Compose
-                        } else {
-                            IconName::Plus
-                        },
-                    )
-                    .aria_label(ui::t("New Thread"))
-                    .icon_color(Color::Muted)
-                    .icon_size(IconSize::Small)
-                    .when(agent_workspace, |button| {
-                        button
-                            .tab_index(0isize)
-                            .icon_size(IconSize::Medium)
-                            .size(ButtonSize::Medium)
-                            .width(rems_from_px(28_f32))
-                    }),
-                    {
+                .when(!agent_workspace, |menu| {
+                    menu.trigger_with_tooltip(
+                        IconButton::new("new_thread_menu_btn", IconName::Plus)
+                            .aria_label(ui::t("New Thread"))
+                            .icon_color(Color::Muted)
+                            .icon_size(IconSize::Small),
                         move |_window, cx| {
                             Tooltip::for_action_in(
                                 format!("{}…", ui::t("New Thread")),
@@ -7156,9 +7272,9 @@ impl AgentPanel {
                                 &focus_handle,
                                 cx,
                             )
-                        }
-                    },
-                )
+                        },
+                    )
+                })
                 .anchor(Anchor::TopRight)
                 .with_handle(self.new_thread_menu_handle.clone())
                 .menu(new_thread_menu_builder);
@@ -7194,11 +7310,16 @@ impl AgentPanel {
                         .flex_none()
                         .gap_1()
                         .children(sandbox_status)
-                        .when(can_create_entries, |this| this.child(new_thread_menu))
+                        .when(can_create_entries, |this| {
+                            if agent_workspace {
+                                this.child(div().absolute().child(new_thread_menu))
+                            } else {
+                                this.child(new_thread_menu)
+                            }
+                        })
                         .when(!agent_workspace, |this| this.child(full_screen_button))
                         .child(self.render_panel_options_menu(window, cx)),
                 )
-                .when_some(editor_toggle, |this, toggle| this.pr_3().child(toggle))
                 .into_any_element()
         };
 
@@ -7631,17 +7752,37 @@ impl Render for AgentPanel {
                     parent.child(div().w_full().flex_none().h(px(44.)).child(
                         gpui::container_query(cx.processor(
                             |panel, size: gpui::Size<Pixels>, window, cx| {
-                                let tabs = panel
-                                    .active_conversation_view()
-                                    .and_then(|conversation| {
+                                let view =
+                                    panel.active_conversation_view().and_then(|conversation| {
                                         conversation.read(cx).active_thread().cloned()
-                                    })
-                                    .filter(|_| ThreadView::can_dock_session(size.width, window))
-                                    .and_then(|view| {
-                                        view.update(cx, |view, cx| {
-                                            view.render_session_tabs(true, cx)
-                                        })
                                     });
+                                let width = view.as_ref().and_then(|view| {
+                                    view.read(cx).session_width(size.width, window)
+                                });
+                                let controls =
+                                    h_flex()
+                                        .flex_none()
+                                        .h_full()
+                                        .gap_1()
+                                        .pr_3()
+                                        .when_some(width, |row, width| {
+                                            row.debug_selector(|| "session-tabs".into())
+                                                .w(width)
+                                                .pl_2()
+                                                .border_l_1()
+                                                .border_color(cx.theme().colors().border_variant)
+                                                .children(view.as_ref().and_then(|view| {
+                                                    view.update(cx, |view, cx| {
+                                                        view.render_session_tabs(cx)
+                                                    })
+                                                }))
+                                        })
+                                        .when_some(view, |row, view| {
+                                            row.child(view.update(cx, |view, cx| {
+                                                view.render_details_toggle(cx)
+                                            }))
+                                        })
+                                        .children(panel.render_agent_editor_toggle(cx));
                                 h_flex()
                                     .size_full()
                                     .child(
@@ -7651,7 +7792,7 @@ impl Render for AgentPanel {
                                             .flex_1()
                                             .child(panel.render_toolbar(window, cx)),
                                     )
-                                    .children(tabs)
+                                    .child(controls)
                             },
                         )),
                     ))
@@ -8899,6 +9040,45 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn thread_menu_handoff_requires_the_original_retained_view(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("Source reply".into()),
+        )]);
+        send_message(&panel, &mut cx);
+        let source = panel.read_with(&cx, |panel, _| {
+            panel.active_conversation_view().expect("source").clone()
+        });
+        let source_id = active_thread_id(&panel, &cx);
+        open_thread_with_connection(&panel, connection, &mut cx);
+        assert_ne!(active_thread_id(&panel, &cx), source_id);
+        let handoff = |window: &mut Window, cx: &mut App| {
+            AgentPanel::handoff(
+                &source.downgrade(),
+                &workspace,
+                NewThreadChoice::NativeRuntime(NativeProvider::Codex),
+                workspace.read(cx).project().read(cx).default_path_list(cx),
+                window,
+                cx,
+            )
+        };
+        cx.update(handoff)
+            .expect("handoff from a background conversation");
+        cx.run_until_parked();
+        let draft = active_thread_id(&panel, &cx);
+        panel.update(&mut cx, |panel, cx| {
+            let target = panel.active_conversation_view().expect("draft").read(cx);
+            assert!(target.has_local_draft(cx));
+            assert!(target.root_thread(cx).is_none());
+            assert!(panel.test_unload_retained_thread(source_id));
+        });
+        assert!(cx.update(handoff).is_err());
+        assert_eq!(active_thread_id(&panel, &cx), draft);
+    }
+
+    #[gpui::test]
     async fn test_runtime_handoff_targets_the_selected_worktree(cx: &mut TestAppContext) {
         let (_workspace, source, mut visual) = setup_workspace_panel(cx).await;
         let fs = FakeFs::new(cx.executor());
@@ -9183,13 +9363,16 @@ mod tests {
             editor.set_text("Keep this draft", window, cx)
         });
         cx.run_until_parked();
-        let tray = cx
-            .debug_bounds("agent-composer-tray")
-            .expect("session controls");
-        cx.simulate_click(
-            gpui::point(tray.left() + px(22.), tray.center().y),
-            Modifiers::default(),
-        );
+        let toggle = cx
+            .debug_bounds("session-details-toggle")
+            .expect("toolbar toggle");
+        let editor_toggle = cx
+            .debug_bounds("agent-workspace-editor-toggle")
+            .expect("editor toggle");
+        assert!(toggle.right() <= editor_toggle.left());
+        assert!((toggle.center().y - editor_toggle.center().y).abs() <= px(1.));
+        assert!(cx.debug_bounds("session-composer-toggle").is_none());
+        cx.simulate_click(toggle.center(), Modifiers::default());
         cx.run_until_parked();
         let inspector = cx
             .debug_bounds("session-details-side")
@@ -9214,6 +9397,59 @@ mod tests {
             cx.simulate_click(tab.center(), Modifiers::default());
             cx.run_until_parked();
             assert_eq!(cx.debug_bounds("agent-composer-field"), Some(field));
+        }
+        thread.update_in(&mut cx, |view, window, cx| {
+            let rem = window.rem_size();
+            let available = rem * 53.;
+            let initial = view.session_width(available, window).expect("docked");
+            view.resize_details(available, available, rem, cx);
+            let max = view.session_width(available, window).expect("wider");
+            assert!(max >= initial + rem * 3.);
+            assert!(max <= available * 0.5);
+            view.resize_details(available, px(0.), rem, cx);
+            let min = view.session_width(available, window).expect("narrower");
+            assert!(min <= initial - rem * 3.);
+            assert!(view.session_width(available - px(1.), window).is_none());
+        });
+        cx.run_until_parked();
+        let reset = cx
+            .debug_bounds("session-details-splitter")
+            .expect("divider")
+            .center();
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: reset,
+            button: gpui::MouseButton::Left,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("session-details-side"), Some(inspector));
+        let start = cx
+            .debug_bounds("session-details-splitter")
+            .expect("divider")
+            .center();
+        let end = start - gpui::point(px(95.), px(0.));
+        cx.simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::none());
+        for position in [start - gpui::point(px(10.), px(0.)), end] {
+            cx.simulate_mouse_move(position, gpui::MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let resized = cx.debug_bounds("session-details-side").expect("resized");
+        assert!((resized.size.width - inspector.size.width - px(95.)).abs() < px(2.));
+        assert!(
+            (cx.debug_bounds("session-tabs").expect("header").left() - resized.left()).abs()
+                <= px(1.)
+        );
+        assert_eq!(cx.debug_bounds("session-details-toggle"), Some(toggle));
+        for open in [false, true] {
+            cx.simulate_click(toggle.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds("session-details-side"),
+                open.then_some(resized)
+            );
         }
         workspace.update_in(&mut cx, |workspace, window, cx| {
             workspace.show_agent_editor(window, cx);
@@ -9258,11 +9494,8 @@ mod tests {
             )
         });
         cx.run_until_parked();
-        let tray = cx.debug_bounds("agent-composer-tray").expect("footer");
-        cx.simulate_click(
-            gpui::point(tray.left() + px(22.), tray.center().y),
-            Modifiers::none(),
-        );
+        let toggle = cx.debug_bounds("session-details-toggle").expect("header");
+        cx.simulate_click(toggle.center(), Modifiers::none());
         cx.run_until_parked();
         let click = |name: &'static str, cx: &mut VisualTestContext| {
             let bounds = cx.debug_bounds(name).expect(name);
@@ -10503,6 +10736,21 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn thread_menu_forks_the_retained_source_without_retargeting(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let (source, thread_id) =
+            open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        assert_ne!(source, active_session_id(&panel, &cx));
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.fork_thread(thread_id, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(connection.fork_session_calls(), vec![(source, None)]);
+    }
+
+    #[gpui::test]
     async fn test_fork_thread_opens_a_fork_at_the_end_cursor(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         let connection = StubAgentConnection::new().with_supports_load_session(true);
@@ -10524,7 +10772,10 @@ mod tests {
         ]);
         send_message(&panel, &mut cx);
 
-        panel.update_in(&mut cx, |panel, window, cx| panel.fork_thread(window, cx));
+        let thread_id = active_thread_id(&panel, &cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.fork_thread(thread_id, window, cx)
+        });
         cx.run_until_parked();
 
         assert_eq!(

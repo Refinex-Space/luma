@@ -1,7 +1,8 @@
 mod activity;
+mod thread_menu;
 mod thread_switcher;
 
-use acp_thread::ThreadStatus;
+use acp_thread::{ThreadStatus, TurnProgress};
 use action_log::DiffStats;
 use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
@@ -83,6 +84,7 @@ use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, OpenRecent};
 
 use zed_actions::agents_sidebar::{FocusSidebarFilter, ToggleThreadSwitcher};
 
+use crate::thread_menu::ThreadMenuOrigin;
 use crate::thread_switcher::{
     ThreadSwitcher, ThreadSwitcherEntry, ThreadSwitcherEvent, ThreadSwitcherSelection,
     ThreadSwitcherTerminalEntry, ThreadSwitcherThreadEntry,
@@ -136,6 +138,10 @@ struct SerializedSidebar {
     width_set_by_user: bool,
     #[serde(default)]
     active_view: SerializedSidebarView,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pinned_threads: HashSet<ThreadId>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    manually_unread_threads: HashSet<ThreadId>,
 }
 
 #[derive(Debug, Default)]
@@ -372,6 +378,17 @@ struct TerminalEntry {
 }
 
 impl ThreadEntry {
+    fn can_request_stop(&self) -> bool {
+        match self.status {
+            AgentThreadStatus::Running
+            | AgentThreadStatus::Finalizing
+            | AgentThreadStatus::WaitingForConfirmation
+            | AgentThreadStatus::WaitingForInput
+            | AgentThreadStatus::Unconfirmed => true,
+            AgentThreadStatus::Completed | AgentThreadStatus::Error => false,
+        }
+    }
+
     /// Updates this thread entry with active thread information.
     ///
     /// The existing [`ThreadEntry`] was likely deserialized from the database
@@ -979,6 +996,9 @@ pub struct Sidebar {
     selection: Option<usize>,
     /// Tracks which sidebar entry is currently active (highlighted).
     active_entry: Option<ActiveEntry>,
+    pinned_threads: HashSet<ThreadId>,
+    manually_unread_threads: HashSet<ThreadId>,
+    last_active_thread: Option<ThreadId>,
     hovered_thread_index: Option<usize>,
     rename_target: Option<RenameTarget>,
     /// Threads in the database-backed regeneration path need their own loading
@@ -1171,6 +1191,9 @@ impl Sidebar {
             contents: SidebarContents::default(),
             selection: None,
             active_entry: None,
+            pinned_threads: HashSet::new(),
+            manually_unread_threads: HashSet::new(),
+            last_active_thread: None,
             hovered_thread_index: None,
             rename_target: None,
             regenerating_titles: HashMap::default(),
@@ -1400,6 +1423,28 @@ impl Sidebar {
             self.sync_active_entry_from_panel(agent_panel, cx);
         }
         let workspace = workspace.downgrade();
+        let sidebar = cx.weak_entity();
+        agent_panel.update(cx, |panel, panel_cx| {
+            let workspace = workspace.clone();
+            panel.set_thread_menu_builder(
+                move |thread_id, window, cx| {
+                    let workspace = workspace.upgrade()?;
+                    let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
+                    if panel.read(cx).active_thread_id(cx) != Some(thread_id) {
+                        return None;
+                    }
+                    Some(Self::thread_menu(
+                        sidebar.clone(),
+                        thread_id,
+                        ThreadEntryWorkspace::Open(workspace),
+                        ThreadMenuOrigin::Title,
+                        window,
+                        cx,
+                    ))
+                },
+                panel_cx,
+            );
+        });
         cx.subscribe_in(
             agent_panel,
             window,
@@ -1417,6 +1462,7 @@ impl Sidebar {
                     }
                 }
                 AgentPanelEvent::ThreadInteracted { thread_id } => {
+                    this.clear_manual_unread(*thread_id, cx);
                     this.record_thread_interacted(thread_id, cx);
                     this.schedule_update_entries(false, cx);
                 }
@@ -1685,6 +1731,7 @@ impl Sidebar {
 
         let mut entries = Vec::new();
         let mut notified_threads = previous.notified_threads;
+        notified_threads.extend(&self.manually_unread_threads);
         let mut notified_terminals: HashSet<TerminalId> = HashSet::new();
         let mut activity = activity::Activity::default();
         let mut new_live_statuses: HashMap<acp::SessionId, (AgentThreadStatus, ThreadId)> =
@@ -1702,17 +1749,15 @@ impl Sidebar {
             .any(|ws| !workspace_path_list(ws, cx).paths().is_empty());
 
         let resolve_agent_icon = |agent_id: &AgentId| -> (IconName, Option<SharedString>) {
-            let agent = Agent::from(agent_id.clone());
-            let icon = match agent {
-                Agent::NativeAgent => IconName::LumaAgent,
-                Agent::Custom { .. } => IconName::Terminal,
-
-                _ => IconName::LumaAgent,
-            };
-            let icon_from_external_svg = agent_server_store
-                .as_ref()
-                .and_then(|store| store.read(cx).agent_icon(&agent_id));
-            (icon, icon_from_external_svg)
+            match Agent::from(agent_id.clone()) {
+                Agent::Custom { .. } => (
+                    IconName::Terminal,
+                    agent_server_store
+                        .as_ref()
+                        .and_then(|store| store.read(cx).agent_icon(agent_id)),
+                ),
+                agent => (agent.icon().unwrap_or(IconName::LumaAgent), None),
+            }
         };
 
         let groups = mw.project_groups(cx);
@@ -2073,14 +2118,17 @@ impl Sidebar {
                         && session_id
                             .as_ref()
                             .and_then(|sid| old_statuses.get(sid))
-                            .is_some_and(|(s, _)| {
-                                *s == AgentThreadStatus::Running || s.is_waiting()
-                            })
+                            .is_some_and(|(status, _)| should_notify_on_completion(*status))
                     {
                         notified_threads.insert(thread.metadata.thread_id);
                     }
 
-                    if is_active_thread && !thread.is_background {
+                    if is_active_thread
+                        && !thread.is_background
+                        && !self
+                            .manually_unread_threads
+                            .contains(&thread.metadata.thread_id)
+                    {
                         notified_threads.remove(&thread.metadata.thread_id);
                     }
                 }
@@ -2115,8 +2163,7 @@ impl Sidebar {
                         let old_status = old_statuses.get(&info.session_id).map(|(s, _)| *s);
                         new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
                         if info.status == AgentThreadStatus::Completed
-                            && old_status
-                                .is_some_and(|s| s == AgentThreadStatus::Running || s.is_waiting())
+                            && old_status.is_some_and(should_notify_on_completion)
                         {
                             notified_threads.insert(thread_id);
                         }
@@ -2125,6 +2172,7 @@ impl Sidebar {
 
                 if is_active
                     && let Some(ActiveEntry::Thread { thread_id, .. }) = self.active_entry.as_ref()
+                    && !self.manually_unread_threads.contains(thread_id)
                 {
                     notified_threads.remove(thread_id);
                 }
@@ -2233,6 +2281,7 @@ impl Sidebar {
                     &mut entries,
                     matched_terminals,
                     matched_threads,
+                    &self.pinned_threads,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2283,6 +2332,7 @@ impl Sidebar {
                     &mut entries,
                     terminals,
                     threads,
+                    &self.pinned_threads,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2341,6 +2391,21 @@ impl Sidebar {
         regroup_unused_legacy_delta_project_groups(&multi_workspace, cx);
 
         let had_notifications = self.has_notifications(cx);
+        let active_thread = match &self.active_entry {
+            Some(ActiveEntry::Thread {
+                thread_id,
+                workspace,
+                ..
+            }) if self.is_active_workspace(workspace, cx) => Some(*thread_id),
+            _ => None,
+        };
+        // Refreshes of a visible conversation must not undo an explicit unread mark.
+        if active_thread != self.last_active_thread {
+            self.last_active_thread = active_thread;
+            if let Some(thread_id) = active_thread {
+                self.clear_manual_unread(thread_id, cx);
+            }
+        }
         let previous_shapes: Vec<EntryShape> =
             self.entry_shapes(multi_workspace.read(cx)).collect();
 
@@ -2964,7 +3029,11 @@ impl Sidebar {
 
         let button = IconButton::new(
             SharedString::from(format!("{id_prefix}project-header-new-thread-{ix}")),
-            IconName::Plus,
+            if embedded {
+                IconName::Compose
+            } else {
+                IconName::Plus
+            },
         )
         .aria_label(if embedded {
             ui::t("Choose Thread Type")
@@ -3402,6 +3471,41 @@ impl Sidebar {
         .detach();
     }
 
+    fn project_new_thread_entry(
+        sidebar: WeakEntity<Self>,
+        menu: WeakEntity<ContextMenu>,
+        key: ProjectGroupKey,
+        index: usize,
+    ) -> ContextMenuEntry {
+        ContextMenuEntry::new(ui::t("New Thread"))
+            .icon(IconName::Compose)
+            .handler(move |window, cx| {
+                defer_menu_dismissal(&menu, window, cx);
+                let sidebar = sidebar.clone();
+                let key = key.clone();
+                window.defer(cx, move |window, cx| {
+                    // A live list refresh can reuse the row for a different project.
+                    let Ok(Some(picker)) = sidebar.read_with(cx, |sidebar, cx| {
+                        let ListEntry::ProjectHeader { key: current, .. } =
+                            sidebar.contents.entries.get(index)?
+                        else {
+                            return None;
+                        };
+                        if current != &key || !sidebar.in_agent_workspace(cx) {
+                            return None;
+                        }
+                        sidebar
+                            .project_header_new_thread_menu_handles
+                            .get(&index)
+                            .cloned()
+                    }) else {
+                        return;
+                    };
+                    picker.show(window, cx);
+                });
+            })
+    }
+
     fn render_project_header_ellipsis_menu(
         &self,
         ix: usize,
@@ -3509,6 +3613,15 @@ impl Sidebar {
                             .context(focus_handle.clone())
                             .end_slot_action(Box::new(menu::SecondaryConfirm));
                         let weak_menu = menu_cx.weak_entity();
+
+                        let menu = menu.when(embedded, |menu| {
+                            menu.item(Self::project_new_thread_entry(
+                                this_for_menu.clone(),
+                                weak_menu.clone(),
+                                project_group_key.clone(),
+                                ix,
+                            ))
+                        });
 
                         let menu = menu.when(show_multi_project_entries, |this| {
                             this.item(
@@ -4443,46 +4556,6 @@ impl Sidebar {
         .detach_and_log_err(cx);
     }
 
-    fn open_closed_native_thread_as_markdown(
-        session_id: &acp::SessionId,
-        title: Option<SharedString>,
-        workspace: &Entity<Workspace>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let thread_store = ThreadStore::global(cx);
-        let load_task =
-            thread_store.update(cx, |store, cx| store.load_thread(session_id.clone(), cx));
-
-        let thread_title = title
-            .map(|t| t.to_string())
-            .unwrap_or_else(|| DEFAULT_THREAD_TITLE.to_string());
-
-        let workspace = workspace.clone();
-
-        window
-            .spawn(cx, async move |cx| {
-                let db_thread = load_task.await?;
-                let Some(db_thread) = db_thread else {
-                    anyhow::bail!("Thread not found in database");
-                };
-
-                let markdown = db_thread.to_markdown();
-
-                cx.update(|window, cx| {
-                    agent_ui::open_markdown_in_workspace(
-                        thread_title,
-                        markdown,
-                        workspace,
-                        window,
-                        cx,
-                    )
-                })?
-                .await
-            })
-            .detach_and_log_err(cx);
-    }
-
     fn show_thread_title_toast(workspace: Entity<Workspace>, message: &'static str, cx: &mut App) {
         workspace.update(cx, |workspace, cx| {
             let toast = StatusToast::new(message, cx, |this, _cx| {
@@ -4633,6 +4706,7 @@ impl Sidebar {
         };
 
         if self.is_thread_active_in_workspace(&metadata.thread_id, workspace, cx) {
+            self.clear_manual_unread(metadata.thread_id, cx);
             workspace.update(cx, |workspace, cx| {
                 workspace.focus_panel::<AgentPanel>(window, cx);
             });
@@ -4762,31 +4836,15 @@ impl Sidebar {
         // reconciliation cannot synthesize an empty fallback draft.
         self.pending_thread_activation = Some(pending_thread_id);
 
-        let host = project_group_key.host().cloned();
-        let provisional_key = Some(project_group_key.clone());
-        let active_workspace = multi_workspace.read(cx).workspace().clone();
-        let modal_workspace = active_workspace.clone();
-
-        let open_task = multi_workspace.update(cx, |this, cx| {
-            this.find_or_create_workspace(
-                folder_paths,
-                host,
-                provisional_key,
-                |options, window, cx| connect_remote(active_workspace, options, window, cx),
-                None,
-                OpenMode::Activate,
-                None,
-                window,
-                cx,
-            )
-        });
-
+        let open_task = Self::open_thread_workspace(
+            &multi_workspace,
+            folder_paths,
+            project_group_key,
+            window,
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let result = open_task.await;
-            // Dismiss the modal as soon as the open attempt completes so
-            // failures or cancellations do not leave a stale connection modal behind.
-            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
-
             if result.is_err() {
                 this.update(cx, |this, _cx| {
                     if this.pending_thread_activation == Some(pending_thread_id) {
@@ -4803,6 +4861,36 @@ impl Sidebar {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn open_thread_workspace(
+        multi_workspace: &Entity<MultiWorkspace>,
+        folder_paths: PathList,
+        project_group_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Entity<Workspace>>> {
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+        let modal_workspace = active_workspace.clone();
+        let open_task = multi_workspace.update(cx, |this, cx| {
+            this.find_or_create_workspace(
+                folder_paths,
+                project_group_key.host().cloned(),
+                Some(project_group_key.clone()),
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        });
+        window.spawn(cx, async move |cx| {
+            let result = open_task.await;
+            // Cancellation and failed connections both leave the modal in the old workspace.
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            result
+        })
     }
 
     fn find_open_workspace_for_thread(
@@ -6009,6 +6097,52 @@ impl Sidebar {
         close_item_tasks
     }
 
+    fn request_thread_archive(
+        &mut self,
+        thread_id: ThreadId,
+        session_id: &acp::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Menus and hover actions may outlive a queued message or a new draft. Validate
+        // both identifiers and the current input before starting worktree cleanup.
+        let store = ThreadMetadataStore::global(cx);
+        if store
+            .read(cx)
+            .entry_by_session(session_id)
+            .is_none_or(|metadata| {
+                metadata.thread_id != thread_id
+                    || metadata.archived
+                    || metadata.session_id.as_ref() != Some(session_id)
+            })
+        {
+            return;
+        }
+        let Some(multi) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let pending = multi
+            .read(cx)
+            .workspaces()
+            .filter_map(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+            .any(|panel| {
+                panel
+                    .read(cx)
+                    .thread_has_pending_work_or_input(thread_id, cx)
+            });
+        if pending {
+            Self::show_thread_title_toast(
+                multi.read(cx).workspace().clone(),
+                ui::t(
+                    "Finish or stop pending work and save or clear unsent input before archiving.",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.archive_thread(session_id, window, cx);
+    }
+
     fn archive_thread(
         &mut self,
         session_id: &acp::SessionId,
@@ -6034,6 +6168,7 @@ impl Sidebar {
             None,
             cx,
         ) {
+            let expected_id = metadata.thread_id;
             let session_id = session_id.clone();
             self.open_workspace_for_archive(
                 folder_paths.clone(),
@@ -6043,6 +6178,12 @@ impl Sidebar {
                 move |this, _workspace, window, cx| {
                     this.update_entries(cx);
                     let (metadata, thread_entry) = this.thread_to_archive(&session_id, cx);
+                    if metadata
+                        .as_ref()
+                        .is_none_or(|entry| entry.thread_id != expected_id || entry.archived)
+                    {
+                        return;
+                    }
                     this.archive_thread_in_loaded_workspace(
                         &session_id,
                         metadata,
@@ -6088,6 +6229,14 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The agent can enter finalization while an archive menu is open.
+        if self
+            .live_thread_statuses
+            .get(session_id)
+            .is_some_and(|(status, _)| *status == AgentThreadStatus::Finalizing)
+        {
+            return;
+        }
         let metadata_thread_id = metadata.as_ref().map(|metadata| metadata.thread_id);
         let thread_id = metadata_thread_id.or_else(|| {
             thread_entry
@@ -6240,6 +6389,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         if let Some(thread_id) = thread_id {
+            self.clear_manual_unread(thread_id, cx);
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 store.archive(thread_id, in_flight_archive, cx);
             });
@@ -6440,21 +6590,15 @@ impl Sidebar {
         };
         match self.contents.entries.get(ix) {
             Some(ListEntry::Thread(thread)) => {
-                match thread.status {
-                    AgentThreadStatus::Running
-                    | AgentThreadStatus::WaitingForConfirmation
-                    | AgentThreadStatus::WaitingForInput
-                    | AgentThreadStatus::Unconfirmed => {
-                        return;
-                    }
-                    AgentThreadStatus::Completed | AgentThreadStatus::Error => {}
+                if thread.can_request_stop() {
+                    return;
                 }
                 if thread.draft.is_some() {
                     let workspace = thread.workspace.clone();
                     let draft_id = thread.metadata.thread_id;
                     self.remove_draft(draft_id, &workspace, window, cx);
                 } else if let Some(session_id) = thread.metadata.session_id.clone() {
-                    self.archive_thread(&session_id, window, cx);
+                    self.request_thread_archive(thread.metadata.thread_id, &session_id, window, cx);
                 }
             }
             Some(ListEntry::Terminal(terminal)) => {
@@ -6509,6 +6653,7 @@ impl Sidebar {
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
         threads: Vec<Arc<ThreadEntry>>,
+        pinned_threads: &HashSet<ThreadId>,
         current_session_ids: &mut HashSet<acp::SessionId>,
         current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
     ) {
@@ -6527,7 +6672,10 @@ impl Sidebar {
             .into_iter()
             .map(ListEntry::Terminal)
             .chain(threads.into_iter().map(ListEntry::Thread))
-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
+            .sorted_by_key(|entry| {
+                let pinned = matches!(entry, ListEntry::Thread(thread) if pinned_threads.contains(&thread.metadata.thread_id));
+                std::cmp::Reverse((pinned, display_time(entry)))
+            });
 
         for entry in row_entries {
             if let ListEntry::Thread(thread) = &entry {
@@ -6979,13 +7127,7 @@ impl Sidebar {
         let is_selected = is_active;
         let is_draft = thread.draft.is_some();
         let is_empty_draft = thread.draft == Some(DraftKind::Empty);
-        let can_request_stop = matches!(
-            thread.status,
-            AgentThreadStatus::Running
-                | AgentThreadStatus::WaitingForConfirmation
-                | AgentThreadStatus::WaitingForInput
-                | AgentThreadStatus::Unconfirmed
-        );
+        let can_request_stop = thread.can_request_stop();
         let is_renaming =
             self.rename_target == Some(RenameTarget::Thread(thread.metadata.thread_id));
 
@@ -7020,10 +7162,15 @@ impl Sidebar {
         );
 
         let embedded = self.compact_rows;
-        let (icon, icon_svg) = if is_draft && embedded {
-            (IconName::Thread, None)
-        } else if is_draft {
+        let (icon, icon_svg) = if is_draft && !embedded {
             (IconName::Circle, None)
+        } else if is_draft
+            && !matches!(
+                Agent::from(thread.metadata.agent_id.clone()),
+                Agent::NativeRuntime(_)
+            )
+        {
+            (IconName::Thread, None)
         } else {
             (thread.icon, thread.icon_from_external_svg.clone())
         };
@@ -7071,6 +7218,30 @@ impl Sidebar {
                 }
                 cx.notify();
             }))
+            .when(
+                self.pinned_threads.contains(&thread_id_for_actions)
+                    && !is_renaming
+                    && !title_generating,
+                |this| {
+                    this.title_slot(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::Pin)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                HighlightedLabel::new(
+                                    title.clone(),
+                                    thread.highlight_positions.clone(),
+                                )
+                                .truncate(),
+                            ),
+                    )
+                },
+            )
             .when_some(rename_title_editor, |this, title_editor| {
                 this.is_truncated(false).title_slot(title_editor)
             })
@@ -7172,7 +7343,12 @@ impl Sidebar {
                                     let session_id = session_id_for_delete.clone();
                                     cx.listener(move |this, _, window, cx| {
                                         if let Some(ref session_id) = session_id {
-                                            this.archive_thread(session_id, window, cx);
+                                            this.request_thread_archive(
+                                                thread_id_for_actions,
+                                                session_id,
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     })
                                 })
@@ -7191,24 +7367,7 @@ impl Sidebar {
             .on_click({
                 let thread_workspace = thread_workspace.clone();
                 cx.listener(move |this, _, window, cx| {
-                    this.selection = None;
-                    match &thread_workspace {
-                        ThreadEntryWorkspace::Open(workspace) => {
-                            this.activate_thread(metadata.clone(), workspace, false, window, cx);
-                        }
-                        ThreadEntryWorkspace::Closed {
-                            folder_paths,
-                            project_group_key,
-                        } => {
-                            this.open_workspace_and_activate_thread(
-                                metadata.clone(),
-                                folder_paths.clone(),
-                                project_group_key,
-                                window,
-                                cx,
-                            );
-                        }
-                    }
+                    this.open_thread_entry(metadata.clone(), &thread_workspace, window, cx);
                 })
             });
 
@@ -7216,25 +7375,11 @@ impl Sidebar {
             return thread_item.into_any_element();
         }
 
-        let Some(session_id) = thread.metadata.session_id.clone() else {
-            return thread_item.into_any_element();
-        };
-
         let context_menu_id = SharedString::from(format!(
             "thread-context-menu-{}",
             thread.metadata.thread_id.to_key_string()
         ));
         let sidebar = cx.weak_entity();
-
-        let active_workspace = self.active_workspace(cx);
-        let thread_workspace = match &thread_workspace {
-            ThreadEntryWorkspace::Open(workspace) => Some(workspace.clone()),
-            ThreadEntryWorkspace::Closed { .. } => None,
-        };
-
-        let is_zed_thread = thread.metadata.agent_id.as_ref() == ZED_AGENT_ID.as_ref();
-        let can_open_as_markdown = thread.is_live || is_zed_thread;
-        let folder_paths = thread.metadata.folder_paths().clone();
 
         right_click_menu(context_menu_id)
             .trigger(move |menu_open, _, _| {
@@ -7244,113 +7389,14 @@ impl Sidebar {
                     .tooltip_enabled(!menu_open)
             })
             .menu(move |window, cx| {
-                let session_id = session_id.clone();
-                let sidebar = sidebar.clone();
-                let active_workspace = active_workspace.clone();
-                let thread_workspace = thread_workspace.clone();
-                let markdown_title = Some(title.clone());
-                let folder_paths = folder_paths.clone();
-                let thread_id = thread_id_for_actions;
-                ContextMenu::build(window, cx, |menu, _, cx| {
-                    let mut menu =
-                        menu.context(focus_handle.clone())
-                            .item(Self::rename_menu_entry(
-                                sidebar.clone(),
-                                RenameTarget::Thread(thread_id),
-                            ));
-
-                    if is_zed_thread {
-                        menu = menu.item(
-                            ContextMenuEntry::new(ui::t("Regenerate Thread Title"))
-                                .icon(IconName::RefreshTitle)
-                                .handler({
-                                    let session_id = session_id.clone();
-                                    let sidebar = sidebar.clone();
-                                    let thread_workspace = thread_workspace.clone();
-                                    move |_window, cx| {
-                                        sidebar
-                                            .update(cx, |sidebar, cx| {
-                                                sidebar.regenerate_thread_title(
-                                                    &session_id,
-                                                    thread_id,
-                                                    folder_paths.clone(),
-                                                    thread_workspace.clone(),
-                                                    cx,
-                                                );
-                                            })
-                                            .log_err();
-                                    }
-                                }),
-                        );
-                    }
-
-                    if can_open_as_markdown {
-                        menu = menu.item(
-                            ContextMenuEntry::new(ui::t("Open Thread as Markdown"))
-                                .icon(IconName::FileMarkdown)
-                                .handler({
-                                    let session_id = session_id.clone();
-                                    let thread_workspace = thread_workspace.clone();
-                                    move |window, cx| {
-                                        if let Some(thread_workspace) = thread_workspace.as_ref()
-                                            && let Some(panel) =
-                                                thread_workspace.read(cx).panel::<AgentPanel>(cx)
-                                        {
-                                            let opened = panel.update(cx, |panel, cx| {
-                                                panel.open_thread_as_markdown(
-                                                    thread_id,
-                                                    thread_workspace.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                            if opened {
-                                                return;
-                                            }
-                                        }
-
-                                        if is_zed_thread
-                                            && let Some(active_workspace) = &active_workspace
-                                        {
-                                            Self::open_closed_native_thread_as_markdown(
-                                                &session_id,
-                                                markdown_title.clone(),
-                                                active_workspace,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                }),
-                        );
-                    }
-
-                    menu = menu.separator();
-                    if !is_zed_thread
-                        && let Some(workspace) = &thread_workspace
-                        && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
-                        && let Some(view) = panel.read(cx).conversation_view_for_id(&thread_id, cx)
-                        && let Some(entry) = view
-                            .read(cx)
-                            .close_external_thread_entry(panel.downgrade(), cx)
-                    {
-                        menu = menu.item(entry);
-                    }
-
-                    let archive = move |window: &mut Window, cx: &mut App| {
-                        sidebar
-                            .update(cx, |sidebar, cx| {
-                                sidebar.archive_thread(&session_id, window, cx);
-                            })
-                            .log_err();
-                    };
-                    menu.item(
-                        ContextMenuEntry::new(ui::t("Archive Thread"))
-                            .icon(IconName::Archive)
-                            .handler_for_action(Box::new(ArchiveSelectedThread), archive)
-                            .when(can_request_stop, ContextMenuEntry::suppress_shortcut),
-                    )
-                })
+                Self::thread_menu(
+                    sidebar.clone(),
+                    thread_id_for_actions,
+                    thread_workspace.clone(),
+                    ThreadMenuOrigin::Sidebar,
+                    window,
+                    cx,
+                )
             })
             .into_any_element()
     }
@@ -9036,6 +9082,8 @@ impl WorkspaceSidebar for Sidebar {
 
     fn serialized_state(&self, _cx: &App) -> Option<String> {
         let serialized = SerializedSidebar {
+            pinned_threads: self.pinned_threads.clone(),
+            manually_unread_threads: self.manually_unread_threads.clone(),
             width: self.width_set_by_user.then(|| f32::from(self.width)),
             width_set_by_user: self.width_set_by_user,
             active_view: match self.view {
@@ -9053,6 +9101,9 @@ impl WorkspaceSidebar for Sidebar {
         cx: &mut Context<Self>,
     ) {
         if let Some(serialized) = serde_json::from_str::<SerializedSidebar>(state).log_err() {
+            self.pinned_threads = serialized.pinned_threads;
+            self.manually_unread_threads = serialized.manually_unread_threads;
+            self.schedule_update_entries(false, cx);
             // Legacy widths other than the old 300-pixel default imply a manual resize
             if let Some(width) = serialized
                 .width
@@ -9299,10 +9350,14 @@ fn all_thread_infos_for_workspace(
             } else if thread.had_error() {
                 AgentThreadStatus::Error
             } else {
-                match thread.status() {
-                    ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
-                    ThreadStatus::Generating => AgentThreadStatus::Running,
-                    ThreadStatus::Idle => AgentThreadStatus::Completed,
+                match (thread.status(), thread.turn_progress()) {
+                    (ThreadStatus::Unconfirmed, _) => AgentThreadStatus::Unconfirmed,
+                    (
+                        ThreadStatus::Generating,
+                        Some(TurnProgress::Finalizing | TurnProgress::RunningHook),
+                    ) => AgentThreadStatus::Finalizing,
+                    (ThreadStatus::Generating, _) => AgentThreadStatus::Running,
+                    (ThreadStatus::Idle, _) => AgentThreadStatus::Completed,
                 }
             };
 
@@ -9326,6 +9381,13 @@ fn all_thread_infos_for_workspace(
         });
 
     Some(threads).into_iter().flatten()
+}
+
+fn should_notify_on_completion(previous: AgentThreadStatus) -> bool {
+    matches!(
+        previous,
+        AgentThreadStatus::Running | AgentThreadStatus::Finalizing
+    ) || previous.is_waiting()
 }
 
 fn waiting_description(waiting: AgentThreadStatus) -> &'static str {

@@ -1,4 +1,8 @@
-use super::NativeProvider;
+use super::{
+    NativeProvider,
+    media::Blocks,
+    permissions::{NativePermissionMode, Policy, SessionPermissions},
+};
 use acp_thread::{AcpThread, AgentSessionConfigOptions, TokenUsage};
 use agent_client_protocol::{v1::schema as v1, v2::schema as acp};
 use anyhow::{Result, bail, ensure};
@@ -44,6 +48,8 @@ pub(super) struct SessionInfo {
     #[serde(default)]
     pub fast: bool,
     pub plan: Option<String>,
+    #[serde(skip)]
+    pub permissions: Policy,
     #[serde(default)]
     pub history: Vec<Event>,
 }
@@ -54,12 +60,13 @@ struct Selection {
     model: Option<String>,
     effort: Option<String>,
     fast: bool,
-    workspace_write: bool,
 }
 
 pub(super) struct Config {
     provider: NativeProvider,
     info: SessionInfo,
+    pub(super) plan: RefCell<Option<String>>,
+    pub(super) permissions: SessionPermissions,
     selected: RefCell<Selection>,
     capabilities: RefCell<watch::Sender<acp::PromptCapabilities>>,
 }
@@ -85,10 +92,11 @@ impl Config {
             model: info.model.clone(),
             effort: info.effort.clone(),
             fast: info.fast,
-            ..Default::default()
         };
         let config = Self {
             provider,
+            plan: RefCell::new(info.plan.take()),
+            permissions: SessionPermissions::new(info.permissions),
             info,
             selected: RefCell::new(selected),
             capabilities: RefCell::new(watch::channel(acp::PromptCapabilities::new()).0),
@@ -176,7 +184,7 @@ impl Config {
             (self.supports("extensions"), ui::t("Native extensions")),
         ];
         let mut lines = vec![format!("{} · {}", self.provider.label(), self.info.version)];
-        if let Some(plan) = &self.info.plan {
+        if let Some(plan) = self.plan.borrow().as_deref() {
             lines.push(format!("ChatGPT · {plan}"));
         }
         for (available, heading) in [(true, ui::t("Supported")), (false, ui::t("Unavailable"))] {
@@ -227,15 +235,6 @@ impl Config {
                 if current.is_some_and(|model| model.fast) =>
             {
                 selected.fast = value
-            }
-            ("sandbox", acp::SessionConfigOptionValue::Id { value })
-                if self.provider == NativeProvider::Codex =>
-            {
-                ensure!(
-                    matches!(value.0.as_ref(), "workspace-write" | "read-only"),
-                    "Unsupported sandbox policy"
-                );
-                selected.workspace_write = value.0.as_ref() == "workspace-write";
             }
             _ => bail!("Unsupported native configuration option"),
         }
@@ -303,21 +302,6 @@ impl AgentSessionConfigOptions for Config {
                 );
             }
         }
-        if self.provider == NativeProvider::Codex {
-            options.push(OptionSpec::select(
-                "sandbox",
-                ui::t("Sandbox"),
-                if selected.workspace_write {
-                    "workspace-write"
-                } else {
-                    "read-only"
-                },
-                vec![
-                    Choice::new("read-only", ui::t("Read-only")),
-                    Choice::new("workspace-write", ui::t("Workspace write")),
-                ],
-            ));
-        }
         options
     }
 
@@ -337,6 +321,8 @@ impl AgentSessionConfigOptions for Config {
 #[derive(Serialize)]
 pub(super) struct Input {
     pub content: Vec<Value>,
+    #[serde(rename = "permissionMode", skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<NativePermissionMode>,
     #[serde(flatten)]
     selection: Selection,
 }
@@ -411,13 +397,24 @@ impl Input {
                 .clone()
                 .filter(|effort| model.efforts.contains(effort));
         }
-        Ok(Self { content, selection })
+        Ok(Self {
+            content,
+            selection,
+            permission_mode: (config.provider == NativeProvider::Codex)
+                .then(|| config.permissions.mode()),
+        })
     }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(super) enum Event {
+    #[serde(skip)]
+    Message {
+        id: String,
+        user: bool,
+        content: Blocks,
+    },
     Text {
         text: String,
         id: Option<String>,
@@ -446,6 +443,8 @@ pub(super) enum Event {
         status: String,
         output: Option<String>,
         path: Option<String>,
+        #[serde(skip)]
+        media: Blocks,
     },
     Usage {
         used: u64,
@@ -468,6 +467,14 @@ impl Event {
             v1::ContentChunk::new(text.into()).message_id(id.map(v1::MessageId::new))
         };
         let update = match self {
+            Self::Message { id, user, content } => {
+                return if user {
+                    thread.upsert_user_message(acp::UserMessage::new(id).content(content.0), cx)
+                } else {
+                    thread
+                        .upsert_assistant_message(acp::AgentMessage::new(id).content(content.0), cx)
+                };
+            }
             Self::Snapshot { id, text, thought } => {
                 let content = vec![acp::ContentBlock::Text(acp::TextContent::new(text))];
                 return if thought {
@@ -508,6 +515,7 @@ impl Event {
                 status,
                 output,
                 path,
+                media,
             } => {
                 let kind = match kind.as_str() {
                     "execute" => v1::ToolKind::Execute,
@@ -522,9 +530,17 @@ impl Event {
                     _ => v1::ToolCallStatus::Failed,
                 };
                 let mut tool = v1::ToolCall::new(id, title).kind(kind).status(status);
-                if let Some(output) = output {
-                    tool =
-                        tool.content(vec![v1::ToolCallContent::Content(v1::Content::new(output))]);
+                let mut content = Vec::new();
+                if let Some(output) = output.filter(|text| !text.is_empty()) {
+                    content.push(v1::ToolCallContent::Content(v1::Content::new(output)));
+                }
+                for block in media.0 {
+                    content.push(v1::ToolCallContent::Content(v1::Content::new(
+                        acp_thread::content::to_v1(block)?,
+                    )));
+                }
+                if !content.is_empty() {
+                    tool = tool.content(content);
                 }
                 if let Some(path) = path {
                     tool = tool.locations(vec![v1::ToolCallLocation::new(path)]);
@@ -541,7 +557,7 @@ impl Event {
                     TokenUsage {
                         used_tokens: Some(used),
                         max_tokens: total,
-                        input_tokens: input.unwrap_or(used),
+                        input_tokens: input.unwrap_or_default(),
                         output_tokens: output.unwrap_or_default(),
                         ..Default::default()
                     },
@@ -642,6 +658,22 @@ impl Journal {
 pub(super) fn redact(value: &mut Value) {
     match value {
         Value::Object(fields) => {
+            if matches!(
+                fields.get("type").and_then(Value::as_str),
+                Some("image" | "imageGeneration" | "inputImage" | "localImage")
+            ) {
+                for key in [
+                    "url",
+                    "fileId",
+                    "data",
+                    "result",
+                    "path",
+                    "savedPath",
+                    "imageUrl",
+                ] {
+                    fields.remove(key);
+                }
+            }
             fields.retain(|key, _| {
                 let key = key.to_ascii_lowercase().replace(['_', '-'], "");
                 !matches!(
@@ -664,6 +696,7 @@ pub(super) fn redact(value: &mut Value) {
             fields.values_mut().for_each(redact);
         }
         Value::Array(values) => values.iter_mut().for_each(redact),
+        Value::String(text) if text.starts_with("data:image/") => *value = Value::Null,
         _ => {}
     }
 }

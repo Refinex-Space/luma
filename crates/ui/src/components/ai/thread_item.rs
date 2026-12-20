@@ -13,6 +13,7 @@ pub enum AgentThreadStatus {
     Completed,
     Unconfirmed,
     Running,
+    Finalizing,
     WaitingForConfirmation,
     WaitingForInput,
     Error,
@@ -351,7 +352,7 @@ impl RenderOnce for ThreadItem {
                     .size(IconSize::Small)
                     .color(Color::Muted),
             )
-        } else if self.notified {
+        } else if self.notified && self.status != AgentThreadStatus::Finalizing {
             Some(
                 Icon::new(IconName::Circle)
                     .size(IconSize::Small)

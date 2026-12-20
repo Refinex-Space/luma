@@ -46,7 +46,7 @@ use crate::conversation_view::elicitation::{
 };
 use crate::message_editor::SessionCapabilities;
 use crate::system_notifications::NotificationTag;
-use crate::{AgentThreadSource, DEFAULT_THREAD_TITLE, resolve_agent_image};
+use crate::{AgentThreadSource, DEFAULT_THREAD_TITLE};
 use lru::LruCache;
 use rope::Point;
 use settings::{NotifyWhenAgentWaiting, Settings as _, SettingsStore};
@@ -302,10 +302,12 @@ pub fn append_browser_context(
 
 mod agent_workspace;
 pub(crate) mod elicitation;
+mod images;
 mod message_queue;
 mod subagent_card;
 mod thread_search_bar;
 mod thread_view;
+pub(crate) use images::expandable_image;
 pub use message_queue::*;
 pub use thread_view::*;
 
@@ -1100,6 +1102,7 @@ pub struct ConversationView {
     /// Cache + worktree snapshot for resolving paths in markdown code spans.
     /// Shared with the child [`ThreadView`] when one is constructed.
     pub(crate) code_span_resolver: AgentCodeSpanResolver,
+    images: images::ImageCache,
     request_elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -1510,6 +1513,7 @@ impl ConversationView {
             last_theme_id: Some(cx.theme().id.clone()),
             draft_prompt_persist_task: None,
             code_span_resolver,
+            images: images::ImageCache::default(),
             request_elicitation_form_states: HashMap::default(),
             _subscriptions: subscriptions,
             focus_handle: cx.focus_handle(),
@@ -3422,7 +3426,7 @@ impl ConversationView {
         Some(ContextMenuEntry::new(ui::t("Close Thread"))
             .icon(IconName::Close)
             .disabled(self.as_connected()?.closing)
-            .documentation_aside(crate::ui::documentation_aside_side(cx), |_| {
+            .documentation_aside(ui::DocumentationSide::Right, |_| {
                 Label::new(ui::t("Keeps the thread in history. The agent may stop background terminals for this thread."))
                     .into_any_element()
             })
@@ -4104,14 +4108,14 @@ impl ConversationView {
         &self,
         markdown: Entity<Markdown>,
         style: MarkdownStyle,
-        cx: &App,
+        _cx: &App,
     ) -> MarkdownElement {
         render_agent_markdown(
             markdown,
             style,
             &self.workspace,
             &self.code_span_resolver,
-            cx,
+            &self.images,
         )
     }
 
@@ -5029,10 +5033,9 @@ fn render_agent_markdown(
     style: MarkdownStyle,
     workspace: &WeakEntity<Workspace>,
     code_span_resolver: &AgentCodeSpanResolver,
-    cx: &App,
+    images: &images::ImageCache,
 ) -> MarkdownElement {
     let workspace = workspace.clone();
-    let worktree_roots = code_span_resolver.worktree_roots(cx);
     let resolver = code_span_resolver.clone();
     MarkdownElement::new(markdown, style)
         .code_block_renderer(markdown::CodeBlockRenderer::Default {
@@ -5040,7 +5043,13 @@ fn render_agent_markdown(
             wrap_button_visibility: markdown::WrapButtonVisibility::VisibleOnHover,
             border: false,
         })
-        .image_resolver(move |dest_url, _cx| resolve_agent_image(dest_url, &worktree_roots))
+        .image_renderer(images.renderer(&workspace))
+        .on_image_click({
+            let workspace = workspace.clone();
+            move |source, title, window, cx| {
+                workspace::ImageInspector::open(&workspace, source, title, window, cx);
+            }
+        })
         .on_url_click(move |text, window, cx| {
             thread_view::open_link(text, &workspace, window, cx);
         })
@@ -5077,22 +5086,6 @@ impl AgentCodeSpanResolver {
 
     pub(crate) fn clear_cache(&self) {
         self.inner.cache.lock().clear();
-    }
-
-    /// Absolute paths of every current worktree.
-    /// Used by the markdown image resolver, which needs the same set of roots.
-    fn worktree_roots(&self, cx: &App) -> Vec<PathBuf> {
-        self.inner
-            .project
-            .upgrade()
-            .map(|project| {
-                project
-                    .read(cx)
-                    .visible_worktrees(cx)
-                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     fn try_resolve(&self, text: &str, cx: &App) -> Option<SharedString> {
@@ -15110,6 +15103,174 @@ pub(crate) mod tests {
             image_bounds.size.width > px(0.) && image_bounds.size.height > px(0.),
             "decoded image must occupy nonzero rendered bounds, got {image_bounds:?}",
         );
+        cx.simulate_click(image_bounds.center(), Default::default());
+        cx.run_until_parked();
+        let viewport = cx
+            .debug_bounds("inspector-viewport")
+            .expect("open assistant image");
+        let fitted = cx.debug_bounds("inspector-image").expect("preview surface");
+        assert!(
+            fitted.size.width <= viewport.size.width + px(1.)
+                && fitted.size.height <= viewport.size.height + px(1.),
+            "fit must show the entire image: {fitted:?} vs {viewport:?}"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_agent_tool_output_image_opens_inspector(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new(acp_v1::ToolCallId::new("preview"), "Render chart")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::Completed)
+                .content(vec![acp_v1::ToolCallContent::Content(
+                    acp_v1::Content::new(png_image()),
+                )]),
+        )]);
+        let (_view, cx) = setup_full_size_conversation_and_send(connection, "Render", cx).await;
+        if cx.debug_bounds("agent-output-image").is_none() {
+            let header = cx
+                .debug_bounds("tool-call-preview-standalone")
+                .expect("tool header");
+            cx.simulate_click(header.center(), Default::default());
+            cx.run_until_parked();
+        }
+        let image = cx.debug_bounds("agent-output-image").expect("tool image");
+        cx.simulate_click(image.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("open tool image");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        assert!(cx.debug_bounds("agent-output-image").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_embedded_image_expands_without_navigating(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let acp_v1::ContentBlock::Image(image) = png_image() else {
+            panic!("expected image fixture");
+        };
+        let source = format!(
+            "[![Photo](data:{};base64,{})](https://example.com/article)",
+            image.mime_type, image.data
+        );
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(source.into()),
+        )]);
+        let (_view, cx) = setup_full_size_conversation_and_send(connection, "Photo", cx).await;
+        let image = cx.debug_bounds("agent-inline-image").expect("inline photo");
+        cx.simulate_click(image.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("inline photo opens");
+        assert!(cx.opened_url().is_none());
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_invalid_image_has_no_external_fallback(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("![](data:image/png;base64,AA==)".into()),
+        )]);
+        let (_view, cx) = setup_full_size_conversation_and_send(connection, "Photo", cx).await;
+        let error = cx.debug_bounds("agent-image-error").expect("image error");
+        cx.simulate_click(error.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.opened_url().is_none());
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        assert!(cx.debug_bounds("agent-load-image").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_image_load_is_explicit_and_retry_reuses_result(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(
+                "[![](https://192.0.2.1/asset?size=2)](https://example.com/article)".into(),
+            ),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |request| {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(
+                        request.uri().path_and_query().expect("path").as_str(),
+                        "/asset?size=2"
+                    );
+                    assert_eq!(
+                        request.extensions().get::<http_client::RedirectPolicy>(),
+                        Some(&http_client::RedirectPolicy::NoFollow)
+                    );
+                    for header in ["authorization", "cookie", "referer"] {
+                        assert!(!request.headers().contains_key(header));
+                    }
+                    if attempt == 0 {
+                        return Ok(http_client::Response::builder()
+                            .status(403)
+                            .body("untrusted response".into())?);
+                    }
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    image::DynamicImage::new_rgb8(32, 32)
+                        .write_to(&mut png, image::ImageFormat::Png)?;
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .body(png.into_inner().into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| cx.set_http_client(client));
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        let load = cx
+            .debug_bounds("agent-load-image")
+            .expect("load explicitly");
+        cx.simulate_click(load.center(), Default::default());
+        cx.run_until_parked();
+        let error = cx.debug_bounds("agent-image-error").expect("failed image");
+        cx.simulate_click(error.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.opened_url().is_none());
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let retry = cx.debug_bounds("agent-retry-image").expect("manual retry");
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("open downloaded image");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        let thumbnail = cx
+            .debug_bounds("agent-inline-image")
+            .expect("cached thumbnail");
+        cx.simulate_click(thumbnail.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("preview cached image");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(cx.opened_url().is_none());
     }
 
     #[gpui::test]
@@ -17805,7 +17966,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn attachment_strip_sent_above_text_or_alone(cx: &mut TestAppContext) {
+    async fn attachment_strip_sent_image_above_text_or_alone(cx: &mut TestAppContext) {
         init_test(cx);
         let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
         add_to_workspace_with_size(view.clone(), true, cx);
@@ -17835,6 +17996,13 @@ pub(crate) mod tests {
             } else {
                 assert!(bubble.is_none(), "unexpected empty bubble");
             }
+            cx.simulate_click(image.center(), Default::default());
+            cx.run_until_parked();
+            cx.debug_bounds("inspector-viewport")
+                .expect("open sent image");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("inspector-viewport").is_none());
         }
     }
 

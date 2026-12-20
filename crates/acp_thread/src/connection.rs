@@ -361,6 +361,12 @@ pub trait AgentConnection {
     /// Requests cancellation; success does not establish that execution stopped.
     fn cancel(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> Result<()>;
 
+    /// Completion transports whose server cannot accept another prompt until
+    /// the interrupted turn has acknowledged its terminal result.
+    fn waits_for_interrupt_completion(&self) -> bool {
+        false
+    }
+
     /// Asks the agent to stop one tool call. Success means the agent accepted the request;
     /// the tool call's own updates report when it stops.
     fn cancel_tool_call(

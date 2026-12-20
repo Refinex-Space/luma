@@ -14,8 +14,8 @@ use crate::{
     SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
-        render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
-        render_skills_setup_page, render_tool_permissions_setup_page,
+        render_llm_providers_page, render_mcp_servers_page, render_native_runtimes_page,
+        render_sandbox_settings_page, render_skills_setup_page, render_tool_permissions_setup_page,
     },
 };
 
@@ -9508,7 +9508,7 @@ fn collaboration_page() -> SettingsPage {
 }
 
 fn ai_page(cx: &App) -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 9] {
+    fn general_section() -> [SettingsPageItem; 10] {
         [
             SettingsPageItem::SectionHeader("General"),
             SettingsPageItem::ZedAccount,
@@ -9635,6 +9635,26 @@ fn ai_page(cx: &App) -> SettingsPage {
                 in_json: false,
                 files: USER,
                 render: render_llm_providers_page,
+            }),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "Native Runtimes".into(),
+                r#type: Default::default(),
+                json_path: Some("native_runtimes"),
+                description: Some(
+                    "Check connections and setup for Codex, Claude Code, and OpenCode.".into(),
+                ),
+                search_aliases: &[
+                    "chatgpt",
+                    "claude code",
+                    "codex",
+                    "opencode",
+                    "sdk",
+                    "原生运行时",
+                    "连接状态",
+                ],
+                in_json: false,
+                files: USER,
+                render: render_native_runtimes_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "External Agents".into(),

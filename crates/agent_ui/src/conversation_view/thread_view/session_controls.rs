@@ -1,5 +1,9 @@
 use super::*;
+mod overview;
+mod permissions;
 mod usage;
+
+pub(super) struct ResizeDetails;
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
 enum SessionSection {
@@ -30,6 +34,7 @@ pub(super) struct SessionDetails {
     _search_watch: Option<Subscription>,
     show_breakdown: bool,
     show_used: bool,
+    show_sources: bool,
     show_commands: bool,
     show_tools: bool,
     show_skills: bool,
@@ -50,14 +55,16 @@ impl PartialEq for QuotaSource {
     }
 }
 
-impl ThreadView {
-    fn permission_option(
-        full: bool,
-        selected: bool,
-        disabled: bool,
-        width: Pixels,
-        cx: &App,
-    ) -> AnyElement {
+struct PermissionChoice {
+    selector: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    icon: IconName,
+    warning: bool,
+}
+
+impl PermissionChoice {
+    fn agent(full: bool, disabled: bool) -> Self {
         let (title, icon, hint) = if full {
             let hint = if disabled {
                 ui::t("Full access requires a trusted local project that is not shared.")
@@ -74,21 +81,30 @@ impl ThreadView {
                 ui::t("Use the configured tool rules and approval prompts."),
             )
         };
+        Self {
+            selector: if full {
+                "access-full"
+            } else {
+                "access-default"
+            },
+            title,
+            hint,
+            icon,
+            warning: full,
+        }
+    }
+
+    fn row(&self, selected: bool, disabled: bool, width: Pixels, cx: &App) -> AnyElement {
+        let selector = self.selector;
         let color = if disabled {
             Color::Disabled
-        } else if full {
+        } else if self.warning {
             Color::Warning
         } else {
             Color::Default
         };
         h_flex()
-            .debug_selector(move || {
-                if full {
-                    "access-full".into()
-                } else {
-                    "access-default".into()
-                }
-            })
+            .debug_selector(move || selector.into())
             .w(width)
             .min_w_0()
             .py_1p5()
@@ -97,7 +113,7 @@ impl ThreadView {
             .child(
                 div()
                     .pt_0p5()
-                    .child(Icon::new(icon).color(color).size(IconSize::Medium)),
+                    .child(Icon::new(self.icon).color(color).size(IconSize::Medium)),
             )
             .child(
                 v_flex()
@@ -105,7 +121,7 @@ impl ThreadView {
                     .min_w_0()
                     .gap_0p5()
                     .child(
-                        Label::new(title)
+                        Label::new(self.title)
                             .weight(gpui::FontWeight::MEDIUM)
                             .color(color),
                     )
@@ -113,7 +129,7 @@ impl ThreadView {
                         div()
                             .text_ui_sm(cx)
                             .text_color(cx.theme().colors().text_muted)
-                            .child(hint),
+                            .child(self.hint),
                     ),
             )
             .child(div().w_4().flex_none().when(selected, |slot| {
@@ -126,97 +142,101 @@ impl ThreadView {
             .into_any_element()
     }
 
-    pub(super) fn render_full_access_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let native = self.as_native_thread(cx)?;
-        let enabled = native.read(cx).full_access_enabled(cx);
-        let label = if enabled {
-            ui::t("Full Access")
-        } else {
-            ui::t("Default Permissions")
-        };
-        let color = if enabled {
+    fn picker(self) -> PopoverMenu<ContextMenu> {
+        let color = if self.warning {
             Color::Warning
         } else {
             Color::Muted
         };
-        let icon = if enabled {
-            IconName::AgentShieldAlert
-        } else {
-            IconName::AgentHand
-        };
-        let owner = cx.weak_entity();
-        let thread_id = native.entity_id();
-        let trigger = Button::new("thread-full-access", label)
+        let trigger = Button::new("thread-full-access", self.title)
             .label_size(LabelSize::Small)
             .size(ButtonSize::Medium)
-            .start_icon(Icon::new(icon).size(IconSize::Medium).color(color))
+            .start_icon(Icon::new(self.icon).size(IconSize::Medium).color(color))
             .end_icon(
                 Icon::new(IconName::ChevronDown)
                     .size(IconSize::XSmall)
                     .color(color),
             )
             .color(color)
-            .when(enabled, |button| {
+            .when(self.warning, |button| {
                 button.style(ButtonStyle::Tinted(TintColor::Warning))
             })
-            .aria_label(label)
+            .aria_label(self.title)
             .aria_description(ui::t("Permissions for this thread"))
             .tab_index(0isize);
-        let picker = PopoverMenu::new("thread-permissions-menu")
+        PopoverMenu::new("thread-permissions-menu")
             .trigger_with_tooltip(trigger, Tooltip::text(ui::t("Permissions for this thread")))
             .anchor(gpui::Anchor::BottomLeft)
             .offset(gpui::point(px(0.), px(-5.)))
-            .menu(move |window, cx| {
-                let owner = owner.clone();
-                let thread = owner
-                    .read_with(cx, |view, cx| view.as_native_thread(cx))
-                    .ok()??;
-                if thread.entity_id() != thread_id {
-                    return None;
-                }
-                let enabled = thread.read(cx).full_access_enabled(cx);
-                let available = thread.read(cx).can_enable_full_access(cx);
-                let width = (window.viewport_size().width - px(44.)).clamp(px(180.), px(308.));
-                Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    let mut menu = menu.header(ui::t("Permissions for this thread"));
-                    for full in [false, true] {
-                        let selected = enabled == full;
-                        let disabled = full && !available && !selected;
-                        let owner = owner.clone();
-                        menu = menu
-                            .custom_entry(
-                                move |_, cx| {
-                                    Self::permission_option(full, selected, disabled, width, cx)
-                                },
-                                move |window, cx| {
-                                    if disabled || selected {
-                                        return;
-                                    }
-                                    owner
-                                        .update(cx, |view, cx| {
-                                            // A stale menu must not invert a later revocation or grant a new thread access.
-                                            if let Some(thread) = view.as_native_thread(cx)
-                                                && thread.entity_id() == thread_id
-                                                && thread.read(cx).full_access_enabled(cx) != full
-                                            {
-                                                view.toggle_full_access(window, cx);
-                                            }
-                                        })
-                                        .log_err();
-                                },
-                            )
-                            .selectable(!disabled);
+    }
+}
+
+impl ThreadView {
+    pub(super) fn render_full_access_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let picker = if let Some(provider) = agent_servers::NativeProvider::from_id(&self.agent_id)
+        {
+            self.runtime_permission_picker(provider, cx)
+        } else {
+            let native = self.as_native_thread(cx)?;
+            let enabled = native.read(cx).full_access_enabled(cx);
+            let owner = cx.weak_entity();
+            let thread_id = native.entity_id();
+            PermissionChoice::agent(enabled, false)
+                .picker()
+                .menu(move |window, cx| {
+                    let owner = owner.clone();
+                    let thread = owner
+                        .read_with(cx, |view, cx| view.as_native_thread(cx))
+                        .ok()??;
+                    if thread.entity_id() != thread_id {
+                        return None;
                     }
-                    menu.separator().action_with_icon(
-                        ui::t("Tool Permissions"),
-                        IconName::Settings,
-                        Box::new(zed_actions::OpenSettingsAt {
-                            path: "agent.tool_permissions".to_string(),
-                            target: None,
-                        }),
-                    )
-                }))
-            });
+                    let enabled = thread.read(cx).full_access_enabled(cx);
+                    let available = thread.read(cx).can_enable_full_access(cx);
+                    let width = (window.viewport_size().width - px(44.)).clamp(px(180.), px(308.));
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        let mut menu = menu.header(ui::t("Permissions for this thread"));
+                        for full in [false, true] {
+                            let selected = enabled == full;
+                            let disabled = full && !available && !selected;
+                            let owner = owner.clone();
+                            menu = menu
+                                .custom_entry(
+                                    move |_, cx| {
+                                        PermissionChoice::agent(full, disabled)
+                                            .row(selected, disabled, width, cx)
+                                    },
+                                    move |window, cx| {
+                                        if disabled || selected {
+                                            return;
+                                        }
+                                        owner
+                                            .update(cx, |view, cx| {
+                                                // A stale menu must not invert a later revocation or grant a new thread access.
+                                                if let Some(thread) = view.as_native_thread(cx)
+                                                    && thread.entity_id() == thread_id
+                                                    && thread.read(cx).full_access_enabled(cx)
+                                                        != full
+                                                {
+                                                    view.toggle_full_access(window, cx);
+                                                }
+                                            })
+                                            .log_err();
+                                    },
+                                )
+                                .selectable(!disabled);
+                        }
+                        menu.separator().action_with_icon(
+                            ui::t("Tool Permissions"),
+                            IconName::Settings,
+                            Box::new(zed_actions::OpenSettingsAt {
+                                path: "agent.tool_permissions".to_string(),
+                                target: None,
+                            }),
+                        )
+                    }))
+                })
+        };
         Some(
             div()
                 .debug_selector(|| "composer-permissions".into())
@@ -602,9 +622,9 @@ impl ThreadView {
         h_flex()
             .w_full()
             .flex_none()
-            .mt_3()
+            .mt_4()
             .px(DynamicSpacing::Base04.rems(cx))
-            .mb_0p5()
+            .mb_1()
             .child(
                 Label::new(label)
                     .size(LabelSize::Small)
@@ -642,7 +662,7 @@ impl ThreadView {
                     .when(!detail.is_empty(), |row| {
                         row.child(
                             div().min_w_0().max_w(relative(0.44)).child(
-                                Label::new(detail)
+                                Label::new(detail.clone())
                                     .size(LabelSize::Small)
                                     .color(Color::Muted)
                                     .truncate(),
@@ -652,10 +672,14 @@ impl ThreadView {
                     .child(
                         div()
                             .flex_none()
-                            .when(trailing == IconName::Copy, |slot| {
-                                slot.opacity(0.)
-                                    .group_hover("session-row", |style| style.opacity(1.))
-                            })
+                            .when(
+                                !matches!(trailing, IconName::ChevronDown | IconName::ChevronRight)
+                                    || detail.starts_with('/'),
+                                |slot| {
+                                    slot.opacity(0.)
+                                        .group_hover("session-row", |style| style.opacity(1.))
+                                },
+                            )
                             .child(
                                 Icon::new(trailing)
                                     .size(IconSize::XSmall)
@@ -665,28 +689,27 @@ impl ThreadView {
             )
     }
 
-    fn render_overview(&self, content: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+    fn session_identity(&self, cx: &App) -> Div {
         let thread = self.thread.read(cx);
         let connection = thread.connection();
         let native = self.as_native_thread(cx);
-        let selected = |category| {
-            self.config_options_view
-                .as_ref()
-                .and_then(|config| config.read(cx).selected_label(category))
-        };
         let model = native.as_ref().and_then(|thread| thread.read(cx).model());
-        let model_name = model
+        let name = model
             .map(|model| model.name.0.to_string())
-            .or_else(|| selected(acp_v2::SessionConfigOptionCategory::Model))
-            .or_else(|| self.current_model_id(cx));
+            .or_else(|| {
+                self.config_options_view.as_ref().and_then(|config| {
+                    config
+                        .read(cx)
+                        .selected_label(acp_v2::SessionConfigOptionCategory::Model)
+                })
+            })
+            .or_else(|| self.current_model_id(cx))
+            .unwrap_or_else(|| ui::t("Not selected").to_owned());
+        let runtime = agent_servers::NativeProvider::from_id(&self.agent_id);
         let provider = model
             .map(|model| model.provider_name.0.to_string())
             .or_else(|| {
-                agent_servers::NativeProvider::from_id(&self.agent_id)
-                    .map(|provider| provider.label().to_owned())
-            })
-            .or_else(|| {
-                native.is_none().then(|| {
+                (native.is_none() && runtime.is_none()).then(|| {
                     match connection.protocol_version() {
                         Some(ProtocolVersion::V1) => "ACP v1",
                         Some(ProtocolVersion::V2) => "ACP v2",
@@ -695,186 +718,75 @@ impl ThreadView {
                     .to_owned()
                 })
             });
-        let capabilities = self.session_capabilities.read();
-        let mode = selected(acp_v2::SessionConfigOptionCategory::Mode)
-            .or_else(|| self.current_mode_id(cx).map(|mode| mode.to_string()));
-        let changed = thread.action_log().read(cx).changed_buffers(cx).count();
-        let pending = self.message_queue.len();
-        let mut panel = content
+        let label =
+            provider.map_or_else(|| name.clone(), |provider| format!("{provider} · {name}"));
+        let logo = self
+            .agent_icon_from_external_svg
+            .clone()
+            .map(Icon::from_external_svg)
+            .unwrap_or_else(|| Icon::new(self.agent_icon));
+        h_flex()
+            .flex_none()
+            .min_w_0()
+            .px_1p5()
+            .py_2()
+            .gap_2p5()
             .child(
-                h_flex()
-                    .gap_2()
-                    .px_1p5()
-                    .py_2()
+                logo.size(IconSize::Custom(rems_from_px(22_f32)))
+                    .color(Color::Default),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
                     .min_w_0()
+                    .gap_0p5()
                     .child(
-                        Icon::new(self.agent_icon)
-                            .size(IconSize::Medium)
-                            .color(Color::Accent),
+                        Label::new(self.agent_display_name.clone())
+                            .weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate(),
                     )
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Label::new(self.agent_display_name.clone())
-                                .weight(gpui::FontWeight::SEMIBOLD)
-                                .truncate(),
-                        ),
-                    )
-                    .when_some(connection.agent_version(), |row, version| {
-                        row.child(
-                            Label::new(version.to_string())
-                                .color(Color::Muted)
-                                .size(LabelSize::Small)
-                                .truncate(),
-                        )
-                    }),
+                        div()
+                            .id("session-model-name")
+                            .tooltip(Tooltip::text(label.clone()))
+                            .child(
+                                Label::new(label)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
+                    ),
             )
-            .when_some(provider, |panel, name| {
-                panel.child(Self::session_row(ui::t("Provider"), name))
-            })
-            .child(Self::session_row(
-                ui::t("Model"),
-                model_name.unwrap_or_else(|| ui::t("Not selected").to_owned()),
-            ))
-            .when_some(mode, |panel, mode| {
-                let profile = native.as_ref().and_then(|_| {
-                    let id = agent_settings::AgentProfileId(mode.as_str().into());
-                    AgentSettings::get_global(cx)
-                        .profiles
-                        .get(&id)
-                        .map(|profile| {
-                            crate::profile_selector::profile_display_name(&id, &profile.name)
-                                .to_string()
-                        })
-                });
-                panel.child(Self::session_row(ui::t("Mode"), profile.unwrap_or(mode)))
-            })
-            .child(div().px_1p5().child(self.render_enhancement_settings(cx)));
-        if native.is_none() {
-            let features = [
-                (connection.supports_load_session(), ui::t("History")),
-                (connection.supports_resume_session(), ui::t("Resume")),
-                (
-                    connection.supports_session_fork(thread.session_id()),
-                    ui::t("Fork"),
-                ),
-                (
-                    connection.supports_steering(thread.session_id()),
-                    ui::t("Steer now"),
-                ),
-                (capabilities.supports_images(), ui::t("Images")),
-            ]
-            .into_iter()
-            .filter_map(|(enabled, name)| enabled.then_some(name))
-            .join(" · ");
-            if !features.is_empty() {
-                panel = panel.child(Self::session_row(ui::t("Capabilities"), features));
-            }
-        }
-        let count = format!(
-            "{} · {}",
-            capabilities.available_commands().len(),
-            capabilities.available_skills().len()
-        );
-        panel
-            .child(
-                Self::detail_action(
-                    "session-resources",
-                    IconName::AgentSkill,
-                    ui::t("Commands · Skills"),
-                    count,
-                    IconName::ChevronRight,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select_session_section(SessionSection::Context, cx)
-                })),
-            )
-            .when(changed > 0, |panel| {
-                panel.child(
-                    Self::detail_action(
-                        "session-changes",
-                        IconName::FileDiff,
-                        ui::t("Review Changes"),
-                        changed.to_string(),
-                        IconName::ArrowUpRight,
+            .when_some(
+                connection.runtime_summary(thread.session_id()),
+                |row, summary| {
+                    row.child(
+                        IconButton::new("native-settings", IconName::Settings)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .aria_label(ui::t("Native runtimes"))
+                            .tab_index(0isize)
+                            .tooltip(Tooltip::text(summary))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(zed_actions::OpenSettingsAt {
+                                        path: "native_runtimes".to_owned(),
+                                        target: None,
+                                    }),
+                                    cx,
+                                )
+                            }),
                     )
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenAgentDiff), cx)),
+                },
+            )
+            .when_some(connection.agent_version(), |row, version| {
+                row.child(
+                    Label::new(version.to_string())
+                        .color(Color::Muted)
+                        .size(LabelSize::Small)
+                        .truncate(),
                 )
             })
-            .when(pending > 0, |panel| {
-                panel.child(
-                    Self::detail_action(
-                        "session-queue",
-                        IconName::QueueMessage,
-                        ui::t("In Queue"),
-                        pending.to_string(),
-                        IconName::ChevronRight,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.queue_expanded = true;
-                        this.details = None;
-                        this.message_editor.focus_handle(cx).focus(window, cx);
-                        cx.notify();
-                    })),
-                )
-            })
-            .child(Self::section_heading(ui::t("Quick actions"), cx))
-            .children(
-                [
-                    PromptLocalCommand::Review,
-                    PromptLocalCommand::Test,
-                    PromptLocalCommand::Debug,
-                    PromptLocalCommand::Quality,
-                    PromptLocalCommand::Database,
-                    PromptLocalCommand::Verify,
-                ]
-                .into_iter()
-                .filter(|command| match command {
-                    PromptLocalCommand::Verify => self.browser_available(cx),
-                    PromptLocalCommand::Database => {
-                        cx.build_action("database::ToggleFocus", None).is_ok()
-                    }
-                    PromptLocalCommand::Quality => {
-                        cx.build_action("code_quality::ToggleFocus", None).is_ok()
-                    }
-                    _ => true,
-                })
-                .map(|command| {
-                    let name = command.keyword();
-                    let shortcut = if capabilities.claims_keyword(name) {
-                        String::new()
-                    } else {
-                        format!("/{name}")
-                    };
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .debug_selector(move || format!("session-action-{name}"))
-                        .child(
-                            Self::detail_action(
-                                name,
-                                command.icon(),
-                                command.label(),
-                                shortcut,
-                                IconName::ChevronRight,
-                            )
-                            .tooltip(Tooltip::text(command.description()))
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| match command {
-                                    PromptLocalCommand::Database => {
-                                        this.open_integration("database::ToggleFocus", window, cx)
-                                    }
-                                    PromptLocalCommand::Quality => this.open_integration(
-                                        "code_quality::ToggleFocus",
-                                        window,
-                                        cx,
-                                    ),
-                                    _ => this.toggle_checks(command, window, cx),
-                                },
-                            )),
-                        )
-                }),
-            )
-            .children(self.render_recent_activity(cx))
     }
 
     fn toggle_resource_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1110,7 +1022,13 @@ impl ThreadView {
                         ("session-command", index),
                         IconName::Command,
                         text.clone(),
-                        "",
+                        command
+                            .description()
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_owned(),
                         IconName::Plus,
                     )
                     .disabled(read_only)
@@ -1203,6 +1121,38 @@ impl ThreadView {
                 )
             });
         }
+        // Luma tool policies do not configure a provider's own harness.
+        if let Some(provider) = agent_servers::NativeProvider::from_id(&self.agent_id) {
+            return area
+                .when(!found, |area| {
+                    area.child(
+                        div().px_1p5().py_2().child(
+                            Label::new(ui::t("No commands or skills reported."))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                    )
+                })
+                .child(Self::section_heading(ui::t("Runtime settings"), cx))
+                .child(
+                    Self::detail_action(
+                        "native-runtime-settings",
+                        self.agent_icon,
+                        provider.label(),
+                        "",
+                        IconName::ArrowUpRight,
+                    )
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(
+                            Box::new(zed_actions::OpenSettingsAt {
+                                path: "native_runtimes".into(),
+                                target: None,
+                            }),
+                            cx,
+                        )
+                    }),
+                );
+        }
         area.child(Self::section_heading(ui::t("Session configuration"), cx))
             .children(
                 [
@@ -1279,6 +1229,11 @@ impl ThreadView {
                 details.show_tools,
             ),
         };
+        let icon = match group {
+            ResourceGroup::Skills => IconName::AgentSkill,
+            ResourceGroup::Commands => IconName::Command,
+            ResourceGroup::Tools => IconName::AgentMcp,
+        };
         let expanded = searching || open;
         let chevron = div()
             .flex_none()
@@ -1301,16 +1256,26 @@ impl ThreadView {
                     .min_w_0()
                     .debug_selector(move || format!("{id}-label"))
                     .child(
-                        Label::new(title)
-                            .size(LabelSize::Small)
-                            .weight(gpui::FontWeight::MEDIUM)
-                            .truncate(),
+                        h_flex()
+                            .gap_2()
+                            .child(Icon::new(icon).size(IconSize::Medium).color(Color::Muted))
+                            .child(
+                                Label::new(title)
+                                    .weight(gpui::FontWeight::MEDIUM)
+                                    .truncate(),
+                            ),
                     ),
             )
             .child(
-                Label::new(count.to_string())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
+                div()
+                    .px_1p5()
+                    .rounded_md()
+                    .bg(cx.theme().colors().element_background.opacity(0.7))
+                    .child(
+                        Label::new(count.to_string())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
             )
             .when(!searching, |row| {
                 row.child(div().flex_1().min_w_0()).child(chevron)
@@ -1348,35 +1313,170 @@ impl ThreadView {
             })
     }
 
-    pub(crate) fn can_dock_session(width: Pixels, window: &Window) -> bool {
-        width >= window.rem_size() * 53.
+    fn bounded_session_width(available: Pixels, desired: Pixels, rem: Pixels) -> Pixels {
+        desired.clamp(rem * 19., available * 0.5).round()
     }
 
-    pub(crate) fn render_session_tabs(
-        &self,
-        side_panel: bool,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(crate) fn session_width(&self, available: Pixels, window: &Window) -> Option<Pixels> {
+        self.details.as_ref()?;
+        // The workspace can also contain an editor. Both headers and content
+        // must use the conversation bounds, never the viewport width.
+        if available < window.rem_size() * 53. {
+            return None;
+        }
+        let desired = self
+            .details_fraction
+            .map_or(window.rem_size() * 22., |ratio| available * ratio);
+        Some(Self::bounded_session_width(
+            available,
+            desired,
+            window.rem_size(),
+        ))
+    }
+
+    pub(crate) fn resize_details(
+        &mut self,
+        available: Pixels,
+        desired: Pixels,
+        rem: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if self.details.is_some() && available >= rem * 53. {
+            self.details_fraction =
+                Some(Self::bounded_session_width(available, desired, rem) / available);
+            cx.notify();
+        }
+    }
+
+    fn details_splitter(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let accent = cx.theme().colors().icon_accent;
+        gpui::deferred(
+            div()
+                .id("session-details-splitter")
+                .debug_selector(|| "session-details-splitter".into())
+                .absolute()
+                .top_0()
+                .left(px(-5.))
+                .w(px(9.))
+                .h_full()
+                .occlude()
+                .cursor_col_resize()
+                .group("details-divider")
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w_px()
+                        .h_full()
+                        .group_hover("details-divider", move |line| line.bg(accent))
+                        .drag_over::<ResizeDetails>(move |style, _, _, _| style.bg(accent)),
+                )
+                .on_drag(ResizeDetails, |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| gpui::Empty)
+                })
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                        if event.click_count == 2 {
+                            this.details_fraction = None;
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                ),
+        )
+    }
+
+    pub(crate) fn render_details_toggle(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let open = self.details.is_some();
+        let label = if open {
+            ui::t("Hide session details")
+        } else {
+            ui::t("Show session details")
+        };
+        div()
+            .debug_selector(|| "session-details-toggle".into())
+            .flex_none()
+            .child(
+                div()
+                    .when(open, |slot| slot.debug_selector(|| "session-close".into()))
+                    .child(
+                        IconButton::new("session-details-toggle", IconName::AgentDetails)
+                            .icon_size(IconSize::Medium)
+                            .icon_color(Color::Muted)
+                            .size(ButtonSize::Medium)
+                            .width(rems_from_px(28_f32))
+                            .tab_index(0isize)
+                            .aria_label(label)
+                            .aria_expanded(open)
+                            .toggle_state(open)
+                            .selected_style(ButtonStyle::Filled)
+                            .selected_icon_color(Color::Default)
+                            .tooltip(Tooltip::text(label))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_details(cx);
+                                if this.details.is_none() {
+                                    this.message_editor.focus_handle(cx).focus(window, cx);
+                                }
+                            })),
+                    ),
+            )
+    }
+
+    fn session_segment(
+        id: &'static str,
+        title: &'static str,
+        active: bool,
+        cx: &App,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Div {
+        div()
+            .debug_selector(move || id.into())
+            .flex_1()
+            .min_w_0()
+            .when(active, |slot| {
+                slot.rounded_md()
+                    .bg(cx.theme().colors().elevated_surface_background)
+                    .shadow_sm()
+            })
+            .child(
+                ButtonLike::new(id)
+                    .full_width()
+                    .height(rems_from_px(25_f32).into())
+                    .aria_label(title)
+                    .tab_index(0isize)
+                    .toggle_state(active)
+                    .selected_style(ButtonStyle::Transparent)
+                    .child(
+                        h_flex().w_full().min_w_0().justify_center().child(
+                            Label::new(title)
+                                .size(LabelSize::Small)
+                                .truncate()
+                                .weight(if active {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::MEDIUM
+                                })
+                                .color(if active { Color::Default } else { Color::Muted }),
+                        ),
+                    )
+                    .on_click(on_click),
+            )
+    }
+
+    pub(crate) fn render_session_tabs(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let details = self.details.as_ref()?;
         let section = details.section;
         let colors = cx.theme().colors();
-        let heading = h_flex()
-            .debug_selector(|| "session-tabs".into())
-            .flex_none()
+        let tabs = h_flex()
+            .flex_1()
             .min_w_0()
-            .when(side_panel, |header| {
-                header
-                    .w(rems(21.))
-                    .h_full()
-                    .border_l_1()
-                    .bg(colors.editor_background)
-            })
-            .when(!side_panel, |header| header.w_full().h_10())
-            .pl_2()
-            .pr_1p5()
             .gap_0p5()
-            .border_b_1()
-            .border_color(colors.border_variant)
+            .p_0p5()
+            .rounded_lg()
+            .bg(colors.element_background.opacity(0.7))
             .children(
                 [
                     (
@@ -1389,122 +1489,41 @@ impl ThreadView {
                 ]
                 .into_iter()
                 .map(|(target, id, title)| {
-                    let active = target == section;
-                    h_flex()
-                        .min_w_0()
-                        .h_full()
-                        .px_0p5()
-                        .debug_selector(move || id.to_owned())
-                        .border_b_2()
-                        .border_color(if active {
-                            colors.icon_accent
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .child(
-                            ButtonLike::new(id)
-                                .size(ButtonSize::Medium)
-                                .aria_label(title)
-                                .tab_index(0isize)
-                                .child(
-                                    Label::new(title)
-                                        .size(LabelSize::Small)
-                                        .truncate()
-                                        .weight(if active {
-                                            gpui::FontWeight::SEMIBOLD
-                                        } else {
-                                            gpui::FontWeight::MEDIUM
-                                        })
-                                        .color(if active { Color::Default } else { Color::Muted }),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if target != SessionSection::Context
-                                        && this
-                                            .details
-                                            .as_ref()
-                                            .and_then(|details| details.search.as_ref())
-                                            .is_some_and(|search| {
-                                                search.focus_handle(cx).contains_focused(window, cx)
-                                            })
-                                    {
-                                        this.message_editor.focus_handle(cx).focus(window, cx);
-                                    }
-                                    this.select_session_section(target, cx)
-                                })),
-                        )
-                }),
-            )
-            .child(div().flex_1().min_w_0())
-            .when(section == SessionSection::Context, |row| {
-                row.child(
-                    div()
-                        .debug_selector(|| "resource-search-toggle".into())
-                        .flex_none()
-                        .child(
-                            IconButton::new("resource-search-toggle", IconName::MagnifyingGlass)
-                                .icon_color(Color::Muted)
-                                .icon_size(IconSize::Small)
-                                .tab_index(0isize)
-                                .toggle_state(details.search.is_some())
-                                .aria_label(ui::t("Search skills, commands and tools…"))
-                                .tooltip(Tooltip::text(ui::t("Search skills, commands and tools…")))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_resource_search(window, cx)
-                                })),
-                        ),
-                )
-            })
-            .when(
-                section == SessionSection::Usage && details.can_refresh,
-                |row| {
-                    row.child(
-                        IconButton::new("reload-quota", IconName::RotateCw)
-                            .icon_color(Color::Muted)
-                            .icon_size(IconSize::Small)
-                            .tab_index(0isize)
-                            .disabled(details.loading.is_some())
-                            .aria_label(ui::t("Refresh quota"))
-                            .tooltip(Tooltip::text(ui::t("Refresh quota")))
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_quota(cx))),
+                    Self::session_segment(
+                        id,
+                        title,
+                        target == section,
+                        cx,
+                        cx.listener(move |this, _, window, cx| {
+                            if target != SessionSection::Context
+                                && this
+                                    .details
+                                    .as_ref()
+                                    .and_then(|details| details.search.as_ref())
+                                    .is_some_and(|search| {
+                                        search.focus_handle(cx).contains_focused(window, cx)
+                                    })
+                            {
+                                this.message_editor.focus_handle(cx).focus(window, cx);
+                            }
+                            this.select_session_section(target, cx)
+                        }),
                     )
-                },
-            )
-            .child(
-                div()
-                    .debug_selector(|| "session-close".into())
-                    .flex_none()
-                    .child(
-                        IconButton::new(
-                            "close-details",
-                            if side_panel {
-                                IconName::PanelRightClose
-                            } else {
-                                IconName::Close
-                            },
-                        )
-                        .icon_color(Color::Muted)
-                        .icon_size(IconSize::Small)
-                        .tab_index(0isize)
-                        .aria_label(ui::t("Close"))
-                        .tooltip(Tooltip::text(ui::t("Close")))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_details(cx);
-                            this.message_editor.focus_handle(cx).focus(window, cx);
-                        })),
-                    ),
+                }),
             );
-        Some(heading.into_any_element())
+        Some(tabs.into_any_element())
     }
 
     pub(super) fn render_session_details(
         &self,
-        side_panel: bool,
+        width: Option<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let details = self.details.as_ref()?;
         let section = details.section;
         let colors = cx.theme().colors();
+        let side_panel = width.is_some();
         let content = v_flex()
             .id(("session-section", section as usize))
             .debug_selector(|| "session-content".into())
@@ -1512,11 +1531,12 @@ impl ThreadView {
             .w_full()
             .min_h_0()
             .px_3()
+            .gap(px(2.))
             .when(side_panel, |area| area.flex_1())
             .overflow_y_scroll()
             .child(div().flex_none().h_2());
         let content = match section {
-            SessionSection::Overview => self.render_overview(content, cx),
+            SessionSection::Overview => self.render_overview(content, details, cx),
             SessionSection::Context => self.render_resources(content, details, cx),
             SessionSection::Usage => self.render_usage(content, details, cx),
         };
@@ -1526,12 +1546,13 @@ impl ThreadView {
                 .debug_selector(|| "session-details".into())
                 .min_h_0()
                 .min_w_0()
-                .when(side_panel, |panel| {
+                .when_some(width, |panel, width| {
                     panel
                         .debug_selector(|| "session-details-side".into())
                         .flex_none()
-                        .w(rems(21.))
-                        .max_w(relative(0.41))
+                        .relative()
+                        .w(width)
+                        .child(self.details_splitter(cx))
                         .h_full()
                         .border_l_1()
                 })
@@ -1549,12 +1570,79 @@ impl ThreadView {
                     colors.panel_background
                 })
                 .when(!side_panel, |panel| {
-                    panel.children(self.render_session_tabs(false, cx))
+                    panel.child(
+                        h_flex()
+                            .debug_selector(|| "session-tabs".into())
+                            .px_3()
+                            .py_1p5()
+                            .flex_none()
+                            .w_full()
+                            .gap_1()
+                            .children(self.render_session_tabs(cx))
+                            .when(!self.in_agent_workspace(cx), |row| {
+                                row.child(
+                                    div().debug_selector(|| "session-close".into()).child(
+                                        IconButton::new("close-details", IconName::Close)
+                                            .icon_color(Color::Muted)
+                                            .icon_size(IconSize::Small)
+                                            .tab_index(0isize)
+                                            .aria_label(ui::t("Close"))
+                                            .tooltip(Tooltip::text(ui::t("Close")))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_details(cx);
+                                                this.message_editor
+                                                    .focus_handle(cx)
+                                                    .focus(window, cx);
+                                            })),
+                                    ),
+                                )
+                            }),
+                    )
                 })
                 .when(section == SessionSection::Context, |panel| {
-                    panel.when_some(details.search.as_ref(), |panel, search| {
+                    if let Some(search) = details.search.as_ref() {
                         panel.child(self.resource_search_field(search, cx))
-                    })
+                    } else {
+                        let title = ui::t("Search skills, commands and tools…");
+                        panel.child(
+                            div()
+                                .flex_none()
+                                .mx_3()
+                                .mt_2()
+                                .rounded_md()
+                                .bg(colors.element_background.opacity(0.65))
+                                .debug_selector(|| "resource-search-toggle".into())
+                                .child(
+                                    ButtonLike::new("resource-search-toggle")
+                                        .full_width()
+                                        .tab_index(0isize)
+                                        .height(rems(2.).into())
+                                        .aria_label(title)
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .min_w_0()
+                                                .px_1()
+                                                .gap_1p5()
+                                                .text_left()
+                                                .child(
+                                                    Icon::new(IconName::MagnifyingGlass)
+                                                        .size(IconSize::Small)
+                                                        .color(Color::Muted),
+                                                )
+                                                .child(
+                                                    Label::new(title)
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted)
+                                                        .truncate(),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_resource_search(window, cx)
+                                        })),
+                                ),
+                        )
+                    }
                 })
                 .child(
                     content

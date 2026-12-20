@@ -9,6 +9,8 @@ let accountReads = 0;
 let turn = 0;
 let threadId = "thread-1";
 let turnId;
+let probeCount = 0;
+const recovered = ["completed", "interrupted", "failed"];
 function notify(method, params, id) {
   send({ method, id, params: { threadId, turnId, ...params } });
 }
@@ -30,8 +32,17 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "account/read":
       accountReads++;
       reply({ account: scenario === "logged-out" ? null : {
-        type: scenario === "api-key" ? "apiKey" : "chatgpt", planType: "plus"
+        type: scenario === "api-key" ? "apiKey" : "chatgpt", planType: scenario === "settle" && accountReads >= 3 ? "pro" : "plus"
       }, userId: scenario === "missing" ? null : scenario === "switch" && accountReads > 1 ? "second" : "first" });
+      break;
+    case "configRequirements/read":
+      reply({requirements:null});
+      break;
+    case "permissionProfile/list":
+      reply({data:[{id:":read-only",allowed:true},{id:":workspace",allowed:true},{id:":danger-full-access",allowed:true}],nextCursor:null});
+      break;
+    case "experimentalFeature/list":
+      reply({data:[{name:"guardian_approval",enabled:true,stage:"stable"}],nextCursor:null});
       break;
     case "model/list":
       assert.equal(params.modelProvider, "openai");
@@ -55,7 +66,40 @@ for await (const line of createInterface({ input: process.stdin })) {
       notify("item/completed",{item:{type:"contextCompaction",id:"compaction"}});
       notify("turn/completed",{turn:{id:turnId,status:"completed"}});
       break;
+    case "thread/turns/list":
+      if (scenario === "paged-media") {
+        assert.equal(params.itemsView, "full");
+        assert.equal(params.sortDirection, "asc");
+        const item = params.cursor
+          ? {type:"agentMessage",text:"next",id:"answer"}
+          : {type:"userMessage",id:"first",content:[{type:"image",url:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]};
+        reply({data:[{status:"completed",items:[item]}],nextCursor:params.cursor?null:"next"});
+        break;
+      }
+      assert.equal(scenario, "settle");
+      assert.deepEqual(params, {threadId, sortDirection:"desc", limit:1, itemsView:"notLoaded"});
+      reply({data:[{id:turnId,status:recovered[turn-1],completedAt:123,items:[]}]});
+      break;
     case "thread/read":
+      if (scenario === "slow-read") break;
+      if (scenario === "settle") {
+        assert.deepEqual(params, {threadId, includeTurns:false});
+        if (probeCount++ === 0) {
+          send({id, error:{code:-32000, message:"temporarily unavailable"}});
+          break;
+        }
+        const type = turn === 3 ? "systemError" : "idle";
+        reply({thread:{id:threadId,status:{type}}});
+        break;
+      }
+      if (scenario === "active") {
+        reply({thread:{id:threadId,status:{type:"active",activeFlags:[]}}});
+        notify("hook/completed", {run:{id:"hook",executionMode:"sync",eventName:"stop"}});
+        notify("error", {willRetry:true});
+        notify("item/agentMessage/delta", {itemId:"late", delta:"continued"});
+        notify("turn/completed", {turn:{id:turnId,status:"completed"}});
+        break;
+      }
       reply({ thread: { id: params.threadId, cwd: scenario === "foreign" ? "/" : cwd, modelProvider: "openai" } });
       break;
     case "thread/start":
@@ -70,13 +114,50 @@ for await (const line of createInterface({ input: process.stdin })) {
         { id: "user", type: "userMessage", content: [{type:"text", text:"before"}] },
         { id: "message", type: "agentMessage", text:"after" }
       ] }];
+      if (scenario === "images") {
+        const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        turns[0].items[0].content.unshift({type:"image",url:"data:image/png;base64,"+data});
+        turns[0].items.push({type:"imageGeneration",status:"completed",id:"generated",result:data},
+          {id:"mcp",type:"mcpToolCall",server:"test",tool:"view",status:"completed",result:{content:[
+            {type:"text",text:"rendered"},{type:"image",mimeType:"image/png",data}
+          ]}});
+      }
       reply({ thread:{ id:threadId, cwd, modelProvider:"openai", turns }, model:"fixture", cwd,
+        ...(scenario === "paged-media" ? {turnsBackwardsCursor:"older"} : {}),
         modelProvider:scenario === "reroute" ? "other" : "openai", approvalPolicy: "on-request",
         sandbox: { type:"readOnly",networkAccess: false }, approvalsReviewer:"user" });
       break;
     }
     case "turn/start": {
       assert.equal(params.threadId, threadId);
+      assert.equal(params.approvalsReviewer, "user");
+      if (scenario === "delayed-stop") {
+        turnId = "turn-" + ++turn;
+        assert.equal(params.input[0].text, turn===1 ? "question" : "followup");
+        reply({turn:{id:turnId,status:"inProgress"}});
+        if (turn === 2) notify("turn/completed",{turn:{id:turnId,status:"completed"}});
+        break;
+      }
+      if (scenario === "settle" || scenario === "active") {
+        assert.equal(params.input[0].type, "image");
+        turnId = "turn-" + ++turn;
+        reply({turn:{id:turnId,status:"inProgress"}});
+        if (turn > 1) send({method:"turn/completed",params:{threadId,turn:{id:"turn-"+(turn-1),status:"failed"}}});
+        notify("item/completed", {item:{id:"answer",type:"agentMessage",phase:"final_answer",text:"done"}});
+        notify("thread/tokenUsage/updated", {tokenUsage:{last:{totalTokens:60}}});
+        if (scenario === "settle") {
+          const window = {windowDurationMins:turn === 1 ? 300 : 10080,usedPercent:10*turn};
+          send({method:"account/rateLimits/updated",params:{rateLimits:{[turn === 1 ? "primary" : "secondary"]:window}}});
+        }
+        if (scenario === "active") {
+          notify("hook/started",{run:{id:"hook",executionMode:"sync",eventName:"stop"}});
+        }
+        if (scenario === "settle") {
+          send({method:"thread/status/changed",params:{threadId,status:{type:turn===3?"systemError":"idle"}}});
+          notify("item/agentMessage/delta", {itemId:"answer",delta:"late"});
+        }
+        break;
+      }
       assert.equal(params.input[0].text, "question");
       assert.equal(params.approvalPolicy, "on-request");
       assert.equal(params.sandboxPolicy.networkAccess, false);
@@ -110,6 +191,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({turnId});
       break;
     case "turn/interrupt":
+      if (scenario === "delayed-stop") await new Promise(resolve => setTimeout(resolve, 80));
       assert.equal(params.turnId, turnId);
       notify("turn/completed", {turn:{ id:turnId, status:"interrupted" }});
       reply({});

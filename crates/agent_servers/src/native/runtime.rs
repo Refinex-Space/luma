@@ -40,6 +40,9 @@ pub(super) enum Update {
     Event(Event),
     Ask(u64, Question),
     Withdraw(u64),
+    Progress(Option<acp_thread::TurnProgress>),
+    Plan(Option<String>),
+    Quota(language_model::AccountQuota),
     Settled(Completion, Result<v1::StopReason>),
     Steered(Completion, Vec<acp::ContentBlock>),
     Rejected(Completion, anyhow::Error),
@@ -56,6 +59,7 @@ struct Turn {
     id: String,
     reply: Completion,
     projection: codex::Projection,
+    completion: codex::CompletionWatch,
     stopping: Option<(u64, Instant)>,
     steering: Option<Steering>,
 }
@@ -63,6 +67,7 @@ struct Turn {
 pub(super) struct Driver {
     wire: Wire,
     account: Option<codex::Account>,
+    limits: codex::RateLimits,
     session: String,
     turn: Option<Turn>,
     next_ticket: u64,
@@ -91,12 +96,14 @@ impl Driver {
             })?;
             let mut info: SessionInfo = serde_json::from_value(result)
                 .map_err(|_| anyhow!("Invalid SDK session metadata"))?;
-            for frame in wire.queued() {
+            let mut budget = super::media::Budget::default();
+            for mut frame in wire.queued() {
                 ensure!(
                     frame["method"] == "history",
                     "Unexpected frame during SDK replay"
                 );
-                info.history.push(sdk_event(frame["params"].clone())?);
+                info.history
+                    .push(sdk_event(frame["params"].take(), &mut budget)?);
             }
             (None, info)
         };
@@ -105,6 +112,7 @@ impl Driver {
             Self {
                 wire,
                 account,
+                limits: Default::default(),
                 session: info.session_id.clone(),
                 turn: None,
                 next_ticket: 0,
@@ -160,7 +168,7 @@ impl Driver {
             Timeout,
         }
         loop {
-            let deadline = self.turn.as_ref().and_then(|turn| {
+            let control_deadline = self.turn.as_ref().and_then(|turn| {
                 if let Some((_, deadline)) = turn.stopping {
                     Some(deadline)
                 } else if self.pending.is_empty() {
@@ -169,6 +177,11 @@ impl Driver {
                     None
                 }
             });
+            let probe_deadline = self
+                .turn
+                .as_ref()
+                .and_then(|turn| turn.completion.deadline());
+            let deadline = control_deadline.into_iter().chain(probe_deadline).min();
             let executor = self.wire.executor.clone();
             let incoming = smol::future::race(
                 async { Incoming::Frame(self.wire.next().await) },
@@ -192,6 +205,11 @@ impl Driver {
                 Incoming::Frame(frame) => self.frame(frame?, updates).await?,
                 Incoming::Command(Some(command)) => self.command(command, updates).await?,
                 Incoming::Command(None) => return Ok(()),
+                Incoming::Timeout if probe_deadline == deadline => {
+                    if let Some(turn) = &mut self.turn {
+                        turn.completion.poll(&mut self.wire, &self.session).await?;
+                    }
+                }
                 Incoming::Timeout => bail!(
                     "Native control request timed out. Check the original session before retrying."
                 ),
@@ -213,7 +231,7 @@ impl Driver {
                     )
                     .await;
                 }
-                let result = self.start(input).await;
+                let result = self.start(input, updates).await;
                 match result {
                     Ok(id) => {
                         self.turn = Some(Turn {
@@ -222,6 +240,7 @@ impl Driver {
                             stopping: None,
                             steering: None,
                             projection: Default::default(),
+                            completion: Default::default(),
                         })
                     }
                     Err(error) => {
@@ -235,7 +254,7 @@ impl Driver {
                 content,
                 reply,
             } => {
-                self.verify_account().await?;
+                self.verify_account(updates).await?;
                 let Some(turn) = self
                     .turn
                     .as_mut()
@@ -323,6 +342,14 @@ impl Driver {
         let Some(turn) = self.turn.as_mut() else {
             return Ok(());
         };
+        if let Some(recovered) = turn
+            .completion
+            .response(&mut self.wire, id, &frame, &self.session, &turn.id)
+            .await?
+        {
+            self.journal.record(Some(&turn.id), &json!({"method":"thread/turns/list", "recovered":true, "status":recovered["status"]}));
+            return self.settle(&recovered, updates).await;
+        }
         if turn.stopping.is_some_and(|(request, _)| request == id) {
             ensure!(
                 frame.get("error").is_none() && frame["result"].is_object(),
@@ -348,25 +375,36 @@ impl Driver {
                 frame["result"]["turnId"] == turn.id,
                 "Mismatched turn in steering receipt"
             );
+            if let Some(progress) = turn.completion.observe("turn/steer", &Value::Null) {
+                send(updates, Update::Progress(progress)).await?;
+            }
             send(updates, Update::Steered(steering.reply, steering.content)).await?;
         }
         Ok(())
     }
 
-    async fn verify_account(&mut self) -> Result<()> {
+    async fn verify_account(&mut self, updates: &async_channel::Sender<Update>) -> Result<()> {
         if let Some(current) = &self.account {
+            let account = codex::account(&mut self.wire).await?;
             ensure!(
-                codex::account(&mut self.wire)
-                    .await?
-                    .identity_matches(current),
+                account.identity_matches(current),
                 "Codex account changed. Reopen the session."
             );
+            if account.plan != current.plan {
+                self.limits = Default::default();
+                send(updates, Update::Plan(account.plan.clone())).await?;
+            }
+            self.account = Some(account);
         }
         Ok(())
     }
 
-    async fn start(&mut self, input: Input) -> Result<String> {
-        self.verify_account().await?;
+    async fn start(
+        &mut self,
+        input: Input,
+        updates: &async_channel::Sender<Update>,
+    ) -> Result<String> {
+        self.verify_account(updates).await?;
         let mut params = serde_json::to_value(input)?;
         if self.account.is_some() {
             if params["content"][0]["text"]
@@ -436,6 +474,33 @@ impl Driver {
         Ok(())
     }
 
+    async fn settle(
+        &mut self,
+        completed: &Value,
+        updates: &async_channel::Sender<Update>,
+    ) -> Result<()> {
+        self.pending.clear();
+        let turn = self.turn.take().context("Missing native turn")?;
+        if let Some(steering) = turn.steering {
+            send(
+                updates,
+                Update::Rejected(
+                    steering.reply,
+                    anyhow!("Turn ended before input was confirmed"),
+                ),
+            )
+            .await?;
+        }
+        let result = match completed["status"].as_str() {
+            Some("completed") => Ok(v1::StopReason::EndTurn),
+            Some("interrupted") => Ok(v1::StopReason::Cancelled),
+            _ => Err(anyhow!(
+                "Native agent turn failed. Check provider authentication, model and usage limits."
+            )),
+        };
+        send(updates, Update::Settled(turn.reply, result)).await
+    }
+
     async fn frame(&mut self, frame: Value, updates: &async_channel::Sender<Update>) -> Result<()> {
         if frame.get("method").is_none() {
             return self.control_response(frame, updates).await;
@@ -446,12 +511,27 @@ impl Driver {
         if !is_codex && method == "disconnected" {
             bail!("Native SDK disconnected. Reopen this thread to resume.");
         }
+        if method == "account/rateLimits/updated"
+            && frame.get("id").is_none()
+            && let Some(account) = &self.account
+            && let Some(windows) = self.limits.update(&params["rateLimits"])
+        {
+            return send(
+                updates,
+                Update::Quota(language_model::AccountQuota {
+                    plan: account.plan.clone(),
+                    windows,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        }
         if is_codex && method == "account/updated" {
             ensure!(
                 params["authMode"] == "chatgpt",
                 "Codex authorization mode changed"
             );
-            return self.verify_account().await;
+            return self.verify_account(updates).await;
         }
         let matches_thread = !is_codex || params["threadId"] == self.session;
         let turn_id = params["turnId"]
@@ -520,31 +600,32 @@ impl Driver {
             }
             return Ok(());
         }
+        if is_codex && matches!(method.as_str(), "thread/closed" | "thread/deleted") {
+            bail!("Codex closed the current thread");
+        }
+        if is_codex && method == "thread/status/changed" {
+            ensure!(
+                params["status"]["type"] != "notLoaded",
+                "Codex unloaded the current thread"
+            );
+            if let Some(turn) = &mut self.turn {
+                turn.completion.observe(&method, params);
+            }
+            return Ok(());
+        }
         if !current {
             return Ok(());
         }
         self.journal.record(turn_id, &frame);
         if method == "turn/completed" {
-            self.pending.clear();
-            let turn = self.turn.take().context("Missing native turn")?;
-            if let Some(steering) = turn.steering {
-                send(
-                    updates,
-                    Update::Rejected(
-                        steering.reply,
-                        anyhow!("Turn ended before input was confirmed"),
-                    ),
-                )
-                .await?;
-            }
-            let result = match params["turn"]["status"].as_str() {
-                Some("completed") => Ok(v1::StopReason::EndTurn),
-                Some("interrupted") => Ok(v1::StopReason::Cancelled),
-                _ => Err(anyhow!(
-                    "Native agent turn failed. Check provider authentication, model and usage limits."
-                )),
-            };
-            return send(updates, Update::Settled(turn.reply, result)).await;
+            return self.settle(&params["turn"], updates).await;
+        }
+        if is_codex
+            && let Some(turn) = self.turn.as_mut()
+            && !turn.projection.already_finished(params)
+            && let Some(progress) = turn.completion.observe(&method, params)
+        {
+            send(updates, Update::Progress(progress)).await?;
         }
         let event = if is_codex {
             self.turn
@@ -553,7 +634,8 @@ impl Driver {
                 .projection
                 .notification(&method, params)?
         } else if method == "event" {
-            Some(sdk_event(params.clone())?)
+            let turn = self.turn.as_mut().context("Missing turn")?;
+            Some(sdk_event(params.clone(), &mut turn.projection.media)?)
         } else {
             None
         };
@@ -568,8 +650,30 @@ impl Driver {
     }
 }
 
-fn sdk_event(value: Value) -> Result<Event> {
-    serde_json::from_value(value).map_err(|_| anyhow!("Malformed native SDK event"))
+fn sdk_event(mut value: Value, budget: &mut super::media::Budget) -> Result<Event> {
+    if value["type"] == "message" {
+        let user = match value["role"].as_str() {
+            Some("user") => true,
+            Some("assistant") => false,
+            _ => bail!("Unknown native message role"),
+        };
+        let content = value["content"]
+            .as_array()
+            .context("Missing native message content")?;
+        let id = string(&value, "id")?;
+        return Ok(Event::Message {
+            id,
+            user,
+            content: budget.blocks(content),
+        });
+    }
+    let images = value.get_mut("images").map(Value::take);
+    let mut event: Event =
+        serde_json::from_value(value).map_err(|_| anyhow!("Malformed native SDK event"))?;
+    if let (Event::Tool { media, .. }, Some(Value::Array(images))) = (&mut event, images) {
+        *media = budget.blocks(&images);
+    }
+    Ok(event)
 }
 
 async fn send(updates: &async_channel::Sender<Update>, update: Update) -> Result<()> {
@@ -585,6 +689,7 @@ pub(super) fn pump(
     incoming: async_channel::Receiver<Update>,
     worker: Task<Result<()>>,
     trust: std::rc::Weak<super::launch::Trust>,
+    config: std::rc::Rc<super::domain::Config>,
     cx: &mut App,
 ) -> Task<()> {
     cx.spawn(async move |cx| {
@@ -594,6 +699,12 @@ pub(super) fn pump(
         while let Ok(update) = incoming.recv().await {
             let result = thread.update(cx, |thread, cx| -> Result<()> {
                 match update {
+                    Update::Progress(progress) => thread.update_turn_progress(progress, cx),
+                    Update::Plan(plan) => {
+                        *config.plan.borrow_mut() = plan;
+                        thread.update_reported_quota(None, cx);
+                    }
+                    Update::Quota(quota) => thread.update_reported_quota(Some(quota), cx),
                     Update::Event(event) => event.apply(thread, cx)?,
                     Update::Ask(ticket, question) => {
                         let answer = match question.present(thread, cx) {

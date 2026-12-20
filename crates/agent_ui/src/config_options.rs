@@ -42,7 +42,9 @@ fn option_icon(
     use acp::SessionConfigOptionCategory::*;
     match category {
         Some(Model) if server.agent_id().as_ref() == agent_servers::CODEX_ID => IconName::AiOpenAi,
-        Some(Model) => IconName::AgentModel,
+        Some(Model) => agent_servers::NativeProvider::from_id(&server.agent_id())
+            .map(|provider| provider.logo())
+            .unwrap_or(IconName::AgentModel),
         Some(ThoughtLevel) => IconName::ThinkingMode,
         Some(Mode) => IconName::AgentHand,
         Some(Speed) => IconName::FastForward,
@@ -1867,6 +1869,9 @@ mod tests {
         cx.update(init_test_ui);
         for (server, expected) in [
             (agent_servers::CODEX_ID, IconName::AiOpenAi),
+            ("luma.native.codex", IconName::AiCodex),
+            ("luma.native.claude", IconName::AiClaude),
+            ("luma.native.opencode", IconName::AiOpenCode),
             ("custom", IconName::AgentModel),
         ] {
             let config_options = Rc::new(TestSessionConfigOptions::new(vec![
@@ -1903,6 +1908,7 @@ mod tests {
             let compact = cx.debug_bounds("selector-row-1").expect("model row");
             let described = cx.debug_bounds("selector-row-2").expect("described row");
             assert!(compact.size.height < described.size.height);
+            assert!(described.top() - compact.bottom() >= gpui::px(2.));
             view.read_with(cx, |view, cx| {
                 let selector = view
                     .selector_for_config_id(&"model".into(), cx)

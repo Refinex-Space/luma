@@ -25,25 +25,22 @@ fn context_map(usage: &acp_thread::TokenUsage, cx: &App) -> impl IntoElement {
         |_, _, _| (),
         move |bounds, _, window, _| {
             let gap = px(2.);
-            let width = (bounds.size.width - gap * 19.) / 20.;
-            let height = (bounds.size.height - gap * 4.) / 5.;
+            let segments = 40;
+            let width = (bounds.size.width - gap * (segments - 1) as f32) / segments as f32;
+            let height = bounds.size.height;
             if width <= px(0.) || height <= px(0.) {
                 return;
             }
             let (input, used) = values.map_or((0., 0.), |(input, output, total)| {
                 (
-                    input as f64 / total as f64 * 100.,
-                    input.saturating_add(output) as f64 / total as f64 * 100.,
+                    input as f64 / total as f64 * segments as f64,
+                    input.saturating_add(output) as f64 / total as f64 * segments as f64,
                 )
             });
-            for index in 0..100 {
-                let origin = bounds.origin
-                    + gpui::point(
-                        (width + gap) * (index % 20) as f32,
-                        (height + gap) * (index / 20) as f32,
-                    );
+            for index in 0..segments {
+                let origin = bounds.origin + gpui::point((width + gap) * index as f32, px(0.));
                 let left = index as f64;
-                for (end, color) in [(100., empty), (used, secondary), (input, accent)] {
+                for (end, color) in [(segments as f64, empty), (used, secondary), (input, accent)] {
                     let fraction = (end - left).clamp(0., 1.) as f32;
                     if fraction > 0. {
                         window.paint_quad(
@@ -61,7 +58,7 @@ fn context_map(usage: &acp_thread::TokenUsage, cx: &App) -> impl IntoElement {
     .size_full();
     div()
         .w_full()
-        .h_12()
+        .h_4()
         .flex_none()
         .debug_selector(|| "context-window-map".into())
         .child(cells)
@@ -400,12 +397,16 @@ impl ThreadView {
                     .map(|model| model.max_token_count())
                     .filter(|limit| *limit > 0)
             });
-        let account = details.account.as_ref();
+        let account = details.account.as_ref().or_else(|| thread.reported_quota());
         let quota = if details.loading.is_some() {
             Some(ui::t("Loading…").to_owned())
         } else if !details.quota.is_empty() {
             Some(details.quota.join("\n"))
-        } else if !details.can_refresh {
+        } else if account.is_none()
+            && agent_servers::NativeProvider::from_id(&self.agent_id).is_some()
+        {
+            Some(ui::t("Not reported").to_owned())
+        } else if !details.can_refresh && account.is_none() {
             Some(ui::t("This provider does not report account limits.").to_owned())
         } else if account.is_some_and(|account| account.exhausted) {
             Some(ui::t("Quota exceeded").to_owned())
@@ -432,42 +433,15 @@ impl ThreadView {
                     }
                 });
         content
-            .when_some(model, |panel, model| {
-                panel.child(
-                    h_flex()
-                        .px_1p5()
-                        .py_1()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            match LanguageModelRegistry::read_global(cx)
-                                .provider(&model.provider_id())
-                                .map(|provider| provider.icon())
-                            {
-                                Some(language_model::IconOrSvg::Icon(name)) => Icon::new(name),
-                                Some(language_model::IconOrSvg::Svg(svg)) => {
-                                    Icon::from_external_svg(svg)
-                                }
-                                None => Icon::new(IconName::AgentUsage),
-                            }
-                            .color(Color::Muted)
-                            .size(IconSize::Medium),
-                        )
-                        .child(
-                            Label::new(model.name.0.clone())
-                                .size(LabelSize::Small)
-                                .weight(gpui::FontWeight::MEDIUM)
-                                .truncate(),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            Label::new(model.provider_name.0.clone())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                                .truncate(),
-                        ),
-                )
-            })
+            .child(self.session_identity(cx))
+            .child(
+                div()
+                    .mx_1p5()
+                    .my_1()
+                    .h_px()
+                    .flex_none()
+                    .bg(cx.theme().colors().border_variant),
+            )
             .child(self.render_context_usage(usage, details, cx))
             .when_some(latest_compaction, |panel, (index, compaction)| {
                 let label = match compaction.status {
@@ -523,6 +497,7 @@ impl ThreadView {
                                     .weight(gpui::FontWeight::MEDIUM)
                                     .truncate(),
                             )
+                            .child(div().flex_1())
                             .when_some(
                                 account.and_then(|account| account.plan.as_ref()),
                                 |row, plan| {
@@ -540,8 +515,31 @@ impl ThreadView {
                                             ),
                                     )
                                 },
-                            ),
+                            )
+                            .when(details.can_refresh, |row| {
+                                row.child(
+                                    IconButton::new("reload-quota", IconName::RotateCw)
+                                        .icon_color(Color::Muted)
+                                        .icon_size(IconSize::Small)
+                                        .tab_index(0isize)
+                                        .disabled(details.loading.is_some())
+                                        .aria_label(ui::t("Refresh quota"))
+                                        .tooltip(Tooltip::text(ui::t("Refresh quota")))
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.refresh_quota(cx)),
+                                        ),
+                                )
+                            }),
                     )
+                    .when(thread.reported_quota().is_some(), |panel| {
+                        panel.child(
+                            div().px_1p5().child(
+                                Label::new(ui::t("Reported by the runtime"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    })
                     .when_some(account, |panel, account| {
                         panel
                             .when(!account.windows.is_empty(), |card| {
@@ -553,49 +551,28 @@ impl ThreadView {
                                         .p_0p5()
                                         .bg(cx.theme().colors().element_background.opacity(0.6))
                                         .children(
-                                            [(false, ui::t("Remaining")), (true, ui::t("Used"))]
-                                                .into_iter()
-                                                .map(|(show_used, label)| {
-                                                    let active = details.show_used == show_used;
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .debug_selector(move || {
-                                                            format!("quota-mode-{show_used}")
-                                                        })
-                                                        .child(
-                                                            ButtonLike::new((
-                                                                "quota-mode",
-                                                                show_used as usize,
-                                                            ))
-                                                            .size(ButtonSize::Medium)
-                                                            .full_width()
-                                                            .tab_index(0isize)
-                                                            .toggle_state(active)
-                                                            .aria_label(label)
-                                                            .selected_style(ButtonStyle::Filled)
-                                                            .child(
-                                                                Label::new(label)
-                                                                    .size(LabelSize::Small)
-                                                                    .color(if active {
-                                                                        Color::Default
-                                                                    } else {
-                                                                        Color::Muted
-                                                                    }),
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    if let Some(details) =
-                                                                        &mut this.details
-                                                                    {
-                                                                        details.show_used =
-                                                                            show_used;
-                                                                        cx.notify();
-                                                                    }
-                                                                },
-                                                            )),
-                                                        )
-                                                }),
+                                            [
+                                                (false, "quota-mode-false", ui::t("Remaining")),
+                                                (true, "quota-mode-true", ui::t("Used")),
+                                            ]
+                                            .into_iter()
+                                            .map(
+                                                |(show_used, id, label)| {
+                                                    Self::session_segment(
+                                                        id,
+                                                        label,
+                                                        details.show_used == show_used,
+                                                        cx,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            if let Some(details) = &mut this.details
+                                                            {
+                                                                details.show_used = show_used;
+                                                                cx.notify();
+                                                            }
+                                                        }),
+                                                    )
+                                                },
+                                            ),
                                         ),
                                 )
                             })

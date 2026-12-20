@@ -8,6 +8,7 @@ enum State {
     Unknown,
     Shared,
     Running,
+    Finalizing,
     Queued,
     Review,
     Paused,
@@ -15,6 +16,13 @@ enum State {
 }
 
 impl State {
+    fn may_share_files(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::Finalizing | Self::Approval | Self::Input | Self::Unknown
+        )
+    }
+
     fn presentation(self) -> (IconName, &'static str, Color) {
         match self {
             Self::Approval => (IconName::Bell, ui::t("Needs approval"), Color::Warning),
@@ -31,6 +39,7 @@ impl State {
                 Color::Warning,
             ),
             Self::Running => (IconName::PlayFilled, ui::t("Running"), Color::Accent),
+            Self::Finalizing => (IconName::Clock, ui::t("Finalizing"), Color::Muted),
             Self::Queued => (IconName::Clock, ui::t("Queued"), Color::Muted),
             Self::Review => (
                 IconName::Diff,
@@ -57,6 +66,7 @@ impl Activity {
             AgentThreadStatus::Error => Some(State::Failed),
             AgentThreadStatus::Unconfirmed => Some(State::Unknown),
             AgentThreadStatus::Running => Some(State::Running),
+            AgentThreadStatus::Finalizing => Some(State::Finalizing),
             AgentThreadStatus::Completed => info.phase.map(|phase| match phase {
                 WorkPhase::Planning => State::Planning,
                 WorkPhase::Paused => State::Paused,
@@ -77,10 +87,7 @@ impl Activity {
         let store = ThreadMetadataStore::global(cx).read(cx);
         let mut conflicts = Vec::new();
         for (state, id, workspace) in &self.items {
-            if !matches!(
-                state,
-                State::Running | State::Approval | State::Input | State::Unknown
-            ) {
+            if !state.may_share_files() {
                 continue;
             }
             let Some(item) = store.entry(*id) else {
@@ -88,10 +95,7 @@ impl Activity {
             };
             if self.items.iter().any(|(other_state, other_id, _)| {
                 other_id != id
-                    && matches!(
-                        other_state,
-                        State::Running | State::Approval | State::Input | State::Unknown
-                    )
+                    && other_state.may_share_files()
                     && store.entry(*other_id).is_some_and(|other| {
                         item.matches_remote_connection(other.remote_connection.as_ref())
                             && item.folder_paths().paths().iter().any(|root| {

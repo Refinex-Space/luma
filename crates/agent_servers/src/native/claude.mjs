@@ -59,10 +59,21 @@ function toolEvent(id, title, input) {
   };
 }
 
+// Only an actual image block may reintroduce base64 after sanitization.
+// Never put the unsanitized envelope into raw or a tool's text summary.
+function projectedImage(block) {
+  const source = block?.source;
+  if (source?.type === "base64" && supportedImages.has(source.media_type) &&
+      typeof source.data === "string" && source.data.length <= 16 * 1024 * 1024) {
+    return { type: "image", mimeType: source.media_type, data: source.data };
+  }
+  return { type: "unavailableImage" };
+}
+
 function outputText(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
-  return content.map(block => block.type === "image" ? "[Image]" : block.text).filter(Boolean).join("\n");
+  return content.filter(block => block.type !== "image").map(block => block.text).filter(Boolean).join("\n");
 }
 
 // The SDK wraps some interrupted streams and API failures in a success envelope.
@@ -134,6 +145,9 @@ function createProjection() {
           if (tool.title === "AskUserQuestion") privateTools.add(tool.id);
           tools.set(tool.id, tool);
           push(tool);
+        } else if (!parent && block.type === "image") {
+          push({ type: "message", role: "assistant", id: raw.uuid + ":" + index,
+            content: [projectedImage(message.message?.content?.[index])] });
         } else if (!parent && (block.type === "text" || block.type === "thinking")) {
           const type = block.type === "text" ? "text" : "thought";
           const text = block.text ?? block.thinking;
@@ -161,16 +175,27 @@ function createProjection() {
         const text = outputText(body?.content);
         if (text === "[Request interrupted by user]" || text === "[Request interrupted by user for tool use]") {
           push({ type: "extension", title: text });
+        } else if (Array.isArray(body?.content) && body.content.some(block => block.type === "image")) {
+          const content = body.content.flatMap((block, index) => {
+            if (block.type === "image") return [projectedImage(message.message?.content?.[index])];
+            return block.type === "text" && typeof block.text === "string" ? [{ type:"text", text:block.text }] : [];
+          });
+          push({ type: "message", role: "user", id: raw.uuid, content });
         } else if (text) {
           push({ type: "user", text, id: raw.uuid });
         }
       }
       if (Array.isArray(body?.content)) {
-        for (const block of body.content) {
+        for (const [index, block] of body.content.entries()) {
           if (block.type !== "tool_result") continue;
           const id = block.tool_use_id;
           const tool = tools.get(id) ?? toolEvent(id, "Claude");
-          push({ ...tool, status: block.is_error ? "failed" : "completed", output: outputText(block.content) });
+          const images = Array.isArray(block.content) && !privateTools.has(id)
+            ? block.content.flatMap((part, offset) => part.type === "image"
+              ? [projectedImage(message.message?.content?.[index]?.content?.[offset])] : [])
+            : [];
+          push({ ...tool, status: block.is_error ? "failed" : "completed", output: outputText(block.content),
+            ...(images.length ? { images } : {}) });
           tools.delete(id);
         }
       }

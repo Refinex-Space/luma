@@ -3913,8 +3913,18 @@ pub fn refusal_fallback_model_from_meta(meta: &Option<acp_v2::Meta>) -> Option<S
         .map(|s| SharedString::from(s.to_owned()))
 }
 
+/// A provider can finish writing its answer before the underlying turn ends.
+/// Keep this hint scoped to the local submission that owns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnProgress {
+    Finalizing,
+    RunningHook,
+    Reconnecting,
+}
+
 struct RunningTurn {
     id: u32,
+    progress: Option<TurnProgress>,
     first_entry_index: usize,
     send_task: Task<()>,
 }
@@ -3963,6 +3973,7 @@ pub struct AcpThread {
     subagent_outcomes: Vec<(usize, acp_v2::StateUpdate)>,
     reported_usage: Option<ReportedTokenUsage>,
     token_usage: Option<TokenUsage>,
+    reported_quota: Option<language_model::AccountQuota>,
     usage_meta: Option<acp_v2::Meta>,
     cost: Option<SessionCost>,
     prompt_capabilities: acp_v2::PromptCapabilities,
@@ -4333,6 +4344,7 @@ impl AcpThread {
             reported_usage: None,
             connection,
             token_usage: None,
+            reported_quota: None,
             usage_meta: None,
             cost: None,
             prompt_capabilities,
@@ -4726,6 +4738,20 @@ impl AcpThread {
             .map(|(_, state)| state)
     }
 
+    pub fn turn_progress(&self) -> Option<TurnProgress> {
+        self.running_turn.as_ref()?.progress
+    }
+
+    pub fn update_turn_progress(&mut self, progress: Option<TurnProgress>, cx: &mut Context<Self>) {
+        if let Some(turn) = self.running_turn.as_mut()
+            && turn.progress != progress
+        {
+            turn.progress = progress;
+            cx.emit(AcpThreadEvent::StatusChanged);
+            cx.notify();
+        }
+    }
+
     pub fn foreground_activity(&self) -> ForegroundActivity {
         self.activity.phase()
     }
@@ -4826,6 +4852,19 @@ impl AcpThread {
         false
     }
 
+    pub fn reported_quota(&self) -> Option<&language_model::AccountQuota> {
+        self.reported_quota.as_ref()
+    }
+
+    pub fn update_reported_quota(
+        &mut self,
+        quota: Option<language_model::AccountQuota>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reported_quota = quota;
+        cx.notify();
+    }
+
     pub fn token_usage(&self) -> Option<&TokenUsage> {
         self.token_usage.as_ref()
     }
@@ -4878,6 +4917,7 @@ impl AcpThread {
 
     /// Ends receipt and cancellation observations without declaring remote execution stopped.
     pub fn handle_connection_lost(&mut self, cx: &mut Context<Self>) {
+        self.reported_quota = None;
         let was_observable = self.activity.ensure_observable().is_ok();
         self.activity.close_observation();
         self.invalidate_live_state(cx);
@@ -8016,6 +8056,7 @@ impl AcpThread {
         let first_entry_index = self.entries.len().saturating_sub(1);
         self.running_turn = Some(RunningTurn {
             id: turn_id,
+            progress: None,
             first_entry_index,
             send_task: cx.spawn(async move |this, cx| {
                 let response = match cancel_task.await {
@@ -8214,6 +8255,17 @@ impl AcpThread {
             .cancel_terminal(self.session_id(), terminal_id, cx)
     }
 
+    fn wait_for_cancellation(&mut self, cx: &mut Context<Self>) -> Result<Task<Result<()>>> {
+        let Some(receiver) = self.activity.wait_for_idle()? else {
+            return Ok(Task::ready(Ok(())));
+        };
+        Ok(cx.spawn(async move |_, _| {
+            receiver
+                .await
+                .context("Agent connection lost before cancellation was confirmed")
+        }))
+    }
+
     fn request_cancellation(
         &mut self,
         permission_outcome: RequestPermissionOutcome,
@@ -8250,15 +8302,7 @@ impl AcpThread {
                     self.cancel_generic_permission_requests(cx);
                 }
             }
-            let receiver = self.activity.wait_for_idle()?;
-            let Some(receiver) = receiver else {
-                return Ok(Task::ready(Ok(())));
-            };
-            return Ok(cx.spawn(async move |_, _| {
-                receiver
-                    .await
-                    .context("Agent connection lost before cancellation was confirmed")
-            }));
+            return self.wait_for_cancellation(cx);
         }
         // A v1 parent can act on a child's results after its own prompt response. An
         // explicit stop still names the parent; starting a new prompt is not such a stop.
@@ -8270,6 +8314,16 @@ impl AcpThread {
             self.connection.cancel(self.session_id(), cx)?;
         }
         self.cancel_outstanding_elicitations(cx);
+
+        if self.connection.waits_for_interrupt_completion()
+            && self.running_turn.is_some()
+            && matches!(permission_outcome, RequestPermissionOutcome::Cancelled)
+        {
+            // Exposing Idle now would let the composer discard a new draft while
+            // the native server still rejects prompts for the previous turn.
+            self.mark_pending_entries_as_canceled(permission_outcome, cx);
+            return self.wait_for_cancellation(cx);
+        }
 
         let Some(turn) = self.running_turn.take() else {
             let request_ids = self.permission_requests.keys().copied().collect::<Vec<_>>();

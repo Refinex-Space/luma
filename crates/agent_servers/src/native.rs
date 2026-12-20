@@ -1,8 +1,11 @@
 mod codex;
 mod domain;
 mod interaction;
-mod launch;
+pub(crate) mod launch;
+mod media;
+pub(crate) mod permissions;
 mod runtime;
+pub(crate) mod status;
 mod wire;
 
 use crate::{AgentServer, AgentServerDelegate};
@@ -80,7 +83,11 @@ impl NativeProvider {
 
 impl AgentServer for NativeProvider {
     fn logo(&self) -> ui::IconName {
-        ui::IconName::Sparkle
+        match self {
+            Self::Codex => ui::IconName::AiCodex,
+            Self::Claude => ui::IconName::AiClaude,
+            Self::OpenCode => ui::IconName::AiOpenCode,
+        }
     }
     fn agent_id(&self) -> AgentId {
         self.id()
@@ -135,6 +142,7 @@ struct Session {
     journal: domain::Journal,
     pump: Task<()>,
     _release: Subscription,
+    _activity: Entity<status::SessionActivity>,
 }
 
 impl Session {
@@ -180,8 +188,14 @@ impl Connection {
                 None
             };
             let trust = cx.update(|cx| launch::Trust::new(&project, &dirs, cx))?;
+            let connecting = cx.update(|cx| status::SessionActivity::connecting(provider, cx));
             let (driver, mut info) =
-                launch::open(provider, &project, &trust, original, false, version, cx).await?;
+                launch::open(provider, &project, &trust, original, false, version, cx)
+                    .await
+                    .inspect_err(|error| {
+                        cx.update(|cx| status::NativeRuntimeActivity::failed(provider, error, cx))
+                    })?;
+            drop(connecting);
             let id = provider.session_key(&info.session_id)?;
             ensure!(
                 key.is_none_or(|key| key == id) && !self.sessions.borrow().contains_key(&id),
@@ -269,6 +283,7 @@ impl Connection {
             incoming,
             worker,
             Rc::downgrade(&trust),
+            config.clone(),
             cx,
         );
         let connection = Rc::downgrade(self);
@@ -288,6 +303,7 @@ impl Connection {
             id,
             Session {
                 thread: weak,
+                _activity: status::SessionActivity::connected(self.provider, commands.clone(), cx),
                 commands,
                 config,
                 trust,
@@ -492,6 +508,9 @@ impl AgentConnection for Connection {
                 .context("Native steering was not acknowledged")??;
             Ok(())
         })
+    }
+    fn waits_for_interrupt_completion(&self) -> bool {
+        true
     }
     fn cancel(&self, id: &acp::SessionId, _: &mut App) -> Result<()> {
         let sessions = self.sessions.borrow();

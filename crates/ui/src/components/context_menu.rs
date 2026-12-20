@@ -2317,8 +2317,6 @@ impl Render for ContextMenu {
         // apply the default line height to render the same everywhere.
         let line_height = relative(BufferLineHeight::Comfortable.value());
         let window_size = window.viewport_size();
-        let rem_size = window.rem_size();
-        let is_wide_window = window_size.width / rem_size > rems_from_px(800_f32).0;
 
         let focus_submenu = match &self.submenu_state {
             SubmenuState::Open(open_submenu)
@@ -2333,21 +2331,58 @@ impl Render for ContextMenu {
             _ => None,
         };
 
-        let aside = self.documentation_aside.clone();
-        let render_aside = |aside: DocumentationAside, cx: &mut Context<Self>| {
-            WithRemSize::new(ui_font_size)
-                .occlude()
-                .font_family(ui_font_family.clone())
-                .line_height(line_height)
-                .elevation_2(cx)
-                .rounded(px(12.))
-                .w_full()
-                .p_2()
-                .overflow_hidden()
-                .when(is_wide_window, |this| this.max_w_96())
-                .when(!is_wide_window, |this| this.max_w_48())
-                .child((aside.render)(cx))
-        };
+        let aside = self
+            .documentation_aside
+            .as_ref()
+            .and_then(|(index, aside)| {
+                let trigger = self.aside_trigger_bounds.borrow().get(index).copied()?;
+                let menu = self.scroll_handle.bounds();
+                let margin = px(8.);
+                let inset = window.client_inset().unwrap_or_default() + margin;
+                let gap = px(4.);
+                let side_width = menu.left().max(window_size.width - menu.right()) - inset - gap;
+                // Measure the space beside the actual menu, since the same menu can
+                // open at either edge. An in-flow hint would move the row under the pointer.
+                let (placement, width, height) = if side_width >= ui_font_size * 12. {
+                    let (corner, anchor, offset) = match aside.side {
+                        DocumentationSide::Left => (Anchor::LeftCenter, Anchor::RightCenter, -gap),
+                        DocumentationSide::Right => (Anchor::RightCenter, Anchor::LeftCenter, gap),
+                    };
+                    (
+                        anchored()
+                            .attach(trigger, corner)
+                            .anchor(anchor)
+                            .offset(point(offset, px(0.))),
+                        side_width,
+                        window_size.height - inset * 2.,
+                    )
+                } else {
+                    (
+                        anchored()
+                            .attach(menu, Anchor::TopCenter)
+                            .anchor(Anchor::BottomCenter)
+                            .offset(point(px(0.), -gap)),
+                        window_size.width - inset * 2.,
+                        menu.top().max(window_size.height - menu.bottom()) - inset - gap,
+                    )
+                };
+                Some(
+                    placement.snap_to_window_with_margin(margin).child(
+                        WithRemSize::new(ui_font_size)
+                            .occlude()
+                            .font_family(ui_font_family.clone())
+                            .line_height(line_height)
+                            .elevation_2(cx)
+                            .rounded(px(12.))
+                            .flex_none()
+                            .max_w(width.max(px(0.)).min(ui_font_size * 24.))
+                            .max_h(height.max(px(0.)))
+                            .p_2()
+                            .overflow_hidden()
+                            .child((aside.render)(cx)),
+                    ),
+                )
+            });
 
         let render_menu = |cx: &mut Context<Self>, window: &mut Window| {
             let viewport_width = (window_size.width - px(18.)).max(px(0.));
@@ -2501,54 +2536,13 @@ impl Render for ContextMenu {
             .clone()
             .filter(|_| !isolate_parent_key_context);
 
-        if is_wide_window {
-            let menu_bounds = self.scroll_handle.bounds();
-            let trigger_bounds = self
-                .documentation_aside
-                .as_ref()
-                .and_then(|(ix, _)| self.aside_trigger_bounds.borrow().get(ix).copied());
-
-            let trigger_position = trigger_bounds.map(|trigger_bounds| {
-                (
-                    trigger_bounds.top() - menu_bounds.top(),
-                    trigger_bounds.size.height,
-                )
-            });
-
-            div()
-                .when_some(parent_key_context, |this, context| {
-                    this.key_context(context)
-                })
-                .relative()
-                .child(render_menu(cx, window))
-                // Only render the aside once we have trigger bounds to avoid flicker.
-                .when_some(trigger_position, |this, (top, height)| {
-                    this.children(aside.map(|(_, aside)| {
-                        h_flex()
-                            .absolute()
-                            .when(aside.side == DocumentationSide::Left, |el| {
-                                el.right_full().mr_1()
-                            })
-                            .when(aside.side == DocumentationSide::Right, |el| {
-                                el.left_full().ml_1()
-                            })
-                            .top(top)
-                            .h(height)
-                            .child(render_aside(aside, cx))
-                    }))
-                })
-        } else {
-            v_flex()
-                .when_some(parent_key_context, |this, context| {
-                    this.key_context(context)
-                })
-                .w_full()
-                .relative()
-                .gap_1()
-                .justify_end()
-                .children(aside.map(|(_, aside)| render_aside(aside, cx)))
-                .child(render_menu(cx, window))
-        }
+        div()
+            .when_some(parent_key_context, |this, context| {
+                this.key_context(context)
+            })
+            .relative()
+            .child(render_menu(cx, window))
+            .children(aside)
     }
 }
 
@@ -2608,6 +2602,70 @@ mod tests {
             SubmenuState::Open(open) => open.entity.clone(),
             SubmenuState::Closed => panic!("submenu should be open"),
         })
+    }
+
+    #[gpui::test]
+    fn documentation_aside_stays_in_view_without_moving_the_menu(cx: &mut TestAppContext) {
+        use DocumentationSide::{Left, Right};
+
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        for (width, left, preference, expected) in [
+            (1200., 20., Left, Some(Right)),
+            (1200., 490., Right, Some(Right)),
+            (1200., 490., Left, Some(Left)),
+            (1200., 970., Right, Some(Left)),
+            (700., 40., Right, Some(Right)),
+            (700., 250., Right, Some(Right)),
+            (330., 40., Right, None),
+        ] {
+            let viewport = size(px(width), px(350.));
+            let window = cx.open_window(viewport, |window, cx| {
+                let menu = ContextMenu::build(window, cx, |menu, _, _| {
+                    let entry = ContextMenuEntry::new("Close").documentation_aside(preference, |_| {
+                        div()
+                            .debug_selector(|| "documentation".into())
+                            .child(Label::new(crate::t(
+                                "Keeps the thread in history. The agent may stop background terminals for this thread.",
+                            )))
+                            .into_any_element()
+                    });
+                    menu.item(entry)
+                });
+                SubmenuTestView { menu, left: px(left) }
+            });
+            let menu = window
+                .update(cx, |view, _, _| view.menu.clone())
+                .expect("menu");
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            draw_frames(&mut visual);
+            let before = menu.read_with(&visual, |menu, _| menu.scroll_handle.bounds());
+            visual.simulate_mouse_move(before.center(), None, Modifiers::default());
+            draw_frames(&mut visual);
+            let after = menu.read_with(&visual, |menu, _| menu.scroll_handle.bounds());
+            let aside = visual.debug_bounds("documentation").expect("documentation");
+            assert_eq!(before, after);
+            assert_eq!(
+                aside.intersect(&Bounds::new(Point::default(), viewport)),
+                aside
+            );
+            assert!(aside.size.width > px(100.), "{aside:?}");
+            match expected {
+                Some(Right) => {
+                    assert!(aside.left() > after.right(), "{aside:?} {after:?}")
+                }
+                Some(Left) => {
+                    assert!(aside.right() < after.left(), "{aside:?} {after:?}")
+                }
+                None => assert!(
+                    aside.top() > after.bottom() || aside.bottom() < after.top(),
+                    "{aside:?} {after:?}"
+                ),
+            }
+        }
     }
 
     #[gpui::test]

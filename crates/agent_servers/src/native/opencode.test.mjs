@@ -1082,3 +1082,18 @@ test("resumed OpenCode variant is visible and choosing default clears the prior 
   assert.equal(await result, "completed");
   assert.equal(selected.model.variant, undefined);
 });
+
+test("OpenCode replays native inline file bytes without dereferencing paths", async () => {
+  const state = fixture();
+  state.client.message.list = async () => ({data:[{
+    id:"msg_with_media",type:"user",text:"caption",files:[
+      {mime:"image/png",data:"AQID",source:{type:"inline"}},
+      {mime:"image/jpeg",uri:"file:///not-allowed.jpg"},
+    ],
+  }],cursor:{}});
+  const driver = await state.open({sessionId:sessionID});
+  assert.deepEqual(driver.history[0].content[0], {type:"image",mimeType:"image/png",data:"AQID"});
+  assert.equal(driver.history[0].content.at(-1).text,"caption");
+  assert(!JSON.stringify(driver.history).includes("not-allowed"));
+  await driver.close();
+});

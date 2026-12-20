@@ -33,6 +33,7 @@ visual-tests = [
     "gpui_platform/screen-capture",
     "gpui_platform/test-support",
     "dep:image",
+    "dep:base64",
     "dep:tempfile",
     "dep:action_log",
     "dep:agent_servers",
@@ -46,6 +47,7 @@ visual-tests = [
     "acp_thread/test-support",
     "action_log/test-support",
     "agent_ui/test-support",
+    "settings_ui/test-support",
     "db/test-support",
     "agent/test-support",
     "language_model/test-support",
@@ -80,6 +82,7 @@ assets.workspace = true
 audio.workspace = true
 auto_update.workspace = true
 auto_update_ui.workspace = true
+base64 = { workspace = true, optional = true }
 breadcrumbs.workspace = true
 browser_ui.workspace = true
 call.workspace = true

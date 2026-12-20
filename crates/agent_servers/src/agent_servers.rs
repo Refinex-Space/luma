@@ -2,7 +2,12 @@ mod acp;
 mod custom;
 mod native;
 
-pub use native::NativeProvider;
+pub use native::{
+    NativeProvider,
+    launch::{NativeRuntimeDependencies, NativeSdkStatus},
+    permissions::{NativePermissionMode, NativePermissions},
+    status::{NativeRuntimeActivity, NativeRuntimeFailure, NativeRuntimeStatus},
+};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod e2e_tests;

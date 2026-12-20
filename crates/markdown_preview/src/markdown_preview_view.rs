@@ -1,4 +1,3 @@
-mod image_inspector;
 mod language_picker;
 mod outline;
 use outline::OutlineHost as _;
@@ -1236,13 +1235,7 @@ impl MarkdownPreviewView {
             .on_image_click({
                 let workspace = self.workspace.clone();
                 move |source, title, window, cx| {
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.toggle_modal(window, cx, |_, cx| {
-                                image_inspector::ImageInspector::new(source, title, cx)
-                            });
-                        })
-                        .log_err();
+                    workspace::ImageInspector::open(&workspace, source, title, window, cx);
                 }
             })
             .on_url_click({
@@ -3088,15 +3081,15 @@ mod tests {
         visual.run_until_parked();
         let modal = window
             .read_with(visual, |multi, cx| {
-                multi.active_modal::<super::image_inspector::ImageInspector>(cx)
+                multi.active_modal::<workspace::ImageInspector>(cx)
             })
             .unwrap();
         let inspector = modal.expect("image inspector");
         visual.simulate_keystrokes("=");
         visual.run_until_parked();
         let offset = inspector.read_with(visual, |viewer, _| {
-            assert_eq!(viewer.zoom, 1.5);
-            viewer.scroll.offset()
+            assert_eq!(viewer.zoom(), 1.5);
+            viewer.scroll_offset()
         });
         let center = visual
             .debug_bounds("inspector-viewport")
@@ -3108,13 +3101,13 @@ mod tests {
         visual.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
         visual.run_until_parked();
         inspector.read_with(visual, |viewer, _| {
-            assert_ne!(viewer.scroll.offset(), offset)
+            assert_ne!(viewer.scroll_offset(), offset)
         });
         visual.simulate_keystrokes("0");
         visual.run_until_parked();
         inspector.read_with(visual, |viewer, _| {
-            assert_eq!(viewer.zoom, 1.);
-            assert_eq!(viewer.scroll.offset(), gpui::point(px(0.), px(0.)));
+            assert_eq!(viewer.zoom(), 1.);
+            assert_eq!(viewer.scroll_offset(), gpui::point(px(0.), px(0.)));
         });
         visual.update(|_, cx| cx.bind_keys([gpui::KeyBinding::new("escape", menu::Cancel, None)]));
         visual.simulate_keystrokes("escape");
@@ -3122,9 +3115,7 @@ mod tests {
         assert!(
             window
                 .read_with(visual, |multi, cx| multi
-                    .active_modal::<super::image_inspector::ImageInspector>(
-                    cx
-                ))
+                    .active_modal::<workspace::ImageInspector>(cx))
                 .unwrap()
                 .is_none()
         );

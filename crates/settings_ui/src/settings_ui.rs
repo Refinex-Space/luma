@@ -1346,11 +1346,11 @@ impl SettingsPageItem {
                         .child(
                             Button::new(
                                 ("sub-page".into(), sub_page_link.title.clone()),
-                                ui::t("Configure"),
+                                sub_page_link.action_label(),
                             )
                             .aria_label(format!(
                                 "{} {}",
-                                ui::t("Configure"),
+                                sub_page_link.action_label(),
                                 sub_page_link.display_title()
                             ))
                             .tab_index(0_isize)
@@ -1809,11 +1809,20 @@ struct SubPageLink {
 }
 
 impl SubPageLink {
+    fn action_label(&self) -> &'static str {
+        if self.json_path == Some("native_runtimes") {
+            ui::t("Open")
+        } else {
+            ui::t("Configure")
+        }
+    }
+
     fn agent_icon(&self) -> Option<IconName> {
         match self.r#type {
             SubPageType::AgentCatalog(kind) => Some(kind.icon()),
             _ => match self.json_path {
                 Some("llm_providers") => Some(IconName::AgentModel),
+                Some("native_runtimes") => Some(IconName::AgentActivity),
                 Some(zed_actions::AGENT_SANDBOX_SETTINGS_PATH) => Some(IconName::Lock),
                 _ => None,
             },
@@ -1917,6 +1926,15 @@ impl SettingsUiFile {
 }
 
 impl SettingsWindow {
+    #[cfg(feature = "test-support")]
+    pub fn test_with_workspace(
+        original_window: Option<WindowHandle<MultiWorkspace>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new(original_window, window, cx)
+    }
+
     fn new(
         original_window: Option<WindowHandle<MultiWorkspace>>,
         window: &mut Window,
@@ -3405,7 +3423,7 @@ impl SettingsWindow {
                                     .skip(range.start.saturating_sub(1))
                                     .take(range.len())
                                     .map(|(entry_index, entry)| {
-                                        TreeViewItem::new(
+                                        let item = TreeViewItem::new(
                                             ("settings-ui-navbar-entry", entry_index),
                                             ui::t(entry.title),
                                         )
@@ -3454,7 +3472,8 @@ impl SettingsWindow {
                                                     cx,
                                                 );
                                             })
-                                        })
+                                        });
+                                        div().debug_selector(move ||format!("settings-nav-{entry_index}")).child(item)
                                     })
                                     .collect()
                             }),
@@ -7955,6 +7974,94 @@ pub mod test {
             disable_model_invocation: false,
             embedded_body: None,
         }
+    }
+
+    #[gpui::test]
+    async fn settings_navigation_leaves_space_between_tree_items(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        let second = settings_window.read_with(cx, |settings, _| {
+            settings
+                .visible_navbar_entries()
+                .nth(1)
+                .expect("second page")
+                .0
+        });
+        let row = cx.debug_bounds("settings-nav-0").expect("row");
+        cx.simulate_click(
+            gpui::point(row.center().x, row.bottom() + row.size.height - px(1.)),
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        settings_window.read_with(cx, |settings, _| {
+            assert!(settings.is_navbar_entry_selected(second))
+        });
+        for expanded in [false, true] {
+            settings_window.update(cx, |settings, cx| {
+                let root = settings.navbar_entries.first_mut().expect("first page");
+                root.expanded = expanded;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            settings_window.update_in(cx, |settings, window, _| {
+                let state = settings.navbar_scroll_handle.0.borrow();
+                let height = state
+                    .last_item_size
+                    .expect("navigation layout")
+                    .contents
+                    .height;
+                let rows = settings.visible_navbar_entries().count() + 1;
+                let hit_area = rems_from_px(28_f32).to_pixels(window.rem_size());
+                assert_eq!(height / rows as f32 - hit_area, px(2.));
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn native_runtimes_have_a_separate_refreshable_page(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        settings_window.update_in(cx, |settings, window, cx| {
+            let ai = settings
+                .pages
+                .iter()
+                .find(|page| page.title == "AI")
+                .expect("AI settings");
+            let links = ai
+                .items
+                .iter()
+                .skip(1)
+                .take_while(|item| !matches!(item, SettingsPageItem::SectionHeader(_)))
+                .filter_map(|item| match item {
+                    SettingsPageItem::SubPageLink(link) => link.json_path,
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                links,
+                [
+                    "llm_providers",
+                    "native_runtimes",
+                    "agent_servers",
+                    "context_servers"
+                ]
+            );
+            assert!(settings.navigate_to_sub_page("native_runtimes", window, cx));
+            let page = settings
+                .sub_page_stack
+                .last()
+                .expect("native runtimes page");
+            assert!(!page.link.in_json && page.catalog.is_none());
+            assert_eq!(page.link.files, USER);
+        });
+        cx.run_until_parked();
+        for selector in [
+            "native-runtime-codex",
+            "native-runtime-claude",
+            "native-runtime-opencode",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        click_catalog_control(cx, "refresh-native-runtimes");
+        assert!(cx.debug_bounds("refresh-native-runtimes").is_some());
     }
 
     #[gpui::test]
