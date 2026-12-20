@@ -202,6 +202,9 @@ impl AgentServer for CustomAgentServer {
         cx: &mut App,
     ) -> Task<Result<Rc<dyn AgentConnection>>> {
         let agent_id = self.agent_id();
+        if crate::NativeProvider::from_id(&agent_id).is_some() {
+            return Task::ready(Err(anyhow::anyhow!("Reserved native runtime identifier")));
+        }
         let default_mode = self.default_mode(cx);
         let is_registry_agent = is_registry_agent(agent_id.clone(), cx);
         let default_config_options = cx.read_global(|settings: &SettingsStore, _| {

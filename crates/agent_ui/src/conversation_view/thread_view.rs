@@ -86,6 +86,8 @@ const DATA_RETENTION_LEARN_MORE_URL: &str = "https://support.claude.com/en/artic
 pub(super) struct ThreadRecovery {
     pub recreate_draft: bool,
     pub session_id: acp_v2::SessionId,
+    native_provider: Option<agent_servers::NativeProvider>,
+    project_id: gpui::EntityId,
     pub work_dirs: Option<PathList>,
     pub title: Option<SharedString>,
     pub submissions: Vec<SavedSubmission>,
@@ -96,6 +98,7 @@ pub(super) struct ThreadRecovery {
 struct QueuedMessageRecovery {
     content: Vec<acp_v2::ContentBlock>,
     tracked_buffers: Vec<Entity<Buffer>>,
+    requires_confirmation: bool,
 }
 
 pub(super) struct SavedSubmission {
@@ -104,6 +107,15 @@ pub(super) struct SavedSubmission {
 }
 
 impl ThreadRecovery {
+    pub(super) fn accepts(&self, thread: &AcpThread) -> bool {
+        let provider = agent_servers::NativeProvider::from_id(&thread.connection().agent_id());
+        self.native_provider == provider
+            && (provider.is_none()
+                || (self.session_id == *thread.session_id()
+                    && thread.parent_session_id().is_none()
+                    && thread.project().entity_id() == self.project_id))
+    }
+
     pub(super) fn has_input(&self) -> bool {
         !self.draft.is_empty() || !self.queued.is_empty() || !self.submissions.is_empty()
     }
@@ -894,7 +906,11 @@ pub fn open_markdown_in_workspace(
 impl ThreadView {
     pub(super) fn snapshot_recovery(&self, created_here: bool, cx: &App) -> Option<ThreadRecovery> {
         let thread = self.thread.read(cx);
-        if !thread.uses_reported_activity() || !thread.is_observation_closed() {
+        let native_provider =
+            agent_servers::NativeProvider::from_id(&thread.connection().agent_id());
+        if !thread.is_observation_closed()
+            || (native_provider.is_none() && !thread.uses_reported_activity())
+        {
             return None;
         }
         let editor = self.message_editor.read(cx);
@@ -908,7 +924,8 @@ impl ThreadView {
         };
         Some(ThreadRecovery {
             // A new ACP session may have no durable history until its first submission.
-            recreate_draft: created_here
+            recreate_draft: native_provider.is_none()
+                && created_here
                 && thread.is_draft_thread()
                 && thread.latest_submission_id().is_none()
                 && thread.subagents().next().is_none()
@@ -916,6 +933,8 @@ impl ThreadView {
                 && self.message_queue.is_empty()
                 && !self.resumed_without_history,
             session_id: thread.session_id().clone(),
+            native_provider,
+            project_id: thread.project().entity_id(),
             work_dirs: thread.work_dirs().cloned(),
             title: thread.title(),
             submissions: thread
@@ -938,6 +957,8 @@ impl ThreadView {
                             editor.draft_content_blocks_snapshot(cx)
                         },
                         tracked_buffers: entry.tracked_buffers.clone(),
+                        requires_confirmation: entry.requires_confirmation
+                            || self.message_queue.pending_steer() == Some(entry.id),
                     }
                 })
                 .collect(),
@@ -957,6 +978,11 @@ impl ThreadView {
                 window,
                 cx,
             );
+            if let Some(id) = self.message_queue.last_id()
+                && let Some(entry) = self.message_queue.entry_by_id_mut(id)
+            {
+                entry.requires_confirmation = queued.requires_confirmation;
+            }
         }
         self.message_queue.pause();
     }
@@ -2352,9 +2378,14 @@ impl ThreadView {
         if is_editor_empty {
             if self.message_queue.can_fast_track()
                 && let Some(id) = self.message_queue.first_id()
-                && !self.validate_queued_entry(id, cx)
             {
-                return;
+                if self.can_steer_running_turn(cx) {
+                    self.steer_queued_message(id, window, cx);
+                    return;
+                }
+                if !self.validate_queued_entry(id, cx) {
+                    return;
+                }
             }
             if let Some(entry) = self.message_queue.try_fast_track(is_generating) {
                 self.dispatch_queued_entry(entry, QueuedMessageDispatchSource::Manual, window, cx);
@@ -2364,7 +2395,7 @@ impl ThreadView {
 
         if is_generating {
             cx.emit(AcpThreadViewEvent::Interacted);
-            self.queue_message(message_editor, window, cx);
+            self.queue_message(message_editor, false, window, cx);
             return;
         }
 
@@ -2507,18 +2538,21 @@ impl ThreadView {
                 .ok();
         }
 
-        let contents_task = cx.spawn_in(window, async move |_this, cx| {
+        let contents_task = cx.spawn_in(window, async move |this, cx| {
             let (contents, tracked_buffers) = contents.await?;
 
             if contents.is_empty() {
                 return Ok(None);
             }
 
-            let _ = cx.update(|window, cx| {
+            this.read_with(cx, |this, cx| {
+                this.thread.read(cx).validate_prompt_content(&contents)
+            })??;
+            cx.update(|window, cx| {
                 message_editor.update(cx, |message_editor, cx| {
                     message_editor.clear(window, cx);
                 });
-            });
+            })?;
 
             Ok(Some((contents, tracked_buffers)))
         });
@@ -2733,7 +2767,11 @@ impl ThreadView {
             return;
         }
 
-        self.stop_current_and_send_new_message(message_editor, window, cx);
+        if self.can_steer_running_turn(cx) {
+            self.queue_message(message_editor, true, window, cx);
+        } else {
+            self.stop_current_and_send_new_message(message_editor, window, cx);
+        }
     }
 
     fn stop_current_and_send_new_message(
@@ -3046,6 +3084,7 @@ impl ThreadView {
     fn queue_message(
         &mut self,
         message_editor: Entity<MessageEditor>,
+        steer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3057,11 +3096,17 @@ impl ThreadView {
         }
 
         let contents = self.resolve_message_contents(&message_editor, cx);
-
+        let generation = self.turn_fields.turn_generation;
         let pending_read = self.pending_draft_reads.clone();
         cx.spawn_in(window, async move |this, cx| {
             let _pending_read = pending_read;
-            let (content, tracked_buffers) = contents.await?;
+            let (content, tracked_buffers) = match contents.await {
+                Ok(result) => result,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.handle_thread_error(error, cx))?;
+                    return Ok(());
+                }
+            };
 
             if content.is_empty() {
                 return Ok::<(), anyhow::Error>(());
@@ -3072,6 +3117,12 @@ impl ThreadView {
                 message_editor.update(cx, |message_editor, cx| {
                     message_editor.clear(window, cx);
                 });
+                if steer
+                    && generation == this.turn_fields.turn_generation
+                    && let Some(id) = this.message_queue.last_id()
+                {
+                    this.steer_queued_message(id, window, cx);
+                }
             })?;
             Ok(())
         })
@@ -3119,6 +3170,7 @@ impl ThreadView {
             content,
             tracked_buffers,
             steer: false,
+            requires_confirmation: false,
             editor,
             _subscription: subscription,
         });
@@ -3215,6 +3267,66 @@ impl ThreadView {
         cx.notify();
     }
 
+    fn can_steer_running_turn(&self, cx: &App) -> bool {
+        let thread = self.thread.read(cx);
+        thread.status() == ThreadStatus::Generating
+            && thread.connection().supports_steering(thread.session_id())
+    }
+
+    fn steer_queued_message(
+        &mut self,
+        id: QueueEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_steer_running_turn(cx)
+            || !self.validate_queued_entry(id, cx)
+            || !self.message_queue.begin_steering(id)
+        {
+            return;
+        }
+        let Some(entry) = self.message_queue.entry_by_id(id) else {
+            return;
+        };
+        let thread = self.thread.read(cx);
+        let request =
+            acp_v2::PromptRequest::new(thread.session_id().clone(), entry.content.clone());
+        let connection = thread.connection().clone();
+        let receipt = connection.steer(request, cx);
+        self.thread_error.take();
+        self.message_editor.focus_handle(cx).focus(window, cx);
+        cx.emit(AcpThreadViewEvent::Interacted);
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receipt.await;
+            this.update_in(cx, |this, window, cx| {
+                let accepted = this.message_queue.finish_steering(id, result.is_ok());
+                if let Err(error) = result {
+                    this.handle_thread_error(error, cx);
+                } else if let Some(entry) = accepted {
+                    this.sync_queue_flag_to_native_thread(cx);
+                    let action_log = this.thread.read(cx).action_log().clone();
+                    action_log.update(cx, |log, cx| {
+                        for buffer in entry.tracked_buffers {
+                            log.buffer_read(buffer, cx);
+                        }
+                    });
+                    // Idle can precede the receipt. Only advance the queue after this
+                    // entry has been acknowledged, even if the turn has already ended.
+                    let focused = this
+                        .message_queue
+                        .first()
+                        .is_some_and(|entry| entry.editor.focus_handle(cx).is_focused(window));
+                    this.send_queued_message_after_generation_stopped(focused, window, cx);
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
     pub fn sync_queue_flag_to_native_thread(&self, cx: &mut Context<Self>) {
         if let Some(native_thread) = self.as_native_thread(cx) {
             // By default queued messages wait for the turn to fully complete.
@@ -3229,6 +3341,16 @@ impl ThreadView {
             native_thread.update(cx, |thread, _| {
                 thread.set_end_turn_at_next_boundary(end_at_boundary);
             });
+        } else if self
+            .thread
+            .read(cx)
+            .connection()
+            .supports_steering(&self.session_id)
+            && let Some(conversation) = self.server_view.upgrade()
+        {
+            // A steering receipt changes the queue without ending the turn. The
+            // sidebar observes the conversation, not this editor.
+            App::notify(cx, conversation.entity_id());
         }
     }
 
@@ -3249,7 +3371,8 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
+        if self.thread.read(cx).is_observation_closed()
+            || self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
             || self.is_loading_contents
         {
             return false;
@@ -3279,6 +3402,10 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.can_steer_running_turn(cx) {
+            self.steer_queued_message(id, window, cx);
+            return;
+        }
         if !self.validate_queued_entry(id, cx) {
             return;
         }
@@ -3730,7 +3857,14 @@ impl ThreadView {
         {
             self.elicitation_form_states.insert(
                 id,
-                ElicitationFormState::with_v1_string_patterns(&schema, patterns, window, cx),
+                ElicitationFormState::with_v1_string_patterns(
+                    &schema,
+                    patterns,
+                    agent_servers::NativeProvider::from_id(&thread.connection().agent_id())
+                        .is_some(),
+                    window,
+                    cx,
+                ),
             );
         } else if !is_pending {
             self.elicitation_form_states.remove(&id);
@@ -4671,6 +4805,14 @@ impl ThreadView {
         source: Option<String>,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let runtime = agent_servers::NativeProvider::from_id(&self.agent_id).is_some();
+        // The built-in fallback theme uses identical solid warning colors.
+        let status = cx.theme().status();
+        let warning_background = if runtime && status.warning_background == status.warning {
+            status.warning.opacity(0.13)
+        } else {
+            status.warning_background
+        };
         let subject = match &request.subject {
             Some(acp_v2::RequestPermissionSubject::Command(command)) => Some(
                 v_flex()
@@ -4734,7 +4876,7 @@ impl ThreadView {
                             .size_7()
                             .justify_center()
                             .rounded_lg()
-                            .bg(cx.theme().status().warning_background)
+                            .bg(warning_background)
                             .child(
                                 Icon::new(IconName::AgentApproval)
                                     .size(IconSize::Medium)
@@ -4756,7 +4898,7 @@ impl ThreadView {
                             .rounded_md()
                             .px_1p5()
                             .py_0p5()
-                            .bg(cx.theme().status().warning_background)
+                            .bg(warning_background)
                             .child(
                                 Label::new(ui::t("Approval required"))
                                     .size(LabelSize::Small)
@@ -4771,13 +4913,24 @@ impl ThreadView {
                     .child(source)
             }))
             .children(request.description.as_ref().map(|description| {
-                div()
-                    .debug_selector(|| format!("generic-permission-description-{description}"))
+                let detail = div()
+                    .min_w_0()
+                    .w_full()
                     .border_l_2()
                     .border_color(cx.theme().colors().border_variant)
                     .pl_2()
-                    .my_1()
-                    .child(markdown::MarkdownLabel(description.into()))
+                    .my_1();
+                // Markdown could hide part of a shell command or change its punctuation.
+                if runtime {
+                    detail
+                        .debug_selector(|| "native-permission-literal".into())
+                        .font_buffer(cx)
+                        .child(description.clone())
+                } else {
+                    detail
+                        .debug_selector(|| format!("generic-permission-description-{description}"))
+                        .child(markdown::MarkdownLabel(description.into()))
+                }
             }))
             .children(subject)
             .child(
@@ -5117,6 +5270,7 @@ impl ThreadView {
             .child(
                 Button::new("clear_queue", ui::t("Clear All"))
                     .label_size(LabelSize::Small)
+                    .disabled(self.message_queue.pending_steer().is_some())
                     .key_binding(
                         KeyBinding::for_action(&ClearMessageQueue, cx)
                             .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -6018,6 +6172,10 @@ impl ThreadView {
 
         // Keep thread-level choices mounted when the draft expands or the provider
         // changes. Several of these views own the focus and popover handles.
+        let runtime_summary = {
+            let thread = self.thread.read(cx);
+            thread.connection().runtime_summary(thread.session_id())
+        };
         let tray = h_flex()
             .debug_selector(|| "agent-composer-tray".into())
             .flex_none()
@@ -6050,6 +6208,24 @@ impl ThreadView {
                             .tooltip(Tooltip::text(ui::t("Session details")))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_details(cx))),
                     )
+                    .when_some(runtime_summary, |row, summary| {
+                        row.child(
+                            h_flex()
+                                .id("native-runtime-info")
+                                .gap_1()
+                                .px_1()
+                                .child(
+                                    Label::new(self.agent_display_name.clone())
+                                        .size(LabelSize::Small),
+                                )
+                                .child(
+                                    Icon::new(IconName::Info)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .tooltip(Tooltip::text(summary)),
+                        )
+                    })
                     .child(self.render_follow_toggle(cx))
                     .children(self.render_token_usage(cx))
                     .children(self.render_thread_only_indicator(cx)),
@@ -6255,6 +6431,8 @@ impl ThreadView {
         let queue_len = self.message_queue.len();
         let can_fast_track = self.message_queue.can_fast_track();
         let is_native = self.as_native_thread(cx).is_some();
+        let can_steer = self.can_steer_running_turn(cx);
+        let steering = self.message_queue.pending_steer();
 
         v_flex()
             .id("message_queue_list")
@@ -6273,6 +6451,24 @@ impl ThreadView {
                 let editor_focused = editor.focus_handle(cx).is_focused(_window);
                 let keybinding_size = rems_from_px(12_f32);
                 let steer_on = entry.steer;
+                let pending = steering == Some(entry_id);
+                let send_label = if pending {
+                    ui::t("Awaiting receipt…")
+                } else if can_steer {
+                    ui::t("Steer now")
+                } else {
+                    ui::t("Send Now")
+                };
+                let send = move |this: &mut Self,
+                                 _: &gpui::ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Self>| {
+                    if can_steer {
+                        this.steer_queued_message(entry_id, window, cx);
+                    } else {
+                        this.send_queued_message_now(entry_id, window, cx);
+                    }
+                };
 
                 h_flex()
                     .group("queue_entry")
@@ -6311,6 +6507,13 @@ impl ThreadView {
                             .min_w(rems_from_px(120_f32))
                             .child(editor.clone()),
                     )
+                    .when(entry.requires_confirmation && !pending, |row| {
+                        row.child(
+                            Label::new(ui::t("Delivery unconfirmed"))
+                                .color(Color::Warning)
+                                .size(LabelSize::Small),
+                        )
+                    })
                     .child(if editor_focused {
                         h_flex()
                             .gap_1()
@@ -6318,6 +6521,7 @@ impl ThreadView {
                             .justify_end()
                             .child(
                                 IconButton::new(("edit", index), IconName::Pencil)
+                                    .disabled(pending)
                                     .icon_size(IconSize::Small)
                                     .tooltip(|_window, cx| {
                                         Tooltip::with_meta(
@@ -6339,7 +6543,13 @@ impl ThreadView {
                                 ))
                             })
                             .child(
-                                Button::new(("send_now_focused", index), ui::t("Send Now"))
+                                Button::new(("send_now_focused", index), send_label)
+                                    .disabled(steering.is_some())
+                                    .when(can_steer, |button| {
+                                        button.tooltip(Tooltip::text(ui::t(
+                                            "Send within the current turn without interrupting it",
+                                        )))
+                                    })
                                     .label_size(LabelSize::Small)
                                     .style(ButtonStyle::Outlined)
                                     .key_binding(
@@ -6350,9 +6560,7 @@ impl ThreadView {
                                         )
                                         .map(|kb| kb.size(keybinding_size)),
                                     )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.send_queued_message_now(entry_id, window, cx);
-                                    })),
+                                    .on_click(cx.listener(send)),
                             )
                     } else {
                         h_flex()
@@ -6362,6 +6570,7 @@ impl ThreadView {
                             .justify_end()
                             .child(
                                 IconButton::new(("delete", index), IconName::Trash)
+                                    .disabled(pending)
                                     .icon_size(IconSize::Small)
                                     .tooltip({
                                         let focus_handle = focus_handle.clone();
@@ -6388,6 +6597,7 @@ impl ThreadView {
                             )
                             .child(
                                 IconButton::new(("edit", index), IconName::Pencil)
+                                    .disabled(pending)
                                     .icon_size(IconSize::Small)
                                     .tooltip({
                                         let focus_handle = focus_handle.clone();
@@ -6416,7 +6626,13 @@ impl ThreadView {
                                 ))
                             })
                             .child(
-                                Button::new(("send_now", index), ui::t("Send Now"))
+                                Button::new(("send_now", index), send_label)
+                                    .disabled(steering.is_some())
+                                    .when(can_steer, |button| {
+                                        button.tooltip(Tooltip::text(ui::t(
+                                            "Send within the current turn without interrupting it",
+                                        )))
+                                    })
                                     .label_size(LabelSize::Small)
                                     .when(is_next, |this| this.style(ButtonStyle::Outlined))
                                     .when(is_next && message_editor.is_empty(cx), |this| {
@@ -6435,9 +6651,7 @@ impl ThreadView {
                                             .map(|kb| kb.size(keybinding_size)),
                                         )
                                     })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.send_queued_message_now(entry_id, window, cx);
-                                    })),
+                                    .on_click(cx.listener(send)),
                             )
                     })
             }))
@@ -7032,6 +7246,14 @@ impl ThreadView {
                 .child(loading_contents_spinner(IconSize::default()))
                 .into_any_element()
         } else if (is_generating || is_unconfirmed) && is_editor_empty {
+            let status = cx.theme().status();
+            let style = if agent_servers::NativeProvider::from_id(&self.agent_id).is_some()
+                && status.error == status.error_background
+            {
+                ButtonStyle::OutlinedCustom(status.error.opacity(0.5))
+            } else {
+                ButtonStyle::Tinted(TintColor::Error)
+            };
             IconButton::new("stop-generation", IconName::Stop)
                 .size(ButtonSize::Medium)
                 .width(rems_from_px(28_f32))
@@ -7042,7 +7264,7 @@ impl ThreadView {
                     ui::t("Stop Generation")
                 })
                 .icon_color(Color::Error)
-                .style(ButtonStyle::Tinted(TintColor::Error))
+                .style(style)
                 .tooltip(move |_window, cx| {
                     Tooltip::for_action(
                         if is_unconfirmed {
@@ -7984,7 +8206,12 @@ impl ThreadView {
             AgentThreadEntry::Elicitation(elicitation_id) => {
                 let thread = self.thread.read(cx);
                 if let Some((_, elicitation)) = thread.elicitation(elicitation_id)
-                    && should_render_elicitation(elicitation)
+                    && (should_render_elicitation(elicitation)
+                        || (super::elicitation::is_native_form(elicitation)
+                            && agent_servers::NativeProvider::from_id(
+                                &thread.connection().agent_id(),
+                            )
+                            .is_some()))
                 {
                     let elicitation = self.render_elicitation(entry_ix, elicitation, window, cx);
 
@@ -8196,6 +8423,7 @@ impl ThreadView {
 
     fn elicitation_card_handlers(&self, cx: &Context<Self>) -> ElicitationCardHandlers {
         let view = cx.entity().downgrade();
+        let custom_view = view.clone();
 
         ElicitationCardHandlers::new(
             {
@@ -8269,6 +8497,16 @@ impl ThreadView {
                 .log_err();
             },
         )
+        .with_custom_answer_change(move |id, name, selected, cx| {
+            custom_view
+                .update(cx, |this, cx| {
+                    if let Some(form) = this.elicitation_form_states.get_mut(&id) {
+                        form.set_custom_answer_selected(&name, selected);
+                        cx.notify();
+                    }
+                })
+                .log_err();
+        })
     }
 
     fn render_feedback_feedback_editor(editor: Entity<Editor>, cx: &Context<Self>) -> Div {
@@ -9040,16 +9278,22 @@ impl ThreadView {
             .gap_2()
             .map(|this| {
                 if confirmation {
-                    this.child(
-                        Icon::new(IconName::AgentApproval)
-                            .size(IconSize::Medium)
-                            .color(Color::Warning),
-                    )
-                    .child(
-                        Label::new(ui::t("Awaiting Confirmation"))
-                            .size(LabelSize::Small)
-                            .color(Color::Warning),
-                    )
+                    let is_question = self
+                        .conversation
+                        .read(cx)
+                        .waiting_status(&self.session_id, cx)
+                        == Some(ui::AgentThreadStatus::WaitingForInput);
+                    let (icon, color, label) = if is_question {
+                        (IconName::AgentHand, Color::Info, ui::t("Waiting for input"))
+                    } else {
+                        (
+                            IconName::AgentApproval,
+                            Color::Warning,
+                            ui::t("Awaiting Confirmation"),
+                        )
+                    };
+                    this.child(Icon::new(icon).size(IconSize::Medium).color(color))
+                        .child(Label::new(label).size(LabelSize::Small).color(color))
                 } else if is_blocked_on_terminal_command || self.streaming_tail(cx).is_some() {
                     this
                 } else {
@@ -15008,12 +15252,13 @@ impl ThreadView {
                 }
             }))
             .on_action(
-                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, _, cx| {
-                    if this.as_native_thread(cx).is_none() {
-                        return;
-                    }
+                cx.listener(|this, _: &ToggleSteerFirstQueuedMessage, window, cx| {
                     if let Some(id) = this.message_queue.first_id() {
-                        this.toggle_queue_entry_steer(id, cx);
+                        if this.can_steer_running_turn(cx) {
+                            this.steer_queued_message(id, window, cx);
+                        } else if this.as_native_thread(cx).is_some() {
+                            this.toggle_queue_entry_steer(id, cx);
+                        }
                     }
                 }),
             )

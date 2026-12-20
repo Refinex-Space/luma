@@ -34,7 +34,7 @@ Opening **Usage** with a ChatGPT subscription queries the current account for it
 
 Open the permissions menu in the built-in agent's composer to review the current mode or change the tool rules. **Full Access** requires confirmation. Choose **Default Permissions** to restore the configured rules for future tool calls.
 
-The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. To work with the Codex runtime, open a Codex thread from the external agent menu or run its CLI in a terminal.
+The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. For the Codex runtime and ChatGPT sign-in, choose **Codex · ChatGPT** under **Native runtimes**. See [Native agent runtimes](./native-runtimes.md) for Claude Code, OpenCode, approvals and editable handoff drafts. You can also use an installed ACP adapter or a terminal thread.
 
 When an agent is waiting for web sign-in, choose **Cancel** or press Escape in the panel to stop waiting. You can choose a sign-in method again later. For a login running in a terminal, stop it in that terminal.
 

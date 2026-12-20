@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 enum State {
     Approval,
+    Input,
     Failed,
     Unknown,
     Shared,
@@ -17,6 +18,7 @@ impl State {
     fn presentation(self) -> (IconName, &'static str, Color) {
         match self {
             Self::Approval => (IconName::Bell, ui::t("Needs approval"), Color::Warning),
+            Self::Input => (IconName::AgentHand, ui::t("Needs input"), Color::Info),
             Self::Failed => (IconName::XCircle, ui::t("Failed"), Color::Error),
             Self::Unknown => (
                 IconName::CircleHelp,
@@ -51,6 +53,7 @@ impl Activity {
         use agent::WorkPhase;
         let state = match info.status {
             AgentThreadStatus::WaitingForConfirmation => Some(State::Approval),
+            AgentThreadStatus::WaitingForInput => Some(State::Input),
             AgentThreadStatus::Error => Some(State::Failed),
             AgentThreadStatus::Unconfirmed => Some(State::Unknown),
             AgentThreadStatus::Running => Some(State::Running),
@@ -74,7 +77,10 @@ impl Activity {
         let store = ThreadMetadataStore::global(cx).read(cx);
         let mut conflicts = Vec::new();
         for (state, id, workspace) in &self.items {
-            if !matches!(state, State::Running | State::Approval | State::Unknown) {
+            if !matches!(
+                state,
+                State::Running | State::Approval | State::Input | State::Unknown
+            ) {
                 continue;
             }
             let Some(item) = store.entry(*id) else {
@@ -84,7 +90,7 @@ impl Activity {
                 other_id != id
                     && matches!(
                         other_state,
-                        State::Running | State::Approval | State::Unknown
+                        State::Running | State::Approval | State::Input | State::Unknown
                     )
                     && store.entry(*other_id).is_some_and(|other| {
                         item.matches_remote_connection(other.remote_connection.as_ref())

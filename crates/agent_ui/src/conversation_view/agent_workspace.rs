@@ -159,7 +159,7 @@ impl ConversationView {
             self.connection_store.clone(),
             self.connection_key.clone(),
             None,
-            None,
+            self.local_draft_dirs.clone(),
             None,
             self.project.clone(),
             None,
@@ -176,11 +176,15 @@ impl ConversationView {
         let Some(editor) = self.local_draft.as_ref() else {
             return div();
         };
-        let name = self
-            .agent_server_store
-            .read(cx)
-            .agent_display_name(&self.connection_key.id())
-            .unwrap_or_else(|| self.connection_key.label());
+        let name = match &self.connection_key {
+            Agent::Custom { id } => self
+                .agent_server_store
+                .read(cx)
+                .agent_display_name(id)
+                .map(Agent::external_label)
+                .unwrap_or_else(|| self.connection_key.label()),
+            agent => agent.label(),
+        };
         let label = ui::t("Connect to {agent}").replace("{agent}", &name);
         v_flex()
             .size_full()

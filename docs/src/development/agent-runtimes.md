@@ -1,0 +1,105 @@
+# Agent runtime internals
+
+Start with [Native agent runtimes](../ai/native-runtimes.md) for setup. To trace an execution, identify the agent selected in **New Thread**. A model name alone says little about which process can run tools.
+
+## Execution owners {#owners}
+
+| Selection         | Entry point under `crates/`                                | Execution and storage                                                                                 |
+| ----------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Luma Agent        | `agent/src/thread.rs`, `agent/src/db.rs`                   | Luma runs the turn, tools, permissions, subagents and compaction. Luma stores the conversation.       |
+| Codex · ChatGPT   | `agent_servers/src/native/codex.rs`                        | Codex App Server owns the thread, model, approval policy, sandbox, tools and history.                 |
+| Claude Code · SDK | `agent_servers/src/native/claude.mjs`                      | The official SDK runs Claude Code with streaming input, permission callbacks and persistent sessions. |
+| OpenCode · Server | `agent_servers/src/native/opencode.mjs`                    | OpenCode runs its own HTTP server, event stream, model plugins, sessions and permissions.             |
+| ACP               | `agent_servers/src/custom.rs` and `agent_servers/src/acp/` | Registry and custom command agents negotiate capabilities. The agent owns any supported history.      |
+
+`agent_ui::Agent::NativeRuntime` identifies a provider. The built-in agent retains the older `NativeAgent` enum variant. A provider implements `AgentServer`, so the connection cache can reuse a project connection. Each native session gets a separate process tree, input queue, event sequence, authorization map and cancellation boundary. This costs more memory than a shared daemon and isolates simultaneous runs and their approvals.
+
+`agent_servers/src/native.rs` implements `AgentConnection`. It checks the requested project, reserves a session key during resume, and attaches a driver to a weak GPUI thread handle. `AcpThread` provides the existing GPUI timeline, permission cards, token display and submission tracking. The native drivers use their vendor protocols on the wire. They never submit a prompt to Luma's `Thread::run_turn_internal`.
+
+The project and workspace own Git worktrees, notifications, sidebar activity and editable handoff drafts. A handoff can cross providers without forwarding approvals, tool state, credentials or internal protocol frames. Each target starts a new session. A fork stays with the original provider.
+
+## Protocols and identity {#protocols}
+
+### Codex {#codex}
+
+The driver launches `codex app-server --listen stdio://`. It sends `initialize` with the stable client name `luma`, title and app version, waits for the response, then sends `initialized`. No experimental token exchange is enabled. See [App Server](https://developers.openai.com/codex/app-server) and [Codex authentication](https://developers.openai.com/codex/auth).
+
+`account/read` must return a ChatGPT identity. The driver checks the identity again before each turn and steering request. An explicit change of authentication mode stops the session. When the user chooses sign-in, `account/login/start` requests managed ChatGPT authentication. Luma checks the HTTPS origin, opens the browser and waits for the matching `loginId`. Codex owns OAuth, credential storage and renewal. Cancelling the login drops its dedicated process. Closing a session leaves the shared Codex account signed in.
+
+The separate [Sign in with ChatGPT host flow](https://developers.openai.com/siwc/token-sharing-open-source) requires host identity, client registration, consent, token validation and renewal by the host. Its [App Server configuration](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server) uses a host-authorized Responses provider. Luma uses the managed Codex path and supplies no OAuth token. The older `openai_subscribed` model client retains its own OAuth, refresh and backend endpoints for compatibility. Those endpoints are private implementation details of that path. Do not copy them or its credentials into the native driver.
+
+The driver checks the returned provider, working directory and initial policy. It resolves skill names against `skills/list` for that directory. Manual compaction uses `thread/compact/start` and waits for the corresponding turn to finish. `model/list` provides catalog metadata, including supported efforts, image modalities and speed tiers. Only successful inference proves access. `turn/start` includes the chosen policy. `turn/steer` names the expected turn, and `turn/interrupt` waits for a terminal event. The projector joins item deltas with final snapshots, preserves command output, file patches, MCP calls, subagent activity, usage and compaction, and checks terminal status.
+
+### Claude Code and OpenCode {#sdks}
+
+The Rust launcher installs exact package versions through Luma's managed npm resource, with install scripts disabled, outside the project. `host.mjs` and the selected driver run in one private module. A single instance receives an opening request, returns replay and capabilities, then handles isolated turns. Requests and notifications use bounded newline-delimited JSON. A host approval ID is unique for the process lifetime. The originating SDK stays responsible for executing the tool.
+
+- [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/typescript) 0.3.353 runs `query` with a stream of user messages. The driver checks the reported API provider and identity source before accepting a turn. It uses `canUseTool`, `interrupt`, `getSessionMessages` and `forkSession`. The package runs locally under [Anthropic's terms](https://github.com/anthropics/claude-agent-sdk-typescript#license-and-terms). Project settings are excluded from SDK settings sources. The adapter handles [clarifying questions](https://code.claude.com/docs/en/agent-sdk/user-input), MCP form elicitation and the declared `resume_return` dialog. Unknown dialog kinds return the SDK cancellation result.
+- [OpenCode client](https://github.com/anomalyco/opencode/tree/dev/packages/client) 2.6.4 uses the OpenCode 2 HTTP API. The driver spawns `serve --stdio --hostname 127.0.0.1 --port 0`, supplies a random per-process password, validates the server origin and version, and rejects proxies and redirects for the local connection. It subscribes before submitting, checks the actual model and variant before sending, confirms inbox delivery, checks durable sequence numbers and maps [OpenCode forms](https://github.com/anomalyco/opencode/blob/dev/packages/schema/src/form.ts) into typed questions. The service does not offer an atomic lock against another client changing the model between the final check and the request. The MIT-licensed client and the installed server are versioned separately.
+- [ACP](https://agentclientprotocol.com/) remains available. The default path uses v1. With `acp-beta`, initialization first negotiates v2 with controlled v1 fallback. The [Codex ACP adapter](https://github.com/agentclientprotocol/codex-acp) can itself run App Server. Its negotiated features and model mapping remain adapter-specific. MCP connects tools and context to an agent. The native runtimes use their own MCP configuration.
+
+## Interactive turns {#interactions}
+
+The SDK host assigns a fresh request ID to each approval and question. `approve` resolves to a boolean. `ask` resolves to an action, with typed content only on acceptance. Each request belongs to a single live turn. Withdrawal, interruption or completion makes late answers ineligible. No answer is used as a permission grant.
+
+`interaction.rs` converts ordinary fields to the existing GPUI elicitation form and passes string patterns to the bounded validator. Form schemas are limited to 256 KiB, 64 fields and 256 choices per field. A native form marker and a known provider are both required to enable custom input. Unknown types, unsupported privileged requests, hidden fields and suspected credential requests fail closed. The checks cannot identify every sensitive instruction. Keep user answers out of logs and diagnostic exports.
+
+`wire.rs` allocates independent IDs for steering and interruption. `runtime.rs` keeps processing incoming events and reverse requests during delivery. One steering request can be outstanding per session. A receipt for another turn cannot confirm it. The timeout pauses while the driver waits for user input. The UI retains a failed or unconfirmed item for explicit review.
+
+- Codex binds `turn/steer` to the expected turn. `item/tool/requestUserInput` preserves the question IDs and the option labels, including when `isOther` is enabled. A privileged `mcp_tool_call` request with an empty schema opens a one-time approval. The reply never echoes offered persistent grants. A changed patch replaces the previous approval ticket.
+- Claude uses [streaming input](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode) with unique message UUIDs and `priority: "next"`. The CLI can consume input in the same segment or start a second segment after returning an intermediate result. Only a matching start or consumption event confirms delivery. With unread input, closing the query prevents an ordinary interrupt from leaving a follow-up runnable. The SDK receives the original `AskUserQuestion` questions plus answers. The driver converts multiple selections to the SDK's comma-separated text.
+- OpenCode requires both admission and the native `session.inbox.delivered` event. The adapter checks the originating session, message and active tool call for tool-scoped requests. It evaluates `when` against earlier answers, groups the visible fields and sends one final reply to `session.form.reply`. It registers cancellation before reading the first snapshot and verifies the final snapshot before replying.
+
+## Recovery and extension points {#recovery}
+
+`launch.rs` verifies a visible, trusted local directory. Removing the worktree, sharing the project or revoking trust ends execution. `wire.rs` uses the existing Unix process group or Windows job wrapper, drains ordered frames and times out unanswered control requests. A frame can contain up to 32 MiB. A queued reply backlog over 64 MiB fails explicitly. Platform job setup can fail on Windows, so verify descendant cleanup on real Windows installations.
+
+`runtime.rs` owns the active turn, outstanding requests and terminal acknowledgements. Unsupported requests fail closed. Normal approval grants one action. A Codex permission profile can instead apply through the rest of the turn and must say so. The UI renders native command details as literal text. A failed steering receipt leaves existing approvals intact. An ordinary close gives the SDK host a bounded opportunity to flush history and release child processes. A trust revocation revokes execution immediately. Unexpected disconnects invalidate pending actions. The in-memory recovery snapshot binds pending input to the original provider, session and working folder. Reopen the saved thread and inspect history before retrying any side effect.
+
+`domain.rs` maps model-specific capabilities, messages, tool calls, file changes, approvals, usage and extensions. A recent event window is scoped to a process instance and limited to 512 frames and 2 MiB. It excludes account exchanges, strips sensitive fields and limits OpenCode data to the projected event and native correlation metadata. Free text can contain private work. Never log, persist, export or hand off the window.
+
+The existing SQLite `sidebar_threads` table stores thread metadata. The native session key includes the provider, a format version and its opaque session ID. The driver validates the key and the original project on recovery. The provider supplies the transcript. Existing ACP and Luma keys are unchanged. Returning to an older build leaves native sessions in the provider store. Use a build that understands the native keys to reopen them.
+
+To add a driver, define a distinct provider ID, restrict the launch environment, and implement open, history, input, permissions, interruption and shutdown. Advertise only supported operations. Supply tests for concurrent instances, repeated request IDs, late responses, incompatible versions and lost connections. Keep provider branches out of the composer.
+
+The separation between a driver instance and a thread follows the pattern in [T3 Code's adapter registry](https://github.com/pingdotgg/t3code/blob/169a96ec61a9/apps/server/src/orchestration-v2/ProviderAdapterRegistry.ts). Its [event sink](https://github.com/pingdotgg/t3code/blob/169a96ec61a9/apps/server/src/orchestration-v2/EventSink.ts) persists a transactional event log for multi-client recovery. Luma uses the existing local sidebar index and native replay, avoiding a second authoritative transcript.
+
+## Verify changes {#verify}
+
+Run from the repository root with Node.js 22 or newer on the path. The Rust protocol fixtures use a local Node process. The default JavaScript tests inject SDK doubles.
+
+```sh
+cargo test --locked -p agent_servers --lib native::
+cargo test --locked -p agent_ui -p acp_thread -p sidebar -p ui --lib
+node --test crates/agent_servers/src/native/*.test.mjs
+node script/check-i18n.mjs
+cargo build --locked -p zed --bin zed
+```
+
+To exercise both real SDKs against local deterministic model servers on macOS or Linux, install OpenCode 2 first. The npm install needs registry access. The tests use temporary homes and synthetic credentials. The Claude test runs a local stdio MCP server. The OpenCode test performs an approved write inside its temporary project and reads it back.
+
+```sh
+work=$(mktemp -d)
+node_exe=$(command -v node)
+opencode_exe=$(command -v opencode)
+cp crates/agent_servers/src/native/*.mjs "$work/"
+(
+  cd "$work" || exit 1
+  npm install --ignore-scripts --save-exact --no-audit --no-fund @anthropic-ai/claude-agent-sdk@0.3.353 @opencode/client@2.6.4
+  env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+    LUMA_TEST_CLAUDE_SDK=1 LUMA_TEST_OPENCODE=1 \
+    LUMA_TEST_OPENCODE_EXECUTABLE="$opencode_exe" \
+    "$node_exe" --test claude.test.mjs opencode.test.mjs
+)
+```
+
+For a macOS offscreen UI run with a simulated Codex process, use the visual test binary. Repeat with `LUMA_NATIVE_SIGNED_OUT=1` to inspect the sign-in prompt.
+
+```sh
+cargo build --locked -p zed --bin zed-visual-test-runner --features visual-tests
+work=$(mktemp -d)
+env -i HOME="$work" TMPDIR="$work" USER=test LOGNAME=test PATH=/usr/bin:/bin LANG=en_US.UTF-8 \
+  ZED_STATELESS=1 LUMA_NATIVE_VISUAL="$work/screens" "$PWD/target/debug/zed-visual-test-runner"
+```
+
+Live account consent, paid model access, OAuth refresh, organizational policy and platform-specific process cleanup need separate verification.

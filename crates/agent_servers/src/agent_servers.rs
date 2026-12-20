@@ -1,5 +1,8 @@
 mod acp;
 mod custom;
+mod native;
+
+pub use native::NativeProvider;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod e2e_tests;

@@ -6885,6 +6885,94 @@ async fn test_subagent_permission_request_marks_parent_sidebar_thread_waiting(
 }
 
 #[gpui::test]
+async fn native_form_status_distinguishes_questions_and_prioritizes_approval(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi, cx);
+    let connection = StubAgentConnection::new().with_agent_id(AgentId::new("luma.native.codex"));
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let session_id = active_session_id(&panel, cx);
+    let thread_id = active_thread_id(&panel, cx);
+    save_test_thread_metadata(&session_id, &project, cx).await;
+    let thread = panel.read_with(cx, |panel, cx| {
+        panel.active_agent_thread(cx).expect("active thread")
+    });
+    let (id, response) = thread.update(cx, |thread, cx| {
+        thread
+            .request_elicitation_with_id(
+                acp_v2::CreateElicitationRequest::new(
+                    acp_v2::ElicitationFormMode::new(
+                        acp_v2::ElicitationSessionScope::new(session_id.clone()),
+                        acp_v2::ElicitationSchema::new()
+                            .string("answer", true)
+                            .meta(acp_v2::Meta::from_iter([(
+                                "luma.native".into(),
+                                true.into(),
+                            )])),
+                    ),
+                    "Choose a test",
+                ),
+                cx,
+            )
+            .expect("question")
+    });
+    cx.run_until_parked();
+    let assert_waiting = |cx: &mut VisualTestContext, label: &str| {
+        sidebar.read_with(cx, |sidebar, _| {
+            assert_eq!(
+                sidebar.contents.activity.caption(thread_id).as_deref(),
+                Some(label)
+            );
+            assert!(sidebar.contents.entries.iter().any(|entry| matches!(
+                entry,
+                ListEntry::ProjectHeader {
+                    waiting_thread_count: 1,
+                    ..
+                }
+            )));
+        });
+    };
+    assert_waiting(cx, "Needs input");
+    let (permission_id, permission) = thread.update(cx, |thread, cx| {
+        thread
+            .request_permission(
+                acp_v2::RequestPermissionRequest::new(
+                    session_id.clone(),
+                    "Check files",
+                    vec![acp_v2::PermissionOption::new(
+                        "deny",
+                        "Deny",
+                        acp_v2::PermissionOptionKind::RejectOnce,
+                    )],
+                ),
+                cx,
+            )
+            .expect("approval")
+    });
+    cx.run_until_parked();
+    assert_waiting(cx, ui::t("Needs approval"));
+    thread.update(cx, |thread, cx| {
+        thread.cancel_permission_request(permission_id, cx)
+    });
+    permission.await;
+    cx.run_until_parked();
+    assert_waiting(cx, "Needs input");
+    thread.update(cx, |thread, cx| thread.cancel_elicitation(&id, cx));
+    response.await;
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(
+            sidebar.contents.activity.caption(thread_id).as_deref(),
+            Some(ui::t("Running"))
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_elicitation_marks_sidebar_thread_waiting_until_responded(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =

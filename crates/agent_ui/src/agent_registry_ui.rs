@@ -526,6 +526,13 @@ impl AgentRegistryPage {
         }
 
         match install_status {
+            RegistryInstallStatus::NotInstalled
+                if agent_servers::NativeProvider::from_id(agent.id()).is_some() =>
+            {
+                Button::new(button_id, ui::t("Unavailable"))
+                    .style(ButtonStyle::OutlinedGhost)
+                    .disabled(true)
+            }
             RegistryInstallStatus::NotInstalled => {
                 let fs = <dyn Fs>::global(cx);
                 let agent_id = agent.id().to_string();

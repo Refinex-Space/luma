@@ -8904,8 +8904,8 @@ impl Workspace {
             .on_action(
                 cx.listener(|_: &mut Workspace, _: &ClearTrustedWorktrees, _, cx| {
                     if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
-                        trusted_worktrees.update(cx, |trusted_worktrees, _| {
-                            trusted_worktrees.clear_trusted_paths()
+                        trusted_worktrees.update(cx, |trusted_worktrees, cx| {
+                            trusted_worktrees.clear_trusted_paths(cx)
                         });
                         let db = WorkspaceDb::global(cx);
                         cx.spawn(async move |_, cx| {

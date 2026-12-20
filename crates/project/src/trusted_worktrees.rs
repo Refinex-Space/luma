@@ -548,7 +548,14 @@ impl TrustedWorktreesStore {
 
     /// Erases all trust information.
     /// Requires Zed's restart to take proper effect.
-    pub fn clear_trusted_paths(&mut self) {
+    pub fn clear_trusted_paths(&mut self, cx: &mut Context<Self>) {
+        // Revoke live execution before the workspace asynchronously clears the database and reloads.
+        for store in self.worktree_stores.keys() {
+            cx.emit(TrustedWorktreesEvent::Restricted(
+                store.clone(),
+                HashSet::default(),
+            ));
+        }
         self.trusted_paths.clear();
         self.db_trusted_paths.clear();
     }

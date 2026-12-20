@@ -11,7 +11,7 @@ use gpui::{Context, Entity, SharedString, Task};
 use language_model::DisabledReason;
 use project::{AgentId, Project};
 use serde::{Deserialize, Serialize};
-use std::{any::Any, error::Error, fmt, path::PathBuf, rc::Rc};
+use std::{any::Any, error::Error, fmt, path::PathBuf, rc::Rc, sync::Arc};
 use task::{HideStrategy, SpawnInTerminal, TaskId};
 use ui::{App, IconName};
 use util::path_list::PathList;
@@ -110,7 +110,22 @@ pub struct AgentQuotaStatus {
     pub lines: Vec<String>,
 }
 
+/// In-memory provider data. This may contain local work and must never be logged or exported.
+#[derive(Clone)]
+pub struct RuntimeEvent {
+    pub agent: AgentId,
+    pub instance: Uuid,
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub sequence: u64,
+    pub payload: Arc<serde_json::Value>,
+}
+
 pub trait AgentConnection {
+    fn recent_runtime_events(&self, _session_id: &acp_v2::SessionId) -> Vec<RuntimeEvent> {
+        Vec::new()
+    }
+
     fn agent_id(&self) -> AgentId;
 
     fn agent_display_name(&self) -> Option<&str> {
@@ -218,6 +233,10 @@ pub trait AgentConnection {
         false
     }
 
+    fn supports_session_fork(&self, _session_id: &acp_v2::SessionId) -> bool {
+        self.supports_fork_session()
+    }
+
     /// Creates a session from the history of `session_id` before `cursor_id`, or before a
     /// position the agent chooses without one. The agent keeps the new session active, and
     /// Zed opens it like any existing session, with `load_session` or `resume_session`.
@@ -296,6 +315,27 @@ pub trait AgentConnection {
     /// existing turn. Adapters must also validate when called directly.
     fn validate_prompt_content(&self, _content: &[acp_v2::ContentBlock]) -> Result<()> {
         Ok(())
+    }
+
+    fn validate_session_prompt(
+        &self,
+        _session_id: &acp_v2::SessionId,
+        content: &[acp_v2::ContentBlock],
+    ) -> Result<()> {
+        self.validate_prompt_content(content)
+    }
+
+    fn runtime_summary(&self, _session_id: &acp_v2::SessionId) -> Option<SharedString> {
+        None
+    }
+
+    fn supports_steering(&self, _session_id: &acp_v2::SessionId) -> bool {
+        false
+    }
+
+    /// Resolve only when the active turn accepts the additional input.
+    fn steer(&self, _params: acp_v2::PromptRequest, _cx: &mut App) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!("This agent does not support steering")))
     }
 
     /// Receipt transports acknowledge acceptance through `receipt_submissions`

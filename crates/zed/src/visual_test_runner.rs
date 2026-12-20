@@ -34,6 +34,8 @@
 //!
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
+//!   LUMA_NATIVE_VISUAL - Capture the isolated native runtime scenario into this directory.
+//!   LUMA_NATIVE_SIGNED_OUT - Capture only the sign-in prompt with the simulated server.
 
 // Stub main for non-macOS platforms
 #[cfg(not(target_os = "macos"))]
@@ -44,6 +46,13 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("app-server") {
+        if let Err(error) = native_runtime_fixture() {
+            eprintln!("Native fixture failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Set ZED_STATELESS early to prevent file system access to real config directories
     // This must be done before any code accesses zed_env_vars::ZED_STATELESS
     // SAFETY: We're at the start of main(), before any threads are spawned
@@ -68,6 +77,24 @@ fn main() {
         .canonicalize()
         .expect("Failed to canonicalize temp directory");
     let project_path = canonical_temp.join("project");
+    if std::env::var_os("LUMA_NATIVE_VISUAL").is_some() {
+        // The native launcher resolves only the synthetic server. Do not inherit
+        // an installed provider, account directory or real credentials.
+        let isolated = canonical_temp.join("fixture");
+        std::fs::create_dir_all(&isolated).expect("fixture directory");
+        std::os::unix::fs::symlink(
+            std::env::current_exe().expect("runner"),
+            isolated.join("codex"),
+        )
+        .expect("fixture executable");
+        // SAFETY: GPUI and its executors have not been started yet.
+        unsafe {
+            for name in ["HOME", "CODEX_HOME", "PATH"] {
+                std::env::set_var(name, &isolated);
+            }
+        }
+        ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+    }
     std::fs::create_dir_all(&project_path).expect("Failed to create project directory");
 
     // Create test files in the real filesystem
@@ -256,6 +283,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 
     // Run until all initialization tasks complete
     cx.run_until_parked();
+    if let Some(output) = std::env::var_os("LUMA_NATIVE_VISUAL") {
+        return run_native_runtime_preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
 
     // Open workspace window
     let window_size = size(px(1280.0), px(800.0));
@@ -1963,6 +1993,390 @@ import { AiPaneTabContext } from 'context';
             TestResult::BaselineUpdated(p) => TestResult::BaselineUpdated(p.clone()),
         });
     Ok(result)
+}
+
+#[cfg(target_os = "macos")]
+fn native_runtime_fixture() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::io::BufRead as _;
+    let cwd = std::env::current_dir()?;
+    let logged_out = cwd.ends_with("signed-out");
+    let mut pending_steer = None;
+    for line in std::io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line?)?;
+        let id = &request["id"];
+        let method = request["method"].as_str().unwrap_or_default();
+        if id == "approval" {
+            anyhow::ensure!(request["result"]["decision"] == "decline");
+            println!(
+                "{}",
+                json!({"method":"turn/completed","params":{"threadId":"sample","turn":{"id":"turn","status":"completed"}}})
+            );
+            continue;
+        }
+        if id == "question" {
+            anyhow::ensure!(
+                request["result"] == json!({"answers":{"coverage":{"answers":["compatibility"]}}}),
+                "The custom answer did not reach the requested field"
+            );
+            let steering_id = pending_steer
+                .take()
+                .context("Duplicate question response")?;
+            println!("{}", json!({"id":steering_id,"result":{"turnId":"turn"}}));
+            println!(
+                "{}",
+                json!({"method":"item/agentMessage/delta","params":{"threadId":"sample","turnId":"turn","itemId":"updated","delta":"我会保留现有接口，补充兼容性和边界条件的回归用例。"}})
+            );
+            println!(
+                "{}",
+                json!({"id":"approval","method":"item/commandExecution/requestApproval","params":{"threadId":"sample","turnId":"turn","command":"printf '%s' '**[inspect](file.txt)**'","cwd":cwd,"reason":"打印包含 Markdown 符号的测试文本。"}})
+            );
+            continue;
+        }
+        let result = match method {
+            "initialize" => json!({"userAgent":"fixture/1.0"}),
+            "initialized" => continue,
+            "account/read" if logged_out => json!({"account":null}),
+            "account/read" => {
+                json!({"account":{"type":"chatgpt","planType":"plus"},"userId":"sample"})
+            }
+            "model/list" => {
+                json!({"data":[{"model":"test-model","displayName":"Codex Test","inputModalities":["text","image"],"additionalSpeedTiers":["fast"],"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]}]})
+            }
+            "skills/list" => json!({"data":[{"cwd":cwd,"skills":[]}]}),
+            "thread/start" => {
+                json!({
+                    "thread":{"id":"sample","cwd":cwd,"modelProvider":"openai"},
+                    "model":"test-model",
+                    "modelProvider":"openai",
+                    "cwd":cwd,
+                    "reasoningEffort":"medium",
+                    "approvalsReviewer":"user",
+                    "approvalPolicy":"on-request",
+                    "sandbox":{"type":"readOnly","networkAccess":false}
+                })
+            }
+            "turn/start" => json!({"turn":{"id":"turn"}}),
+            "turn/steer" => {
+                anyhow::ensure!(request["params"]["expectedTurnId"] == "turn");
+                anyhow::ensure!(pending_steer.replace(id.clone()).is_none());
+                // The caller must process a server request while awaiting its steering receipt.
+                println!(
+                    "{}",
+                    json!({
+                        "id":"question", "method":"item/tool/requestUserInput",
+                        "params":{
+                            "threadId":"sample", "turnId":"turn", "itemId":"choose-tests",
+                            "questions":[{
+                                "id":"coverage", "header":"测试范围", "question":"还需要覆盖哪类测试？",
+                                "isOther":true, "isSecret":false,
+                                "options":[
+                                    {"label":"单元测试","description":"检查每个函数的输入和输出。"},
+                                    {"label":"集成测试","description":"验证多个模块协作时的行为。"}
+                                ]
+                            }]
+                        }
+                    })
+                );
+                continue;
+            }
+            _ => anyhow::bail!("unexpected fixture method"),
+        };
+        println!("{}", json!({"id":id,"result":result}));
+        if method == "turn/start" {
+            println!(
+                "{}",
+                json!({"method":"item/completed","params":{"threadId":"sample","turnId":"turn","item":{"type":"commandExecution","id":"check","status":"completed","command":"cargo check","aggregatedOutput":"Finished"}}})
+            );
+            println!(
+                "{}",
+                json!({"method":"item/agentMessage/delta","params":{"threadId":"sample","turnId":"turn","itemId":"answer","delta":"项目已通过编译检查。我会继续核对边界条件。"}})
+            );
+            println!(
+                "{}",
+                json!({"method":"thread/tokenUsage/updated","params":{"threadId":"sample","turnId":"turn","tokenUsage":{"last":{"totalTokens":3200,"inputTokens":2500,"outputTokens":700},"modelContextWindow":64000}}})
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_native_runtime_preview(
+    project_path: &Path,
+    output: &Path,
+    app_state: Arc<AppState>,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    use agent_servers::NativeProvider;
+    use agent_ui::{
+        AgentPanel, AgentThreadSource, NewThreadChoice, ToggleNewThreadMenu, ToggleOptionsMenu,
+    };
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    let logged_out = std::env::var_os("LUMA_NATIVE_SIGNED_OUT").is_some();
+    let root = if logged_out {
+        project_path.join("signed-out")
+    } else {
+        project_path.to_owned()
+    };
+    std::fs::create_dir_all(output)?;
+    std::fs::create_dir_all(&root)?;
+    let project = create_project_with_worktree(&root, &app_state, cx)?;
+    cx.update(|cx| -> Result<()> {
+        trusted_worktrees::init(Default::default(), cx);
+        let store = project.read(cx).worktree_store();
+        trusted_worktrees::track_worktree_trust(store.clone(), None, None, None, cx);
+        let id = project
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .context("fixture worktree")?
+            .read(cx)
+            .id();
+        let trusted = TrustedWorktrees::try_get_global(cx).context("test trust store")?;
+        trusted.update(cx, |trusted, cx| {
+            trusted.trust(&store, [PathTrust::Worktree(id)].into_iter().collect(), cx)
+        });
+        Ok(())
+    })?;
+    let handle = open_visual_window(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(1100.), px(820.)),
+            })),
+            focus: false,
+            show: false,
+            ..Default::default()
+        },
+        move |window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(None, project, app_state, window, cx));
+            cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+        },
+    )?;
+    let workspace = handle.update(cx, |multi, _, _| multi.workspace().clone())?;
+    let sidebar = cx.update_window(handle.into(), |root, window, cx| {
+        let multi = root
+            .downcast::<MultiWorkspace>()
+            .map_err(|_| anyhow::anyhow!("Expected workspace root"))?;
+        Ok::<_, anyhow::Error>(cx.new(|cx| sidebar::Sidebar::new(multi, window, cx)))
+    })??;
+    handle.update(cx, |multi, _, cx| multi.register_sidebar(sidebar, cx))?;
+    cx.update(|cx| {
+        use gpui::UpdateGlobal as _;
+        settings::SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.agent_servers.get_or_insert_default().insert(
+                    "Codex ACP".into(),
+                    settings::CustomAgentServerSettings::Custom {
+                        path: PathBuf::from("/nonexistent/fixture-acp"),
+                        args: Vec::new(),
+                        env: Default::default(),
+                        default_mode: None,
+                        default_config_options: Default::default(),
+                        favorite_config_option_values: Default::default(),
+                    },
+                );
+            });
+        });
+    });
+    let panel = cx.update_window(handle.into(), |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.set_agent_mode(true, window, cx);
+            panel
+        })
+    })?;
+    let capture = |name: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(450));
+        cx.update_window(handle.into(), |_, window, _| window.refresh())?;
+        cx.run_until_parked();
+        cx.capture_screenshot(handle.into())?
+            .save(output.join(format!("{name}.png")))?;
+        println!("Captured {name}");
+        Ok(())
+    };
+    let settle = |cx: &mut VisualTestAppContext, ready: &dyn Fn(&App) -> bool| -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            cx.run_until_parked();
+            if cx.read(ready) {
+                return Ok(());
+            }
+            anyhow::ensure!(std::time::Instant::now() < deadline, "fixture timed out");
+            // The fixture is a real child process, independent of the GPUI clock.
+            std::thread::yield_now();
+        }
+    };
+    cx.run_until_parked();
+    if !logged_out {
+        for index in 0..2 {
+            cx.update_window(handle.into(), |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx)
+                });
+            })?;
+            cx.run_until_parked();
+            if index == 0 {
+                capture("menu", cx)?;
+            }
+        }
+    }
+    cx.update_window(handle.into(), |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            NewThreadChoice::NativeRuntime(NativeProvider::Codex).open(
+                workspace,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
+        })
+    })?;
+    settle(cx, &|cx| {
+        panel
+            .read(cx)
+            .active_conversation_view()
+            .is_some_and(|view| !view.read(cx).is_loading())
+    })?;
+    if logged_out {
+        capture("sign-in", cx)?;
+        return cleanup_sidebar_test_window(handle, cx);
+    }
+    capture("controls", cx)?;
+    cx.simulate_click(
+        handle.into(),
+        point(px(868.), px(495.)),
+        Modifiers::default(),
+    );
+    capture("sandbox", cx)?;
+    cx.simulate_mouse_move(
+        handle.into(),
+        point(px(800.), px(464.)),
+        None,
+        Modifiers::default(),
+    );
+    cx.advance_clock(Duration::from_millis(700));
+    capture("sandbox-picker", cx)?;
+    cx.simulate_click(
+        handle.into(),
+        point(px(630.), px(270.)),
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        handle.into(),
+        point(px(460.), px(537.)),
+        None,
+        Modifiers::default(),
+    );
+    cx.advance_clock(Duration::from_millis(700));
+    capture("runtime-info", cx)?;
+    cx.simulate_mouse_move(
+        handle.into(),
+        point(px(622.), px(250.)),
+        None,
+        Modifiers::default(),
+    );
+    let view = cx
+        .read(|cx| panel.read(cx).active_thread_view(cx))
+        .context("native session")?;
+    let thread = cx.read(|cx| view.read(cx).thread.clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.message_editor.update(cx, |editor, cx| {
+                editor.set_text("检查项目并补充测试。", window, cx)
+            });
+            view.send(window, cx);
+        });
+    })?;
+    settle(cx, &|cx| thread.read(cx).entries().len() >= 3)?;
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.add_to_queue(
+                vec!["保留现有接口，优先覆盖边界条件。".into()],
+                Vec::new(),
+                window,
+                cx,
+            )
+        });
+    })?;
+    capture("steering", cx)?;
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            let id = view.message_queue.first_id().context("queued message")?;
+            view.send_queued_message_now(id, window, cx);
+            Ok::<_, anyhow::Error>(())
+        })
+    })??;
+    settle(cx, &|cx| {
+        thread
+            .read(cx)
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry, acp_thread::AgentThreadEntry::Elicitation(_)))
+    })?;
+    anyhow::ensure!(cx.read(|cx| view.read(cx).message_queue.pending_steer().is_some()));
+    capture("question", cx)?;
+    cx.simulate_click(
+        handle.into(),
+        point(px(490.), px(465.)),
+        Modifiers::default(),
+    );
+    cx.simulate_input(handle.into(), "compatibility");
+    capture("custom-answer", cx)?;
+    cx.dispatch_action(handle.into(), menu::Confirm);
+    settle(cx, &|cx| {
+        thread
+            .read(cx)
+            .pending_permission_requests()
+            .next()
+            .is_some()
+            && view.read(cx).message_queue.is_empty()
+    })?;
+    capture("approval", cx)?;
+    thread.update(cx, |thread, cx| {
+        let id = thread
+            .pending_permission_requests()
+            .next()
+            .context("permission request")?
+            .id;
+        thread.select_permission_option(id, "deny".into(), cx);
+        Ok::<_, anyhow::Error>(())
+    })?;
+    settle(cx, &|cx| {
+        thread.read(cx).status() == acp_thread::ThreadStatus::Idle
+    })?;
+    capture("submitted", cx)?;
+    cx.run_until_parked();
+    for index in 0..2 {
+        cx.update_window(handle.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.toggle_options_menu(&ToggleOptionsMenu, window, cx)
+            });
+        })?;
+        cx.run_until_parked();
+        if index == 0 {
+            capture("actions", cx)?;
+        }
+    }
+    cx.update_window(handle.into(), |_, window, cx| {
+        let source = panel
+            .read(cx)
+            .active_conversation_view()
+            .cloned()
+            .context("native source thread")?;
+        AgentPanel::test_handoff(
+            &source,
+            &workspace,
+            NewThreadChoice::NativeRuntime(NativeProvider::Claude),
+            window,
+            cx,
+        )
+    })??;
+    capture("handoff", cx)?;
+    cleanup_sidebar_test_window(handle, cx)
 }
 
 /// A stub AgentServer for visual testing that returns a pre-programmed connection.

@@ -20,6 +20,18 @@ struct ElicitationOption {
     description: Option<SharedString>,
 }
 
+fn has_flag(meta: &Option<acp::Meta>, key: &str) -> bool {
+    meta.as_ref()
+        .and_then(|meta| meta.get(key))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+struct CustomAnswer {
+    editor: Entity<Editor>,
+    selected: bool,
+}
+
 enum ElicitationFieldState {
     Text(Entity<Editor>),
     Boolean(bool),
@@ -38,11 +50,15 @@ enum ElicitationFieldValue {
 #[derive(PartialEq, Eq)]
 pub(crate) struct ElicitationFormSubmission {
     fields: HashMap<String, ElicitationFieldValue>,
+    native: bool,
+    custom_answers: HashMap<String, String>,
     v1_string_patterns: Arc<BTreeMap<String, String>>,
 }
 
 pub(crate) struct ElicitationFormState {
     fields: HashMap<String, ElicitationFieldState>,
+    native: bool,
+    custom_answers: HashMap<String, CustomAnswer>,
     field_errors: HashMap<String, SharedString>,
     is_submitting: bool,
     v1_string_patterns: Arc<BTreeMap<String, String>>,
@@ -50,17 +66,20 @@ pub(crate) struct ElicitationFormState {
 
 impl ElicitationFormState {
     fn new(schema: &acp::ElicitationSchema, window: &mut Window, cx: &mut App) -> Self {
-        Self::with_v1_string_patterns(schema, BTreeMap::new(), window, cx)
+        Self::with_v1_string_patterns(schema, BTreeMap::new(), true, window, cx)
     }
 
     pub(crate) fn with_v1_string_patterns(
         schema: &acp::ElicitationSchema,
         v1_string_patterns: BTreeMap<String, String>,
+        native_provider: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
         let required = schema.required.as_deref().unwrap_or_default();
         let mut fields = HashMap::default();
+        let native = native_provider && has_flag(&schema.meta, "luma.native");
+        let mut custom_answers = HashMap::default();
 
         for (name, property) in &schema.properties {
             // The store rejects forms whose required properties can't be rendered, so these
@@ -88,7 +107,7 @@ impl ElicitationFormState {
                         ElicitationFieldState::Text(editor)
                     } else {
                         let value = single_select_default_value(schema, &options).or_else(|| {
-                            is_required
+                            (is_required && !native)
                                 .then(|| options.first().map(|option| option.value.clone()))
                                 .flatten()
                         });
@@ -142,11 +161,38 @@ impl ElicitationFormState {
                 }
                 _ => continue,
             };
+            if native
+                && match property {
+                    acp::ElicitationPropertySchema::String(schema) => {
+                        matches!(field, ElicitationFieldState::SingleSelect { .. })
+                            && has_flag(&schema.meta, "luma.custom")
+                    }
+                    acp::ElicitationPropertySchema::Array(schema) => {
+                        has_flag(&schema.meta, "luma.custom")
+                    }
+                    _ => false,
+                }
+            {
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::single_line(window, cx);
+                    editor.set_placeholder_text(ui::t("Enter a custom answer"), window, cx);
+                    editor
+                });
+                custom_answers.insert(
+                    name.clone(),
+                    CustomAnswer {
+                        editor,
+                        selected: false,
+                    },
+                );
+            }
             fields.insert(name.clone(), field);
         }
 
         Self {
             fields,
+            native,
+            custom_answers,
             field_errors: HashMap::default(),
             is_submitting: false,
             v1_string_patterns: Arc::new(v1_string_patterns),
@@ -155,6 +201,13 @@ impl ElicitationFormState {
 
     fn snapshot(&self, cx: &App) -> ElicitationFormSubmission {
         ElicitationFormSubmission {
+            native: self.native,
+            custom_answers: self
+                .custom_answers
+                .iter()
+                .filter(|(_, answer)| answer.selected)
+                .map(|(name, answer)| (name.clone(), answer.editor.read(cx).text(cx)))
+                .collect(),
             v1_string_patterns: self.v1_string_patterns.clone(),
             fields: self
                 .fields
@@ -195,7 +248,7 @@ impl ElicitationFormState {
         submission: &ElicitationFormSubmission,
         cx: &App,
     ) -> bool {
-        let is_current = self.snapshot(cx) == *submission;
+        let is_current = self.is_submitting && self.snapshot(cx) == *submission;
         if !is_current {
             self.is_submitting = false;
         }
@@ -236,8 +289,25 @@ impl ElicitationFormState {
             self.fields.get_mut(field_name)
         {
             *selected = Some(value);
+            if let Some(answer) = self.custom_answers.get_mut(field_name) {
+                answer.selected = false;
+            }
             self.field_errors.remove(field_name);
         }
+    }
+
+    pub(crate) fn set_custom_answer_selected(&mut self, field_name: &str, selected: bool) {
+        let Some(answer) = self.custom_answers.get_mut(field_name) else {
+            return;
+        };
+        answer.selected = selected;
+        if selected
+            && let Some(ElicitationFieldState::SingleSelect { value }) =
+                self.fields.get_mut(field_name)
+        {
+            *value = None;
+        }
+        self.field_errors.remove(field_name);
     }
 
     pub(crate) fn set_multi_select(&mut self, field_name: &str, value: String, selected: bool) {
@@ -267,6 +337,11 @@ impl ElicitationFormSubmission {
                 continue;
             };
             let pattern = self.v1_string_patterns.get(name).map(String::as_str);
+            let custom = self.custom_answers.get(name);
+            if custom.is_some_and(|answer| answer.trim().is_empty()) {
+                errors.insert(name.clone(), ui::t("Enter a custom answer").into());
+                continue;
+            }
 
             let field_content = match (property, field) {
                 (
@@ -293,7 +368,15 @@ impl ElicitationFormSubmission {
                     acp::ElicitationPropertySchema::String(schema),
                     ElicitationFieldValue::SingleSelect { value },
                 ) => {
-                    if let Some(value) = value {
+                    if let Some(answer) = custom {
+                        validate_string_value(
+                            property_title(name, property),
+                            schema,
+                            pattern,
+                            answer,
+                        )
+                        .map(|()| Some(answer.clone().into()))
+                    } else if let Some(value) = value {
                         validate_single_select_value(property_title(name, property), schema, value)
                             .and_then(|()| {
                                 validate_string_value(
@@ -304,6 +387,8 @@ impl ElicitationFormSubmission {
                                 )
                             })
                             .map(|()| Some(value.clone().into()))
+                    } else if is_required && self.native {
+                        Err(ui::t("Select an answer").into())
                     } else if is_required {
                         Err(format!("{} is required", property_title(name, property)).into())
                     } else {
@@ -362,9 +447,19 @@ impl ElicitationFormSubmission {
                             selected.contains(&option.value).then_some(option.value)
                         })
                         .collect::<Vec<_>>();
-                    values.sort();
+                    if self.native {
+                        if let Some(answer) = custom
+                            && !values.contains(answer)
+                        {
+                            values.push(answer.clone());
+                        }
+                    } else {
+                        values.sort();
+                    }
                     if values.is_empty() && !is_required {
                         Ok(None)
+                    } else if values.is_empty() && self.native {
+                        Err(ui::t("Select at least one answer").into())
                     } else if schema
                         .min_items
                         .is_some_and(|min_items| values.len() < min_items as usize)
@@ -479,6 +574,7 @@ mod tests {
                         events.borrow_mut().push(format!("{name}: {value}"));
                     })
                 },
+                on_custom_answer_change: Rc::new(|_, _, _, _| {}),
                 on_multi_select_change: {
                     let events = self.events.clone();
                     Rc::new(move |_, name, value, selected, _| {
@@ -815,6 +911,8 @@ mod tests {
                 panic!("expected form");
             };
             let mut submission = ElicitationFormSubmission {
+                native: false,
+                custom_answers: HashMap::default(),
                 fields: HashMap::default(),
                 v1_string_patterns: Arc::new(request.v1_string_patterns),
             };
@@ -1275,6 +1373,160 @@ mod tests {
 
             assert!(content.is_empty(), "{content:?}");
 
+            Editor::single_line(window, cx)
+        });
+    }
+
+    #[gpui::test]
+    fn native_form_required_choices_do_not_answer_themselves(cx: &mut TestAppContext) {
+        crate::conversation_view::tests::init_test(cx);
+        cx.add_window(|window, cx| {
+            let choose =
+                acp::StringPropertySchema::new().enum_values(vec!["first".into(), "second".into()]);
+            let schema = acp::ElicitationSchema::new()
+                .meta(acp::Meta::from_iter([("luma.native".into(), true.into())]))
+                .property("target", choose.clone(), true)
+                .property(
+                    "scopes",
+                    acp::MultiSelectPropertySchema::new(vec!["check".into(), "test".into()]),
+                    true,
+                )
+                .property("preset", choose.default_value("second"), true);
+            let mut form = ElicitationFormState::new(&schema, window, cx);
+            let errors = form
+                .collect(&schema, cx)
+                .expect_err("a required choice needs an answer");
+            assert!(errors.contains_key("target"));
+            assert!(errors.contains_key("scopes"));
+            assert!(!errors.contains_key("preset"));
+            form.set_single_select("target", "second".into());
+            form.set_multi_select("scopes", "check".into(), true);
+            let answer = form.collect(&schema, cx).expect("valid answers");
+            assert_eq!(
+                answer.get("preset"),
+                Some(&acp::ElicitationContentValue::from("second"))
+            );
+            Editor::single_line(window, cx)
+        });
+    }
+
+    #[gpui::test]
+    fn native_form_custom_values_respect_exclusivity_patterns_and_limits(cx: &mut TestAppContext) {
+        crate::conversation_view::tests::init_test(cx);
+        cx.add_window(|window, cx| {
+            let custom = acp::Meta::from_iter([("luma.custom".into(), true.into())]);
+            let schema = acp::ElicitationSchema::new()
+                .meta(acp::Meta::from_iter([("luma.native".into(), true.into())]))
+                .property(
+                    "route",
+                    acp::StringPropertySchema::new()
+                        .one_of(vec![acp::EnumOption::new("test-1", "Test")])
+                        .meta(custom.clone()),
+                    true,
+                )
+                .property(
+                    "scope",
+                    acp::MultiSelectPropertySchema::titled(vec![
+                        acp::EnumOption::new("unit", "Unit"),
+                        acp::EnumOption::new("integration", "Integration"),
+                    ])
+                    .min_items(2)
+                    .max_items(2)
+                    .meta(custom),
+                    true,
+                );
+            let mut state = ElicitationFormState::with_v1_string_patterns(
+                &schema,
+                BTreeMap::from([("route".into(), "^test-[0-9]+$".into())]),
+                true,
+                window,
+                cx,
+            );
+            let single = state
+                .custom_answers
+                .get("route")
+                .expect("custom radio")
+                .editor
+                .clone();
+            let multiple = state
+                .custom_answers
+                .get("scope")
+                .expect("custom checkbox")
+                .editor
+                .clone();
+            state.set_single_select("route", "test-1".into());
+            state.set_custom_answer_selected("route", true);
+            state.set_multi_select("scope", "unit".into(), true);
+            state.set_custom_answer_selected("scope", true);
+            single.update(cx, |editor, cx| editor.set_text("invalid", window, cx));
+            multiple.update(cx, |editor, cx| editor.set_text("  ", window, cx));
+            let errors = state
+                .collect(&schema, cx)
+                .expect_err("invalid custom values");
+            assert!(errors.contains_key("route"));
+            assert!(errors.contains_key("scope"));
+            single.update(cx, |editor, cx| editor.set_text("test-42", window, cx));
+            multiple.update(cx, |editor, cx| editor.set_text("manual", window, cx));
+            let submission = state.begin_submission(cx).expect("first submission");
+            let values = submission
+                .validate(&schema)
+                .expect("accept both custom values");
+            assert_eq!(
+                values.get("route"),
+                Some(&acp::ElicitationContentValue::from("test-42"))
+            );
+            assert_eq!(
+                values.get("scope"),
+                Some(&acp::ElicitationContentValue::StringArray(vec![
+                    "unit".into(),
+                    "manual".into()
+                ]))
+            );
+            assert!(state.begin_submission(cx).is_none());
+            multiple.update(cx, |editor, cx| editor.set_text("other", window, cx));
+            assert!(!state.validation_matches_current_values(&submission, cx));
+            state.set_single_select("route", "test-1".into());
+            state.set_multi_select("scope", "integration".into(), true);
+            assert!(
+                state
+                    .collect(&schema, cx)
+                    .expect_err("maxItems includes custom text")
+                    .contains_key("scope")
+            );
+            state.set_custom_answer_selected("scope", false);
+            let values = state.collect(&schema, cx).expect("return to presets");
+            assert_eq!(
+                values.get("route"),
+                Some(&acp::ElicitationContentValue::from("test-1"))
+            );
+            assert_eq!(
+                values.get("scope"),
+                Some(&acp::ElicitationContentValue::StringArray(vec![
+                    "unit".into(),
+                    "integration".into()
+                ]))
+            );
+
+            let mut acp_form = ElicitationFormState::with_v1_string_patterns(
+                &schema,
+                BTreeMap::default(),
+                false,
+                window,
+                cx,
+            );
+            assert!(
+                acp_form.custom_answers.is_empty(),
+                "external metadata cannot enable native behavior"
+            );
+            acp_form.set_multi_select("scope", "unit".into(), true);
+            acp_form.set_multi_select("scope", "integration".into(), true);
+            let values = acp_form
+                .collect(&schema, cx)
+                .expect("ACP default is unchanged");
+            assert_eq!(
+                values.get("route"),
+                Some(&acp::ElicitationContentValue::from("test-1"))
+            );
             Editor::single_line(window, cx)
         });
     }
@@ -1906,6 +2158,7 @@ pub(crate) struct ElicitationCardHandlers {
     on_boolean_change: BooleanHandler,
     on_single_select_change: SelectHandler,
     on_multi_select_change: MultiSelectHandler,
+    on_custom_answer_change: BooleanHandler,
 }
 
 impl ElicitationCardHandlers {
@@ -1928,7 +2181,16 @@ impl ElicitationCardHandlers {
             on_boolean_change: Rc::new(on_boolean_change),
             on_single_select_change: Rc::new(on_single_select_change),
             on_multi_select_change: Rc::new(on_multi_select_change),
+            on_custom_answer_change: Rc::new(|_, _, _, _| {}),
         }
+    }
+
+    pub(crate) fn with_custom_answer_change(
+        mut self,
+        handler: impl Fn(ElicitationEntryId, String, bool, &mut App) + 'static,
+    ) -> Self {
+        self.on_custom_answer_change = Rc::new(handler);
+        self
     }
 
     pub(crate) fn noop() -> Self {
@@ -1953,6 +2215,10 @@ pub(crate) fn should_render_elicitation(elicitation: &Elicitation) -> bool {
             acp::ElicitationMode::Form(_) | acp::ElicitationMode::Url(_)
         ) | (ElicitationStatus::Accepted, acp::ElicitationMode::Url(_))
     )
+}
+
+pub(super) fn is_native_form(elicitation: &Elicitation) -> bool {
+    matches!(&elicitation.request.mode, acp::ElicitationMode::Form(mode) if has_flag(&mode.requested_schema.meta, "luma.native"))
 }
 
 const MIN_URL_DISPLAY_SEGMENT_CHARS: usize = 16;
@@ -2052,9 +2318,26 @@ impl<'a> ElicitationCard<'a> {
             ElicitationStatus::Completed => (ui::t("Completed"), IconName::Check, Color::Success),
         };
 
-        let body = v_flex().gap_2().p_3().child(
-            Label::new(self.elicitation.request.message.clone()).weight(gpui::FontWeight::MEDIUM),
-        );
+        let message = &self.elicitation.request.message;
+        let native = self.form_state.is_some_and(|state| state.native)
+            || (!is_pending && is_native_form(self.elicitation));
+        let summary = if native
+            && self.requester_name.split(" · ").next() == Some(message.as_str())
+            && let acp::ElicitationMode::Form(mode) = &self.elicitation.request.mode
+        {
+            // A completed card should identify the question without retaining its answers.
+            mode.requested_schema
+                .properties
+                .iter()
+                .next()
+                .filter(|_| !is_pending)
+                .map(|(name, property)| property_title(name, property))
+        } else {
+            Some(message.clone().into())
+        };
+        let body = v_flex().gap_2().p_3().when_some(summary, |body, summary| {
+            body.child(Label::new(summary).weight(gpui::FontWeight::MEDIUM))
+        });
         let body = match &self.elicitation.request.mode {
             acp::ElicitationMode::Form(mode) if is_pending => {
                 body.child(self.render_form(mode, cx))
@@ -2166,14 +2449,6 @@ impl<'a> ElicitationCard<'a> {
     ) -> AnyElement {
         let label = property_title(field_name, property);
         let description = property_description(property);
-        let border_color = cx.theme().colors().border.opacity(0.8);
-        let focused_border_color = cx.theme().colors().border_focused;
-        let field_border_color = if error.is_some() {
-            Color::Error.color(cx)
-        } else {
-            border_color
-        };
-        let editor_background = cx.theme().colors().editor_background;
         let label_color = if error.is_some() {
             Color::Error
         } else {
@@ -2251,27 +2526,7 @@ impl<'a> ElicitationCard<'a> {
             })
             .child(match field {
                 ElicitationFieldState::Text(editor) => {
-                    let on_submit = self.handlers.on_submit.clone();
-                    let elicitation_id = self.elicitation.id.clone();
-                    let is_submitting = self.form_state.is_some_and(|state| state.is_submitting);
-
-                    div()
-                        .track_focus(&editor.focus_handle(cx).tab_stop(true))
-                        .on_action(move |_: &menu::Confirm, window, cx| {
-                            if !is_submitting {
-                                on_submit(elicitation_id.clone(), window, cx);
-                            }
-                        })
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(field_border_color)
-                        .focus_visible(|this| this.border_color(focused_border_color))
-                        .bg(editor_background)
-                        .px_1()
-                        .py_0p5()
-                        .text_xs()
-                        .child(editor.clone().into_any_element())
-                        .into_any_element()
+                    self.render_text_field(editor, error.is_some(), cx)
                 }
                 ElicitationFieldState::Boolean(_) => Empty.into_any_element(),
                 ElicitationFieldState::SingleSelect { value } => {
@@ -2287,6 +2542,7 @@ impl<'a> ElicitationCard<'a> {
                         value.as_ref(),
                         options,
                         error.is_some(),
+                        cx,
                     )
                 }
                 ElicitationFieldState::MultiSelect(selected) => {
@@ -2327,6 +2583,7 @@ impl<'a> ElicitationCard<'a> {
                                     );
                                 })
                         }))
+                        .children(self.render_custom_answer(field_name, true, error.is_some(), cx))
                         .into_any_element()
                 }
             })
@@ -2336,6 +2593,72 @@ impl<'a> ElicitationCard<'a> {
             .into_any_element()
     }
 
+    fn render_text_field(&self, editor: &Entity<Editor>, invalid: bool, cx: &App) -> AnyElement {
+        let on_submit = self.handlers.on_submit.clone();
+        let elicitation_id = self.elicitation.id.clone();
+        let is_submitting = self.form_state.is_some_and(|state| state.is_submitting);
+        let colors = cx.theme().colors();
+        div()
+            .track_focus(&editor.focus_handle(cx).tab_stop(true))
+            .on_action(move |_: &menu::Confirm, window, cx| {
+                if !is_submitting {
+                    on_submit(elicitation_id.clone(), window, cx);
+                }
+            })
+            .rounded_sm()
+            .border_1()
+            .border_color(if invalid {
+                Color::Error.color(cx)
+            } else {
+                colors.border.opacity(0.8)
+            })
+            .focus_visible(|this| this.border_color(colors.border_focused))
+            .bg(colors.editor_background)
+            .px_1()
+            .py_0p5()
+            .text_xs()
+            .child(editor.clone())
+            .into_any_element()
+    }
+
+    fn render_custom_answer(
+        &self,
+        field_name: &str,
+        multiple: bool,
+        invalid: bool,
+        cx: &App,
+    ) -> Option<Div> {
+        let answer = self.form_state?.custom_answers.get(field_name)?;
+        let name = field_name.to_string();
+        let id = format!("elicitation-custom-{}-{name}", self.entry_ix);
+        let choice = if multiple {
+            ChoiceCard::checkbox(id, ui::t("Custom answer"), answer.selected)
+        } else {
+            ChoiceCard::radio(id, ui::t("Custom answer"), answer.selected)
+        };
+        let select = self.handlers.on_custom_answer_change.clone();
+        let elicitation = self.elicitation.id.clone();
+        let selected = !multiple || !answer.selected;
+        let focus = answer.editor.focus_handle(cx);
+        Some(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .debug_selector(|| format!("elicitation-custom-choice-{field_name}"))
+                        .child(choice.invalid(invalid).on_click(move |_, window, cx| {
+                            select(elicitation.clone(), name.clone(), selected, cx);
+                            if selected {
+                                focus.focus(window, cx);
+                            }
+                        })),
+                )
+                .when(answer.selected, |row| {
+                    row.child(self.render_text_field(&answer.editor, invalid, cx))
+                }),
+        )
+    }
+
     fn render_single_select(
         &self,
         field_name: &str,
@@ -2343,9 +2666,11 @@ impl<'a> ElicitationCard<'a> {
         selected_value: Option<&String>,
         options: Vec<ElicitationOption>,
         has_error: bool,
+        cx: &App,
     ) -> AnyElement {
         let entry_ix = self.entry_ix;
         let elicitation_id = self.elicitation.id.clone();
+        let custom_answer = self.render_custom_answer(field_name, false, has_error, cx);
         let field_name = field_name.to_string();
         let on_single_select_change = self.handlers.on_single_select_change.clone();
 
@@ -2380,6 +2705,7 @@ impl<'a> ElicitationCard<'a> {
                         );
                     })
             }))
+            .children(custom_answer)
             .into_any_element()
     }
 

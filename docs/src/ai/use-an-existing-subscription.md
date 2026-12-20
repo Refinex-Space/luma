@@ -20,7 +20,7 @@ Some subscriptions work as Zed model providers. Others are used through an Exter
 
 ## ChatGPT Plus / Pro {#chatgpt}
 
-ChatGPT Plus and Pro can be used through Zed's ChatGPT Subscription provider. Sign in with OpenAI in Zed; no separate OpenAI API key is required.
+To use your eligible ChatGPT plan with Codex tools and history, select [Codex · ChatGPT](./native-runtimes.md#codex) in **New Thread**. Codex manages sign-in. The separate **ChatGPT Subscription** model provider keeps the Luma Agent loop and uses its own credentials.
 
 OpenAI API access is separate. If you have OpenAI API credits or API billing, use [Use API Access](./use-api-access.md#openai).
 
@@ -28,7 +28,7 @@ OpenAI API access is separate. If you have OpenAI API credits or API billing, us
 
 Claude Pro and Max subscriptions are separate from Anthropic API credits. Use Claude Agent or Claude Code where supported if you want subscription-backed Claude behavior.
 
-For Anthropic API access, use [Use API Access](./use-api-access.md#anthropic).
+The [Claude Code · SDK](./native-runtimes.md#claude) runtime requires an Anthropic API key. For Anthropic models in Luma Agent, see [Use API Access](./use-api-access.md#anthropic).
 
 See [What Anthropic's New Claude Billing Means for Zed Users](https://zed.dev/blog/anthropic-subscription-changes) for more context.
 

@@ -5,6 +5,8 @@ description: Install and use ACP-integrated External Agents such as Claude, Code
 
 # External Agents
 
+This page covers the **ACP agents** group. For direct access to Codex App Server, Claude Agent SDK or OpenCode Server, choose [Native runtimes](./native-runtimes.md). Existing ACP threads continue to use their original adapters.
+
 External Agents are agents that integrate with Zed through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com). Zed hosts the thread in the [Agent Panel](./agent-panel.md) and [Threads Sidebar](./parallel-agents.md#threads-sidebar), while the External Agent usually owns its own runtime, auth, model selection, tools, and native configuration.
 
 Use [Terminal Threads](./terminal-threads.md) instead when you want to run a CLI or TUI directly in a terminal-backed thread.

@@ -6619,6 +6619,16 @@ impl AcpThread {
         cx.emit(AcpThreadEvent::TokenUsageUpdated(output));
     }
 
+    /// A provider snapshot replaces the last measurement, even when resent after compaction.
+    pub fn update_usage_snapshot(&mut self, usage: TokenUsage, cx: &mut Context<Self>) {
+        let output = OutputTokensUpdate::Snapshot {
+            activity_generation: self.activity.generation(),
+            output_tokens: usage.output_tokens,
+        };
+        self.token_usage = Some(usage);
+        cx.emit(AcpThreadEvent::TokenUsageUpdated(output));
+    }
+
     pub fn update_usage(&mut self, update: acp_v2::UsageUpdate, cx: &mut Context<Self>) {
         MetadataUpdate::V2(update.meta).apply(&mut self.usage_meta);
         if self.token_usage.is_some() || update.used.is_value() || update.size.is_value() {
@@ -7876,7 +7886,8 @@ impl AcpThread {
     }
 
     pub fn validate_prompt_content(&self, content: &[acp_v2::ContentBlock]) -> Result<()> {
-        self.connection.validate_prompt_content(content)
+        self.connection
+            .validate_session_prompt(self.session_id(), content)
     }
 
     fn send_inner(

@@ -2042,7 +2042,7 @@ impl Sidebar {
                     if info.status == AgentThreadStatus::Running {
                         has_running_threads = true;
                     }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                    if info.status.is_waiting() {
                         waiting_thread_count += 1;
                     }
                     live_info_by_session.insert(info.session_id.clone(), info);
@@ -2073,7 +2073,9 @@ impl Sidebar {
                         && session_id
                             .as_ref()
                             .and_then(|sid| old_statuses.get(sid))
-                            .is_some_and(|(s, _)| *s == AgentThreadStatus::Running)
+                            .is_some_and(|(s, _)| {
+                                *s == AgentThreadStatus::Running || s.is_waiting()
+                            })
                     {
                         notified_threads.insert(thread.metadata.thread_id);
                     }
@@ -2093,7 +2095,7 @@ impl Sidebar {
                     if info.status == AgentThreadStatus::Running {
                         has_running_threads = true;
                     }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                    if info.status.is_waiting() {
                         waiting_thread_count += 1;
                     }
                     // Resolve the thread_id for this session so we can
@@ -2113,7 +2115,8 @@ impl Sidebar {
                         let old_status = old_statuses.get(&info.session_id).map(|(s, _)| *s);
                         new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
                         if info.status == AgentThreadStatus::Completed
-                            && old_status == Some(AgentThreadStatus::Running)
+                            && old_status
+                                .is_some_and(|s| s == AgentThreadStatus::Running || s.is_waiting())
                         {
                             notified_threads.insert(thread_id);
                         }
@@ -2808,13 +2811,11 @@ impl Sidebar {
                         })
                         .when(waiting_thread_count > 0, |this| {
                             let tooltip_text = if ui::is_chinese() {
-                                format!("{waiting_thread_count} 个会话正在等待确认")
+                                format!("{waiting_thread_count} 个会话需要处理")
                             } else if waiting_thread_count == 1 {
-                                "1 thread is waiting for confirmation".to_string()
+                                "1 thread needs your attention".to_string()
                             } else {
-                                format!(
-                                    "{waiting_thread_count} threads are waiting for confirmation",
-                                )
+                                format!("{waiting_thread_count} threads need your attention",)
                             };
                             this.child(
                                 div()
@@ -6442,6 +6443,7 @@ impl Sidebar {
                 match thread.status {
                     AgentThreadStatus::Running
                     | AgentThreadStatus::WaitingForConfirmation
+                    | AgentThreadStatus::WaitingForInput
                     | AgentThreadStatus::Unconfirmed => {
                         return;
                     }
@@ -6981,6 +6983,7 @@ impl Sidebar {
             thread.status,
             AgentThreadStatus::Running
                 | AgentThreadStatus::WaitingForConfirmation
+                | AgentThreadStatus::WaitingForInput
                 | AgentThreadStatus::Unconfirmed
         );
         let is_renaming =
@@ -9274,9 +9277,7 @@ fn all_thread_infos_for_workspace(
         .conversation_views()
         .into_iter()
         .filter_map(|conversation_view| {
-            let is_waiting_for_input = conversation_view
-                .read(cx)
-                .root_thread_is_waiting_for_input(cx);
+            let waiting_status = conversation_view.read(cx).root_thread_waiting_status(cx);
             let conversation_thread_id = conversation_view.read(cx).parent_id();
             let thread_view = conversation_view.read(cx).root_thread_view()?;
             let thread_view_ref = thread_view.read(cx);
@@ -9293,8 +9294,8 @@ fn all_thread_infos_for_workspace(
             let session_id = thread.session_id().clone();
             let is_background = agent_panel.is_retained_thread(&conversation_thread_id);
 
-            let status = if is_waiting_for_input {
-                AgentThreadStatus::WaitingForConfirmation
+            let status = if let Some(waiting) = waiting_status {
+                waiting
             } else if thread.had_error() {
                 AgentThreadStatus::Error
             } else {
@@ -9325,6 +9326,14 @@ fn all_thread_infos_for_workspace(
         });
 
     Some(threads).into_iter().flatten()
+}
+
+fn waiting_description(waiting: AgentThreadStatus) -> &'static str {
+    match waiting {
+        AgentThreadStatus::WaitingForInput => ", awaiting input",
+        AgentThreadStatus::WaitingForConfirmation => ", awaiting confirmation",
+        _ => "",
+    }
 }
 
 pub fn dump_workspace_info(
@@ -9520,15 +9529,11 @@ fn dump_single_workspace(workspace: &Workspace, output: &mut String, cx: &gpui::
             let entry_count = thread.entries().len();
             write!(output, "Active thread: {title} (session: {session_id})").ok();
             write!(output, " [{status}, {entry_count} entries").ok();
-            if panel
+            if let Some(waiting) = panel
                 .active_conversation_view()
-                .is_some_and(|conversation_view| {
-                    conversation_view
-                        .read(cx)
-                        .root_thread_is_waiting_for_input(cx)
-                })
+                .and_then(|conversation| conversation.read(cx).root_thread_waiting_status(cx))
             {
-                write!(output, ", awaiting confirmation").ok();
+                output.push_str(waiting_description(waiting));
             }
             writeln!(output, "]").ok();
         } else {
@@ -9555,11 +9560,9 @@ fn dump_single_workspace(workspace: &Workspace, output: &mut String, cx: &gpui::
                     let entry_count = thread.entries().len();
                     write!(output, "  - {title} (thread: {session_id:?})").ok();
                     write!(output, " [{status}, {entry_count} entries").ok();
-                    if conversation_view
-                        .read(cx)
-                        .root_thread_is_waiting_for_input(cx)
+                    if let Some(waiting) = conversation_view.read(cx).root_thread_waiting_status(cx)
                     {
-                        write!(output, ", awaiting confirmation").ok();
+                        output.push_str(waiting_description(waiting));
                     }
                     writeln!(output, "]").ok();
                 } else {

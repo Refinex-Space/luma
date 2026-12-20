@@ -682,6 +682,10 @@ impl ThreadView {
         let provider = model
             .map(|model| model.provider_name.0.to_string())
             .or_else(|| {
+                agent_servers::NativeProvider::from_id(&self.agent_id)
+                    .map(|provider| provider.label().to_owned())
+            })
+            .or_else(|| {
                 native.is_none().then(|| {
                     match connection.protocol_version() {
                         Some(ProtocolVersion::V1) => "ACP v1",
@@ -749,7 +753,14 @@ impl ThreadView {
             let features = [
                 (connection.supports_load_session(), ui::t("History")),
                 (connection.supports_resume_session(), ui::t("Resume")),
-                (connection.supports_fork_session(), ui::t("Fork")),
+                (
+                    connection.supports_session_fork(thread.session_id()),
+                    ui::t("Fork"),
+                ),
+                (
+                    connection.supports_steering(thread.session_id()),
+                    ui::t("Steer now"),
+                ),
                 (capabilities.supports_images(), ui::t("Images")),
             ]
             .into_iter()

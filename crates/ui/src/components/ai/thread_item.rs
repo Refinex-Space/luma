@@ -14,7 +14,14 @@ pub enum AgentThreadStatus {
     Unconfirmed,
     Running,
     WaitingForConfirmation,
+    WaitingForInput,
     Error,
+}
+
+impl AgentThreadStatus {
+    pub fn is_waiting(self) -> bool {
+        matches!(self, Self::WaitingForConfirmation | Self::WaitingForInput)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -332,6 +339,12 @@ impl RenderOnce for ThreadItem {
                     .size(IconSize::XSmall)
                     .color(Color::Warning),
             )
+        } else if self.status == AgentThreadStatus::WaitingForInput {
+            Some(
+                Icon::new(IconName::AgentHand)
+                    .size(IconSize::Small)
+                    .color(Color::Info),
+            )
         } else if self.status == AgentThreadStatus::Unconfirmed {
             Some(
                 Icon::new(IconName::Info)
@@ -418,10 +431,7 @@ impl RenderOnce for ThreadItem {
         let timestamp = self.timestamp;
 
         let show_status_tooltip = self.tooltip_enabled
-            && matches!(
-                self.status,
-                AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
-            );
+            && (self.status == AgentThreadStatus::Error || self.status.is_waiting());
 
         let linked_worktrees: Vec<ThreadItemWorktreeInfo> = self
             .worktrees
@@ -692,6 +702,15 @@ impl RenderOnce for ThreadItem {
                                 .color(Color::Warning),
                         )
                         .child(Label::new("Waiting for Confirmation"))
+                        .into_any_element(),
+                    AgentThreadStatus::WaitingForInput => h_flex()
+                        .gap_1()
+                        .child(
+                            Icon::new(IconName::AgentHand)
+                                .size(IconSize::Small)
+                                .color(Color::Info),
+                        )
+                        .child(Label::new(crate::t("Waiting for input")))
                         .into_any_element(),
                     _ => gpui::Empty.into_any_element(),
                 }))
