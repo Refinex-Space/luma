@@ -18,12 +18,23 @@ pub(super) fn string(value: &Value, key: &str) -> Result<String> {
 }
 
 pub(super) async fn initialize(wire: &mut Wire, version: &str) -> Result<String> {
+    // The granular approval policy used for full access needs experimentalApi.
+    // Negotiation happens once, before the user can select a permission mode.
+    handshake(wire, version, true).await
+}
+
+pub(super) async fn initialize_login(wire: &mut Wire, version: &str) -> Result<()> {
+    handshake(wire, version, false).await?;
+    Ok(())
+}
+
+async fn handshake(wire: &mut Wire, version: &str, experimental_api: bool) -> Result<String> {
     let result = wire
         .call(
             "initialize",
             json!({
                 "clientInfo": {"name":"luma","title":"Luma","version":version},
-                "capabilities":{"experimentalApi":false,"requestAttestation":false}
+                "capabilities":{"experimentalApi":experimental_api,"requestAttestation":false}
             }),
         )
         .await?;
@@ -217,6 +228,8 @@ pub(super) async fn open(
         "cwd":cwd,"modelProvider":"openai","sandbox":"read-only",
         "approvalPolicy":"on-request","approvalsReviewer":"user"
     });
+    let mut saved_model = None;
+    let mut saved_effort = None;
     let method = if let Some(original) = &original {
         let previous = wire
             .call(
@@ -225,6 +238,24 @@ pub(super) async fn open(
             )
             .await?;
         verify_thread(&previous["thread"], Some(original), cwd)?;
+        // Supplying modelProvider also overrides the server's persisted model
+        // selection. Keep the provider pinned and restore just these two fields.
+        saved_model = previous["thread"]["model"].as_str().map(str::to_owned);
+        saved_effort = previous["thread"]["reasoningEffort"]
+            .as_str()
+            .map(str::to_owned);
+        if let Some(model) = models
+            .iter()
+            .find(|entry| Some(&entry.id) == saved_model.as_ref())
+        {
+            params["model"] = json!(model.id);
+            if let Some(effort) = saved_effort
+                .as_ref()
+                .filter(|effort| model.efforts.contains(effort))
+            {
+                params["config"] = json!({"model_reasoning_effort": effort});
+            }
+        }
         params["threadId"] = original.clone().into();
         if fork { "thread/fork" } else { "thread/resume" }
     } else {
@@ -331,6 +362,13 @@ pub(super) async fn open(
                 .any(|entry| entry.id == model && entry.efforts.iter().any(|value| value == effort))
         })
         .map(str::to_owned);
+    if saved_model.is_some_and(|saved| model != saved)
+        || saved_effort.is_some_and(|saved| effort.as_ref() != Some(&saved))
+    {
+        history.push(Event::Extension {
+            title: ui::t("Codex could not restore the saved model or reasoning effort. Check the current selection before sending.").to_owned(),
+        });
+    }
     let fast = matches!(response["serviceTier"].as_str(), Some("fast" | "priority"))
         && models.iter().any(|entry| entry.id == model && entry.fast);
     let permissions = super::permissions::load(wire, cwd, &session_id).await?;

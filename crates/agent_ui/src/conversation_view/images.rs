@@ -1,5 +1,7 @@
 use super::thread_view;
 use crate::project_path_for_file_link;
+use agent_settings::AgentSettings;
+use collections::HashSet;
 use futures::AsyncReadExt as _;
 use gpui::{
     App, AppContext as _, Context, Entity, ImageSource, MouseButton, ObjectFit, RenderImage,
@@ -9,6 +11,7 @@ use http_client::{AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Re
 use lru::LruCache;
 use markdown::MarkdownImage;
 use project::trusted_worktrees::TrustedWorktrees;
+use settings::Settings as _;
 use std::{
     cell::RefCell,
     io::{Cursor, Read as _},
@@ -65,6 +68,7 @@ enum ImageError {
     File,
     Network,
     Http(u16),
+    NotImage,
     TooLarge,
     Invalid,
 }
@@ -75,7 +79,9 @@ impl ImageError {
             Self::Blocked => ui::t("Image source blocked").to_owned(),
             Self::File => ui::t("Project image unavailable").to_owned(),
             Self::Network => ui::t("Could not download image").to_owned(),
+            Self::Http(404) => ui::t("Image not found (HTTP 404)").to_owned(),
             Self::Http(status) => format!("{} (HTTP {status})", ui::t("Could not download image")),
+            Self::NotImage => ui::t("The site did not return an image").to_owned(),
             Self::TooLarge => ui::t("Image exceeds the preview size limit").to_owned(),
             Self::Invalid => ui::t("Invalid or unsupported image").to_owned(),
         }
@@ -166,32 +172,65 @@ fn read_project_image(root: &Path, path: &Path) -> Result<Vec<u8>, ImageError> {
     Ok(bytes)
 }
 
-async fn download_image(client: Arc<dyn HttpClient>, mut url: Url) -> Result<Vec<u8>, ImageError> {
-    if let Some(Host::Domain(host)) = url.host() {
-        // Check every answer, including a mix of public and private addresses.
-        // The application's HTTP client still owns proxy, TLS and connection resolution.
+fn direct_connection(cx: &App) -> bool {
+    cx.http_client().proxy().is_none()
+        && cx
+            .try_global::<client::LocalProxy>()
+            .is_some_and(|proxy| proxy.https.is_none() && proxy.http.is_none())
+}
+
+fn automatic_image_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.as_str().len() <= 2048
+        && Path::new(url.path())
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                ["png", "jpg", "jpeg", "webp", "gif", "apng", "jfif"]
+                    .iter()
+                    .any(|supported| extension.eq_ignore_ascii_case(supported))
+            })
+}
+
+async fn download_image(
+    client: Arc<dyn HttpClient>,
+    mut url: Url,
+    direct: bool,
+) -> Result<Vec<u8>, ImageError> {
+    let pinned = if let Some(Host::Domain(host)) = url.host() {
         let port = url.port_or_known_default().ok_or(ImageError::Blocked)?;
-        let mut addresses = (host, port)
+        let addresses = (host, port)
             .to_socket_addrs()
             .map_err(|_| ImageError::Network)?
-            .peekable();
-        if addresses.peek().is_none()
-            || addresses.any(|address| http_proxy::is_forbidden_ip(address.ip()))
+            .collect::<Vec<_>>();
+        if addresses.is_empty()
+            || addresses
+                .iter()
+                .any(|address| http_proxy::is_forbidden_ip(address.ip()))
         {
             return Err(ImageError::Blocked);
         }
-    }
+        direct.then(|| reqwest_client::PinnedDns {
+            host: host.to_owned(),
+            addresses,
+        })
+    } else {
+        None
+    };
     for _ in 0..=4 {
         url.set_fragment(None);
-        let request = Request::get(url.as_str())
+        let mut request = Request::get(url.as_str())
             .follow_redirects(RedirectPolicy::NoFollow)
             .timeout(Duration::from_secs(15))
-            .header(
-                "Accept",
-                "image/png,image/jpeg,image/webp,image/gif,image/*;q=0.8",
-            )
+            .header("Accept", "image/png,image/jpeg,image/webp,image/gif")
+            .header("User-Agent", "Luma")
             .body(AsyncBody::default())
             .map_err(|_| ImageError::Blocked)?;
+        if let Some(pinned) = &pinned {
+            request.extensions_mut().insert(pinned.clone());
+        }
         let mut response = client
             .send(request)
             .await
@@ -220,6 +259,11 @@ async fn download_image(client: Arc<dyn HttpClient>, mut url: Url) -> Result<Vec
         {
             return Err(ImageError::TooLarge);
         }
+        let claims_image = response
+            .headers()
+            .get("content-type")
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"));
         let mut bytes = Vec::new();
         response
             .body_mut()
@@ -227,6 +271,14 @@ async fn download_image(client: Arc<dyn HttpClient>, mut url: Url) -> Result<Vec
             .read_to_end(&mut bytes)
             .await
             .map_err(|_| ImageError::Network)?;
+        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(ImageError::TooLarge);
+        }
+        // Some sites return an error document with status 200 and a .jpg path.
+        // Keep accepting real images served as application/octet-stream.
+        if bytes.is_empty() || (!claims_image && image::guess_format(&bytes).is_err()) {
+            return Err(ImageError::NotImage);
+        }
         return Ok(bytes);
     }
     Err(ImageError::Blocked)
@@ -327,25 +379,58 @@ impl Preview {
 }
 
 #[derive(Clone)]
-pub(super) struct ImageCache(Rc<RefCell<LruCache<Url, Entity<Preview>>>>);
+pub(super) struct ImageCache {
+    previews: Rc<RefCell<LruCache<Url, Entity<Preview>>>>,
+    requested: Rc<RefCell<HashSet<u64>>>,
+    history_len: usize,
+}
 
 impl Default for ImageCache {
     fn default() -> Self {
-        Self(Rc::new(RefCell::new(LruCache::new(
-            NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN),
-        ))))
+        Self::new(0)
     }
 }
 
 impl ImageCache {
+    pub(super) fn new(history_len: usize) -> Self {
+        Self {
+            previews: Rc::new(RefCell::new(LruCache::new(
+                NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN),
+            ))),
+            requested: Default::default(),
+            history_len,
+        }
+    }
+
+    fn load(
+        &self,
+        url: Url,
+        open: Option<(WeakEntity<Workspace>, WeakEntity<()>)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Preview> {
+        let client = cx.http_client();
+        let direct = direct_connection(cx);
+        let preview = cx.new(Preview::new);
+        let task = cx.background_spawn({
+            let url = url.clone();
+            async move { decode_image(&download_image(client, url, direct).await?) }
+        });
+        self.previews.borrow_mut().put(url, preview.clone());
+        preview.update(cx, |preview, cx| preview.start(task, open, window, cx));
+        preview
+    }
+
     pub(super) fn renderer(
         &self,
         workspace: &WeakEntity<Workspace>,
+        reply_index: Option<usize>,
     ) -> impl Fn(MarkdownImage) -> AnyElement + use<> {
         let cache = self.clone();
         let workspace = workspace.clone();
         move |image| {
             AgentImage {
+                new_reply: reply_index.is_some_and(|index| index >= cache.history_len),
                 image,
                 cache: cache.clone(),
                 workspace: workspace.clone(),
@@ -357,6 +442,7 @@ impl ImageCache {
 
 #[derive(IntoElement)]
 struct AgentImage {
+    new_reply: bool,
     image: MarkdownImage,
     cache: ImageCache,
     workspace: WeakEntity<Workspace>,
@@ -424,11 +510,36 @@ impl RenderOnce for AgentImage {
 }
 
 impl AgentImage {
+    fn may_auto_load(&self, url: &Url, cx: &App) -> bool {
+        self.new_reply
+            && self.image.interactive
+            && AgentSettings::get_global(cx).auto_load_images
+            && automatic_image_url(url)
+            && direct_connection(cx)
+            && TrustedWorktrees::try_get_global(cx).is_some()
+            && self.workspace.upgrade().is_some_and(|workspace| {
+                let project = workspace.read(cx).project().read(cx);
+                project.is_local()
+                    && !project.is_shared()
+                    && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
+            })
+    }
+
     fn remote(&self, url: Url, window: &mut Window, cx: &mut App) -> AnyElement {
         let visible = window
             .use_keyed_state(("image-visible", gpui::hash(&url)), cx, |_, _| ())
             .downgrade();
-        let preview = self.cache.0.borrow_mut().get(&url).cloned();
+        let preview = self.cache.previews.borrow_mut().get(&url).cloned();
+        if preview.is_none() && self.may_auto_load(&url, cx) {
+            // A virtualized list may re-render an evicted entry many times. Bound
+            // unsolicited requests and never refetch an evicted URL on scroll.
+            let mut requested = self.cache.requested.borrow_mut();
+            if requested.len() < 64 && requested.insert(gpui::hash(&url)) {
+                drop(requested);
+                let preview = self.cache.load(url, None, window, cx);
+                return self.show_preview(&preview, cx);
+            }
+        }
         let failure = if let Some(preview) = preview {
             match &preview.read(cx).result {
                 Some(Err(error)) => Some(*error),
@@ -464,21 +575,12 @@ impl AgentImage {
                         .disabled(!self.image.interactive)
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            let client = cx.http_client();
-                            let preview = cx.new(Preview::new);
-                            let task = cx.background_spawn({
-                                let url = url.clone();
-                                async move { decode_image(&download_image(client, url).await?) }
-                            });
-                            preview.update(cx, |preview, cx| {
-                                preview.start(
-                                    task,
-                                    Some((workspace.clone(), visible.clone())),
-                                    window,
-                                    cx,
-                                );
-                            });
-                            cache.0.borrow_mut().put(url.clone(), preview);
+                            cache.load(
+                                url.clone(),
+                                Some((workspace.clone(), visible.clone())),
+                                window,
+                                cx,
+                            );
                             window.refresh();
                         }),
                 ),
@@ -547,6 +649,62 @@ fn error_label(error: ImageError) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_image_automatic_requests_exclude_sensitive_or_unsupported_links() {
+        for url in [
+            "http://example.com/picture.jpg",
+            "https://example.com/picture.png?key=private",
+            "https://example.com/picture.svg",
+            "https://example.com/article",
+            "https://example.com/picture.jpeg#fragment",
+            "https://[::ffff:127.0.0.1]/picture.jpg",
+            "https://localhost/picture.jpg",
+            "https://example.com:8080/picture.jpeg",
+        ] {
+            assert!(!web_image_url(url).as_ref().is_some_and(automatic_image_url));
+        }
+        assert!(
+            web_image_url("https://example.com/photo.JPG")
+                .as_ref()
+                .is_some_and(automatic_image_url)
+        );
+    }
+
+    #[gpui::test]
+    async fn agent_image_distinguishes_non_image_responses_from_http_errors() {
+        let client = http_client::FakeHttpClient::create(|request| async move {
+            let response = http_client::Response::builder();
+            Ok(match request.uri().path() {
+                "/redirect.jpg" => response
+                    .status(302)
+                    .header("location", "/text.jpg")
+                    .body(AsyncBody::default())?,
+                "/text.jpg" => response
+                    .status(200)
+                    .header("content-type", "application/octet-stream")
+                    .body("plain text".into())?,
+                "/empty.jpg" => response
+                    .status(200)
+                    .header("content-type", "image/jpeg")
+                    .body(AsyncBody::default())?,
+                "/missing.jpg" => response.status(404).body("not found".into())?,
+                _ => panic!("unexpected request"),
+            })
+        });
+        for (path, expected) in [
+            ("redirect", ImageError::NotImage),
+            ("text", ImageError::NotImage),
+            ("empty", ImageError::NotImage),
+            ("missing", ImageError::Http(404)),
+        ] {
+            let url = web_image_url(&format!("https://192.0.2.1/{path}.jpg")).expect("image URL");
+            assert_eq!(
+                download_image(client.clone(), url, true).await,
+                Err(expected)
+            );
+        }
+    }
 
     #[test]
     fn agent_image_resolution_stays_in_the_worktree() {
@@ -623,7 +781,7 @@ mod tests {
             ("oversized", ImageError::TooLarge),
         ] {
             let url = web_image_url(&format!("https://192.0.2.1/{path}")).expect("image URL");
-            assert_eq!(download_image(client.clone(), url).await, Err(error));
+            assert_eq!(download_image(client.clone(), url, true).await, Err(error));
         }
         assert!(matches!(
             decode_image(b"<html>sign in</html>"),

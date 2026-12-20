@@ -187,7 +187,14 @@ stream_max_retries = 0
     ensure!(opened["modelProvider"] == "fixture", "unexpected model");
     let thread = codex::string(&opened["thread"], "id")?;
     for question in ["first", "followup"] {
-        let input = json!({"content":[{"type":"text","text":question}],"model":"gpt-5.4"});
+        // The fixture returns only text and runs under an outer OS sandbox. Exercise the
+        // granular approval handshake, then explicitly return to read-only on the same wire.
+        let mode = if question == "first" {
+            "full-access"
+        } else {
+            "read-only"
+        };
+        let input = json!({"content":[{"type":"text","text":question}],"model":"gpt-5.4","permissionMode":mode});
         let started = wire
             .call("turn/start", codex::turn_params(&thread, input, None)?)
             .await?;

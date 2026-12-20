@@ -407,6 +407,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub show_turn_stats: Option<bool>,
+    /// Automatically preview public HTTPS images in new replies in trusted local projects.
+    /// The image host can see your IP address.
+    ///
+    /// Default: true
+    pub auto_load_images: Option<bool>,
     /// Whether to show the merge conflict indicator in the status bar
     /// that offers to resolve conflicts using the agent.
     ///

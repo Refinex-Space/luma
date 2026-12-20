@@ -35,6 +35,10 @@ Check **Settings → AI → General → Native Runtimes** for local dependencies
 
 Availability depends on the installed server and managed policies. A change applies to new turns in this session. Select **Read-only** to return to the initial policy. Claude Code and OpenCode show who manages their permissions. Review their individual approval requests in the conversation.
 
+When you reopen or fork a Codex thread, Luma restores the model and reasoning effort saved by Codex if the current model catalog supports them. If either value is unavailable, check the notice and the selections in the composer before sending. Permission changes apply only to the open session.
+
+If Codex rejects a request before starting the turn, the conversation stays open. Check your model, reasoning effort and permissions, then retry. If the connection drops, reopen the thread and check what ran before resending.
+
 The **ChatGPT Subscription** entry in LLM Providers powers the Luma Agent loop. Its sign-in and history remain separate. Switching to **Codex · ChatGPT** starts a Codex thread and uses Codex authentication. If Codex is using an API key, this path asks for ChatGPT sign-in. For API billing, see [Use API Access](./use-api-access.md#openai).
 
 A final answer can appear before Codex finishes a hook or starts a follow-up step. **Finalizing** means the answer has arrived and the turn is still open. **Reconnecting** means Codex is retrying its connection. You can queue another message or select **Interrupt turn**. Luma waits for the native result before starting another turn.
@@ -53,7 +57,11 @@ If the catalog is empty, enable a model in OpenCode and reopen the thread. For o
 
 ## Images in history
 
-Select an image in a message or tool result to open it. Use **+** and **−** to zoom, drag to pan, **0** to fit, and **Escape** to close. The agent can supply a thumbnail directly or return a Markdown reference. For an external image, check the displayed site and choose **Load image**. If the request fails, choose **Retry** or follow the separate source link.
+Select an image in a message or tool result to open it. Use **+** and **−** to zoom, drag to pan, **0** to fit, and **Escape** to close.
+
+In a trusted local project, Luma automatically previews public HTTPS image links in new assistant replies. The website receives a request and can see your IP address. To load these images only when you choose, turn off **Auto-Load Reply Images** under **Settings → AI → Agent Configuration** or set `agent.auto_load_images` to `false`.
+
+For links in older messages, links with query parameters and connections through a proxy, check the site and choose **Load image**. If the site returns a page instead of a picture, or the link returns HTTP 404, open the separate source link or request another image. Choose **Retry** after a temporary connection failure.
 
 Luma restores supported inline images from the native history. The runtime might omit the original bytes, retain only a local path or file ID, or return a file that exceeds the preview limits. Luma shows an explanation in those cases. Reopening a thread never authorizes fetching an arbitrary file from your computer.
 

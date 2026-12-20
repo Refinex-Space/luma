@@ -1283,6 +1283,7 @@ impl ThreadView {
         }));
 
         let current_submission = thread.read(cx).latest_submission_id();
+        let images = images::ImageCache::new(thread.read(cx).entries().len());
         // Submissions that were already in flight when this view was built have had
         // time to settle, so they are shown without a reveal delay.
         let revealed_unsettled_submissions = thread
@@ -1362,7 +1363,7 @@ impl ThreadView {
             fast_mode_menu_handle: PopoverMenuHandle::default(),
             project,
             code_span_resolver,
-            images: images::ImageCache::default(),
+            images,
             show_external_source_prompt_warning,
             show_codex_windows_warning,
             sandbox_status: None,
@@ -5675,7 +5676,7 @@ impl ThreadView {
                                     div()
                                         .id(("compaction-error", entry_ix))
                                         .p_2()
-                                        .child(self.render_markdown(error, style, cx)),
+                                        .child(self.render_markdown(error, style, None)),
                                 )
                             })
                             .child(
@@ -9508,12 +9509,13 @@ impl ThreadView {
         &self,
         markdown: Entity<Markdown>,
         thought: bool,
+        reply_index: Option<usize>,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let active = !thought && self.streaming_tail(cx) == Some(markdown.entity_id());
         let style = Self::response_markdown_style(window, cx, thought);
-        let element = self.render_markdown(markdown, style, cx);
+        let element = self.render_markdown(markdown, style, reply_index);
         if !active {
             return element.into_any_element();
         }
@@ -9541,8 +9543,17 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let thought = matches!(self.thread.read(cx).entries().get(entry_ix),
-            Some(AgentThreadEntry::AssistantMessage(message)) if matches!(message.chunks.get(chunk_ix),Some(AssistantMessageChunk::Thought { .. })));
+        let (thought, reply_index) = match self.thread.read(cx).entries().get(entry_ix) {
+            Some(AgentThreadEntry::AssistantMessage(message)) => match message.chunks.get(chunk_ix)
+            {
+                Some(AssistantMessageChunk::Message { .. }) if !message.is_subagent_output => {
+                    (false, Some(entry_ix))
+                }
+                Some(AssistantMessageChunk::Thought { .. }) => (true, None),
+                _ => (false, None),
+            },
+            _ => (false, None),
+        };
         v_flex().w_full().gap_3().children(
             content
                 .blocks()
@@ -9550,9 +9561,13 @@ impl ThreadView {
                 .filter(|(_, block)| block.visible_content(cx))
                 .map(|(block_ix, block)| {
                     let content = match block.markdown() {
-                        Some(markdown) => {
-                            self.render_reply_text(markdown.clone(), thought, window, cx)
-                        }
+                        Some(markdown) => self.render_reply_text(
+                            markdown.clone(),
+                            thought,
+                            reply_index,
+                            window,
+                            cx,
+                        ),
                         None => self.render_output_content_block(
                             entry_ix, block_ix, block, None, false, window, cx,
                         ),
@@ -10231,7 +10246,7 @@ impl ThreadView {
         // copy buttons on top of each other; the outer button below is the one
         // we want, because it copies the unfenced command text.
         let markdown_element = self
-            .render_markdown(command, style, cx)
+            .render_markdown(command, style, None)
             .code_block_renderer(CodeBlockRenderer::Default {
                 copy_button_visibility: CopyButtonVisibility::Hidden,
                 wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
@@ -10730,7 +10745,7 @@ impl ThreadView {
                             .child(self.render_markdown(
                                 input.clone(),
                                 MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                                cx,
+                                None,
                             )),
                     )
                 }),
@@ -12485,7 +12500,7 @@ impl ThreadView {
                     prevent_mouse_interaction: has_location,
                     ..MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx)
                 },
-                cx,
+                None,
             )
             .into_any_element()
         };
@@ -12846,7 +12861,7 @@ impl ThreadView {
                 self.render_markdown(
                     markdown.clone(),
                     MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
-                    cx,
+                    None,
                 )
                 .into_any()
             }
@@ -13055,7 +13070,7 @@ impl ThreadView {
                 cx,
             )
             .unwrap_or_else(|| {
-                self.render_markdown(markdown, markdown_style, cx)
+                self.render_markdown(markdown, markdown_style, None)
                     .when(
                         self.thread_search_visible && tool_call.authorization_id().is_none(),
                         |element| {
@@ -14210,7 +14225,7 @@ impl ThreadView {
         let markdown_style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_muted_text(cx);
         let description = self
-            .render_markdown(markdown, markdown_style, cx)
+            .render_markdown(markdown, markdown_style, None)
             .into_any_element();
 
         Callout::new()
@@ -14240,7 +14255,7 @@ impl ThreadView {
         &self,
         markdown: Entity<Markdown>,
         style: MarkdownStyle,
-        _cx: &App,
+        reply_index: Option<usize>,
     ) -> MarkdownElement {
         let list_state = self.list_state.clone();
         render_agent_markdown(
@@ -14249,6 +14264,7 @@ impl ThreadView {
             &self.workspace,
             &self.code_span_resolver,
             &self.images,
+            reply_index,
         )
         // Zooming a diagram grows/shrinks its block; pause tail-following so the
         // viewport stays put instead of snapping back to the bottom. The list

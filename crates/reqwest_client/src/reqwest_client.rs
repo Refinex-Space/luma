@@ -20,8 +20,27 @@ static REDACT_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"key=[^&]+")
 pub struct ReqwestClient {
     client: reqwest::Client,
     proxy: Option<Url>,
+    has_proxy: bool,
     user_agent: Option<HeaderValue>,
     handle: tokio::runtime::Handle,
+}
+
+/// Request extension for a direct fetch whose caller has already vetted the DNS answers.
+/// The original hostname is still used for HTTP and TLS. Never fall back to a second lookup.
+#[derive(Clone)]
+pub struct PinnedDns {
+    pub host: String,
+    pub addresses: Vec<std::net::SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for PinnedDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        if name.as_str() != self.host || self.addresses.is_empty() {
+            return Box::pin(std::future::ready(Err("Unexpected pinned host".into())));
+        }
+        let addresses: reqwest::dns::Addrs = Box::new(self.addresses.clone().into_iter());
+        Box::pin(std::future::ready(Ok(addresses)))
+    }
 }
 
 impl ReqwestClient {
@@ -98,7 +117,8 @@ impl ReqwestClient {
         map.insert(http::header::USER_AGENT, user_agent.clone());
         let mut client = Self::builder(read_timeout).default_headers(map);
         let mut proxy = None;
-        if http_proxy.is_some() || https_proxy.is_some() {
+        let has_proxy = http_proxy.is_some() || https_proxy.is_some();
+        if has_proxy {
             let mut exclusions = http_client::read_no_proxy_from_env().unwrap_or_default();
             if !exclusions.is_empty() {
                 exclusions.push(',');
@@ -128,6 +148,7 @@ impl ReqwestClient {
             .use_preconfigured_tls(http_client_tls::tls_config())
             .build()?;
         let mut client: ReqwestClient = client.into();
+        client.has_proxy = has_proxy;
         client.proxy = proxy;
         client.user_agent = Some(user_agent);
         Ok(client)
@@ -155,6 +176,7 @@ impl From<reqwest::Client> for ReqwestClient {
             client,
             handle,
             proxy: None,
+            has_proxy: false,
             user_agent: None,
         }
     }
@@ -288,7 +310,27 @@ impl http_client::HttpClient for ReqwestClient {
     > {
         let (parts, body) = req.into_parts();
 
-        let mut request_builder = self.client.request(parts.method, parts.uri.to_string());
+        let client = if let Some(dns) = parts.extensions.get::<PinnedDns>() {
+            if self.has_proxy
+                || parts.uri.host() != Some(&dns.host)
+                || parts.extensions.get::<RedirectPolicy>() != Some(&RedirectPolicy::NoFollow)
+            {
+                return futures::future::ready(Err(anyhow!("Invalid pinned request"))).boxed();
+            }
+            // A pooled connection could have been opened before the address check.
+            match Self::builder(None)
+                .no_proxy()
+                .dns_resolver(std::sync::Arc::new(dns.clone()))
+                .use_preconfigured_tls(http_client_tls::tls_config())
+                .build()
+            {
+                Ok(client) => client,
+                Err(error) => return futures::future::ready(Err(error.into())).boxed(),
+            }
+        } else {
+            self.client.clone()
+        };
+        let mut request_builder = client.request(parts.method, parts.uri.to_string());
         request_builder = request_builder.headers(parts.headers);
         if let Some(redirect_policy) = parts.extensions.get::<RedirectPolicy>() {
             request_builder = request_builder.redirect_policy(match redirect_policy {
@@ -342,10 +384,58 @@ mod tests {
 
     use futures::AsyncReadExt as _;
     use http_client::{
-        AsyncBody, HttpClient, HttpRequestExt as _, Method, Request as HttpRequest, Url,
+        AsyncBody, HttpClient, HttpRequestExt as _, Method, RedirectPolicy, Request as HttpRequest,
+        Url,
     };
 
-    use crate::ReqwestClient;
+    use crate::{PinnedDns, ReqwestClient};
+
+    #[test]
+    fn pinned_requests_keep_the_http_host_and_never_fall_back_to_dns() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let host = "image.invalid";
+        let request = |domain: &str, policy| {
+            HttpRequest::get(format!("http://{domain}:{}/photo", address.port()))
+                .follow_redirects(policy)
+                .extension(PinnedDns {
+                    host: host.into(),
+                    addresses: vec![address],
+                })
+                .timeout(Duration::from_secs(3))
+                .body(AsyncBody::default())
+        };
+        let client = ReqwestClient::new();
+        let send = |client: &ReqwestClient, domain, policy| {
+            futures::executor::block_on(client.send(request(domain, policy).expect("request")))
+        };
+        assert!(send(&client, "other.invalid", RedirectPolicy::NoFollow).is_err());
+        assert!(send(&client, host, RedirectPolicy::FollowAll).is_err());
+        let proxied =
+            ReqwestClient::proxy_and_user_agent(Some(Url::parse("http://127.0.0.1:0")?), "test")?;
+        assert!(send(&proxied, host, RedirectPolicy::NoFollow).is_err());
+        let server = std::thread::spawn(move || -> std::io::Result<String> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut reader = BufReader::new(&mut stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") && reader.read_line(&mut headers)? > 0 {}
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?;
+            Ok(headers)
+        });
+        assert!(
+            send(&client, host, RedirectPolicy::NoFollow)?
+                .status()
+                .is_success()
+        );
+        let headers = server.join().expect("loopback server")?;
+        assert!(
+            headers
+                .to_lowercase()
+                .contains(&format!("host: {host}:{}", address.port()))
+        );
+        Ok(())
+    }
 
     /// Regression test: `StreamReader::poll_next` used to drop the reader it
     /// `take()`s whenever the reader returned `Poll::Pending`, so the next

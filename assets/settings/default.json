@@ -1464,6 +1464,9 @@
     //
     // Default: false
     "show_turn_stats": false,
+    // Automatically preview public HTTPS images in new replies in trusted local projects.
+    // The image host can see your IP address.
+    "auto_load_images": true,
     // Whether to show the merge conflict indicator in the status bar
     // that offers to resolve conflicts using the agent.
     //

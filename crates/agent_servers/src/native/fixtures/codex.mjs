@@ -19,7 +19,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const reply = result => send({ id, result });
   if (method === "initialize") {
     assert.equal(params.clientInfo.name, "luma");
-    assert.equal(params.capabilities.experimentalApi, false);
+    assert.equal(params.capabilities.experimentalApi, scenario !== "login-only");
+    assert.equal(params.capabilities.requestAttestation, false);
     reply({ userAgent: "luma/0.177.3 fixture" });
     continue;
   }
@@ -100,6 +101,13 @@ for await (const line of createInterface({ input: process.stdin })) {
         notify("turn/completed", {turn:{id:turnId,status:"completed"}});
         break;
       }
+      if (scenario.startsWith("restore-")) {
+        reply({thread:{id:params.threadId,cwd,modelProvider:"openai",
+          model:scenario==="restore-missing"?"removed":"fixture",
+          reasoningEffort:scenario==="restore-invalid"?"extra":"high",
+          approvalsReviewer:"auto_review",sandbox:{type:"dangerFullAccess"},serviceTier:"fast"}});
+        break;
+      }
       reply({ thread: { id: params.threadId, cwd: scenario === "foreign" ? "/" : cwd, modelProvider: "openai" } });
       break;
     case "thread/start":
@@ -109,6 +117,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.equal(params.cwd, cwd);
       assert.equal(params.approvalPolicy, "on-request");
       assert.equal(params.sandbox, "read-only");
+      if (scenario.startsWith("restore-")) {
+        assert.equal(params.approvalsReviewer,"user");
+        assert.equal(params.model,scenario==="restore-missing"?undefined:"fixture");
+        assert.deepEqual(params.config,scenario==="restore-valid"?{model_reasoning_effort:"high"}:undefined);
+        assert.equal(params.serviceTier,undefined);
+      }
       if (method === "thread/fork") threadId = "fork-2";
       const turns = method === "thread/start" ? [] : [{ status: "completed", items: [
         { id: "user", type: "userMessage", content: [{type:"text", text:"before"}] },
@@ -123,6 +137,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           ]}});
       }
       reply({ thread:{ id:threadId, cwd, modelProvider:"openai", turns }, model:"fixture", cwd,
+        ...(scenario.startsWith("restore-") ? {reasoningEffort:params.config?.model_reasoning_effort ?? "medium"} : {}),
         ...(scenario === "paged-media" ? {turnsBackwardsCursor:"older"} : {}),
         modelProvider:scenario === "reroute" ? "other" : "openai", approvalPolicy: "on-request",
         sandbox: { type:"readOnly",networkAccess: false }, approvalsReviewer:"user" });
@@ -131,6 +146,19 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "turn/start": {
       assert.equal(params.threadId, threadId);
       assert.equal(params.approvalsReviewer, "user");
+      if (scenario === "reject-once") {
+        turn++;
+        if (turn === 1) {
+          assert.equal(params.input[0].text, "question");
+          send({id,error:{code:-32600,message:"unsafe server details"}});
+          break;
+        }
+        assert.equal(turn, 2);
+        assert.equal(params.input[0].text,"corrected");
+        reply({turn:{id:"second",status:"inProgress"}});
+        notify("turn/completed",{turn:{id:"second",status:"completed"}});
+        break;
+      }
       if (scenario === "delayed-stop") {
         turnId = "turn-" + ++turn;
         assert.equal(params.input[0].text, turn===1 ? "question" : "followup");

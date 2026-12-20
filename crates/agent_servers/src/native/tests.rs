@@ -85,6 +85,92 @@ fn codex_checks_authentication_workspace_provider_and_replay() -> Result<()> {
 }
 
 #[test]
+fn login_does_not_request_session_capabilities() -> Result<()> {
+    smol::block_on(async {
+        let mut wire = wire::Wire::spawn(launch("login-only")?)?;
+        codex::initialize_login(&mut wire, "test").await?;
+        wire.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn native_resume_keeps_history_model_and_only_supported_effort() -> Result<()> {
+    smol::block_on(async {
+        for (scenario, fork) in [
+            ("restore-valid", false),
+            ("restore-valid", true),
+            ("restore-missing", false),
+            ("restore-invalid", false),
+        ] {
+            let (_driver, info) = open(scenario, true, fork).await?;
+            assert_eq!(info.model.as_deref(), Some("fixture"));
+            let valid = scenario == "restore-valid";
+            assert_eq!(
+                info.effort.as_deref(),
+                Some(if valid { "high" } else { "medium" })
+            );
+            assert_eq!(
+                info.history
+                    .iter()
+                    .any(|event| matches!(event, Event::Extension { .. })),
+                !valid
+            );
+            let config = Config::new(NativeProvider::Codex, info);
+            let input = serde_json::to_value(prompt(&config)?)?;
+            assert_eq!(input["permissionMode"], "read-only");
+            assert_eq!(input["fast"], false);
+            assert_eq!(input["model"], "fixture");
+            assert_eq!(input["effort"], if valid { "high" } else { "medium" });
+        }
+        Ok(())
+    })
+}
+
+#[gpui::test]
+async fn native_resume_rejected_turn_keeps_session_and_allows_corrected_input(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (project, dirs, trust) = trusted_fixture_project(cx).await;
+    let (driver, info) = open("reject-once", true, false).await.expect("driver");
+    let provider = NativeProvider::Codex;
+    let connection = Rc::new(Connection {
+        provider,
+        auth: Vec::new(),
+        project: project.downgrade(),
+        sessions: RefCell::default(),
+        opening: Rc::default(),
+        closed: Cell::new(false),
+    });
+    let id = provider.session_key(&info.session_id).expect("key");
+    let thread = cx
+        .update(|cx| connection.attach(project, dirs, None, id.clone(), trust, driver, info, cx))
+        .expect("attach");
+    let rejected = thread
+        .update(cx, |thread, cx| thread.send_raw("question", cx))
+        .await;
+    let error = rejected.expect_err("request rejected").to_string();
+    assert!(error.contains("-32600") && !error.contains("unsafe server details"));
+    cx.run_until_parked();
+    thread.read_with(cx, |thread, _| {
+        assert!(!thread.is_observation_closed());
+        assert_eq!(thread.status(), acp_thread::ThreadStatus::Idle);
+    });
+    let next = thread
+        .update(cx, |thread, cx| thread.send_raw("corrected", cx))
+        .await;
+    assert_eq!(
+        next.expect("continued on the same connection")
+            .expect("receipt")
+            .stop_reason,
+        v1::StopReason::EndTurn
+    );
+    cx.update(|cx| connection.close_session(&id, cx))
+        .await
+        .expect("close");
+}
+
+#[test]
 fn capabilities_follow_the_selected_model() -> Result<()> {
     smol::block_on(async {
         let (_driver, info) = open("models", false, false).await?;

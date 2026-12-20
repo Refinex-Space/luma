@@ -2017,6 +2017,7 @@ fn native_runtime_fixture() -> Result<()> {
     let details = cwd.ends_with("inspector");
     let gallery = cwd.ends_with("gallery");
     let mut turns = 0;
+    let mut resumed = false;
     let mut pending_steer = None;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
@@ -2077,12 +2078,17 @@ fn native_runtime_fixture() -> Result<()> {
             }
             "skills/list" => json!({"data":[{"cwd":cwd,"skills":[]}]}),
             "thread/read" if gallery => {
-                json!({"thread":{"id":"sample","cwd":cwd,"modelProvider":"openai","status":{"type":"idle"}}})
+                json!({"thread":{"id":"sample","cwd":cwd,"modelProvider":"openai","model":"test-model","reasoningEffort":"high","status":{"type":"idle"}}})
             }
             "thread/start" | "thread/resume" => {
                 let mut thread = json!({"id":"sample","cwd":cwd,"modelProvider":"openai"});
                 if method == "thread/resume" {
                     anyhow::ensure!(gallery && request["params"]["threadId"] == "sample");
+                    anyhow::ensure!(request["params"]["model"] == "test-model");
+                    anyhow::ensure!(
+                        request["params"]["config"]["model_reasoning_effort"] == "high"
+                    );
+                    resumed = true;
                     let data = visual_attachment()?;
                     thread["turns"] = json!([
                         {"id":"turn-1","status":"completed","itemsView":"full","items":[
@@ -2103,7 +2109,7 @@ fn native_runtime_fixture() -> Result<()> {
                     "model":"test-model",
                     "modelProvider":"openai",
                     "cwd":cwd,
-                    "reasoningEffort":"medium",
+                    "reasoningEffort":if gallery { "high" } else { "medium" },
                     "approvalsReviewer":"user",
                     "approvalPolicy":"on-request",
                     "sandbox":{"type":"readOnly","networkAccess":false}
@@ -2113,7 +2119,16 @@ fn native_runtime_fixture() -> Result<()> {
                 turns += 1;
                 anyhow::ensure!(request["params"]["approvalsReviewer"] == "user");
                 anyhow::ensure!(request["params"]["sandboxPolicy"]["type"] == "readOnly");
-                let turn_id = format!("turn-{turns}");
+                anyhow::ensure!(request["params"]["effort"] == "high");
+                anyhow::ensure!(request["params"]["model"] == "test-model");
+                if resumed && turns == 1 {
+                    println!(
+                        "{}",
+                        json!({"id":id,"error":{"code":-32600,"message":"fixture rejection"}})
+                    );
+                    continue;
+                }
+                let turn_id = format!("turn-{}", if resumed { turns + 2 } else { turns });
                 println!(
                     "{}",
                     json!({"id":id,"result":{"turn":{"id":turn_id,"status":"inProgress"}}})
@@ -2122,7 +2137,12 @@ fn native_runtime_fixture() -> Result<()> {
                     json!({"type":"agentMessage","id":format!("answer-{turns}"),"phase":"final_answer",
                     "text":if turns==1 {"这是 Luma 的图标。"} else {"这是你要查看的图片。"}}),
                 ];
-                if turns == 2 {
+                if resumed {
+                    items = vec![
+                        json!({"type":"agentMessage","id":"remote","phase":"final_answer",
+                        "text":"![示例图片](https://192.0.2.1/icon.png)\n\n![示例一](https://192.0.2.1/text.jpg)\n\n![示例二](https://192.0.2.1/gone.jpg)"}),
+                    ];
+                } else if turns == 2 {
                     items.push(json!({"type":"imageGeneration","id":"picture","status":"completed","result":visual_attachment()?}));
                 }
                 for item in items {
@@ -2383,6 +2403,7 @@ fn run_native_runtime_preview(
         return cleanup_sidebar_test_window(handle, cx);
     }
     if gallery {
+        cx.update(|cx| cx.set_global(client::LocalProxy::default()));
         let view = cx
             .read(|cx| panel.read(cx).active_thread_view(cx))
             .context("native draft")?;
@@ -2524,6 +2545,64 @@ fn run_native_runtime_preview(
             "restored image did not open"
         );
         cx.simulate_keystrokes(handle.into(), "escape");
+        let restored = cx
+            .read(|cx| panel.read(cx).active_thread_view(cx))
+            .context("reopened native view")?;
+        let restored_thread = cx.read(|cx| restored.read(cx).thread.clone());
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        cx.update(|cx| {
+            let requests = requests.clone();
+            cx.set_http_client(http_client::FakeHttpClient::create(move |request| {
+                let requests = requests.clone();
+                async move {
+                    let response = http_client::Response::builder();
+                    if request.uri().host() != Some("192.0.2.1") {
+                        return Ok(response
+                            .status(404)
+                            .body(http_client::AsyncBody::default())?);
+                    }
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(match request.uri().path() {
+                        "/icon.png" => {
+                            use base64::Engine as _;
+                            response.status(200).body(
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(visual_attachment()?)?
+                                    .into(),
+                            )?
+                        }
+                        "/text.jpg" => response.status(200).body("plain text".into())?,
+                        _ => response.status(404).body("not found".into())?,
+                    })
+                }
+            }));
+        });
+        for (label, message) in [("refused", "查看图片"), ("reply-images", "请展示图片。")]
+        {
+            cx.update_window(handle.into(), |_, window, cx| {
+                restored.update(cx, |view, cx| {
+                    view.message_editor
+                        .update(cx, |editor, cx| editor.set_text(message, window, cx));
+                    view.send(window, cx);
+                })
+            })?;
+            settle(cx, &|cx| {
+                let current = restored_thread.read(cx);
+                current.status() == acp_thread::ThreadStatus::Idle
+                    && if label == "refused" {
+                        current.had_error()
+                    } else {
+                        requests.load(std::sync::atomic::Ordering::SeqCst) >= 3
+                    }
+            })?;
+            capture(label, cx)?;
+            anyhow::ensure!(
+                cx.read(
+                    |cx| panel.read(cx).active_agent_thread(cx) == Some(restored_thread.clone())
+                )
+            );
+        }
+        anyhow::ensure!(requests.load(std::sync::atomic::Ordering::SeqCst) == 3);
         return cleanup_sidebar_test_window(handle, cx);
     }
     if details {

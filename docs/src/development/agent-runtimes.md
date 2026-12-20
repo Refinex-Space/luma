@@ -22,7 +22,9 @@ The project and workspace own Git worktrees, notifications, sidebar activity and
 
 ### Codex {#codex}
 
-The driver launches `codex app-server --listen stdio://`. It sends `initialize` with the stable client name `luma`, title and app version, waits for the response, then sends `initialized`. No experimental token exchange is enabled. See [App Server](https://developers.openai.com/codex/app-server) and [Codex authentication](https://developers.openai.com/codex/auth).
+The driver launches `codex app-server --listen stdio://`. It sends `initialize` with the stable client name `luma`, title and app version, waits for the response, then sends `initialized`. Session connections declare `experimentalApi` because the granular approval policy for full access requires it. The dedicated sign-in process leaves this flag off. Neither path requests token sharing. See [App Server](https://developers.openai.com/codex/app-server) and [Codex authentication](https://developers.openai.com/codex/auth).
+
+An explicit `modelProvider` can override the saved selection on resume. The driver reads the thread before resuming or forking, validates the provider, directory and ID, and checks the stored model and effort against `model/list`. It passes only `model` and `config.model_reasoning_effort` from that selection. The server response determines the displayed settings. An RPC refusal of `turn/start` or `thread/compact/start` reaches the composer with the method and error code. Luma never resends the prompt automatically.
 
 `account/read` must return a ChatGPT identity. The driver checks the identity again before each turn and steering request. An explicit change of authentication mode stops the session. When the user chooses sign-in, `account/login/start` requests managed ChatGPT authentication. Luma checks the HTTPS origin, opens the browser and waits for the matching `loginId`. Codex owns OAuth, credential storage and renewal. Cancelling the login drops its dedicated process. Closing a session leaves the shared Codex account signed in.
 
@@ -66,6 +68,8 @@ The SDK host assigns a fresh request ID to each approval and question. `approve`
 
 `media.rs` validates inline raster data against the MIME type and dimensions on a worker. The Codex driver projects each page before fetching the next. The limits cover encoded bytes, dimensions and the combined pixels of animation frames. It never resolves history paths through the local filesystem. The conversation and Markdown preview reuse the workspace image inspector.
 
+Only new assistant message bodies can initiate automatic Markdown image requests. The renderer checks project trust, the user preference and proxy settings, and limits requests to HTTPS raster links without a query or fragment. Direct requests use the validated DNS answers for the actual connection, preserve the original TLS hostname and allow only same-origin redirects. Failed requests require an explicit retry. Keep file references, tool output and history replay outside this automatic download path.
+
 `domain.rs` maps model-specific capabilities, messages, tool calls, file changes, approvals, usage and extensions. A recent event window is scoped to a process instance and limited to 512 frames and 2 MiB. It excludes account exchanges, strips sensitive fields and limits OpenCode data to the projected event and native correlation metadata. Free text can contain private work. Never log, persist, export or hand off the window.
 
 The existing SQLite `sidebar_threads` table stores thread metadata. The native session key includes the provider, a format version and its opaque session ID. The driver validates the key and the original project on recovery. The provider supplies the transcript. Existing ACP and Luma keys are unchanged. Returning to an older build leaves native sessions in the provider store. Use a build that understands the native keys to reopen them.
@@ -103,7 +107,7 @@ cp crates/agent_servers/src/native/*.mjs "$work/"
 )
 ```
 
-On macOS, install the native Codex CLI and run the following check to exercise two turns through Luma’s actual transport with a local Responses fixture and a synchronous Stop hook. The test uses a temporary Codex home and restricts network access to its loopback server. It requires `/usr/bin/sandbox-exec`.
+On macOS, install the native Codex CLI and run the following check to exercise two turns through Luma’s actual transport with a local Responses fixture and a synchronous Stop hook. The first request exercises the granular full-access policy and the second switches back to read-only. The fixture returns only text. An outer `/usr/bin/sandbox-exec` sandbox restricts writes to the temporary directory and limits network access to the loopback server.
 
 ```sh
 cargo test --locked -p agent_servers --features e2e --lib codex_finishes_two_turns_with_real_stop_hooks

@@ -3694,6 +3694,8 @@ Show Thread History	显示会话历史
 Show Title Bar	显示标题栏
 Show Tree View	显示树形视图
 Show Turn Stats	显示轮次统计
+Auto-Load Reply Images	自动加载回复中的图片
+Preview public HTTPS images in new replies in trusted local projects. Image hosts can see your IP address.	在受信任的本地项目中，自动预览新回复里的公开 HTTPS 图片。图片网站可看到你的 IP 地址。
 Show Type Hints	显示类型提示
 Show User Menu	显示用户菜单
 Show User Picture	显示用户头像
@@ -5888,6 +5890,11 @@ Image unavailable	图片不可用
 Image source blocked	已阻止访问该图片来源
 Project image unavailable	项目图片不可用
 Could not download image	无法下载图片
+Image not found (HTTP 404)	图片地址不存在（HTTP 404）
+The site did not return an image	网站返回的内容不是图片
+Codex declined this request. Check the model, reasoning effort and permissions before retrying.	Codex 拒绝了本次请求。请检查模型、推理强度和权限后重试。
+Codex declined to compact this thread.	Codex 拒绝了本次上下文压缩请求。
+Codex could not restore the saved model or reasoning effort. Check the current selection before sending.	Codex 未能恢复原模型或推理强度。发送前请核对当前选择。
 Image exceeds the preview size limit	图片超出预览大小限制
 Invalid or unsupported image	图片已损坏或格式不受支持
 Load image	加载图片

@@ -499,7 +499,7 @@ pub(super) fn login(project: WeakEntity<Project>, cx: &mut App) -> gpui::Task<Re
                         let launch =
                             prepare(NativeProvider::Codex, cwd.canonicalize()?, None, executor)?;
                         let mut wire = super::wire::Wire::spawn(launch)?;
-                        super::codex::initialize(&mut wire, &version).await?;
+                        super::codex::initialize_login(&mut wire, &version).await?;
                         let result = wire
                             .call("account/login/start", serde_json::json!({"type":"chatgpt"}))
                             .await?;

@@ -244,6 +244,29 @@ impl Driver {
                         })
                     }
                     Err(error) => {
+                        // An explicit RPC refusal leaves the server connected. A timeout,
+                        // identity change or malformed reply cannot be treated the same way.
+                        if self.account.is_some()
+                            && let Some(rejection) = error.downcast_ref::<super::wire::Rejection>()
+                            && matches!(rejection.method, "turn/start" | "thread/compact/start")
+                        {
+                            let message = match rejection.method {
+                                "thread/compact/start" => {
+                                    ui::t("Codex declined to compact this thread.")
+                                }
+                                _ => ui::t(
+                                    "Codex declined this request. Check the model, reasoning effort and permissions before retrying.",
+                                ),
+                            };
+                            return send(
+                                updates,
+                                Update::Rejected(
+                                    reply,
+                                    anyhow!("{message} ({} {})", rejection.method, rejection.code),
+                                ),
+                            )
+                            .await;
+                        }
                         send(updates, Update::Settled(reply, Err(error))).await?;
                         bail!("Native turn could not start");
                     }

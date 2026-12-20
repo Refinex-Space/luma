@@ -4116,6 +4116,7 @@ impl ConversationView {
             &self.workspace,
             &self.code_span_resolver,
             &self.images,
+            None,
         )
     }
 
@@ -5034,6 +5035,7 @@ fn render_agent_markdown(
     workspace: &WeakEntity<Workspace>,
     code_span_resolver: &AgentCodeSpanResolver,
     images: &images::ImageCache,
+    reply_index: Option<usize>,
 ) -> MarkdownElement {
     let workspace = workspace.clone();
     let resolver = code_span_resolver.clone();
@@ -5043,7 +5045,7 @@ fn render_agent_markdown(
             wrap_button_visibility: markdown::WrapButtonVisibility::VisibleOnHover,
             border: false,
         })
-        .image_renderer(images.renderer(&workspace))
+        .image_renderer(images.renderer(&workspace, reply_index))
         .on_image_click({
             let workspace = workspace.clone();
             move |source, title, window, cx| {
@@ -15189,6 +15191,198 @@ pub(crate) mod tests {
         assert!(cx.opened_url().is_none());
         assert!(cx.debug_bounds("inspector-viewport").is_none());
         assert!(cx.debug_bounds("agent-load-image").is_none());
+    }
+
+    fn init_reply_image_test(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            project::trusted_worktrees::init(Default::default(), cx);
+            cx.set_global(client::LocalProxy::default());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_reply_auto_shows_public_image_once_without_opening(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_reply_image_test(cx);
+        let connection = StubAgentConnection::new();
+        let photo = "![Photo](https://192.0.2.1/view.jpg)";
+        connection.set_next_prompt_updates(vec![
+            acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                "![](https://192.0.2.1/thought.jpg)".into(),
+            )),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                format!("{photo}\n\n{photo}").into(),
+            )),
+        ]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |request| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(request.uri().path(), "/view.jpg");
+                    for header in ["authorization", "cookie", "referer"] {
+                        assert!(!request.headers().contains_key(header));
+                    }
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    image::DynamicImage::new_rgb8(32, 32)
+                        .write_to(&mut png, image::ImageFormat::Png)?;
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/octet-stream")
+                        .body(png.into_inner().into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| cx.set_http_client(client));
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        let image = cx
+            .debug_bounds("agent-inline-image")
+            .expect("automatically loaded thumbnail");
+        cx.simulate_click(image.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("click opens the cached image");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_failed_auto_preview_does_not_retry_on_rerender(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_reply_image_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(
+                "![](https://192.0.2.1/gone.jpg)\n\n![](https://192.0.2.1/empty.jpg)".into(),
+            ),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |request| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(http_client::Response::builder()
+                        .status(if request.uri().path() == "/gone.jpg" {
+                            404
+                        } else {
+                            200
+                        })
+                        .body("not an image".into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| cx.set_http_client(client));
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        cx.debug_bounds("agent-retry-image").expect("manual retry");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(cx.opened_url().is_none());
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_opt_out_and_proxy_keep_image_loading_manual(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_reply_image_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("![](https://192.0.2.1/photo.jpg)".into()),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(http_client::Response::builder()
+                        .status(404)
+                        .body("".into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| {
+            cx.set_http_client(client);
+            AgentSettings::override_global(
+                AgentSettings {
+                    auto_load_images: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        cx.update(|window, cx| {
+            cx.set_global(client::LocalProxy {
+                https: Some(url::Url::parse("http://127.0.0.1:8080").expect("proxy")),
+                http: None,
+            });
+            AgentSettings::override_global(
+                AgentSettings {
+                    auto_load_images: true,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        cx.update(|window, cx| {
+            cx.set_global(client::LocalProxy {
+                https: None,
+                http: Some(url::Url::parse("http://127.0.0.1:8080").expect("proxy")),
+            });
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        cx.update(|window, cx| {
+            cx.remove_global::<client::LocalProxy>();
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        cx.update(|window, cx| {
+            cx.set_global(client::LocalProxy::default());
+            cx.remove_global::<project::trusted_worktrees::TrustedWorktrees>();
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
     }
 
     #[gpui::test]

@@ -201,7 +201,10 @@ impl Wire {
                     }
                     ensure!(frame["id"] == id, "Mismatched reply to {method}");
                     if let Some(error) = frame.get("error") {
-                        let code = error["code"].as_i64().unwrap_or_default();
+                        let code = error["code"]
+                            .as_i64()
+                            .context("Malformed native error reply")?;
+                        ensure!(frame.get("result").is_none(), "Ambiguous native reply");
                         bail!(Rejection { method, code });
                     }
                     ensure!(frame.get("result").is_some(), "Missing result for {method}");
