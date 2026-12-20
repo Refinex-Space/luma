@@ -179,6 +179,32 @@ fn direct_connection(cx: &App) -> bool {
             .is_some_and(|proxy| proxy.https.is_none() && proxy.http.is_none())
 }
 
+fn confirmed_image_proxy(url: &Url, cx: &App) -> bool {
+    let Some(settings) = cx.try_global::<client::LocalProxy>() else {
+        return false;
+    };
+    let Some(proxy) = settings.https.as_ref() else {
+        return false;
+    };
+    // Use the application's existing HTTPS route. Unknown or excluded
+    // destinations must not silently become unpinned direct downloads.
+    cx.http_client().proxy() == Some(proxy)
+        && proxy_covers_image(proxy, url, http_client::read_no_proxy_from_env().as_deref())
+}
+
+fn proxy_covers_image(proxy: &Url, url: &Url, exclusions: Option<&str>) -> bool {
+    let Some(exclusions) = exclusions.filter(|list| !list.trim().is_empty()) else {
+        return true;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // If the proxy protocol cannot be matched against its bypass list,
+    // leave the existing manual action available.
+    http_proxy::UpstreamProxy::parse(Some(proxy.as_str()), Some(exclusions))
+        .is_ok_and(|route| route.is_some_and(|route| !route.bypasses(host, 443)))
+}
+
 fn automatic_image_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.query().is_none()
@@ -515,7 +541,7 @@ impl AgentImage {
             && self.image.interactive
             && AgentSettings::get_global(cx).auto_load_images
             && automatic_image_url(url)
-            && direct_connection(cx)
+            && (direct_connection(cx) || confirmed_image_proxy(url, cx))
             && TrustedWorktrees::try_get_global(cx).is_some()
             && self.workspace.upgrade().is_some_and(|workspace| {
                 let project = workspace.read(cx).project().read(cx);
@@ -649,6 +675,21 @@ fn error_label(error: ImageError) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_image_proxy_honors_exclusions_without_direct_fallback() {
+        let proxy = Url::parse("http://127.0.0.1:8080").expect("proxy");
+        let image = Url::parse("https://cdn.example.com/photo.png").expect("photo");
+        assert!(proxy_covers_image(&proxy, &image, None));
+        assert!(proxy_covers_image(
+            &proxy,
+            &image,
+            Some("localhost,127.0.0.0/8")
+        ));
+        for excluded in ["*", "example.com", ".example.com", "cdn.example.com"] {
+            assert!(!proxy_covers_image(&proxy, &image, Some(excluded)));
+        }
+    }
 
     #[test]
     fn agent_image_automatic_requests_exclude_sensitive_or_unsupported_links() {

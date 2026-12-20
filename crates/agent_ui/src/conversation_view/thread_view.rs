@@ -81,6 +81,16 @@ pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
 /// only appears for submissions that stay unsettled long enough to be worth reporting.
 pub(crate) const UNSETTLED_SUBMISSION_REVEAL_DELAY: Duration = Duration::from_secs(1);
 
+const WORKSPACE_COLUMN_WIDTH: f32 = 788.;
+
+fn workspace_column(column: Div) -> Div {
+    column
+        .w_full()
+        .min_w_0()
+        .max_w(px(WORKSPACE_COLUMN_WIDTH))
+        .mx_auto()
+}
+
 const DATA_RETENTION_LEARN_MORE_URL: &str = "https://support.claude.com/en/articles/15425996-data-retention-practices-for-mythos-class-models";
 
 pub(super) struct ThreadRecovery {
@@ -6034,6 +6044,7 @@ impl ThreadView {
     ) -> AnyElement {
         if self.is_subagent() {
             return h_flex()
+                .when(self.in_agent_workspace(cx), workspace_column)
                 .px_2()
                 .py_1()
                 .children(
@@ -6262,6 +6273,7 @@ impl ThreadView {
             );
 
         h_flex()
+            .when(agent_workspace, workspace_column)
             .debug_selector(|| "agent-composer".into())
             .w_full()
             .min_w_0()
@@ -7916,6 +7928,17 @@ impl ThreadView {
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         self.sync_activity(cx);
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        // The viewport includes the margins so the scrollbar and wheel hit area
+        // reach the pane edge. Only the rows share the composer's width limit.
+        let max_content_width = if self.in_agent_workspace(cx) {
+            Some(
+                max_content_width
+                    .unwrap_or(px(WORKSPACE_COLUMN_WIDTH))
+                    .min(px(WORKSPACE_COLUMN_WIDTH)),
+            )
+        } else {
+            max_content_width
+        };
         let viewport = self.list_state.viewport_bounds().size.width;
         let content_width = max_content_width.map_or(viewport, |limit| limit.min(viewport));
         let centered_container = move |content: AnyElement| {
@@ -15094,6 +15117,7 @@ impl ThreadView {
         let list_state = self.list_state.clone();
         let agent_workspace = self.in_agent_workspace(cx);
         self.update_workspace_placeholder(agent_workspace, has_messages, window, cx);
+        let wide_transcript = agent_workspace && has_messages;
         let centered_draft = agent_workspace
             && !has_messages
             && !self.is_subagent()
@@ -15469,13 +15493,22 @@ impl ThreadView {
                         v_flex()
                             .size_full()
                             .min_h_0()
-                            .when(agent_workspace, |content| content.mx_auto().max_w(px(788.)))
-                            .children(self.render_subagent_titlebar(cx))
+                            .when(agent_workspace && !has_messages, workspace_column)
+                            .children(
+                                self.render_subagent_titlebar(cx)
+                                    .map(|header| header.when(wide_transcript, workspace_column)),
+                            )
                             .when_some(
                                 self.thread_search_visible
                                     .then(|| self.thread_search_bar.clone())
                                     .flatten(),
-                                |this, bar| this.child(bar),
+                                |this, bar| {
+                                    if wide_transcript {
+                                        this.child(workspace_column(div()).child(bar))
+                                    } else {
+                                        this.child(bar)
+                                    }
+                                },
                             )
                             .child(conversation)
                             .when(centered_draft, |this| {
@@ -15487,40 +15520,57 @@ impl ThreadView {
                                     ))
                                 })
                             })
-                            .when(details_width.is_none(), |panel| {
-                                panel.children(self.render_session_details(None, window, cx))
+                            .map(|area| {
+                                let controls = |panel: Div| {
+                                    panel
+                                        .when(details_width.is_none(), |panel| {
+                                            panel.children(
+                                                self.render_session_details(None, window, cx),
+                                            )
+                                        })
+                                        .children(self.render_checks(cx))
+                                        .children(self.render_work_plan(cx))
+                                        .children(self.render_multi_root_callout(cx))
+                                        .children(self.render_activity_bar(window, cx))
+                                        .when_some(
+                                            self.render_recoverable_submissions(cx),
+                                            |this, submissions| this.child(submissions),
+                                        )
+                                        .when_some(
+                                            self.render_session_notices(cx),
+                                            |this, notices| this.child(notices),
+                                        )
+                                        .when(self.show_external_source_prompt_warning, |this| {
+                                            this.child(
+                                                self.render_external_source_prompt_warning(cx),
+                                            )
+                                        })
+                                        .when(self.show_codex_windows_warning, |this| {
+                                            this.child(self.render_codex_windows_warning(cx))
+                                        })
+                                        .children(self.render_skill_loading_issues(cx))
+                                        .children(self.render_thread_retry_status_callout(cx))
+                                        .children(self.render_thread_error(window, cx))
+                                        .when_some(
+                                            match has_messages {
+                                                true => None,
+                                                false => self.new_server_version_available.clone(),
+                                            },
+                                            |this, version| {
+                                                this.child(
+                                                    self.render_new_version_callout(&version, cx),
+                                                )
+                                            },
+                                        )
+                                        .children(self.render_token_limit_callout(cx))
+                                        .children(self.render_request_elicitations(cx))
+                                };
+                                if wide_transcript {
+                                    area.child(workspace_column(v_flex()).min_h_0().map(controls))
+                                } else {
+                                    area.map(controls)
+                                }
                             })
-                            .children(self.render_checks(cx))
-                            .children(self.render_work_plan(cx))
-                            .children(self.render_multi_root_callout(cx))
-                            .children(self.render_activity_bar(window, cx))
-                            .when_some(
-                                self.render_recoverable_submissions(cx),
-                                |this, submissions| this.child(submissions),
-                            )
-                            .when_some(self.render_session_notices(cx), |this, notices| {
-                                this.child(notices)
-                            })
-                            .when(self.show_external_source_prompt_warning, |this| {
-                                this.child(self.render_external_source_prompt_warning(cx))
-                            })
-                            .when(self.show_codex_windows_warning, |this| {
-                                this.child(self.render_codex_windows_warning(cx))
-                            })
-                            .children(self.render_skill_loading_issues(cx))
-                            .children(self.render_thread_retry_status_callout(cx))
-                            .children(self.render_thread_error(window, cx))
-                            .when_some(
-                                match has_messages {
-                                    true => None,
-                                    false => self.new_server_version_available.clone(),
-                                },
-                                |this, version| {
-                                    this.child(self.render_new_version_callout(&version, cx))
-                                },
-                            )
-                            .children(self.render_token_limit_callout(cx))
-                            .children(self.render_request_elicitations(cx))
                             .child(self.render_message_editor(window, cx))
                             .when(centered_draft, |this| {
                                 this.when(

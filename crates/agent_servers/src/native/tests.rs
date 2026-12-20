@@ -1243,6 +1243,35 @@ async fn codex_replay_retains_image_blocks_and_never_prints_the_payload(
 }
 
 #[test]
+fn codex_image_view_is_a_single_read_per_item_even_when_replayed() -> Result<()> {
+    let mut projection = codex::Projection::default();
+    let item = json!({"item":{"type":"imageView","id":"view-1","path":"/private/hidden.png"}});
+    for (method, expected) in [("item/started", "running"), ("item/completed", "completed")] {
+        let event = projection.notification(method, &item)?;
+        assert!(
+            matches!(event, Some(Event::Tool { id, title, kind, status, path:None, output:None, .. })
+            if id=="view-1" && title==ui::t("Inspect image") && kind=="read" && status==expected)
+        );
+    }
+    assert!(projection.notification("item/completed", &item)?.is_none());
+    let failed = projection.notification(
+        "item/completed",
+        &json!({"item":{
+            "type":"imageView","id":"view-2","status":"failed"
+        }}),
+    )?;
+    assert!(matches!(failed, Some(Event::Tool { status,.. }) if status=="failed"));
+    smol::block_on(async {
+        let (driver, info) = open("view-history", true, false).await?;
+        assert!(matches!(&info.history[..], [Event::User {..},
+            Event::Tool{kind, status, path:None, ..}, Event::Text{..}]
+            if kind=="read" && status=="completed"));
+        driver.shutdown().await;
+        Ok(())
+    })
+}
+
+#[test]
 fn codex_reads_image_history_in_order_across_pages() -> Result<()> {
     smol::block_on(async {
         let (driver, info) = open("paged-media", true, false).await?;

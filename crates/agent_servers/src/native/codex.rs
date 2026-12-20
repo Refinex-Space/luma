@@ -874,6 +874,9 @@ impl Projection {
                     "edit",
                 )
             }
+            // This records an inspection performed by Codex. Its path is not
+            // an attachment or permission to read the file during replay.
+            "imageView" => (ui::t("Inspect image").to_owned(), "read"),
             "imageGeneration" if done && item["status"] == "completed" => {
                 return Ok(Some(Event::Message {
                     id,

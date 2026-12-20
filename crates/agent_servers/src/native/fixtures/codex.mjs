@@ -128,6 +128,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         { id: "user", type: "userMessage", content: [{type:"text", text:"before"}] },
         { id: "message", type: "agentMessage", text:"after" }
       ] }];
+      if (scenario === "view-history") {
+        turns[0].items.splice(1,0,{type:"imageView",id:"seen",path:"/private/example.jpg"});
+      }
       if (scenario === "images") {
         const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         turns[0].items[0].content.unshift({type:"image",url:"data:image/png;base64,"+data});

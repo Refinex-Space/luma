@@ -2139,6 +2139,8 @@ fn native_runtime_fixture() -> Result<()> {
                 ];
                 if resumed {
                     items = vec![
+                        json!({"type":"imageView","id":"inspection-1","path":"/tmp/image-one.png"}),
+                        json!({"type":"imageView","id":"inspection-2","path":"/tmp/image-two.jpg"}),
                         json!({"type":"agentMessage","id":"remote","phase":"final_answer",
                         "text":"![示例图片](https://192.0.2.1/icon.png)\n\n![示例一](https://192.0.2.1/text.jpg)\n\n![示例二](https://192.0.2.1/gone.jpg)"}),
                     ];
@@ -2296,12 +2298,14 @@ fn run_native_runtime_preview(
         });
         Ok(())
     })?;
+    // Leave real space between the centered message column and the scroll track.
+    let width = if gallery { 1740. } else { 1100. };
     let handle = open_visual_window(
         cx,
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: point(px(0.), px(0.)),
-                size: size(px(1100.), px(820.)),
+                size: size(px(width), px(820.)),
             })),
             focus: false,
             show: false,
@@ -2436,13 +2440,16 @@ fn run_native_runtime_preview(
             })
         })?;
         capture("ready-to-send", cx)?;
-        click(1017., 737., cx);
+        let viewport = cx.read(|cx| view.read(cx).list_state.viewport_bounds());
+        let center = f32::from(viewport.center().x);
+        let left = f32::from(viewport.left());
+        click(center + 349., 737., cx);
         settle(cx, &|cx| {
             thread.read(cx).entries().len() >= 4
                 && thread.read(cx).status() == acp_thread::ThreadStatus::Idle
         })?;
         capture("second-turn", cx)?;
-        click(1000., 128., cx);
+        click(center + 332., 128., cx);
         capture("user-image", cx)?;
         anyhow::ensure!(
             cx.read(|cx| workspace
@@ -2452,7 +2459,7 @@ fn run_native_runtime_preview(
             "user preview missing"
         );
         cx.simulate_keystrokes(handle.into(), "escape");
-        click(392., 510., cx);
+        click(center - 276., 510., cx);
         capture("assistant-image", cx)?;
         anyhow::ensure!(
             cx.read(|cx| workspace
@@ -2462,10 +2469,10 @@ fn run_native_runtime_preview(
             "assistant preview missing"
         );
         cx.simulate_keystrokes(handle.into(), "escape");
-        click(365., 737., cx);
+        click(center - 303., 737., cx);
         capture("permissions", cx)?;
         click(655., 220., cx);
-        click(358., 58., cx);
+        click(left + 116., 58., cx);
         capture("title-menu", cx)?;
         click(655., 220., cx);
         cx.simulate_mouse_down(
@@ -2494,8 +2501,8 @@ fn run_native_runtime_preview(
             .context("missing thread id")?;
         let dirs = cx.read(|cx| thread.read(cx).work_dirs().cloned());
         click(655., 220., cx);
-        click(358., 58., cx);
-        click(417., 340., cx);
+        click(left + 116., 58., cx);
+        click(left + 175., 340., cx);
         settle(cx, &|cx| {
             panel
                 .read(cx)
@@ -2535,7 +2542,7 @@ fn run_native_runtime_preview(
         })
         .context("recover image history")?;
         capture("reopened", cx)?;
-        click(1000., 128., cx);
+        click(center + 332., 128., cx);
         capture("restored-image", cx)?;
         anyhow::ensure!(
             cx.read(|cx| workspace
@@ -2552,7 +2559,7 @@ fn run_native_runtime_preview(
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         cx.update(|cx| {
             let requests = requests.clone();
-            cx.set_http_client(http_client::FakeHttpClient::create(move |request| {
+            let client = http_client::FakeHttpClient::create(move |request| {
                 let requests = requests.clone();
                 async move {
                     let response = http_client::Response::builder();
@@ -2575,7 +2582,16 @@ fn run_native_runtime_preview(
                         _ => response.status(404).body("not found".into())?,
                     })
                 }
-            }));
+            });
+            let proxy = http_client::Url::parse("http://127.0.0.1:8080").expect("test proxy");
+            cx.set_global(client::LocalProxy {
+                http: Some(proxy.clone()),
+                https: Some(proxy.clone()),
+            });
+            cx.set_http_client(Arc::new(http_client::HttpClientWithProxy::new_url(
+                client,
+                Some(proxy),
+            )));
         });
         for (label, message) in [("refused", "查看图片"), ("reply-images", "请展示图片。")]
         {
@@ -2603,6 +2619,24 @@ fn run_native_runtime_preview(
             );
         }
         anyhow::ensure!(requests.load(std::sync::atomic::Ordering::SeqCst) == 3);
+        anyhow::ensure!(
+            cx.read(|cx| restored_thread.read(cx).notices().is_empty()),
+            "tool inspection leaked into the notice bar"
+        );
+        let viewport = cx.read(|cx| restored.read(cx).list_state.viewport_bounds());
+        anyhow::ensure!(
+            (viewport.right() - px(width)).abs() <= px(8.),
+            "unexpected scroll edge {viewport:?}"
+        );
+        cx.simulate_mouse_move(
+            handle.into(),
+            point(viewport.right() - px(3.), px(360.)),
+            None,
+            Modifiers::none(),
+        );
+        capture("wide-transcript", cx)?;
+        click(center - 308., 350., cx);
+        capture("image-inspections", cx)?;
         return cleanup_sidebar_test_window(handle, cx);
     }
     if details {

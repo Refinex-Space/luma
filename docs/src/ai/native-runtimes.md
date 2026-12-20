@@ -61,7 +61,9 @@ Select an image in a message or tool result to open it. Use **+** and **−** to
 
 In a trusted local project, Luma automatically previews public HTTPS image links in new assistant replies. The website receives a request and can see your IP address. To load these images only when you choose, turn off **Auto-Load Reply Images** under **Settings → AI → Agent Configuration** or set `agent.auto_load_images` to `false`.
 
-For links in older messages, links with query parameters and connections through a proxy, check the site and choose **Load image**. If the site returns a page instead of a picture, or the link returns HTTP 404, open the separate source link or request another image. Choose **Retry** after a temporary connection failure.
+Luma can preview images through your configured HTTPS proxy. If Luma cannot confirm the proxy route, or the site is on your proxy bypass list, choose **Load image**. Links in older messages and links with query parameters also require a click. If the site returns a page instead of a picture, or the link returns HTTP 404, open the separate source link or request another image. Choose **Retry** after a temporary connection failure.
+
+When Codex inspects an image, expand **Activity** to see the inspection. Viewing a file in a tool does not attach the file to the reply.
 
 Luma restores supported inline images from the native history. The runtime might omit the original bytes, retain only a local path or file ID, or return a file that exceeds the preview limits. Luma shows an explanation in those cases. Reopening a thread never authorizes fetching an arbitrary file from your computer.
 

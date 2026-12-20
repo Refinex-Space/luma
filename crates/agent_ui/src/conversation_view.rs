@@ -15304,6 +15304,67 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_agent_markdown_verified_proxy_loads_image_via_configured_client(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_reply_image_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("![Photo](https://192.0.2.1/Jack%2BMa.jpg)".into()),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |request| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(request.uri().path(), "/Jack%2BMa.jpg");
+                    assert!(
+                        request
+                            .extensions()
+                            .get::<reqwest_client::PinnedDns>()
+                            .is_none()
+                    );
+                    for header in ["authorization", "cookie", "referer"] {
+                        assert!(!request.headers().contains_key(header));
+                    }
+                    let mut bytes = std::io::Cursor::new(Vec::new());
+                    image::DynamicImage::new_rgb8(48, 32)
+                        .write_to(&mut bytes, image::ImageFormat::WebP)?;
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .header("content-type", "image/webp")
+                        .body(bytes.into_inner().into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| {
+            let proxy = url::Url::parse("http://127.0.0.1:8080").expect("proxy");
+            cx.set_global(client::LocalProxy {
+                http: Some(proxy.clone()),
+                https: Some(proxy.clone()),
+            });
+            cx.set_http_client(Arc::new(http_client::HttpClientWithProxy::new_url(
+                client,
+                Some(proxy),
+            )));
+        });
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        cx.debug_bounds("agent-inline-image")
+            .expect("proxied image");
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+    }
+
+    #[gpui::test]
     async fn test_agent_markdown_opt_out_and_proxy_keep_image_loading_manual(
         cx: &mut TestAppContext,
     ) {

@@ -9554,6 +9554,64 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_agent_workspace_transcript_reaches_window_edge_and_details_divider(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.simulate_resize(size(px(1960.), px(880.)));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let thread = view.read_with(&cx, |view, _| view.thread.clone());
+        thread.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_local_user_message(
+                    acp_thread::ClientUserMessageId::new(),
+                    vec!["Message".into()],
+                    cx,
+                )
+                .expect("message");
+        });
+        cx.run_until_parked();
+        for (width, details) in [(1960., false), (1960., true), (1200., true), (1200., false)] {
+            cx.simulate_resize(size(px(width), px(880.)));
+            cx.run_until_parked();
+            if cx.debug_bounds("session-details-side").is_some() != details {
+                let toggle = cx
+                    .debug_bounds("session-details-toggle")
+                    .expect("details toggle");
+                cx.simulate_click(toggle.center(), Modifiers::default());
+                cx.run_until_parked();
+            }
+            let surface = cx
+                .debug_bounds("agent-conversation-surface")
+                .expect("workspace");
+            let edge = if details {
+                cx.debug_bounds("session-details-side")
+                    .expect("details")
+                    .left()
+            } else {
+                surface.right()
+            };
+            let viewport = view.read_with(&cx, |view, _| view.list_state.viewport_bounds());
+            let composer = cx.debug_bounds("agent-composer").expect("composer");
+            let message = cx.debug_bounds("user-message-row-0").expect("message");
+            assert!(
+                (viewport.right() - edge).abs() <= px(8.),
+                "viewport {viewport:?}, expected right edge {edge:?}"
+            );
+            assert!(composer.size.width <= px(788.) && message.size.width <= px(788.));
+            assert!((composer.center().x - message.center().x).abs() <= px(1.));
+            assert!((composer.center().x - viewport.center().x).abs() <= px(1.));
+            assert!(viewport.bottom() <= composer.top() + px(1.));
+        }
+    }
+
+    #[gpui::test]
     async fn test_agent_workspace_centered_composer_and_editor_round_trip(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.simulate_resize(size(px(1440.), px(900.)));
