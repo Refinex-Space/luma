@@ -9,7 +9,7 @@ use anyhow::{Result, bail, ensure};
 use gpui::{App, Context, SharedString, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +66,7 @@ pub(super) struct Config {
     provider: NativeProvider,
     info: SessionInfo,
     pub(super) plan: RefCell<Option<String>>,
+    pub(super) prediction_submission: Cell<Option<acp_thread::SubmissionId>>,
     pub(super) permissions: SessionPermissions,
     selected: RefCell<Selection>,
     capabilities: RefCell<watch::Sender<acp::PromptCapabilities>>,
@@ -96,6 +97,7 @@ impl Config {
         let config = Self {
             provider,
             plan: RefCell::new(info.plan.take()),
+            prediction_submission: Cell::new(None),
             permissions: SessionPermissions::new(info.permissions),
             info,
             selected: RefCell::new(selected),
@@ -321,6 +323,10 @@ impl AgentSessionConfigOptions for Config {
 #[derive(Serialize)]
 pub(super) struct Input {
     pub content: Vec<Value>,
+    #[serde(skip)]
+    pub plain_prompt: bool,
+    #[serde(rename = "promptSuggestions", skip_serializing_if = "Option::is_none")]
+    pub prompt_suggestions: Option<bool>,
     #[serde(rename = "permissionMode", skip_serializing_if = "Option::is_none")]
     permission_mode: Option<NativePermissionMode>,
     #[serde(flatten)]
@@ -399,6 +405,9 @@ impl Input {
         }
         Ok(Self {
             content,
+            plain_prompt: matches!(blocks, [acp::ContentBlock::Text(block)]
+                if !block.text.trim().is_empty() && !block.text.trim_start().starts_with('/')),
+            prompt_suggestions: None,
             selection,
             permission_mode: (config.provider == NativeProvider::Codex)
                 .then(|| config.permissions.mode()),

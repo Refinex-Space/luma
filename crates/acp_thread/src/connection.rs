@@ -121,7 +121,39 @@ pub struct RuntimeEvent {
     pub payload: Arc<serde_json::Value>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PredictionMode {
+    #[default]
+    Unsupported,
+    /// This connection predates the opt-in or was opened with ACP predictions off.
+    AcpUnnegotiated,
+    Acp,
+    Claude,
+    Codex,
+}
+
+/// Usage belongs to the auxiliary request, never to the thread's context window.
+pub struct PromptSample {
+    pub text: Option<String>,
+    pub usage: Option<language_model::TokenUsage>,
+}
+
 pub trait AgentConnection {
+    fn prediction_mode(&self, _id: &acp_v2::SessionId) -> PredictionMode {
+        PredictionMode::Unsupported
+    }
+
+    fn sample_prompt(
+        &self,
+        _id: &acp_v2::SessionId,
+        _submission: crate::SubmissionId,
+        _prompt: String,
+        _effort: String,
+        _cx: &mut App,
+    ) -> Task<Option<PromptSample>> {
+        Task::ready(None)
+    }
+
     fn recent_runtime_events(&self, _session_id: &acp_v2::SessionId) -> Vec<RuntimeEvent> {
         Vec::new()
     }
@@ -336,6 +368,17 @@ pub trait AgentConnection {
     /// Resolve only when the active turn accepts the additional input.
     fn steer(&self, _params: acp_v2::PromptRequest, _cx: &mut App) -> Task<Result<()>> {
         Task::ready(Err(anyhow::anyhow!("This agent does not support steering")))
+    }
+
+    /// Local authorization to predict on this submission. Never forward this as
+    /// prompt metadata to external agents.
+    fn prompt_with_prediction(
+        &self,
+        params: acp_v2::PromptRequest,
+        _submission: Option<crate::SubmissionId>,
+        cx: &mut App,
+    ) -> Task<Result<acp_v1::PromptResponse>> {
+        self.prompt(params, cx)
     }
 
     /// Receipt transports acknowledge acceptance through `receipt_submissions`
@@ -1112,6 +1155,7 @@ mod test_support {
 
     #[derive(Clone)]
     pub struct StubAgentConnection {
+        prediction_mode: PredictionMode,
         sessions: Arc<Mutex<HashMap<acp_v2::SessionId, Session>>>,
         permission_requests: HashMap<acp_v2::ToolCallId, PermissionOptions>,
         next_prompt_updates: Arc<Mutex<Vec<StubPromptUpdate>>>,
@@ -1166,6 +1210,7 @@ mod test_support {
     impl StubAgentConnection {
         pub fn new() -> Self {
             Self {
+                prediction_mode: PredictionMode::Unsupported,
                 next_prompt_updates: Default::default(),
                 next_prompt_response: Default::default(),
                 auth_methods: Vec::new(),
@@ -1202,6 +1247,11 @@ mod test_support {
                         .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
                 ),
             }
+        }
+
+        pub fn with_prediction_mode(mut self, mode: PredictionMode) -> Self {
+            self.prediction_mode = mode;
+            self
         }
 
         pub fn set_next_load_error(&self, error: anyhow::Error) {
@@ -1459,6 +1509,10 @@ mod test_support {
     }
 
     impl AgentConnection for StubAgentConnection {
+        fn prediction_mode(&self, _: &acp_v2::SessionId) -> PredictionMode {
+            self.prediction_mode
+        }
+
         fn description_format(&self) -> AgentDescriptionFormat {
             self.description_format
         }

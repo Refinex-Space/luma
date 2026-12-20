@@ -211,6 +211,10 @@ static INJECTION: LazyLock<Regex> = LazyLock::new(|| {
     ").expect("valid injection pattern")
 });
 
+pub(crate) fn resembles_instruction_injection(text: &str) -> bool {
+    INJECTION.is_match(text)
+}
+
 fn preserves_intent(draft: &str, prompt: &str) -> bool {
     let han_count = |text: &str| {
         text.chars()

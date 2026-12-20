@@ -134,8 +134,8 @@ use {
     futures::FutureExt as _,
     git_ui::project_diff::ProjectDiff,
     gpui::{
-        App, AppContext as _, Bounds, Entity, KeyBinding, Modifiers, Render, VisualTestAppContext,
-        WindowBounds, WindowHandle, WindowOptions, point, px, size,
+        App, AppContext as _, Bounds, Entity, Focusable as _, KeyBinding, Modifiers, Render,
+        VisualTestAppContext, WindowBounds, WindowHandle, WindowOptions, point, px, size,
     },
     image::RgbaImage,
     project::{AgentId, Project},
@@ -2115,6 +2115,18 @@ fn native_runtime_fixture() -> Result<()> {
                     "sandbox":{"type":"readOnly","networkAccess":false}
                 })
             }
+            "thread/sample" if gallery => {
+                let source = format!("turn-{}", if resumed { turns + 2 } else { turns });
+                anyhow::ensure!(
+                    request["params"]["expectedTurnId"] == source
+                        && request["params"]["threadId"] == "sample"
+                        && request["params"]["effort"] == "low"
+                        && request["params"]["disableMcp"] == true
+                );
+                json!({"sourceTurnId":source,"responseId":"sample-1",
+                    "text":(!resumed).then_some("再看看这个图标在深色背景下的效果。"),
+                    "inputTokens":310,"cachedInputTokens":220,"outputTokens":18})
+            }
             "turn/start" if gallery => {
                 turns += 1;
                 anyhow::ensure!(request["params"]["approvalsReviewer"] == "user");
@@ -2135,7 +2147,7 @@ fn native_runtime_fixture() -> Result<()> {
                 );
                 let mut items = vec![
                     json!({"type":"agentMessage","id":format!("answer-{turns}"),"phase":"final_answer",
-                    "text":if turns==1 {"这是 Luma 的图标。"} else {"这是你要查看的图片。"}}),
+                    "text":if turns==1 {"这是 Luma 的图标。"} else {"这是图标在浅色背景下的预览，深色背景还没有对比。"}}),
                 ];
                 if resumed {
                     items = vec![
@@ -2328,6 +2340,14 @@ fn run_native_runtime_preview(
         use gpui::UpdateGlobal as _;
         settings::SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |content| {
+                if gallery {
+                    content
+                        .agent
+                        .get_or_insert_default()
+                        .prompt_predictions
+                        .get_or_insert_default()
+                        .enabled = Some(true);
+                }
                 content.agent_servers.get_or_insert_default().insert(
                     "Codex ACP".into(),
                     settings::CustomAgentServerSettings::Custom {
@@ -2448,7 +2468,37 @@ fn run_native_runtime_preview(
             thread.read(cx).entries().len() >= 4
                 && thread.read(cx).status() == acp_thread::ThreadStatus::Idle
         })?;
+        settle(cx, &|cx| {
+            view.read(cx).message_editor.read(cx).prediction().is_some()
+        })
+        .context("Codex prediction did not appear")?;
         capture("second-turn", cx)?;
+        let editor = cx.read(|cx| view.read(cx).message_editor.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&editor.focus_handle(cx), cx);
+        })?;
+        cx.run_until_parked();
+        cx.dispatch_action(handle.into(), editor::actions::Tab);
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| {
+                editor.read(cx).text(cx) == "再看看这个图标在深色背景下的效果。"
+                    && thread.read(cx).status() == acp_thread::ThreadStatus::Idle
+                    && thread
+                        .read(cx)
+                        .entries()
+                        .iter()
+                        .filter(|entry| entry.user_message().is_some())
+                        .count()
+                        == 2
+            }),
+            "Tab must only insert the suggestion"
+        );
+        capture("prediction-accepted", cx)?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.set_text("", window, cx));
+        })?;
+        cx.run_until_parked();
         click(center + 332., 128., cx);
         capture("user-image", cx)?;
         anyhow::ensure!(
@@ -2556,6 +2606,14 @@ fn run_native_runtime_preview(
             .read(|cx| panel.read(cx).active_thread_view(cx))
             .context("reopened native view")?;
         let restored_thread = cx.read(|cx| restored.read(cx).thread.clone());
+        anyhow::ensure!(cx.read(|cx| {
+            restored
+                .read(cx)
+                .message_editor
+                .read(cx)
+                .prediction()
+                .is_none()
+        }));
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         cx.update(|cx| {
             let requests = requests.clone();

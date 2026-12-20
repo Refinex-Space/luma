@@ -1,5 +1,6 @@
 mod auth_status;
 mod debug_log;
+mod prompt_suggestions;
 mod quota;
 mod runtime;
 mod session_updates;
@@ -660,6 +661,19 @@ fn with_v2_client_ingress<Handler: HandleDispatchFrom<Agent>>(
     builder: V2Builder<Client, Handler>,
     dispatch_sender: mpsc::UnboundedSender<ForegroundWork>,
 ) -> V2Builder<Client, impl HandleDispatchFrom<Agent>> {
+    let builder = builder.on_receive_notification(
+        {
+            let dispatch_sender = dispatch_sender.clone();
+            async move |message: UntypedMessage, connection| {
+                Ok(prompt_suggestions::route(
+                    message,
+                    connection,
+                    &dispatch_sender,
+                ))
+            }
+        },
+        agent_client_protocol::on_receive_notification!(),
+    );
     let dispatch = {
         let dispatch_sender = dispatch_sender.clone();
         move |notification, encoded_bytes| {

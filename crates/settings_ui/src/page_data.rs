@@ -9711,6 +9711,78 @@ fn ai_page(cx: &App) -> SettingsPage {
         ]
     }
 
+    fn prediction_section() -> [SettingsPageItem; 7] {
+        macro_rules! prediction {
+            ($key:ident, $title:literal, $description:literal) => {
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: $title,
+                    description: $description,
+                    field: Box::new(SettingField {
+                        organization_override: None,
+                        json_path: Some(concat!("agent.prompt_predictions.", stringify!($key))),
+                        pick: |content| {
+                            content
+                                .agent
+                                .as_ref()?
+                                .prompt_predictions
+                                .as_ref()?
+                                .$key
+                                .as_ref()
+                        },
+                        write: |content, value, _| {
+                            content
+                                .agent
+                                .get_or_insert_default()
+                                .prompt_predictions
+                                .get_or_insert_default()
+                                .$key = value;
+                        },
+                    }),
+                    metadata: (stringify!($key) == "model").then(|| {
+                        Box::new(SettingsFieldMetadata {
+                            allow_unset: true,
+                            ..Default::default()
+                        })
+                    }),
+                    files: USER,
+                })
+            };
+        }
+        [
+            SettingsPageItem::SectionHeader("Composer Predictions"),
+            prediction!(
+                enabled,
+                "Enable Prompt Suggestions",
+                "Show an editable suggestion after replies. Tab or Right accepts without sending. Predictions may use plan allowance or incur API charges."
+            ),
+            prediction!(
+                model,
+                "Prediction Model",
+                "Send recent text to this model for Luma predictions. Leave unset to use the current Luma Agent model and prevent external fallback."
+            ),
+            prediction!(
+                effort,
+                "Prediction Reasoning Effort",
+                "Request this reasoning effort for Luma and Codex predictions when supported."
+            ),
+            prediction!(
+                acp,
+                "ACP Prompt Suggestions",
+                "Allow agents to offer suggestions over experimental ACP. Reconnect to renegotiate support."
+            ),
+            prediction!(
+                fallback,
+                "External Prediction Fallback",
+                "Allow agents without native support to send recent conversation text to the selected prediction model. This may share data with another provider."
+            ),
+            prediction!(
+                reduce_on_ignore,
+                "Suggest Less When Ignored",
+                "Offer fewer suggestions after several are ignored. Accept one to restore the usual frequency."
+            ),
+        ]
+    }
+
     fn agent_configuration_section(_cx: &App) -> Box<[SettingsPageItem]> {
         let mut items = vec![SettingsPageItem::SectionHeader("Agent Configuration")];
 
@@ -10271,6 +10343,7 @@ fn ai_page(cx: &App) -> SettingsPage {
             @vec,
             general_section(),
             agent_configuration_section(cx),
+            prediction_section(),
             edit_prediction_language_settings_section(),
             edit_prediction_display_sub_section(),
         )
@@ -12299,6 +12372,61 @@ mod tests {
             }
             (field.write)(&mut content, None, cx);
             assert_eq!((field.pick)(&content), None);
+        });
+    }
+
+    #[gpui::test]
+    fn prediction_controls_are_independent(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut content = SettingsContent::default();
+            let page = ai_page(cx);
+            let mut fields = 0;
+            for item in page.items.iter() {
+                let SettingsPageItem::SettingItem(item) = item else {
+                    continue;
+                };
+                let Some(key) = item
+                    .field
+                    .json_path()
+                    .and_then(|path| path.strip_prefix("agent.prompt_predictions."))
+                else {
+                    continue;
+                };
+                fields += 1;
+                match key {
+                    "model" => assert!(
+                        item.metadata
+                            .as_ref()
+                            .is_some_and(|metadata| metadata.allow_unset)
+                    ),
+                    "effort" => {
+                        let field = item
+                            .field
+                            .as_any()
+                            .downcast_ref::<SettingField<settings::PredictionEffort>>()
+                            .expect("effort");
+                        (field.write)(&mut content, Some(settings::PredictionEffort::Medium), cx);
+                    }
+                    _ => {
+                        let field = item
+                            .field
+                            .as_any()
+                            .downcast_ref::<SettingField<bool>>()
+                            .expect("switch");
+                        (field.write)(&mut content, Some(key != "fallback"), cx);
+                    }
+                }
+            }
+            assert_eq!(fields, 6);
+            let policy = content
+                .agent
+                .and_then(|agent| agent.prompt_predictions)
+                .expect("prediction settings");
+            assert_eq!(policy.enabled, Some(true));
+            assert_eq!(policy.acp, Some(true));
+            assert_eq!(policy.fallback, Some(false));
+            assert_eq!(policy.reduce_on_ignore, Some(true));
+            assert_eq!(policy.effort, Some(settings::PredictionEffort::Medium));
         });
     }
 

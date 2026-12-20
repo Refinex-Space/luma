@@ -4,9 +4,12 @@ use futures::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, io::B
 use smol::net::TcpListener;
 use std::fs;
 
-async fn respond(listener: TcpListener) -> Result<()> {
+const SAMPLE_MARKER: &str = "luma-sample-fixture";
+
+async fn respond(listener: TcpListener, sample: bool) -> Result<()> {
     let mut index = 0;
-    while index < 2 {
+    let expected = if sample { 3 } else { 2 };
+    while index < expected {
         let (stream, _) = listener.accept().await?;
         let mut stream = BufReader::new(stream);
         let mut method = String::new();
@@ -42,6 +45,19 @@ async fn respond(listener: TcpListener) -> Result<()> {
             .context("invalid body size")?;
         let mut request = vec![0; size];
         stream.read_exact(&mut request).await?;
+        if sample {
+            let request = std::str::from_utf8(&request)?;
+            ensure!(
+                request.contains(SAMPLE_MARKER) == (index == 2),
+                "sample instruction leaked across turns"
+            );
+            if index == 2 {
+                ensure!(
+                    request.contains("first") && request.contains("ready"),
+                    "sample omitted source context"
+                );
+            }
+        }
         let message = json!({"id":format!("msg_{index}"),"type":"message","role":"assistant","phase":"final_answer","content":[]});
         let mut body = String::new();
         for (kind, mut value) in [
@@ -78,13 +94,21 @@ async fn respond(listener: TcpListener) -> Result<()> {
 // account, user configuration or public endpoint is available to the fixture.
 #[test]
 fn codex_finishes_two_turns_with_real_stop_hooks() -> Result<()> {
-    smol::block_on(smol::future::or(run(), async {
+    smol::block_on(smol::future::or(run(false), async {
         executor().timer(Duration::from_secs(25)).await;
         anyhow::bail!("Codex hook fixture timed out")
     }))
 }
 
-async fn run() -> Result<()> {
+#[test]
+fn codex_sampling_keeps_a_real_app_server_thread_unchanged() -> Result<()> {
+    smol::block_on(smol::future::or(run(true), async {
+        executor().timer(Duration::from_secs(30)).await;
+        anyhow::bail!("Codex sampling fixture timed out")
+    }))
+}
+
+async fn run(sample: bool) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
     let cwd = root.join("workspace");
@@ -93,7 +117,7 @@ async fn run() -> Result<()> {
     fs::create_dir(&home)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    let model = smol::spawn(respond(listener));
+    let model = smol::spawn(respond(listener, sample));
     let binary = which::which("codex")?.canonicalize()?;
     let sandbox = format!(
         r#"(version 1)
@@ -160,7 +184,13 @@ stream_max_retries = 0
         module: None,
         executable: None,
     })?;
-    codex::initialize(&mut wire, "test").await?;
+    let version = codex::initialize(&mut wire, "test").await?;
+    if sample {
+        ensure!(
+            codex::supports_sample(&version),
+            "sampling fixture requires a supported Codex version"
+        );
+    }
     let account = wire
         .call("account/read", json!({"refreshToken":false}))
         .await?;
@@ -234,6 +264,43 @@ stream_max_retries = 0
                 }
                 _ => {}
             }
+        }
+        if sample && question == "first" {
+            let result = wire
+                .call(
+                    "thread/sample",
+                    json!({
+                        "threadId": thread, "expectedTurnId": id,
+                        "prompt": format!("Do not call tools or modify files. {SAMPLE_MARKER}"),
+                        "turnTrigger":"automation", "effort":"low", "disableMcp":true
+                    }),
+                )
+                .await?;
+            ensure!(
+                result["sourceTurnId"] == id && result["text"] == "ready",
+                "unusable sample"
+            );
+            ensure!(
+                result["inputTokens"] == 16 && result["outputTokens"] == 4,
+                "missing sample usage"
+            );
+            let history = wire
+                .call(
+                    "thread/read",
+                    json!({"threadId":thread,"includeTurns":true}),
+                )
+                .await?;
+            let turns = history["thread"]["turns"]
+                .as_array()
+                .context("missing turns")?;
+            ensure!(
+                turns.len() == 1 && turns.first().is_some_and(|turn| turn["id"] == id),
+                "sample changed thread history"
+            );
+            ensure!(
+                !history.to_string().contains(SAMPLE_MARKER),
+                "sample was persisted"
+            );
         }
     }
     model.await?;

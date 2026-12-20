@@ -2,9 +2,10 @@ use super::{
     domain::{Event, Model, NativeCommand, SessionInfo},
     wire::Wire,
 };
-use acp_thread::TurnProgress;
+use acp_thread::{PromptSample, TurnProgress};
 use anyhow::{Context as _, Result, bail, ensure};
 use collections::{HashMap, HashSet};
+use futures::channel::oneshot;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -77,6 +78,10 @@ pub(super) async fn account(wire: &mut Wire) -> Result<Account> {
     let result = wire
         .call("account/read", json!({"refreshToken":false}))
         .await?;
+    parse_account(&result)
+}
+
+fn parse_account(result: &Value) -> Result<Account> {
     let account = &result["account"];
     if account["type"] != "chatgpt" {
         return Err(acp_thread::AuthRequired::new()
@@ -94,6 +99,143 @@ pub(super) async fn account(wire: &mut Wire) -> Result<Account> {
             .context("Codex did not identify the signed-in ChatGPT account")?
             .to_owned(),
         plan: account["planType"].as_str().map(str::to_owned),
+    })
+}
+
+pub(super) fn supports_sample(version: &str) -> bool {
+    at_least(version, 164)
+}
+
+pub(super) fn at_least(version: &str, minimum_minor: u32) -> bool {
+    let mut parts = version.split('.');
+    let numeric = |part: &str| {
+        if !part.bytes().all(|byte| byte.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        part.parse::<u32>().ok()
+    };
+    parts.next() == Some("0")
+        && parts
+            .next()
+            .and_then(numeric)
+            .is_some_and(|minor| minor >= minimum_minor)
+        && parts.next().and_then(numeric).is_some()
+        && parts.next().is_none()
+}
+
+pub(super) struct Sample {
+    pub request_id: u64,
+    pub reply: oneshot::Sender<PromptSample>,
+    pub deadline: Instant,
+    turn_id: String,
+    // Keep the request local until the account check succeeds. Both RPCs
+    // use control IDs so a slow optional request cannot hold up turn/start.
+    pending_params: Option<Value>,
+}
+
+impl Sample {
+    pub async fn start(
+        wire: &mut Wire,
+        session: &str,
+        turn_id: String,
+        prompt: String,
+        effort: String,
+        reply: oneshot::Sender<PromptSample>,
+        interrupt_on_cancel: bool,
+    ) -> Option<Self> {
+        if !wire.can_probe()
+            || reply.is_canceled()
+            || prompt.trim().is_empty()
+            || prompt.len() > 16 * 1024
+            || !matches!(effort.as_str(), "low" | "medium" | "high")
+        {
+            return None;
+        }
+        let request_id = wire
+            .control("account/read", json!({"refreshToken": false}))
+            .await
+            .ok()?;
+        let mut params = json!({
+            "threadId": session,
+            "expectedTurnId": turn_id,
+            "prompt": format!("Do not call tools or modify files. {prompt}"),
+            "turnTrigger": "automation",
+            "effort": effort,
+            "disableMcp": true
+        });
+        // Cancellation itself shipped before the upstream interruption flag.
+        if interrupt_on_cancel {
+            params["interruptOnCancel"] = true.into();
+        }
+        Some(Self {
+            request_id,
+            reply,
+            deadline: Instant::now() + Duration::from_secs(12),
+            pending_params: Some(params),
+            turn_id,
+        })
+    }
+
+    pub async fn response(
+        mut self,
+        wire: &mut Wire,
+        account: &Account,
+        frame: &Value,
+    ) -> Option<Self> {
+        if frame.get("error").is_some()
+            || self.reply.is_canceled()
+            || Instant::now() >= self.deadline
+        {
+            return None;
+        }
+        let result = &frame["result"];
+        if let Some(params) = self.pending_params.take() {
+            if !wire.can_probe() || !parse_account(result).ok()?.identity_matches(account) {
+                return None;
+            }
+            self.request_id = wire.control("thread/sample", params).await.ok()?;
+            return Some(self);
+        }
+        if result["sourceTurnId"] == self.turn_id {
+            let text = result["text"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty() && text.len() <= 8192)
+                .map(str::to_owned);
+            let usage = sample_usage(result);
+            if self.reply.send(PromptSample { text, usage }).is_err() {
+                log::trace!("Codex prediction owner was released");
+            }
+        }
+        None
+    }
+
+    pub async fn cancel(self, wire: &mut Wire) {
+        if self.pending_params.is_none()
+            && wire
+                .control(
+                    "thread/sample/cancel",
+                    json!({"requestId": self.request_id}),
+                )
+                .await
+                .is_err()
+        {
+            log::trace!("Codex sample cancellation unavailable");
+        }
+    }
+}
+
+fn sample_usage(result: &Value) -> Option<language_model::TokenUsage> {
+    let input = result["inputTokens"].as_u64()?;
+    let output_tokens = result["outputTokens"].as_u64()?;
+    input.checked_add(output_tokens)?;
+    let cached = result["cachedInputTokens"].as_u64().unwrap_or_default();
+    Some(language_model::TokenUsage {
+        input_tokens: input.checked_sub(cached)?,
+        output_tokens,
+        cache_read_input_tokens: cached,
+        ..Default::default()
     })
 }
 
@@ -350,6 +492,9 @@ pub(super) async fn open(
     if supports_skills {
         capabilities.push("skills".into());
     }
+    if supports_sample(&version) {
+        capabilities.push("thread/sample".into());
+    }
     if !models.is_empty() {
         capabilities.push("model".into());
     }
@@ -448,6 +593,15 @@ pub(super) struct RateLimits {
 }
 
 impl RateLimits {
+    pub(super) fn exhausted(&self) -> bool {
+        self.windows.iter().flatten().any(|window| {
+            window.used_percent >= 100.0
+                && window
+                    .resets_at
+                    .is_none_or(|reset| reset > chrono::Utc::now().timestamp())
+        })
+    }
+
     // Rolling notifications can omit one window or describe a different
     // metered product. Keep only Codex's numeric counters for this process.
     pub(super) fn update(&mut self, value: &Value) -> Option<Vec<language_model::QuotaWindow>> {

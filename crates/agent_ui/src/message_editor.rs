@@ -176,6 +176,8 @@ pub(crate) struct QualityContext {
 
 pub struct MessageEditor {
     pub(crate) in_transcript: bool,
+    placeholder: SharedString,
+    prediction: Option<SharedString>,
     attachments: attachments::AttachmentStrip,
     pending_paste: Option<PendingPaste>,
     mention_set: Entity<MentionSet>,
@@ -741,6 +743,8 @@ impl MessageEditor {
 
         Self {
             in_transcript: false,
+            placeholder: placeholder.to_owned().into(),
+            prediction: None,
             attachments: Default::default(),
             pending_paste: None,
             editor,
@@ -2214,6 +2218,40 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.placeholder = placeholder.to_owned().into();
+        if self.prediction.is_none() {
+            self.editor.update(cx, |editor, cx| {
+                editor.set_placeholder_text(placeholder, window, cx);
+            });
+        }
+    }
+
+    pub(crate) fn accepts_prediction(&self, cx: &App) -> bool {
+        let editor = self.editor.read(cx);
+        !self.in_transcript
+            && !editor.read_only(cx)
+            && editor.is_empty(cx)
+            && editor.selections.count() == 1
+            && !editor.context_menu_visible()
+            && editor
+                .text_highlights(editor::HighlightKey::InputComposition, cx)
+                .is_none()
+            && self.pending_paste().is_none()
+            && self.mention_set.read(cx).is_empty()
+    }
+
+    pub fn prediction(&self) -> Option<&SharedString> {
+        self.prediction.as_ref()
+    }
+
+    pub(crate) fn set_prediction(
+        &mut self,
+        text: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prediction = text;
+        let placeholder = self.prediction.as_ref().unwrap_or(&self.placeholder);
         self.editor.update(cx, |editor, cx| {
             editor.set_placeholder_text(placeholder, window, cx);
         });
@@ -6302,6 +6340,7 @@ mod tests {
                             .image(acp_v2::PromptImageCapabilities::new()),
                     );
                 message.paste_item(&ClipboardItem::new_image(&image), window, cx);
+                assert!(!message.accepts_prediction(cx));
                 assert!(
                     !message.is_empty(cx),
                     "an immediate send must wait for this paste"
@@ -6783,6 +6822,31 @@ mod tests {
             assert_eq!(message.text(cx), "请检查输入法\n及其配置");
             message.insert_text("中文", window, cx);
             assert_eq!(message.text(cx), "请检查中文输入法\n及其配置");
+        });
+    }
+
+    #[gpui::test]
+    async fn prediction_never_overwrites_composition_or_whitespace(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            assert!(message.accepts_prediction(cx));
+            message.set_read_only(true, cx);
+            assert!(!message.accepts_prediction(cx));
+            message.set_read_only(false, cx);
+            for text in [" ", "\n", "第一行\n第二行"] {
+                message.set_text(text, window, cx);
+                assert!(!message.accepts_prediction(cx));
+            }
+            message.set_text("", window, cx);
+            message.editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+            });
+            assert!(!message.accepts_prediction(cx));
+            message.editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "中", window, cx);
+            });
+            assert_eq!(message.text(cx), "中");
         });
     }
 

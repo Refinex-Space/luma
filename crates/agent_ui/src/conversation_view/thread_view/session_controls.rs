@@ -23,7 +23,7 @@ enum ResourceGroup {
 #[derive(Default)]
 pub(super) struct SessionDetails {
     quota: Vec<String>,
-    account: Option<language_model::AccountQuota>,
+    pub(super) account: Option<language_model::AccountQuota>,
     quota_source: Option<QuotaSource>,
     _provider_subscription: Option<Subscription>,
     loading: Option<Task<()>>,

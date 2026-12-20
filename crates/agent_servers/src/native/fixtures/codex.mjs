@@ -10,6 +10,8 @@ let turn = 0;
 let threadId = "thread-1";
 let turnId;
 let probeCount = 0;
+let pendingSample;
+let cancelledSample;
 const recovered = ["completed", "interrupted", "failed"];
 function notify(method, params, id) {
   send({ method, id, params: { threadId, turnId, ...params } });
@@ -21,7 +23,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     assert.equal(params.clientInfo.name, "luma");
     assert.equal(params.capabilities.experimentalApi, scenario !== "login-only");
     assert.equal(params.capabilities.requestAttestation, false);
-    reply({ userAgent: "luma/0.177.3 fixture" });
+    reply({ userAgent: scenario === "sample-old" ? "luma/0.163.0 fixture" : scenario === "sample-legacy" ? "luma/0.164.0 fixture" : "luma/0.177.3 fixture" });
     continue;
   }
   if (method === "initialized") {
@@ -34,7 +36,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       accountReads++;
       reply({ account: scenario === "logged-out" ? null : {
         type: scenario === "api-key" ? "apiKey" : "chatgpt", planType: scenario === "settle" && accountReads >= 3 ? "pro" : "plus"
-      }, userId: scenario === "missing" ? null : scenario === "switch" && accountReads > 1 ? "second" : "first" });
+      }, userId: scenario === "missing" ? null : (scenario === "switch" && accountReads > 1)
+        || (scenario === "sample-account" && accountReads === 3) ? "second" : "first" });
       break;
     case "configRequirements/read":
       reply({requirements:null});
@@ -146,9 +149,61 @@ for await (const line of createInterface({ input: process.stdin })) {
         sandbox: { type:"readOnly",networkAccess: false }, approvalsReviewer:"user" });
       break;
     }
+    case "thread/sample": {
+      assert.equal(params.threadId, threadId);
+      assert.equal(params.expectedTurnId, turnId);
+      assert.equal(params.disableMcp, true);
+      assert.equal(params.interruptOnCancel, scenario === "sample-legacy" ? undefined : true);
+      assert.equal(params.turnTrigger, "automation");
+      assert.equal(params.effort, "low");
+      assert.equal(params.model, undefined);
+      assert.equal(params.input, undefined);
+      assert.match(params.prompt, /Do not call tools/);
+      assert.match(params.prompt, /fixture instruction/);
+      assert.ok(!["sample-old", "sample-account", "sample-failed", "sample-limited"].includes(scenario));
+      notify("thread/sample/textDelta", {requestId:id,delta:"prediction-only delta"});
+      if (scenario === "sample-cancel" || scenario === "sample-next") {
+        pendingSample = id;
+        notify("account/rateLimits/updated", {rateLimits:{primary:{windowDurationMins:300,usedPercent:10}}});
+      } else if (scenario === "sample-unsupported") {
+        send({id,error:{code:-32601,message:"prediction-only failure"}});
+      } else {
+        reply({
+          sourceTurnId:scenario === "sample-wrong" ? "unrelated" : turnId,
+          text:scenario === "sample-no-text" ? null : "prediction-only response",
+          inputTokens:42, cachedInputTokens:30, outputTokens:8,
+        });
+      }
+      break;
+    }
+    case "thread/sample/cancel":
+      assert.ok(pendingSample);
+      assert.deepEqual(params, {requestId:pendingSample});
+      cancelledSample = {id, request:pendingSample};
+      pendingSample = undefined;
+      notify("account/rateLimits/updated", {rateLimits:{primary:{windowDurationMins:300,usedPercent:20}}});
+      break;
     case "turn/start": {
       assert.equal(params.threadId, threadId);
       assert.equal(params.approvalsReviewer, "user");
+      if (scenario.startsWith("sample-")) {
+        assert.equal(params.input[0].text, "question");
+        assert.equal(params.effort, "medium");
+        assert.equal(params.sandboxPolicy.type, "readOnly");
+        assert.equal(params.approvalPolicy, "on-request");
+        if (turn === 1 && ["sample-cancel", "sample-next"].includes(scenario)) {
+          // Both late control replies arrive inside a blocking main-turn RPC.
+          send({id:cancelledSample.request, result:{sourceTurnId:turnId,text:"prediction-only stale"}});
+          send({id:cancelledSample.id,error:{code:-32000,message:"prediction-only cleanup"}});
+        }
+        turnId = "turn-" + ++turn;
+        reply({turn:{id:turnId,status:"inProgress"}});
+        if (scenario === "sample-limited" && turn === 1) {
+          notify("account/rateLimits/updated", {rateLimits:{primary:{windowDurationMins:300,usedPercent:100}}});
+        }
+        notify("turn/completed",{turn:{id:turnId,status:scenario === "sample-failed" && turn === 1 ? "failed" : "completed"}});
+        break;
+      }
       if (scenario === "reject-once") {
         turn++;
         if (turn === 1) {

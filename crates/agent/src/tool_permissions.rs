@@ -648,6 +648,7 @@ mod tests {
             subagent_model: None,
             prompt_enhancer_model: None,
             prompt_enhancer_context: true,
+            prompt_predictions: Default::default(),
             commit_message_model: None,
             commit_message_include_project_rules: true,
             commit_message_instructions: None,

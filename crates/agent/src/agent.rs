@@ -6,6 +6,7 @@ mod native_agent_server;
 pub mod outline;
 mod pattern_extraction;
 pub mod prompt_enhancer;
+pub mod prompt_prediction;
 mod sandboxing;
 mod templates;
 #[cfg(test)]

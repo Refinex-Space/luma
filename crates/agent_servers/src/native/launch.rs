@@ -128,12 +128,17 @@ pub(super) async fn open(
             }
         };
         cx.update(|cx| trust.check(cx))?;
+        let prompt_suggestions = provider == NativeProvider::Claude
+            && cx.update(|cx| acp_thread::prompt_suggestions_enabled(&provider.id().0, cx))
+            && !env::var("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION").is_ok_and(|value|
+                matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off")
+            );
         let revoked = trust.revoked.clone();
         let executor = cx.background_executor().clone();
         cx.background_spawn(async move {
             let launch = prepare(provider, cwd, sdk, executor.clone())?;
             ensure!(!revoked.is_closed(), "Project access was revoked");
-            smol::future::or(Driver::open(provider, launch, session, fork, version), async {
+            smol::future::or(Driver::open(provider, launch, session, fork, version, prompt_suggestions), async {
                 executor.timer(Duration::from_secs(60)).await;
                 Err(anyhow!("Timed out starting native runtime"))
             }).await

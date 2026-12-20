@@ -443,6 +443,23 @@ impl ThreadView {
                     .bg(cx.theme().colors().border_variant),
             )
             .child(self.render_context_usage(usage, details, cx))
+            .when(self.predictions.reported_tokens > 0, |panel| {
+                panel.child(
+                    h_flex()
+                        .px_1p5()
+                        .gap_2()
+                        .justify_between()
+                        .child(
+                            Label::new(ui::t("Prediction tokens this session"))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            Label::new(tokens(self.predictions.reported_tokens))
+                                .size(LabelSize::Small),
+                        ),
+                )
+            })
             .when_some(latest_compaction, |panel, (index, compaction)| {
                 let label = match compaction.status {
                     acp_thread::ContextCompactionStatus::Completed => ui::t("Context Compacted"),

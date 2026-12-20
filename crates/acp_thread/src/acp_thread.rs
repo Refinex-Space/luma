@@ -4165,6 +4165,52 @@ pub enum AcpThreadEvent {
 
 impl EventEmitter<AcpThreadEvent> for AcpThread {}
 
+/// Ephemeral replacement for a single local submission. None withdraws the offer.
+/// Never route this through an entry, a notice, or a replayable runtime journal.
+pub struct PromptSuggestionUpdate {
+    pub submission: SubmissionId,
+    pub text: Option<String>,
+}
+
+impl EventEmitter<PromptSuggestionUpdate> for AcpThread {}
+
+impl AcpThread {
+    pub fn publish_prompt_suggestion(
+        &self,
+        submission: SubmissionId,
+        text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.latest_submission_id() == Some(submission)
+            && self.parent_session_id().is_none()
+            && !self.is_observation_closed()
+        {
+            cx.emit(PromptSuggestionUpdate { submission, text });
+        }
+    }
+}
+
+pub fn prompt_suggestions_enabled(agent_id: &str, cx: &App) -> bool {
+    AgentSettings::try_get(cx).is_some_and(|settings| {
+        let policy = &settings.prompt_predictions;
+        policy.enabled == Some(true)
+            && settings.enabled(cx)
+            && policy.providers.as_ref().and_then(|map| map.get(agent_id)) != Some(&false)
+    })
+}
+
+pub fn acp_prompt_suggestions_enabled(agent_id: &str, cx: &App) -> bool {
+    if !prompt_suggestions_enabled(agent_id, cx) {
+        return false;
+    }
+    let policy = &AgentSettings::get_global(cx).prompt_predictions;
+    policy.acp != Some(false)
+        && !policy
+            .fallback_agents
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| id == agent_id))
+}
+
 #[derive(Debug, Clone)]
 pub enum TerminalProviderEvent {
     Created {
@@ -7816,7 +7862,15 @@ impl AcpThread {
         message: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Submission {
-        self.submit(message, true, cx)
+        self.submit(message, true, false, cx)
+    }
+
+    pub fn send_with_prediction(
+        &mut self,
+        message: Vec<acp_v2::ContentBlock>,
+        cx: &mut Context<Self>,
+    ) -> Submission {
+        self.submit(message, true, true, cx)
     }
 
     /// Sends a prompt without displaying a user-message bubble for it.
@@ -7828,13 +7882,14 @@ impl AcpThread {
         message: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Submission {
-        self.submit(message, false, cx)
+        self.submit(message, false, false, cx)
     }
 
     fn submit(
         &mut self,
         message: Vec<acp_v2::ContentBlock>,
         push_user_message: bool,
+        allow_prediction: bool,
         cx: &mut Context<Self>,
     ) -> Submission {
         let id = self.register_submission(message.clone().into(), cx);
@@ -7843,7 +7898,9 @@ impl AcpThread {
                 let request = submissions.submit(message, cx);
                 self.track_receipt_submission(id, request, cx)
             }
-            SubmissionTransport::Completion => self.send_inner(id, message, push_user_message, cx),
+            SubmissionTransport::Completion => {
+                self.send_inner(id, message, push_user_message, allow_prediction, cx)
+            }
             SubmissionTransport::AgentOwned => self.reject_agent_owned_submission(id, cx),
         }
     }
@@ -7935,6 +7992,7 @@ impl AcpThread {
         id: SubmissionId,
         message: Vec<acp_v2::ContentBlock>,
         push_user_message: bool,
+        allow_prediction: bool,
         cx: &mut Context<Self>,
     ) -> Submission {
         let request = acp_v2::PromptRequest::new(self.session_id().clone(), message);
@@ -7977,7 +8035,11 @@ impl AcpThread {
                 if let (Some(prompt), Some(client_id)) = (client_user_message_ids, client_id) {
                     prompt.prompt(client_id, request, cx)
                 } else {
-                    this.connection.prompt(request, cx)
+                    this.connection.prompt_with_prediction(
+                        request,
+                        allow_prediction.then_some(id),
+                        cx,
+                    )
                 }
             })?
             .await
@@ -22427,7 +22489,7 @@ mod tests {
         let (mut tx, mut rx) = mpsc::channel::<usize>(1);
 
         let subscription = cx.update(|cx| {
-            cx.subscribe(thread, move |thread, _, cx| {
+            cx.subscribe(thread, move |thread, _: &AcpThreadEvent, cx| {
                 for (ix, entry) in thread.read(cx).entries.iter().enumerate() {
                     if matches!(entry, AgentThreadEntry::ToolCall(_)) {
                         return tx.try_send(ix).unwrap();

@@ -214,6 +214,60 @@ pub struct AutoCompactSettingsContent {
     pub threshold: Option<AutoCompactThreshold>,
 }
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PredictionEffort {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl PredictionEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// User-level policy for optional follow-up requests. Providers may bill for predictions.
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
+pub struct PromptPredictionSettings {
+    /// Permit next-prompt predictions after a successful reply. Off by default.
+    pub enabled: Option<bool>,
+    /// Optional destination for Luma predictions, including explicitly enabled external fallback.
+    pub model: Option<LanguageModelSelection>,
+    /// Reasoning requested for Luma and Codex samples, when supported.
+    pub effort: Option<PredictionEffort>,
+    /// Disable individual agents by ID, for example {"luma.native.codex": false}.
+    pub providers: Option<HashMap<String, bool>>,
+    /// Offer the experimental session.promptSuggestions capability on new ACP connections.
+    pub acp: Option<bool>,
+    /// Allow external agents without native support to send recent text to the prediction model.
+    pub fallback: Option<bool>,
+    /// ACP agent IDs known to lack suggestions. Do not negotiate native suggestions for them.
+    pub fallback_agents: Option<Vec<String>>,
+    /// Skip some requests after several predictions are ignored.
+    pub reduce_on_ignore: Option<bool>,
+}
+
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct AgentSettingsContent {
@@ -289,6 +343,9 @@ pub struct AgentSettingsContent {
     /// Model for Enhance Prompt. Uses the current Luma model when omitted.
     /// External agents require an explicit choice.
     pub prompt_enhancer_model: Option<LanguageModelSelection>,
+
+    /// Predict one editable follow-up in the empty composer without sending it.
+    pub prompt_predictions: Option<PromptPredictionSettings>,
     /// Include relevant local project hints and short same-provider follow-ups
     /// when enhancing a draft. Defaults to true.
     pub prompt_enhancer_context: Option<bool>,

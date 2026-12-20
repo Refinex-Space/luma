@@ -5025,6 +5025,12 @@ impl Thread {
         });
     }
 
+    pub fn has_running_subagents(&self) -> bool {
+        self.running_subagents
+            .iter()
+            .any(|child| child.upgrade().is_some())
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn running_subagent_ids(&self, cx: &App) -> Vec<acp_v2::SessionId> {
         self.running_subagents

@@ -22,6 +22,7 @@ use agent_skills::MAX_SKILL_DESCRIPTION_LEN;
 mod activity;
 mod checks;
 mod enhancer;
+mod predictions;
 mod session_controls;
 mod token_usage;
 mod tool_summary;
@@ -709,6 +710,7 @@ pub struct ThreadView {
     details_fraction: Option<f32>,
     checks: checks::Checks,
     enhancer: enhancer::Enhancer,
+    predictions: predictions::Predictions,
     show_work_steps: bool,
     pub list_state: ListState,
     pub(super) activity: activity::ActivityHistory,
@@ -1028,21 +1030,37 @@ impl ThreadView {
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
 
+        subscriptions.push(cx.subscribe(
+            &thread,
+            |this, _, update: &acp_thread::PromptSuggestionUpdate, cx| {
+                this.receive_prediction(update, cx);
+            },
+        ));
         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
-        subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
-            if matches!(
-                event,
-                AcpThreadEvent::ToolAuthorizationRequested(_)
-                    | AcpThreadEvent::ToolAuthorizationReceived(_)
-            ) {
-                // Request-owned controls change row height without changing the tool snapshot.
-                this.activity.invalidate(0);
-                this.list_state
-                    .remeasure_items(0..this.list_state.item_count());
-                cx.notify();
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe_in(&thread, window, |this, _, event, window, cx| {
+                this.on_prediction_activity(event, cx);
+                // Disconnect may unmount the composer before its next render.
+                if matches!(
+                    event,
+                    AcpThreadEvent::ConnectionLost | AcpThreadEvent::LoadError(_)
+                ) {
+                    this.sync_prediction_placeholder(window, cx);
+                }
+                if matches!(
+                    event,
+                    AcpThreadEvent::ToolAuthorizationRequested(_)
+                        | AcpThreadEvent::ToolAuthorizationReceived(_)
+                ) {
+                    // Request-owned controls change row height without changing the tool snapshot.
+                    this.activity.invalidate(0);
+                    this.list_state
+                        .remeasure_items(0..this.list_state.item_count());
+                    cx.notify();
+                }
+            }),
+        );
 
         let has_slash_completions = session_capabilities.read().has_slash_completions();
         let placeholder = placeholder_text(&agent_id, &agent_display_name, has_slash_completions);
@@ -1336,6 +1354,7 @@ impl ThreadView {
             thread_feedback: Default::default(),
             checks: Default::default(),
             enhancer: Default::default(),
+            predictions: Default::default(),
             show_work_steps: false,
             details: None,
             details_fraction: None,
@@ -1415,7 +1434,7 @@ impl ThreadView {
             });
 
         if should_auto_submit {
-            this.send(window, cx);
+            this.send_from_editor(false, window, cx);
         }
         this
     }
@@ -1443,6 +1462,15 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            event,
+            MessageEditorEvent::Edited
+                | MessageEditorEvent::InputAttempted { .. }
+                | MessageEditorEvent::SlashAutocompleteOpened
+                | MessageEditorEvent::LocalCommandInvoked(_)
+        ) {
+            self.dismiss_prediction(true, cx);
+        }
         // The three skill-watcher trigger points all live here:
         // - `Focus` fires when the user clicks into the input box.
         // - `SlashAutocompleteOpened` fires when the completion
@@ -1468,7 +1496,10 @@ impl ThreadView {
             MessageEditorEvent::Send => self.send(window, cx),
             MessageEditorEvent::SendImmediately => self.interrupt_and_send(window, cx),
             MessageEditorEvent::Cancel => {
-                if !self.close_thread_search(window, cx) && !self.cancel_enhancement(cx) {
+                if !self.close_thread_search(window, cx)
+                    && !self.cancel_enhancement(cx)
+                    && !self.dismiss_prediction(true, cx)
+                {
                     self.cancel_generation(cx);
                 }
             }
@@ -2355,6 +2386,10 @@ impl ThreadView {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_from_editor(true, window, cx);
+    }
+
+    fn send_from_editor(&mut self, human: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_enhancement(cx);
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
@@ -2465,7 +2500,7 @@ impl ThreadView {
         }
 
         cx.emit(AcpThreadViewEvent::Interacted);
-        self.send_impl(message_editor, window, cx)
+        self.send_editor_contents(message_editor, human, window, cx)
     }
 
     /// Sends a bare `/command` turn and queues everything the user typed after
@@ -2535,6 +2570,17 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_editor_contents(message_editor, true, window, cx);
+    }
+
+    fn send_editor_contents(
+        &mut self,
+        message_editor: Entity<MessageEditor>,
+        human: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from_composer = human && message_editor == self.message_editor;
         self.invalidate_enhancement(cx);
         let contents = self.resolve_message_contents(&message_editor, cx);
 
@@ -2572,7 +2618,7 @@ impl ThreadView {
             Ok(Some((contents, tracked_buffers)))
         });
 
-        self.send_content(contents_task, false, window, cx);
+        self.submit_content(contents_task, false, from_composer, window, cx);
     }
 
     pub fn send_content(
@@ -2584,6 +2630,20 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.submit_content(contents_task, is_native_command, false, window, cx);
+    }
+
+    fn submit_content(
+        &mut self,
+        contents_task: Task<
+            anyhow::Result<Option<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>>,
+        >,
+        is_native_command: bool,
+        from_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_prediction(false, cx);
         let session_id = self.thread.read(cx).session_id().clone();
         let parent_session_id = self.thread.read(cx).parent_session_id().cloned();
         let agent_telemetry_id = self.thread.read(cx).connection().telemetry_id();
@@ -2672,6 +2732,9 @@ impl ThreadView {
             }
 
             let turn_start_time = Instant::now();
+            let prediction = this.update(cx, |this, cx| {
+                this.prepare_prediction(from_composer, &contents, cx)
+            })?;
             let send = thread.update(cx, |thread, cx| {
                 thread.action_log().update(cx, |action_log, cx| {
                     for buffer in tracked_buffers {
@@ -2692,6 +2755,8 @@ impl ThreadView {
 
                 if is_native_command {
                     thread.send_command(contents, cx)
+                } else if prediction.is_some() {
+                    thread.send_with_prediction(contents, cx)
                 } else {
                     thread.send(contents, cx)
                 }
@@ -2701,6 +2766,9 @@ impl ThreadView {
             let _ = this.update(cx, |this, cx| {
                 this.current_submission = Some(submission_id);
                 this.record_enhancement_source(submission_id, is_native_command, cx);
+                if let Some(target) = prediction {
+                    this.begin_prediction(submission_id, target, cx);
+                }
                 this.sync_generating_indicator(cx);
                 cx.notify();
             });
@@ -2938,6 +3006,7 @@ impl ThreadView {
     }
 
     pub fn cancel_generation(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_prediction(false, cx);
         if let Some(thread) = self.as_native_thread(cx) {
             thread.update(cx, |thread, cx| thread.pause_plan(cx));
         }
@@ -6128,6 +6197,14 @@ impl ThreadView {
                     .when(editor_expanded, |this| this.flex_1())
                     .pl_1()
                     .pr_7()
+                    .capture_action(cx.listener(|this, _: &editor::actions::Tab, window, cx| {
+                        this.accept_prediction(window, cx);
+                    }))
+                    .capture_action(cx.listener(
+                        |this, _: &editor::actions::MoveRight, window, cx| {
+                            this.accept_prediction(window, cx);
+                        },
+                    ))
                     .child(self.message_editor.clone())
                     .child(
                         div().absolute().top_0().right_0().child(
@@ -15117,6 +15194,7 @@ impl ThreadView {
         let list_state = self.list_state.clone();
         let agent_workspace = self.in_agent_workspace(cx);
         self.update_workspace_placeholder(agent_workspace, has_messages, window, cx);
+        self.sync_prediction_placeholder(window, cx);
         let wide_transcript = agent_workspace && has_messages;
         let centered_draft = agent_workspace
             && !has_messages

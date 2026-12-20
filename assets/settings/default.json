@@ -1467,6 +1467,15 @@
     // Automatically preview public HTTPS images in new replies in trusted local projects.
     // The image host can see your IP address.
     "auto_load_images": true,
+    // Predictions may use plan allowance or incur API charges. An explicit model
+    // and fallback opt-in are required to pass external sessions to another model.
+    "prompt_predictions": {
+      "enabled": false,
+      "effort": "low",
+      "acp": true,
+      "fallback": false,
+      "reduce_on_ignore": true
+    },
     // Whether to show the merge conflict indicator in the status bar
     // that offers to resolve conflicts using the agent.
     //

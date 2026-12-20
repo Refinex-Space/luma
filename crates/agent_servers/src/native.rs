@@ -9,7 +9,10 @@ pub(crate) mod status;
 mod wire;
 
 use crate::{AgentServer, AgentServerDelegate};
-use acp_thread::{AcpThread, AgentConnection, AgentSessionConfigOptions};
+use acp_thread::{
+    AcpThread, AgentConnection, AgentSessionConfigOptions, PredictionMode, PromptSample,
+    SubmissionId,
+};
 use action_log::ActionLog;
 use agent_client_protocol::{v1::schema as v1, v2::schema as acp};
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -142,6 +145,7 @@ struct Session {
     journal: domain::Journal,
     pump: Task<()>,
     _release: Subscription,
+    _prediction_settings: Option<Subscription>,
     _activity: Entity<status::SessionActivity>,
 }
 
@@ -287,6 +291,21 @@ impl Connection {
             cx,
         );
         let connection = Rc::downgrade(self);
+        let prediction_settings = (self.provider == NativeProvider::Claude
+            && config.supports("promptSuggestions"))
+        .then(|| {
+            let commands = commands.clone();
+            let mut enabled = true;
+            cx.observe_global::<settings::SettingsStore>(move |cx| {
+                let requested =
+                    acp_thread::prompt_suggestions_enabled(&NativeProvider::Claude.id().0, cx);
+                if enabled && !requested && commands.try_send(Command::DisableSuggestions).is_err()
+                {
+                    log::trace!("Native session unavailable for prediction setting update");
+                }
+                enabled = requested;
+            })
+        });
         let release = cx.observe_release(&thread, {
             let id = id.clone();
             let weak = weak.clone();
@@ -310,6 +329,7 @@ impl Connection {
                 journal,
                 pump,
                 _release: release,
+                _prediction_settings: prediction_settings,
             },
         );
         Ok(thread)
@@ -319,6 +339,7 @@ impl Connection {
         &self,
         params: acp::PromptRequest,
         steer: bool,
+        prediction: Option<SubmissionId>,
         cx: &mut App,
     ) -> Result<oneshot::Receiver<Result<v1::StopReason>>> {
         let sessions = self.sessions.borrow();
@@ -326,7 +347,16 @@ impl Connection {
             .get(&params.session_id)
             .context("Unknown native session")?;
         session.check(cx)?;
-        let input = Input::from_blocks(&params.prompt, &session.config)?;
+        let mut input = Input::from_blocks(&params.prompt, &session.config)?;
+        session.config.prediction_submission.set(prediction);
+        if self.provider == NativeProvider::Claude && session.config.supports("promptSuggestions") {
+            input.prompt_suggestions = Some(
+                prediction.is_some()
+                    && !steer
+                    && input.plain_prompt
+                    && acp_thread::prompt_suggestions_enabled(&self.provider.id().0, cx),
+            );
+        }
         let (reply, response) = oneshot::channel();
         let command = if steer {
             ensure!(
@@ -355,6 +385,61 @@ impl Connection {
 }
 
 impl AgentConnection for Connection {
+    fn prediction_mode(&self, id: &acp::SessionId) -> PredictionMode {
+        let sessions = self.sessions.borrow();
+        let Some(session) = sessions
+            .get(id)
+            .filter(|session| !session.commands.is_closed())
+        else {
+            return PredictionMode::Unsupported;
+        };
+        match self.provider {
+            NativeProvider::Codex if session.config.supports("thread/sample") => {
+                PredictionMode::Codex
+            }
+            NativeProvider::Claude => PredictionMode::Claude,
+            NativeProvider::Codex | NativeProvider::OpenCode => PredictionMode::Unsupported,
+        }
+    }
+
+    fn sample_prompt(
+        &self,
+        id: &acp::SessionId,
+        submission: SubmissionId,
+        prompt: String,
+        effort: String,
+        cx: &mut App,
+    ) -> Task<Option<PromptSample>> {
+        if self.prediction_mode(id) != PredictionMode::Codex
+            || !acp_thread::prompt_suggestions_enabled(&self.provider.id().0, cx)
+        {
+            return Task::ready(None);
+        }
+        let sessions = self.sessions.borrow();
+        let Some(session) = sessions.get(id) else {
+            return Task::ready(None);
+        };
+        if session.config.prediction_submission.get() != Some(submission)
+            || session.check(cx).is_err()
+        {
+            return Task::ready(None);
+        }
+        session.config.prediction_submission.set(None);
+        let (reply, response) = oneshot::channel();
+        if session
+            .commands
+            .try_send(Command::Sample {
+                prompt,
+                effort,
+                reply,
+            })
+            .is_err()
+        {
+            return Task::ready(None);
+        }
+        cx.spawn(async move |_| response.await.ok())
+    }
+
     fn agent_id(&self) -> AgentId {
         self.provider.id()
     }
@@ -486,7 +571,16 @@ impl AgentConnection for Connection {
         Input::validate(content, &session.config)
     }
     fn prompt(&self, params: acp::PromptRequest, cx: &mut App) -> Task<Result<v1::PromptResponse>> {
-        let response = self.submit(params, false, cx);
+        self.prompt_with_prediction(params, None, cx)
+    }
+
+    fn prompt_with_prediction(
+        &self,
+        params: acp::PromptRequest,
+        submission: Option<SubmissionId>,
+        cx: &mut App,
+    ) -> Task<Result<v1::PromptResponse>> {
+        let response = self.submit(params, false, submission, cx);
         cx.spawn(async move |_| {
             let stop = response?
                 .await
@@ -501,7 +595,7 @@ impl AgentConnection for Connection {
             .is_some_and(|session| session.config.can_steer())
     }
     fn steer(&self, params: acp::PromptRequest, cx: &mut App) -> Task<Result<()>> {
-        let response = self.submit(params, true, cx);
+        let response = self.submit(params, true, None, cx);
         cx.spawn(async move |_| {
             response?
                 .await

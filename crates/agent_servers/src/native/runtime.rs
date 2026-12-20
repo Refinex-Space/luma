@@ -20,6 +20,12 @@ use util::ResultExt as _;
 type Completion = oneshot::Sender<Result<v1::StopReason>>;
 
 pub(super) enum Command {
+    Sample {
+        prompt: String,
+        effort: String,
+        reply: oneshot::Sender<acp_thread::PromptSample>,
+    },
+    DisableSuggestions,
     Prompt {
         input: Input,
         reply: Completion,
@@ -37,6 +43,7 @@ pub(super) enum Command {
 }
 
 pub(super) enum Update {
+    Suggestion(String),
     Event(Event),
     Ask(u64, Question),
     Withdraw(u64),
@@ -57,6 +64,7 @@ struct Steering {
 
 struct Turn {
     id: String,
+    prediction_eligible: bool,
     reply: Completion,
     projection: codex::Projection,
     completion: codex::CompletionWatch,
@@ -70,6 +78,11 @@ pub(super) struct Driver {
     limits: codex::RateLimits,
     session: String,
     turn: Option<Turn>,
+    completed_turn: Option<String>,
+    can_sample: bool,
+    interrupt_sample_on_cancel: bool,
+    claude_suggestions: bool,
+    sample: Option<codex::Sample>,
     next_ticket: u64,
     pending: HashMap<u64, (Value, Response)>,
     pub journal: super::domain::Journal,
@@ -82,6 +95,7 @@ impl Driver {
         original: Option<String>,
         fork: bool,
         version: String,
+        prompt_suggestions: bool,
     ) -> Result<(Self, SessionInfo)> {
         let cwd = launch.cwd.clone();
         let executable = launch.executable.clone();
@@ -90,7 +104,12 @@ impl Driver {
             let (account, info) = codex::open(&mut wire, &cwd, original, fork, &version).await?;
             (Some(account), info)
         } else {
-            let result = wire.call("open", json!({"cwd":cwd,"sessionId":original,"fork":fork,"executable":executable})).await.with_context(|| match provider {
+            let mut params =
+                json!({"cwd":cwd,"sessionId":original,"fork":fork,"executable":executable});
+            if provider == NativeProvider::Claude {
+                params["promptSuggestions"] = prompt_suggestions.into();
+            }
+            let result = wire.call("open", params).await.with_context(|| match provider {
                 NativeProvider::Claude => "Claude Agent SDK initialization failed. Check the API key and SDK installation.",
                 _ => "OpenCode initialization failed. Check OpenCode 2, Node 22+ and the project's provider configuration.",
             })?;
@@ -115,6 +134,15 @@ impl Driver {
                 limits: Default::default(),
                 session: info.session_id.clone(),
                 turn: None,
+                completed_turn: None,
+                interrupt_sample_on_cancel: codex::at_least(&info.version, 167),
+                can_sample: provider == NativeProvider::Codex
+                    && info
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == "thread/sample"),
+                claude_suggestions: provider == NativeProvider::Claude && prompt_suggestions,
+                sample: None,
                 next_ticket: 0,
                 pending: HashMap::default(),
                 journal,
@@ -165,6 +193,7 @@ impl Driver {
         enum Incoming {
             Frame(Result<Value>),
             Command(Option<Command>),
+            CancelSample,
             Timeout,
         }
         loop {
@@ -181,10 +210,25 @@ impl Driver {
                 .turn
                 .as_ref()
                 .and_then(|turn| turn.completion.deadline());
-            let deadline = control_deadline.into_iter().chain(probe_deadline).min();
+            let sample_deadline = self.sample.as_ref().map(|sample| sample.deadline);
+            let deadline = control_deadline
+                .into_iter()
+                .chain(probe_deadline)
+                .chain(sample_deadline)
+                .min();
             let executor = self.wire.executor.clone();
             let incoming = smol::future::race(
-                async { Incoming::Frame(self.wire.next().await) },
+                smol::future::or(
+                    async {
+                        if let Some(sample) = &mut self.sample {
+                            sample.reply.cancellation().await;
+                            Incoming::CancelSample
+                        } else {
+                            std::future::pending().await
+                        }
+                    },
+                    async { Incoming::Frame(self.wire.next().await) },
+                ),
                 smol::future::or(
                     async { Incoming::Command(commands.recv().await.ok()) },
                     async {
@@ -205,6 +249,8 @@ impl Driver {
                 Incoming::Frame(frame) => self.frame(frame?, updates).await?,
                 Incoming::Command(Some(command)) => self.command(command, updates).await?,
                 Incoming::Command(None) => return Ok(()),
+                Incoming::CancelSample => self.cancel_sample().await,
+                Incoming::Timeout if sample_deadline == deadline => self.cancel_sample().await,
                 Incoming::Timeout if probe_deadline == deadline => {
                     if let Some(turn) = &mut self.turn {
                         turn.completion.poll(&mut self.wire, &self.session).await?;
@@ -217,13 +263,61 @@ impl Driver {
         }
     }
 
+    async fn cancel_sample(&mut self) {
+        if let Some(sample) = self.sample.take() {
+            sample.cancel(&mut self.wire).await;
+        }
+    }
+
     async fn command(
         &mut self,
         command: Command,
         updates: &async_channel::Sender<Update>,
     ) -> Result<()> {
         match command {
+            Command::Sample {
+                prompt,
+                effort,
+                reply,
+            } => {
+                if self.can_sample
+                    && self.turn.is_none()
+                    && self.sample.is_none()
+                    && !self.limits.exhausted()
+                    && let Some(turn) = self.completed_turn.take()
+                {
+                    self.sample = codex::Sample::start(
+                        &mut self.wire,
+                        &self.session,
+                        turn,
+                        prompt,
+                        effort,
+                        reply,
+                        self.interrupt_sample_on_cancel,
+                    )
+                    .await;
+                }
+            }
+            Command::DisableSuggestions => {
+                if self.claude_suggestions {
+                    self.completed_turn = None;
+                    if let Some(turn) = &mut self.turn {
+                        turn.prediction_eligible = false;
+                    }
+                    if self.wire.can_probe()
+                        && self
+                            .wire
+                            .control("disableSuggestions", json!({}))
+                            .await
+                            .is_err()
+                    {
+                        log::trace!("Claude prediction setting update unavailable");
+                    }
+                }
+            }
             Command::Prompt { input, reply } => {
+                self.completed_turn = None;
+                self.cancel_sample().await;
                 if self.turn.is_some() {
                     return send(
                         updates,
@@ -231,11 +325,15 @@ impl Driver {
                     )
                     .await;
                 }
+                let prediction_eligible = input.plain_prompt
+                    && (self.can_sample
+                        || (self.claude_suggestions && input.prompt_suggestions == Some(true)));
                 let result = self.start(input, updates).await;
                 match result {
                     Ok(id) => {
                         self.turn = Some(Turn {
                             id,
+                            prediction_eligible,
                             reply,
                             stopping: None,
                             steering: None,
@@ -290,6 +388,7 @@ impl Driver {
                     .await;
                 };
                 let mut params = serde_json::to_value(input)?;
+                turn.prediction_eligible = false;
                 if self.account.is_some() {
                     params = codex::turn_params(&self.session, params, Some(&turn.id))?;
                 } else {
@@ -304,6 +403,8 @@ impl Driver {
                 });
             }
             Command::Interrupt => {
+                self.completed_turn = None;
+                self.cancel_sample().await;
                 let Some(turn) = self.turn.as_mut() else {
                     return Ok(());
                 };
@@ -360,6 +461,19 @@ impl Driver {
         let id = frame["id"]
             .as_u64()
             .context("Missing native control response ID")?;
+        if self
+            .sample
+            .as_ref()
+            .is_some_and(|sample| sample.request_id == id)
+            && let Some(sample) = self.sample.take()
+            && let Some(account) = &self.account
+        {
+            if frame["error"]["code"] == -32601 {
+                self.can_sample = false;
+            }
+            self.sample = sample.response(&mut self.wire, account, &frame).await;
+            return Ok(());
+        }
         // An interrupt or the terminal notification may have retired this request.
         // Wire has already verified the id belongs to this instance.
         let Some(turn) = self.turn.as_mut() else {
@@ -502,6 +616,7 @@ impl Driver {
         completed: &Value,
         updates: &async_channel::Sender<Update>,
     ) -> Result<()> {
+        let awaiting_interaction = !self.pending.is_empty();
         self.pending.clear();
         let turn = self.turn.take().context("Missing native turn")?;
         if let Some(steering) = turn.steering {
@@ -521,6 +636,13 @@ impl Driver {
                 "Native agent turn failed. Check provider authentication, model and usage limits."
             )),
         };
+        if turn.prediction_eligible
+            && !awaiting_interaction
+            && turn.stopping.is_none()
+            && matches!(result, Ok(v1::StopReason::EndTurn))
+        {
+            self.completed_turn = Some(turn.id);
+        }
         send(updates, Update::Settled(turn.reply, result)).await
     }
 
@@ -531,6 +653,25 @@ impl Driver {
         let method = string(&frame, "method")?;
         let params = &frame["params"];
         let is_codex = self.account.is_some();
+        if frame.get("id").is_none() && method == "prompt_suggestion" {
+            if self.claude_suggestions
+                && self.turn.is_none()
+                && self
+                    .completed_turn
+                    .as_ref()
+                    .is_some_and(|turn| params["turnId"] == *turn)
+                && let Some(text) = params["text"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty() && text.len() <= 8192)
+            {
+                self.completed_turn = None;
+                send(updates, Update::Suggestion(text.to_owned())).await?;
+            }
+            return Ok(());
+        }
+        if method.starts_with("thread/sample/") && frame.get("id").is_none() {
+            return Ok(());
+        }
         if !is_codex && method == "disconnected" {
             bail!("Native SDK disconnected. Reopen this thread to resume.");
         }
@@ -539,10 +680,15 @@ impl Driver {
             && let Some(account) = &self.account
             && let Some(windows) = self.limits.update(&params["rateLimits"])
         {
+            let plan = account.plan.clone();
+            if self.limits.exhausted() {
+                self.completed_turn = None;
+                self.cancel_sample().await;
+            }
             return send(
                 updates,
                 Update::Quota(language_model::AccountQuota {
-                    plan: account.plan.clone(),
+                    plan,
                     windows,
                     ..Default::default()
                 }),
@@ -550,6 +696,8 @@ impl Driver {
             .await;
         }
         if is_codex && method == "account/updated" {
+            self.completed_turn = None;
+            self.cancel_sample().await;
             ensure!(
                 params["authMode"] == "chatgpt",
                 "Codex authorization mode changed"
@@ -722,6 +870,15 @@ pub(super) fn pump(
         while let Ok(update) = incoming.recv().await {
             let result = thread.update(cx, |thread, cx| -> Result<()> {
                 match update {
+                    Update::Suggestion(text) => {
+                        if let Some(submission) = config.prediction_submission.take()
+                            && !commands.is_closed()
+                            && acp_thread::prompt_suggestions_enabled(&NativeProvider::Claude.id().0, cx)
+                            && trust.upgrade().is_some_and(|trust| trust.check(cx).is_ok())
+                        {
+                            thread.publish_prompt_suggestion(submission, Some(text), cx);
+                        }
+                    }
                     Update::Progress(progress) => thread.update_turn_progress(progress, cx),
                     Update::Plan(plan) => {
                         *config.plan.borrow_mut() = plan;
@@ -772,6 +929,12 @@ pub(super) fn pump(
                         }
                     }
                     Update::Settled(reply, result) => {
+                        let submission = if matches!(result, Ok(v1::StopReason::EndTurn)) && !reply.is_canceled() {
+                            config.prediction_submission.get().filter(|id| Some(*id) == thread.latest_submission_id())
+                        } else {
+                            None
+                        };
+                        config.prediction_submission.set(submission);
                         for (_, id) in waiting.drain() {
                             id.withdraw(thread, cx);
                         }

@@ -37,6 +37,7 @@ pub(super) async fn open(
         resume.then(|| "thread-1".to_string()),
         fork,
         "1.0".to_string(),
+        false,
     )
     .await
 }
@@ -213,6 +214,146 @@ fn prompt(config: &Config) -> Result<Input> {
     )
 }
 
+#[test]
+fn codex_sampling_requires_a_known_experimental_version() {
+    for version in ["0.164.0", "0.177.3"] {
+        assert!(codex::supports_sample(version));
+    }
+    for version in [
+        "unknown",
+        "0.163.9",
+        "1.164.0",
+        "0.164",
+        "0.164.0-beta",
+        "0.164.x",
+        "0.164.1.0",
+    ] {
+        assert!(!codex::supports_sample(version));
+    }
+}
+
+#[test]
+fn codex_sampling_is_private_single_use_and_does_not_hold_up_the_next_turn() -> Result<()> {
+    smol::block_on(smol::future::or(
+        async {
+            for scenario in [
+                "sample-success",
+                "sample-legacy",
+                "sample-no-text",
+                "sample-wrong",
+                "sample-old",
+                "sample-account",
+                "sample-failed",
+                "sample-limited",
+                "sample-unsupported",
+                "sample-cancel",
+                "sample-next",
+            ] {
+                let (driver, info) = open(scenario, false, false).await?;
+                let journal = driver.journal.clone();
+                let config = Config::new(NativeProvider::Codex, info);
+                assert_eq!(config.supports("thread/sample"), scenario != "sample-old");
+                let (commands, receiver) = async_channel::bounded(8);
+                let (updates, incoming) = async_channel::bounded(8);
+                let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+                let submit = async || {
+                    let (reply, receipt) = oneshot::channel();
+                    commands
+                        .send(Command::Prompt {
+                            input: prompt(&config)?,
+                            reply,
+                        })
+                        .await?;
+                    anyhow::Ok(receipt)
+                };
+                let sample = async || {
+                    let (reply, response) = oneshot::channel();
+                    commands
+                        .send(Command::Sample {
+                            prompt: "fixture instruction".into(),
+                            effort: "low".into(),
+                            reply,
+                        })
+                        .await?;
+                    anyhow::Ok(response)
+                };
+                assert!(sample().await?.await.is_err(), "no sample during replay");
+                let first = submit().await?;
+                if scenario == "sample-limited" {
+                    assert!(matches!(incoming.recv().await?, Update::Quota(_)));
+                }
+                let Update::Settled(reply, result) = incoming.recv().await? else {
+                    anyhow::bail!("Unexpected main turn event for {scenario}")
+                };
+                assert!(reply.send(result).is_ok());
+                assert_eq!(first.await?.is_err(), scenario == "sample-failed");
+                let prediction = sample().await?;
+                let next = if matches!(scenario, "sample-cancel" | "sample-next") {
+                    assert!(matches!(incoming.recv().await?, Update::Quota(_)));
+                    if scenario == "sample-cancel" {
+                        drop(prediction);
+                        assert!(matches!(incoming.recv().await?, Update::Quota(_)));
+                        submit().await?
+                    } else {
+                        let next = submit().await?;
+                        assert!(matches!(incoming.recv().await?, Update::Quota(_)));
+                        assert!(prediction.await.is_err());
+                        next
+                    }
+                } else {
+                    if matches!(
+                        scenario,
+                        "sample-success" | "sample-legacy" | "sample-no-text"
+                    ) {
+                        let result = prediction.await?;
+                        assert_eq!(
+                            result.text.as_deref(),
+                            (scenario != "sample-no-text").then_some("prediction-only response")
+                        );
+                        let usage = result
+                            .usage
+                            .ok_or_else(|| anyhow!("missing sample usage"))?;
+                        assert_eq!(
+                            (
+                                usage.input_tokens,
+                                usage.cache_read_input_tokens,
+                                usage.output_tokens,
+                                usage.total_tokens()
+                            ),
+                            (12, 30, 8, 50)
+                        );
+                    } else {
+                        assert!(prediction.await.is_err(), "{scenario}");
+                    }
+                    assert!(
+                        sample().await?.await.is_err(),
+                        "do not retry a sampling request"
+                    );
+                    submit().await?
+                };
+                let Update::Settled(reply, result) = incoming.recv().await? else {
+                    anyhow::bail!("Prediction leaked into main turn for {scenario}")
+                };
+                assert!(reply.send(result).is_ok());
+                assert_eq!(next.await??, v1::StopReason::EndTurn);
+                assert!(
+                    !journal
+                        .snapshot()
+                        .iter()
+                        .any(|entry| entry.payload.to_string().contains("prediction-only"))
+                );
+                commands.close();
+                worker.await?;
+            }
+            Ok(())
+        },
+        async {
+            executor().timer(Duration::from_secs(10)).await;
+            Err(anyhow!("Codex sample stalled the original thread"))
+        },
+    ))
+}
+
 async fn exercise(scenario: &str) -> Result<()> {
     let (driver, info) = open(scenario, false, false).await?;
     let journal = driver.journal.clone();
@@ -377,6 +518,79 @@ async fn workspace_trust_is_required_and_revocable(cx: &mut gpui::TestAppContext
 }
 
 #[test]
+fn claude_suggestions_follow_settlement_without_entering_the_event_journal() -> Result<()> {
+    smol::block_on(smol::future::or(
+        async {
+            let source = r#"
+                async function createDriver({promptSuggestions}) {
+                    if (!promptSuggestions) throw Error("Missing session opt-in");
+                    let previous;
+                    return {
+                        sessionId:"native",version:"1",capabilities:["promptSuggestions"],
+                        async prompt(_, suggest) {
+                            previous?.("stale prediction");
+                            if (previous) setImmediate(() => suggest("delayed prediction"));
+                            else suggest("buffered prediction");
+                            previous = suggest;
+                            return "completed";
+                        },
+                        async close() {}
+                    };
+                }
+            "#;
+            let mut server = launch("unused")?;
+            let mut command = Process::new(which::which("node")?);
+            command
+                .env_clear()
+                .current_dir(&server.cwd)
+                .args(["--input-type=module", "--eval"])
+                .arg(format!("{source}\n{}", include_str!("host.mjs")));
+            server.command = command;
+            let (driver, info) = runtime::Driver::open(
+                NativeProvider::Claude,
+                server,
+                None,
+                false,
+                "1".into(),
+                true,
+            )
+            .await?;
+            let journal = driver.journal.clone();
+            let config = Config::new(NativeProvider::Claude, info);
+            let (commands, receiver) = async_channel::bounded(8);
+            let (updates, incoming) = async_channel::bounded(8);
+            let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+            for expected in ["buffered prediction", "delayed prediction"] {
+                let (reply, response) = oneshot::channel();
+                let mut input = prompt(&config)?;
+                input.prompt_suggestions = Some(true);
+                commands.send(Command::Prompt { input, reply }).await?;
+                let Update::Settled(reply, result) = incoming.recv().await? else {
+                    anyhow::bail!("Unexpected prediction before completion")
+                };
+                assert!(reply.send(result).is_ok());
+                assert_eq!(response.await??, v1::StopReason::EndTurn);
+                assert!(
+                    matches!(incoming.recv().await?, Update::Suggestion(text) if text == expected)
+                );
+            }
+            assert!(
+                !journal
+                    .snapshot()
+                    .iter()
+                    .any(|entry| entry.payload.to_string().contains("prediction"))
+            );
+            commands.close();
+            worker.await
+        },
+        async {
+            executor().timer(Duration::from_secs(5)).await;
+            Err(anyhow!("SDK suggestion test timed out"))
+        },
+    ))
+}
+
+#[test]
 fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
     smol::block_on(smol::future::or(
         async {
@@ -409,6 +623,7 @@ fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
                 Some("native".into()),
                 false,
                 "1".into(),
+                false,
             )
             .await?;
             assert!(matches!(&info.history[..],[Event::User{text,..}] if text=="saved"));
@@ -618,9 +833,15 @@ fn steering_cannot_starve_forms_approvals_or_interrupts() -> Result<()> {
                 .args(["--input-type=module", "--eval"])
                 .arg(format!("{source}\n{}", include_str!("host.mjs")));
             server.command = command;
-            let (driver, info) =
-                runtime::Driver::open(NativeProvider::Claude, server, None, false, "1".into())
-                    .await?;
+            let (driver, info) = runtime::Driver::open(
+                NativeProvider::Claude,
+                server,
+                None,
+                false,
+                "1".into(),
+                false,
+            )
+            .await?;
             let journal = driver.journal.clone();
             let config = Config::new(NativeProvider::Claude, info);
             let (commands, receiver) = async_channel::bounded(16);
@@ -798,10 +1019,16 @@ async fn close_drains_the_owned_host_and_corrections_replace_keyed_text(
         .args(["--input-type=module", "--eval"])
         .arg(format!("{script}\n{}", include_str!("host.mjs")));
     fixture.command = command;
-    let (driver, info) =
-        runtime::Driver::open(NativeProvider::Claude, fixture, None, false, "test".into())
-            .await
-            .expect("open fixture");
+    let (driver, info) = runtime::Driver::open(
+        NativeProvider::Claude,
+        fixture,
+        None,
+        false,
+        "test".into(),
+        false,
+    )
+    .await
+    .expect("open fixture");
     let connection = Rc::new(Connection {
         provider: NativeProvider::Claude,
         auth: Vec::new(),

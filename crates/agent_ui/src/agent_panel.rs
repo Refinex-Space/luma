@@ -17514,6 +17514,370 @@ mod tests {
         }));
     }
 
+    fn enable_test_predictions(model: &language_model::LanguageModel, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            let policy = &mut settings.prompt_predictions;
+            policy.enabled = Some(true);
+            policy.fallback = Some(true);
+            policy.model = Some(settings::LanguageModelSelection {
+                provider: model.provider_id().0.to_string().into(),
+                model: model.id().0.to_string(),
+                enable_thinking: false,
+                speed: None,
+                effort: None,
+            });
+            AgentSettings::override_global(settings, cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn predictions_native_updates_replace_without_fallback_or_replay(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let workspace = panel.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("workspace")
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let model = provider.model("suggestions");
+        enable_test_predictions(&model, &mut cx);
+        let connection =
+            StubAgentConnection::new().with_prediction_mode(acp_thread::PredictionMode::Acp);
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        let view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).expect("view"));
+        let (thread, editor) = view.read_with(&cx, |view, _| {
+            (view.thread.clone(), view.message_editor.clone())
+        });
+        let session = active_session_id(&panel, &cx);
+        let offer = |submission, text: Option<&str>, cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                thread.publish_prompt_suggestion(submission, text.map(str::to_owned), cx)
+            });
+            cx.run_until_parked();
+        };
+        let prompt = |cx: &mut VisualTestContext| {
+            send_message(&panel, cx);
+            let current = thread.read_with(cx, |thread, _| {
+                thread.latest_submission_id().expect("local submit")
+            });
+            // A previous update can cross the next session/prompt on the wire.
+            offer(current, Some("Obsolete suggestion before this reply"), cx);
+            cx.update(|_, cx| {
+                connection.send_update(
+                    session.clone(),
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                        "The API now works. Testing the client is still pending.".into(),
+                    )),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            thread.read_with(cx, |thread, _| {
+                thread.latest_submission_id().expect("local submit")
+            })
+        };
+        let check = |expected: Option<&str>, cx: &VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(editor.prediction().map(|text| text.as_ref()), expected);
+                assert_eq!(editor.text(cx), "");
+            });
+            assert!(provider.pending_completions_for(&model).is_empty());
+        };
+        let first = prompt(&mut cx);
+        offer(first, Some("Run the client tests"), &mut cx);
+        check(None, &cx);
+        connection.end_turn(session.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+        check(Some("Run the client tests"), &cx);
+        offer(first, Some("Add a client test"), &mut cx);
+        check(Some("Add a client test"), &cx);
+        offer(first, None, &mut cx);
+        check(None, &cx);
+        offer(first, Some("Check the API response"), &mut cx);
+        check(Some("Check the API response"), &cx);
+        let second = prompt(&mut cx);
+        offer(first, Some("Old late suggestion"), &mut cx);
+        connection.end_turn(session.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+        check(None, &cx);
+        offer(second, Some("Test the new client"), &mut cx);
+        check(Some("Test the new client"), &cx);
+        thread.update(&mut cx, |thread, cx| thread.handle_connection_lost(cx));
+        cx.run_until_parked();
+        check(None, &cx);
+        assert_eq!(thread.read_with(&cx, |thread, _| thread.entries().len()), 4);
+    }
+
+    #[gpui::test]
+    async fn predictions_external_fallback_requires_opt_in_and_cancels(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let workspace = panel.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("workspace")
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let model = provider.model("selected-predictor");
+        let connection =
+            StubAgentConnection::new().with_agent_id(project::AgentId::new("luma.native.opencode"));
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        let view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).expect("view"));
+        let send = |prompt: &str, cx: &mut VisualTestContext| {
+            connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new(
+                    "The settings API is fixed. One migration still needs testing.".into(),
+                ),
+            )]);
+            crate::test_support::type_draft_prompt(&panel, prompt, cx);
+            view.update_in(cx, |view, window, cx| view.send(window, cx));
+            cx.run_until_parked();
+        };
+        send("Inspect the migration", &mut cx);
+        assert!(provider.pending_completions_for(&model).is_empty());
+        enable_test_predictions(&model, &mut cx);
+        let change = |fallback: bool, enabled: bool, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let mut settings = AgentSettings::get_global(cx).clone();
+                let policy = &mut settings.prompt_predictions;
+                policy.fallback = Some(fallback);
+                policy
+                    .providers
+                    .get_or_insert_default()
+                    .insert("luma.native.opencode".into(), enabled);
+                AgentSettings::override_global(settings, cx);
+            });
+            cx.run_until_parked();
+        };
+        change(false, true, &mut cx);
+        send("Inspect the migration again", &mut cx);
+        change(true, false, &mut cx);
+        send("Check the test configuration", &mut cx);
+        change(true, true, &mut cx);
+        send("Check password: private-example", &mut cx);
+        assert!(provider.pending_completions_for(&model).is_empty());
+        send("Find the remaining issue", &mut cx);
+        let request = provider
+            .pending_completions_for(&model)
+            .pop()
+            .expect("explicit fallback");
+        assert!(request.tools.is_empty() && request.thread_id.is_none());
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|message| message.string_contents().contains("private-example"))
+        );
+        crate::test_support::type_draft_prompt(&panel, " ", &mut cx);
+        assert!(provider.is_stream_closed(&model, &request));
+        provider.end_stream(&model, &request);
+        let thread = view.read_with(&cx, |view, _| view.thread.clone());
+        let client_id = thread.read_with(&cx, |thread, _| {
+            thread
+                .entries()
+                .iter()
+                .rev()
+                .find_map(acp_thread::AgentThreadEntry::user_message)
+                .and_then(|message| message.client_id.clone())
+                .expect("human message")
+        });
+        thread
+            .update(&mut cx, |thread, cx| thread.rewind(client_id, cx))
+            .await
+            .expect("rewind");
+        cx.run_until_parked();
+        send("Check the error log", &mut cx);
+        let request = provider
+            .pending_completions_for(&model)
+            .pop()
+            .expect("new request");
+        assert!(!request.messages.iter().any(|message| {
+            message
+                .string_contents()
+                .contains("Find the remaining issue")
+        }));
+        change(true, false, &mut cx);
+        assert!(provider.is_stream_closed(&model, &request));
+        provider.end_stream(&model, &request);
+    }
+
+    #[gpui::test]
+    async fn predictions_old_acp_connection_waits_for_renegotiation(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let workspace = panel.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("workspace")
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        let model = provider.model("acp-fallback");
+        let connection = StubAgentConnection::new()
+            .with_prediction_mode(acp_thread::PredictionMode::AcpUnnegotiated);
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        enable_test_predictions(&model, &mut cx);
+        let send = |cx: &mut VisualTestContext| {
+            connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new(
+                    "I found the bug, but the fix still needs a regression test.".into(),
+                ),
+            )]);
+            send_message(&panel, cx);
+        };
+        send(&mut cx);
+        assert!(provider.pending_completions_for(&model).is_empty());
+        cx.update(|_, cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.prompt_predictions.fallback_agents = Some(vec!["stub".to_owned()]);
+            AgentSettings::override_global(settings, cx);
+        });
+        send(&mut cx);
+        let request = provider
+            .pending_completions_for(&model)
+            .pop()
+            .expect("explicit ACP fallback");
+        assert_eq!(provider.pending_completions_for(&model).len(), 1);
+        provider.end_stream(&model, &request);
+    }
+
+    #[gpui::test]
+    async fn composer_prediction_is_an_editable_offer_only(cx: &mut TestAppContext) {
+        use language_model::{LanguageModelCompletionEvent as Event, StopReason};
+
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let (workspace, view, thread) = panel.read_with(&cx, |panel, cx| {
+            (
+                panel.workspace.upgrade().expect("workspace"),
+                panel.active_thread_view(cx).expect("draft"),
+                panel.active_native_agent_thread(cx).expect("native"),
+            )
+        });
+        let editor = view.read_with(&cx, |view, _| view.message_editor.clone());
+        let model = provider.model("fake");
+        thread.update(&mut cx, |thread, cx| {
+            thread.set_model(model.clone(), cx);
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.prompt_predictions.enabled = Some(true);
+            AgentSettings::override_global(settings, cx);
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx);
+        });
+        cx.run_until_parked();
+        let sample = |cx: &mut VisualTestContext, prompt: &str| {
+            crate::test_support::type_draft_prompt(&panel, prompt, cx);
+            view.update_in(cx, |view, window, cx| view.send(window, cx));
+            cx.run_until_parked();
+            let request = provider
+                .pending_completions_for(&model)
+                .into_iter()
+                .find(|request| !request.tools.is_empty())
+                .expect("main request");
+            provider.send_text(
+                &model,
+                &request,
+                "图片导入接口已修复，但还没有验证异常格式。",
+            );
+            provider.send_event(&model, &request, Event::Stop(StopReason::EndTurn));
+            provider.end_stream(&model, &request);
+            cx.run_until_parked();
+            let request = provider
+                .pending_completions_for(&model)
+                .into_iter()
+                .find(|request| {
+                    request.messages.first().is_some_and(|message| {
+                        message.string_contents() == agent::prompt_prediction::INSTRUCTION
+                    })
+                })
+                .expect("isolated prediction");
+            assert!(
+                request.tools.is_empty()
+                    && request.thread_id.is_none()
+                    && request.prompt_cache_key.is_none()
+            );
+            assert!(
+                request
+                    .messages
+                    .last()
+                    .is_some_and(|message| message.string_contents().contains(prompt))
+            );
+            request
+        };
+        let offered = "再用损坏的图片验证一次导入失败时的提示。";
+        for action in ["tab", "right", "typed", "timeout", "failure", "switch"] {
+            let request = sample(&mut cx, &format!("修复图片导入流程的问题 {action}"));
+            if action == "timeout" {
+                cx.executor().advance_clock(Duration::from_secs(13));
+                cx.run_until_parked();
+                assert!(provider.is_stream_closed(&model, &request));
+                provider.end_stream(&model, &request);
+                continue;
+            }
+            if action == "switch" {
+                cx.dispatch_action(NewThread);
+                cx.run_until_parked();
+                assert!(provider.is_stream_closed(&model, &request));
+                provider.end_stream(&model, &request);
+                break;
+            }
+            provider.send_text(&model, &request, offered);
+            provider.send_event(
+                &model,
+                &request,
+                Event::Stop(if action == "failure" {
+                    StopReason::MaxTokens
+                } else {
+                    StopReason::EndTurn
+                }),
+            );
+            provider.end_stream(&model, &request);
+            cx.run_until_parked();
+            let before = view.read_with(&cx, |view, cx| {
+                let thread = view.thread.read(cx);
+                assert_eq!(thread.status(), acp_thread::ThreadStatus::Idle);
+                assert!(!thread.had_error());
+                assert!(!view.has_queued_messages());
+                thread.entries().len()
+            });
+            editor.update_in(&mut cx, |editor, window, cx| {
+                assert_eq!(editor.text(cx), "");
+                assert_eq!(
+                    editor.prediction().map(|text| text.as_ref()),
+                    (action != "failure").then_some(offered)
+                );
+                window.focus(&editor.focus_handle(cx), cx);
+            });
+            if action == "failure" {
+                continue;
+            }
+            cx.run_until_parked();
+            match action {
+                "tab" => cx.dispatch_action(editor::actions::Tab),
+                "right" => cx.dispatch_action(editor::actions::MoveRight),
+                _ => cx.simulate_input("自己的消息"),
+            }
+            cx.run_until_parked();
+            editor.read_with(&cx, |editor, cx| {
+                assert_eq!(
+                    editor.text(cx),
+                    if action == "typed" {
+                        "自己的消息"
+                    } else {
+                        offered
+                    }
+                );
+                assert!(editor.prediction().is_none());
+            });
+            view.read_with(&cx, |view, cx| {
+                assert_eq!(view.thread.read(cx).entries().len(), before);
+                assert!(!view.has_queued_messages());
+            });
+        }
+    }
+
     #[gpui::test]
     async fn test_prompt_enhancer_isolated_apply_and_restore(cx: &mut TestAppContext) {
         use language_model::{LanguageModelCompletionEvent, StopReason};

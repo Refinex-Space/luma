@@ -62,8 +62,8 @@ function fixture(context) {
     context.after(() => driver.close());
     return driver;
   }
-  async function start(driver, overrides = {}) {
-    const done = driver.prompt({ content, ...overrides });
+  async function start(driver, overrides = {}, suggest) {
+    const done = driver.prompt({ content, ...overrides }, suggest);
     const { value } = await sdk.messages.next();
     const send = message => runtime.push({ session_id: driver.sessionId, uuid: randomUUID(), ...message });
     const finish = (overrides = {}) => send({
@@ -73,6 +73,105 @@ function fixture(context) {
   }
   return { account, events, init, open, runtime, sdk, selections, start };
 }
+
+test("prompt suggestions are opt-in, post-result only, and never enter raw events or history", async context => {
+  const { events, open, sdk, selections, start } = fixture(context);
+  const marker = "prediction only";
+  const suggestion = { type: "prompt_suggestion", suggestion: marker };
+  const saved = sdk.getSessionMessages;
+  sdk.getSessionMessages = async session_id => [
+    ...await saved(session_id), { ...suggestion, session_id, uuid: randomUUID() },
+  ];
+  const driver = await open({ sessionId: randomUUID(), promptSuggestions: true });
+  assert.equal(sdk.options.promptSuggestions, true);
+  assert.ok(!JSON.stringify(driver.history).includes(marker));
+  const suggestions = [];
+  const accept = text => suggestions.push(text);
+  const turn = await start(driver, { promptSuggestions: true }, accept);
+  turn.send(suggestion);
+  turn.finish();
+  turn.send(suggestion);
+  turn.send(suggestion);
+  assert.equal(await turn.done, "completed");
+  await nextTick();
+  assert.deepEqual(suggestions, [marker]);
+  assert.ok(!JSON.stringify(events).includes(marker));
+  assert.equal(selections.at(-1).promptSuggestionEnabled, null);
+  const disabled = await start(driver, { promptSuggestions: false }, accept);
+  assert.equal(selections.at(-1).promptSuggestionEnabled, false);
+  disabled.finish();
+  disabled.send(suggestion);
+  await disabled.done;
+  await nextTick();
+  assert.deepEqual(suggestions, [marker]);
+});
+
+test("new input, foreign results, queued work and failures retire the Claude suggestion target", async context => {
+  const { events, open, start } = fixture(context);
+  const driver = await open({ promptSuggestions: true });
+  const suggestions = [];
+  const begin = () => start(driver, { promptSuggestions: true }, text => suggestions.push(text));
+  const suggestion = { type: "prompt_suggestion", suggestion: "stale suggestion" };
+  const first = await begin();
+  first.finish();
+  await first.done;
+  for (const result of [
+    { origin: { kind: "task-notification" } }, { queued_turn_count: 1 },
+    { user_message_uuid: undefined }, { local_command: "/compact" },
+    { resume_reason: "interrupted_turn" }, { is_error: true },
+  ]) {
+    const turn = await begin();
+    first.send(suggestion);
+    turn.finish(result);
+    if (result.is_error) await assert.rejects(turn.done);
+    else await turn.done;
+    turn.send(suggestion);
+    await nextTick();
+  }
+  const last = await begin();
+  last.finish();
+  last.send({ ...suggestion, session_id: randomUUID() });
+  assert.equal(await last.done, "completed");
+  await nextTick();
+  assert.deepEqual(suggestions, []);
+  assert.ok(!JSON.stringify(events).includes(suggestion.suggestion));
+});
+
+test("disabling Claude predictions during a turn uses a temporary opt-out and never forces them on", async context => {
+  const { open, sdk, selections, start } = fixture(context);
+  const driver = await open({ promptSuggestions: true });
+  assert.equal(sdk.options.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION, undefined);
+  const suggestions = [];
+  const begin = () => start(driver, { promptSuggestions: true }, text => suggestions.push(text));
+  const current = await begin();
+  await driver.disableSuggestions();
+  assert.deepEqual(selections.at(-1), { promptSuggestionEnabled: false });
+  current.finish();
+  current.send({ type: "prompt_suggestion", suggestion: "hidden" });
+  assert.equal(await current.done, "completed");
+  const next = await begin();
+  assert.equal(selections.at(-1).promptSuggestionEnabled, null);
+  next.finish();
+  next.send({ type: "prompt_suggestion", suggestion: "visible" });
+  await next.done;
+  await nextTick();
+  assert.deepEqual(suggestions, ["visible"]);
+});
+
+test("a prediction flag refusal cannot fail a normal Claude turn", async context => {
+  const { open, runtime, start } = fixture(context);
+  const driver = await open({ promptSuggestions: true });
+  runtime.applyFlagSettings = async settings => {
+    if (Object.hasOwn(settings, "promptSuggestionEnabled")) throw new Error("Unsupported flag");
+  };
+  const suggestions = [];
+  const turn = await start(driver, { promptSuggestions: true }, text => suggestions.push(text));
+  turn.finish();
+  turn.send({ type: "prompt_suggestion", suggestion: "ignored" });
+  assert.equal(await turn.done, "completed");
+  await nextTick();
+  assert.deepEqual(suggestions, []);
+});
 
 const questions = [
   { header: "Color", question: "Which color?", multiSelect: false, options: [
@@ -469,6 +568,7 @@ test("uses an isolated permission policy and SDK model catalog, rejects unsuppor
   assert.equal(options.skills, "all");
   assert.equal(options.includePartialMessages, true);
   assert.equal(options.forwardSubagentText, true);
+  assert.equal(options.promptSuggestions, false);
   assert.deepEqual(await options.onElicitation(), { action: "decline" });
   assert.deepEqual(await options.onUserDialog(), { behavior: "cancelled" });
   assert.equal(driver.capabilities.includes("fast"), false);

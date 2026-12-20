@@ -415,6 +415,12 @@ impl AcpV2Connection {
                 .form(acp::ElicitationFormCapabilities::new())
                 .url(acp::ElicitationUrlCapabilities::new()),
         );
+        if cx.update(|cx| acp_thread::acp_prompt_suggestions_enabled(id.as_ref(), cx)) {
+            capabilities = capabilities.session(
+                acp::ClientSessionCapabilities::new()
+                    .prompt_suggestions(acp::PromptSuggestionsCapabilities::new()),
+            );
+        }
         if supports_terminal_auth {
             capabilities = capabilities.auth(
                 acp::ClientAuthCapabilities::new().terminal(acp::TerminalAuthCapabilities::new()),
@@ -1348,6 +1354,20 @@ impl AcpV2Connection {
 }
 
 impl AgentConnection for AcpV2Connection {
+    fn prediction_mode(&self, _id: &acp::SessionId) -> acp_thread::PredictionMode {
+        if self
+            .initialize_request
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.prompt_suggestions.is_some())
+        {
+            acp_thread::PredictionMode::Acp
+        } else {
+            acp_thread::PredictionMode::AcpUnnegotiated
+        }
+    }
+
     fn shutdown(&self) {
         let runtime = self.runtime.borrow_mut().take();
         drop(runtime);
@@ -2204,6 +2224,7 @@ impl ReceiptSessionSubmissions for V2SessionSubmissions {
 
 #[cfg(test)]
 mod tests {
+    use super::super::prompt_suggestions;
     use super::*;
     use acp_thread::ElicitationStatus;
     use agent_client_protocol::{
@@ -2290,9 +2311,22 @@ mod tests {
             after_config: Vec<acp::SessionUpdate>,
             cx: &mut TestAppContext,
         ) -> Self {
+            Self::with_predictions(capabilities, after_new, after_config, false, cx).await
+        }
+
+        async fn with_predictions(
+            capabilities: acp::AgentCapabilities,
+            after_new: Vec<acp::SessionUpdate>,
+            after_config: Vec<acp::SessionUpdate>,
+            enabled: bool,
+            cx: &mut TestAppContext,
+        ) -> Self {
             cx.update(|cx| {
                 let store = settings::SettingsStore::test(cx);
                 cx.set_global(store);
+                if enabled {
+                    prompt_suggestions::set_enabled(true, cx);
+                }
             });
             let filesystem = fs::FakeFs::new(cx.executor());
             filesystem
@@ -4069,6 +4103,102 @@ mod tests {
             thread.read_with(cx, |thread, _| thread.foreground_activity()),
             ForegroundActivity::Unconfirmed
         );
+    }
+
+    #[gpui::test]
+    async fn v2_prompt_suggestions_require_initialize_capability_and_live_setting(
+        cx: &mut TestAppContext,
+    ) {
+        for advertised in [false, true] {
+            let harness = SessionHarness::with_predictions(
+                session_capabilities(),
+                vec![],
+                vec![],
+                advertised,
+                cx,
+            )
+            .await;
+            let thread = harness.thread(cx).await;
+            let initialize =
+                serde_json::to_value(harness.client.initialize_request()).expect("initialize");
+            assert_eq!(
+                initialize
+                    .pointer("/capabilities/session/promptSuggestions")
+                    .cloned(),
+                advertised.then(|| json!({})),
+            );
+            cx.update(|cx| prompt_suggestions::set_enabled(true, cx));
+            let (_subscription, updates) = prompt_suggestions::observe(&thread, cx);
+            let submission = thread.update(cx, |thread, cx| thread.send(vec!["Start".into()], cx));
+            let id = submission.id;
+            let (_, responder) = bounded(harness.prompts.recv(), cx).await.expect("prompt");
+            responder
+                .respond(acp::PromptResponse::new("message"))
+                .expect("accepted");
+            bounded(submission, cx).await.expect("receipt");
+            harness.send_update(
+                "session",
+                acp::SessionUpdate::UserMessage(
+                    acp::UserMessage::new("message").content(vec!["Start".into()]),
+                ),
+            );
+            harness.send_update(
+                "session",
+                acp::SessionUpdate::StateUpdate(acp::StateUpdate::Running(
+                    acp::RunningStateUpdate::new(),
+                )),
+            );
+            harness.send_update(
+                "session",
+                acp::SessionUpdate::StateUpdate(acp::StateUpdate::Idle(
+                    acp::IdleStateUpdate::new().stop_reason(acp::StopReason::EndTurn),
+                )),
+            );
+
+            let suggestion = acp::SessionUpdate::PromptSuggestionsUpdate(
+                acp::PromptSuggestionsUpdate::new(vec![acp::PromptSuggestion::new(vec![
+                    "Run ".into(),
+                    "tests".into(),
+                ])]),
+            );
+            harness
+                .client
+                .sessions
+                .borrow_mut()
+                .get_mut(&acp::SessionId::new("session"))
+                .expect("registered session")
+                .replay = Some(Default::default());
+            harness.send_update("session", suggestion.clone());
+            harness.send_update(
+                "session",
+                acp::SessionUpdate::ReplayComplete(acp::ReplayComplete::new()),
+            );
+            harness.send_update("unknown", suggestion.clone());
+            harness.drain_updates(cx).await;
+            assert!(updates.is_empty());
+            harness.send_update("session", suggestion.clone());
+            harness.send_update(
+                "session",
+                acp::SessionUpdate::PromptSuggestionsUpdate(acp::PromptSuggestionsUpdate::new(
+                    vec![],
+                )),
+            );
+            harness.drain_updates(cx).await;
+            if advertised {
+                assert_eq!(
+                    updates.try_recv().expect("offer"),
+                    (id, Some("Run tests".to_owned()))
+                );
+                assert_eq!(updates.try_recv().expect("withdrawal"), (id, None));
+            }
+            assert!(updates.is_empty());
+            cx.update(|cx| prompt_suggestions::set_enabled(false, cx));
+            harness.send_update("session", suggestion);
+            harness.drain_updates(cx).await;
+            assert!(updates.is_empty());
+            assert!(harness.prompts.is_empty());
+            assert_eq!(thread.read_with(cx, |thread, _| thread.entries().len()), 1);
+        }
     }
 
     #[gpui::test]

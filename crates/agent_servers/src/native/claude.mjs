@@ -93,7 +93,7 @@ function createProjection() {
   let hasText = false;
 
   function project(message, replay, send) {
-    if (message.type === "auth_status") return;
+    if (message.type === "auth_status" || message.type === "prompt_suggestion") return;
     const failed = message.error || (message.type === "result" && resultStatus(message) !== "completed");
     const raw = failed
       ? { type: message.type, subtype: message.subtype, uuid: message.uuid, is_error: true }
@@ -384,7 +384,7 @@ function claudeEnvironment() {
   };
 }
 
-export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, disconnected }, sdk) {
+export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, disconnected, promptSuggestions = false }, sdk) {
   const env = claudeEnvironment();
   const resume = sessionId != null;
   try {
@@ -402,6 +402,7 @@ export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, d
   const input = new Readable({ objectMode: true, read() {} });
   let runtime;
   let active;
+  let suggestionTarget;
   let closed = false;
 
   function decline(turn) {
@@ -547,6 +548,7 @@ export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, d
   function shutdown(error) {
     if (closed) return;
     closed = true;
+    suggestionTarget = undefined;
     if (active) finish(active, error);
     runtime?.close();
     input.push(null);
@@ -565,7 +567,7 @@ export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, d
         // Only the host's dedicated config may supply settings, hooks and MCP.
         settingSources: ["user"], skills: "all", permissionMode: "default", canUseTool,
         onElicitation, onUserDialog, supportedDialogKinds: ask ? ["resume_return"] : [],
-        includePartialMessages: true, forwardSubagentText: true, promptSuggestions: false,
+        includePartialMessages: true, forwardSubagentText: true, promptSuggestions,
         thinking: { type: "adaptive", display: "summarized" },
         settings: { showThinkingSummaries: true }, settingsDelivery: "initialize",
       },
@@ -611,7 +613,16 @@ export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, d
       return;
     }
     for (const id of ids) turn.outstanding.delete(id);
-    if (!turn.outstanding.size) return finish(turn);
+    if (!turn.outstanding.size) {
+      // SDK suggestions carry a session ID but no turn ID. Only a single,
+      // acknowledged human input may own the next post-result message.
+      if (turn.suggest && message.session_id === sessionId && ids.length === 1 && ids[0] === turn.id
+        && !turn.steered && !message.queued_turn_count && !message.resume_reason && !message.local_command
+        && !message.permission_denials?.length && (!message.origin || message.origin.kind === "human")) {
+        suggestionTarget = { accept: turn.suggest, expires: Date.now() + 12000 };
+      }
+      return finish(turn);
+    }
 
     // Even queued_turn_count=0 can precede a second native turn. A UUID in
     // user_message_uuids, not the count, proves which sends this result covers.
@@ -627,6 +638,20 @@ export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, d
   async function consume() {
     for await (const message of runtime) {
       if (closed) return;
+      if (message.type === "prompt_suggestion") {
+        const target = suggestionTarget;
+        suggestionTarget = undefined;
+        if (target && Date.now() < target.expires && !active && message.session_id === sessionId && !message.parent_tool_use_id
+          && !message.isReplay && nonempty(message.suggestion) && message.suggestion.length <= 2048
+          && sanitize(message.suggestion) === message.suggestion) {
+          target.accept(message.suggestion);
+        }
+        continue;
+      }
+      if (!active && (["user", "assistant", "stream_event", "result"].includes(message.type)
+        || message.subtype === "task_notification" || message.subtype === "task_started")) {
+        suggestionTarget = undefined;
+      }
       if (message.session_id && message.session_id !== sessionId) {
         shutdown("Claude session changed. Reopen the original session.");
         return;
@@ -690,7 +715,17 @@ export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, d
   consume().catch(() => shutdown("Claude disconnected. Reopen the session."));
 
   async function submit(turn, blocks, settings) {
-    await runtime.applyFlagSettings(settings);
+    if (promptSuggestions) {
+      try {
+        // null removes our temporary override and respects the user's own opt-out.
+        await runtime.applyFlagSettings({ ...settings, promptSuggestionEnabled: turn.suggest ? null : false });
+      } catch {
+        turn.suggest = undefined;
+        await runtime.applyFlagSettings(settings);
+      }
+    } else {
+      await runtime.applyFlagSettings(settings);
+    }
     if (turn.abort.signal.aborted) return finish(turn);
     turn.sent = true;
     input.push({
@@ -705,13 +740,20 @@ export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, d
     "image", "terminal", "files", "compaction", "usage", "extensions",
   ];
   if (ask) capabilities.push("questions");
+  if (promptSuggestions) capabilities.push("promptSuggestions");
   if (models.length) capabilities.push("model");
   if (models.some(item => item.efforts.length)) capabilities.push("reasoning");
   if (models.some(item => item.fast)) capabilities.push("fast");
   return {
     ...session, model, models, commands, capabilities, version: init.claude_code_version ?? "0.3.353",
-    async prompt({ content, model: requested, effort, fast }) {
+    async disableSuggestions() {
+      suggestionTarget = undefined;
+      if (active) active.suggest = undefined;
+      if (promptSuggestions && !closed) await runtime.applyFlagSettings({ promptSuggestionEnabled: false });
+    },
+    async prompt({ content, model: requested, effort, fast, promptSuggestions: enabled }, suggest) {
       if (closed || active) throw new Error("Claude session is unavailable or busy.");
+      suggestionTarget = undefined;
       const selected = models.find(item => item.id === (requested ?? model));
       if ((requested && !selected) || (effort && !selected?.efforts.includes(effort)) || (fast && !selected?.fast)) {
         throw new Error("Unsupported Claude model or reasoning configuration.");
@@ -720,6 +762,7 @@ export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, d
       const id = randomUUID();
       const turn = {
         id, outstanding: new Set([id]), abort: new AbortController(), segment: new AbortController(),
+        suggest: promptSuggestions && enabled && typeof suggest === "function" ? suggest : undefined,
         requests: new Set(), forms: new Set(), projection: createProjection(),
       };
       active = turn;

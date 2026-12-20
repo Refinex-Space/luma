@@ -5924,3 +5924,17 @@ Mark as Read	标记为已读
 Open Thread	打开会话
 The thread is no longer available.	此会话已不可用。
 Finish or stop pending work and save or clear unsent input before archiving.	请先完成或停止进行中的任务，并保存或清空尚未发送的输入，再归档会话。
+Composer Predictions	下一步提示词预测
+Enable Prompt Suggestions	启用提示词预测
+Show an editable suggestion after replies. Tab or Right accepts without sending. Predictions may use plan allowance or incur API charges.	回复结束后显示一条建议。按 Tab 或右方向键填入草稿，不会发送。预测可能消耗套餐额度或产生 API 费用。
+Prediction Model	预测模型
+Send recent text to this model for Luma predictions. Leave unset to use the current Luma Agent model and prevent external fallback.	选择后，Luma 会将近期对话文本交给该模型预测。留空时沿用 Luma Agent 当前模型，并停用外部会话回退。
+Prediction Reasoning Effort	预测思考强度
+Request this reasoning effort for Luma and Codex predictions when supported.	Luma 和 Codex 预测在模型支持时使用此思考强度。
+ACP Prompt Suggestions	ACP 原生预测
+Allow agents to offer suggestions over experimental ACP. Reconnect to renegotiate support.	允许智能体通过实验性 ACP 协议提供建议。重新连接后协商新设置。
+External Prediction Fallback	外部会话预测回退
+Allow agents without native support to send recent conversation text to the selected prediction model. This may share data with another provider.	允许不支持原生预测的智能体将近期对话文本发送给指定预测模型。数据可能会交给其他服务商。
+Suggest Less When Ignored	连续忽略后减少预测
+Offer fewer suggestions after several are ignored. Accept one to restore the usual frequency.	多次忽略建议后降低预测频率，采纳一次即可恢复。
+Prediction tokens this session	本次打开期间的预测词元

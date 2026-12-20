@@ -112,6 +112,46 @@ For more details on the Threads Sidebar and managing multiple projects, see [Par
 Any message that you send to the model is editable.
 You can click on the card that contains your message and re-submit it with an adjusted prompt and/or new pieces of context.
 
+### Composer Predictions {#composer-predictions}
+
+Turn on **Settings → AI → Composer Predictions → Enable Prompt Suggestions** to try this feature. It starts off because providers may charge for background requests. Reconnect Claude Code or an ACP agent after enabling the feature so the new connection can request suggestions.
+
+After a reply, a short suggestion may appear in gray in the empty composer. Press **Tab** or **Right Arrow** to put it in the draft. Edit it and send it when you're ready. Press **Escape** to dismiss it or type your own message. Leaving the suggestion untouched never sends it or saves it as a draft.
+
+For example, if the agent fixed a photo import bug and mentioned an untested format, you might see “Test the same file with a corrupt header.” If the task is complete, the composer can stay empty. Luma skips short or sensitive exchanges, attachments, automated queue dispatches, failed turns, and conversations waiting for approval. Editing, changing threads, or starting another turn clears the suggestion. **Suggest Less When Ignored** reduces the frequency after three dismissals. Accepting one restores the normal rate.
+
+| Agent                                            | How Luma gets the suggestion                                                                                                    |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Luma Agent                                       | Uses the current model for a separate text request. **Prediction Model** overrides it for predictions only.                     |
+| Codex · ChatGPT                                  | Asks a compatible App Server for an experimental sample on the last completed turn. The main thread keeps its model and effort. |
+| Claude Code · SDK                                | Listens for the SDK's optional follow-up after the result. Claude controls when to generate one.                                |
+| Claude Code via ACP and other ACP agents         | Offers experimental ACP support on connection. The agent can send, replace or withdraw suggestions.                             |
+| OpenCode · Server and other unsupported runtimes | Uses **External Prediction Fallback** only when you turn it on and choose a prediction model.                                   |
+
+**Where text goes.** A separate Luma request includes excerpts of your latest prompt, the reply, a short list of tool categories and outcomes, and, when available, the preceding exchange. It excludes raw tool output, files, attachments and private reasoning. The selected provider receives this text and may be different from your main agent's provider. Use a model and account you trust. Clearing the prediction model disables external fallback. The native Codex, Claude and ACP routes keep prediction inside the active provider.
+
+**Costs.** A sample or separate model request may consume credits, API tokens or plan allowance even if you ignore it. **Session details → Usage** shows reported prediction tokens for the open view separately from the main context. Providers can omit usage and a canceled request can still incur charges. Check the provider's billing page for the actual amount. **Prediction Reasoning Effort** defaults to low where the model supports it.
+
+Use the user settings file to disable individual agents. This example keeps Luma Agent and Codex enabled, disables Claude SDK and routes a known ACP agent without suggestions to the fallback model you choose in Settings.
+
+```json
+{
+  "agent": {
+    "prompt_predictions": {
+      "enabled": true,
+      "effort": "low",
+      "providers": { "luma.native.claude": false },
+      "acp": true,
+      "fallback": true,
+      "fallback_agents": ["my-acp-agent"],
+      "reduce_on_ignore": true
+    }
+  }
+}
+```
+
+Use the exact agent ID. Built-in IDs are `Zed Agent` for Luma Agent, `luma.native.codex`, `luma.native.claude` and `luma.native.opencode`. Reconnect after changing ACP negotiation. An agent that sometimes skips suggestions keeps its native route. Luma never retries a silent native prediction on a second model.
+
 ### Queueing Messages
 
 Messages sent while the agent is in the generating state get, by default, queued.

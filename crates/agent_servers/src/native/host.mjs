@@ -3,7 +3,7 @@ import { createInterface as lumaLines } from "node:readline";
 
 const lumaInput = lumaLines({ input: process.stdin, crlfDelay: Infinity });
 const lumaPending = new Map();
-let lumaDriver, lumaTurn, lumaSequence = 0, lumaClosing = false;
+let lumaDriver, lumaTurn, lumaCompleted, lumaSequence = 0, lumaClosing = false;
 function lumaWrite(frame) {
   if (!lumaClosing) process.stdout.write(JSON.stringify(frame) + "\n");
 }
@@ -45,6 +45,19 @@ async function lumaFinish(turn, status) {
   lumaWithdrawAll();
   lumaTurn = undefined;
   lumaWrite({ method: "turn/completed", params: { turn: { id: turn.id, status } } });
+  if (status === "completed" && !turn.stopping) {
+    lumaCompleted = turn;
+    if (turn.suggestion) lumaSuggest(turn, turn.suggestion);
+  }
+}
+function lumaSuggest(turn, text) {
+  // An SDK result and its suggestion can already be buffered together.
+  // The owner needs the completion frame before the optional suggestion.
+  if (lumaTurn === turn) turn.suggestion = text;
+  else if (lumaCompleted === turn) {
+    lumaCompleted = undefined;
+    lumaWrite({ method: "prompt_suggestion", params: { turnId: turn.id, text } });
+  }
 }
 async function lumaDispatch({ id, method, params, result }) {
   if (!method) {
@@ -69,14 +82,22 @@ async function lumaDispatch({ id, method, params, result }) {
     lumaWrite({ id, result: { sessionId, version, capabilities, models, model, effort, commands } });
   } else if (method === "turn/start" && lumaDriver && !lumaTurn) {
     const turn = { id: String(++lumaSequence) };
+    lumaCompleted = undefined;
     lumaTurn = turn;
     lumaWrite({ id, result: { turn: { id: turn.id } } });
     try {
-      const status = await lumaDriver.prompt(params);
+      const status = params.promptSuggestions === true
+        ? await lumaDriver.prompt(params, text => lumaSuggest(turn, text))
+        : await lumaDriver.prompt(params);
       await lumaFinish(turn, ["completed", "interrupted"].includes(status) ? status : "failed");
     } catch {
       await lumaFinish(turn, "failed");
     }
+  } else if (method === "disableSuggestions" && lumaDriver?.disableSuggestions) {
+    lumaCompleted = undefined;
+    if (lumaTurn) delete lumaTurn.suggestion;
+    await lumaDriver.disableSuggestions();
+    lumaWrite({ id, result: {} });
   } else if (method === "turn/interrupt" && lumaTurn && params.turnId === lumaTurn.id) {
     lumaTurn.stopping = true;
     lumaWithdrawAll();
