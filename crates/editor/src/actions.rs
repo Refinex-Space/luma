@@ -5,6 +5,82 @@ use project::project_settings::GoToDiagnosticSeverityFilter;
 use schemars::JsonSchema;
 use util::serde::default_true;
 
+actions!(
+    jvm,
+    [
+        /// Inspect compiled Java code, local recordings and JVM diagnostics.
+        ShowJvmIntelligence,
+    ]
+);
+
+actions!(
+    spring,
+    [
+        /// Browse the active project's static Spring beans and Boot main classes.
+        ShowSpringBeans,
+        /// Explore static Spring dependencies, injection sites and possible cycles.
+        ShowSpringBeanGraph,
+        /// Browse Spring HTTP endpoints or reveal the mappings at the cursor.
+        ShowSpringEndpoints,
+        /// Explore microservice calls, routes, configuration and local registry observations.
+        ShowMicroservices,
+        /// Compare Spring profiles and trace a configuration key to its sources and Java bindings.
+        ShowSpringConfiguration,
+        /// Show the candidates for a Spring injection point.
+        GoToSpringBean,
+        /// Find injection points that can use the selected Spring bean.
+        FindSpringInjections,
+        /// Select a trusted local Spring Tools language server installation.
+        SelectSpringLanguageServer,
+        /// Restart Spring Tools and resend the active Java project's classpath.
+        RestartSpringLanguageServer,
+    ]
+);
+
+actions!(
+    gradle,
+    [
+        /// Inspect Gradle builds, version catalogs, dependencies and tasks.
+        ShowGradleProjects,
+    ]
+);
+
+actions!(
+    java,
+    [
+        /// Inspect persistence mappings for the active Java or XML file.
+        ShowPersistence,
+        /// Navigate between the selected persistence declaration and its mapping.
+        GoToPersistenceMapping,
+        /// Inspect annotation processors and navigate generated types and members.
+        ShowAnnotationProcessing,
+        /// Show project usages of the selected Java symbol and refresh them as files change.
+        FindUsages,
+        /// Choose a semantic Java refactoring for the current selection and preview its changes.
+        Refactor,
+        /// Preview reverting the most recent Java refactoring in this project.
+        UndoRefactoring,
+        /// Inspect Java compiler and SonarLint findings in the Code Quality panel.
+        OpenInspections,
+        /// Inspect Java files in the workspace up to the configured scan limit.
+        InspectProject,
+        /// Preview import organization for editable, open Java documents.
+        PreviewOrganizeImports,
+        /// Explore the direct parent types of a Java declaration.
+        ShowSupertypes,
+        /// Explore the direct subtypes of a Java declaration.
+        ShowSubtypes,
+    ]
+);
+
+#[derive(PartialEq, Clone, Action)]
+#[action(no_json, no_register)]
+pub struct OpenJavaLens {
+    pub anchor: text::Anchor,
+    pub server_id: lsp::LanguageServerId,
+    pub kind: project::java_project::JavaUsageKind,
+}
+
 /// Selects the next occurrence of the current selection.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = editor)]

@@ -168,7 +168,7 @@ impl Registry {
                 retired
             });
             for key in cleanup? {
-                if zed_credentials_provider::system_keychain()
+                if transport::keychain(cx)
                     .delete_credentials(&key, cx)
                     .await
                     .is_err()
@@ -387,7 +387,7 @@ impl ServerPanel {
     fn disconnect(&mut self, id: Uuid, cx: &mut Context<Self>) {
         self.cancel_terminal_start(id, cx);
         self.pending.remove(&id);
-        self.grants.remove(&id);
+        self.revoke_agent(id, cx);
         self.tunnels.remove(&id);
         if let Some(link) = self.links.remove(&id) {
             link.endpoint.close();

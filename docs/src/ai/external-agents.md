@@ -5,6 +5,8 @@ description: Install and use ACP-integrated External Agents such as Claude, Code
 
 # External Agents
 
+This page covers the **ACP agents** group. For direct access to Codex App Server, Claude Agent SDK or OpenCode Server, choose [Native runtimes](./native-runtimes.md). Existing ACP threads continue to use their original adapters.
+
 External Agents are agents that integrate with Zed through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com). Zed hosts the thread in the [Agent Panel](./agent-panel.md) and [Threads Sidebar](./parallel-agents.md#threads-sidebar), while the External Agent usually owns its own runtime, auth, model selection, tools, and native configuration.
 
 Use [Terminal Threads](./terminal-threads.md) instead when you want to run a CLI or TUI directly in a terminal-backed thread.
@@ -195,11 +197,13 @@ For details, see [Agent Server Extensions](../extensions/agent-servers.md).
 
 Zed can import existing threads from configured External Agents so they appear in your [Thread History](./agent-panel.md#multiple-threads) alongside the rest of your threads.
 
-Open the Threads Sidebar with {#kb multi_workspace::ToggleWorkspaceSidebar}, then open Thread History by clicking the clock icon at the bottom of the sidebar or running {#action agents_sidebar::ToggleThreadHistory} from the Command Palette. Click **Import Threads**, choose the agents you want to import from, then click **Import Threads** again.
+Open the Threads Sidebar with {#kb multi_workspace::ToggleWorkspaceSidebar}, then open Thread History by clicking the sidebar clock icon or running {#action agents_sidebar::ToggleThreadHistory} from the Command Palette. Click **Import Threads**, choose the agents you want to import from, then click **Import Threads** again.
 
 Zed connects to each selected agent over ACP and adds sessions that are not already in your history. Imported threads are archived entries; open one to restore it and continue where you left off.
 
 Only configured External Agents appear in the import dialog. Sessions without an associated working directory are skipped, and re-importing is safe because threads already in your history are skipped.
+
+When Codex reports a model mismatch while loading an idle thread, Luma checks whether that session still offers its original model. If it does, Luma asks Codex to restore it for that thread only. If Codex cannot confirm the change, the warning stays visible. Your default model for new threads stays the same.
 
 ### Close an imported thread
 

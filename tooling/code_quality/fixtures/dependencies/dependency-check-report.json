@@ -1,0 +1,45 @@
+{
+  "reportSchema": "1.1",
+  "scanInfo": {
+    "engineVersion": "13.1.0",
+    "dataSource": []
+  },
+  "projectInfo": {
+    "name": "Synthetic offline fixture",
+    "reportDate": "2000-01-01T00:00:00Z"
+  },
+  "dependencies": [
+    {
+      "isVirtual": true,
+      "fileName": "fixture-lib",
+      "filePath": "fixture-lib",
+      "evidenceCollected": {
+        "vendorEvidence": [],
+        "productEvidence": [],
+        "versionEvidence": []
+      },
+      "packages": [
+        {
+          "id": "pkg:maven/org.example.t19/fixture-lib@1.2.3",
+          "confidence": "HIGHEST"
+        }
+      ],
+      "vulnerabilities": [
+        {
+          "source": "NVD",
+          "name": "CVE-0000-0019",
+          "severity": "HIGH",
+          "cvssv3": {
+            "version": "3.1",
+            "baseScore": 7.5,
+            "baseSeverity": "HIGH"
+          },
+          "cwes": ["CWE-000"],
+          "description": "Synthetic example only. No actual advisory or vulnerable component.",
+          "references": [],
+          "vulnerableSoftware": []
+        }
+      ]
+    }
+  ]
+}

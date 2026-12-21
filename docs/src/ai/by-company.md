@@ -22,6 +22,7 @@ For detailed setup, follow the links in the `Setup` column. This page answers ro
 | -------------------- | ----------------- | ----------------------------------------------------- | --------------------- | ------------------------------------------------------------------------- |
 | ChatGPT Subscription | Configured in Zed | Subscription-backed OpenAI models for Zed AI features | ChatGPT Plus or Pro   | [Use an Existing Subscription](./use-an-existing-subscription.md#chatgpt) |
 | OpenAI API           | Configured in Zed | OpenAI models through API access                      | OpenAI API billing    | [Use API Access](./use-api-access.md#openai)                              |
+| Codex · ChatGPT      | Native runtime    | Codex App Server                                      | ChatGPT account       | [Codex setup](./native-runtimes.md#codex)                                 |
 | Codex via ACP        | Hosted in Zed     | Codex in an External Agent thread                     | Owned by Codex/OpenAI | [External Agents](./external-agents.md#codex-cli)                         |
 | Codex CLI            | Run in terminal   | Native Codex CLI experience in a Terminal Thread      | Owned by Codex/OpenAI | [Terminal Threads](./terminal-threads.md)                                 |
 
@@ -30,6 +31,7 @@ For detailed setup, follow the links in the `Setup` column. This page answers ro
 | Path                 | Support level     | What you get                                       | Account / billing                       | Setup                                                |
 | -------------------- | ----------------- | -------------------------------------------------- | --------------------------------------- | ---------------------------------------------------- |
 | Anthropic API        | Configured in Zed | Claude models through API access                   | Anthropic API billing                   | [Use API Access](./use-api-access.md#anthropic)      |
+| Claude Code · SDK    | Native runtime    | Claude Code via the Agent SDK                      | Anthropic API key                       | [Claude Code setup](./native-runtimes.md#claude)     |
 | Claude Agent via ACP | Hosted in Zed     | Claude in an External Agent thread                 | Owned by Claude/Anthropic               | [External Agents](./external-agents.md#claude-agent) |
 | Claude Code CLI      | Run in terminal   | Native Claude Code experience in a Terminal Thread | Claude subscription or Claude Code auth | [Terminal Threads](./terminal-threads.md)            |
 
@@ -56,6 +58,7 @@ Claude Pro and Max subscriptions are separate from Anthropic API credits. If you
 | Path                    | Support level     | What you get                                          | Account / billing                                    | Setup                                            |
 | ----------------------- | ----------------- | ----------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------ |
 | OpenCode provider       | Configured in Zed | OpenCode models for Zed AI features                   | OpenCode API key; Zen or Go affects available models | [Use API Access](./use-api-access.md#opencode)   |
+| OpenCode · Server       | Native runtime    | Local OpenCode 2 server                               | OpenCode credentials                                 | [OpenCode setup](./native-runtimes.md#opencode)  |
 | OpenCode External Agent | Hosted in Zed     | OpenCode in an External Agent thread, where available | Owned by OpenCode                                    | [External Agents](./external-agents.md#opencode) |
 | `opencode` CLI          | Run in terminal   | Native OpenCode CLI experience                        | Owned by OpenCode                                    | [Terminal Threads](./terminal-threads.md)        |
 

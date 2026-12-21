@@ -1,11 +1,14 @@
 pub mod browser;
 mod db;
 mod global_skills;
+#[cfg(unix)]
+pub mod java_mcp;
 mod legacy_thread;
 mod native_agent_server;
 pub mod outline;
 mod pattern_extraction;
 pub mod prompt_enhancer;
+pub mod prompt_prediction;
 mod sandboxing;
 mod templates;
 #[cfg(test)]
@@ -324,6 +327,17 @@ enum NativeRetryAction {
 }
 
 impl NativeRetryAction {
+    fn has_images(&self) -> bool {
+        match self {
+            Self::Prompt(content) | Self::Skill { content, .. } | Self::Mcp { content, .. } => {
+                content
+                    .iter()
+                    .any(|block| matches!(block, acp_v2::ContentBlock::Image(_)))
+            }
+            Self::Compact => false,
+        }
+    }
+
     fn for_prompt(
         content: Vec<acp_v2::ContentBlock>,
         project_state: &ProjectState,
@@ -2861,6 +2875,50 @@ impl NativeAgentConnection {
         })
     }
 
+    fn check_image_support(thread: &Thread) -> Result<()> {
+        anyhow::ensure!(
+            thread.model().is_none_or(|model| model.supports_images()),
+            "{}",
+            ui::t("This model does not support images. Choose a model that supports images.")
+        );
+        Ok(())
+    }
+
+    // LanguageModelImage carries PNG data without a MIME field. Keep the original
+    // ACP blocks for editing and only normalize the model copy.
+    async fn prepare_prompt_images(
+        prompt: &mut [acp_v2::ContentBlock],
+        cx: &AsyncApp,
+    ) -> Result<bool> {
+        use language_model::{LanguageModelImage, LanguageModelImageExt as _};
+
+        let mut has_images = false;
+        for block in prompt {
+            let acp_v2::ContentBlock::Image(image) = block else {
+                continue;
+            };
+            has_images = true;
+            let data = std::mem::take(&mut image.data);
+            let mime_type = image.mime_type.clone();
+            let Ok(converted) = cx
+                .background_spawn(async move {
+                    LanguageModelImage::normalize_prompt_image(data, mime_type.as_ref())
+                })
+                .await
+            else {
+                anyhow::bail!(
+                    "{}",
+                    ui::t(
+                        "Could not attach this image. Choose a readable image in a supported format."
+                    )
+                );
+            };
+            image.data = converted;
+            image.mime_type = LanguageModelImage::FORMAT.mime_type().into();
+        }
+        Ok(has_images)
+    }
+
     fn submit_native(
         &self,
         session_id: acp_v2::SessionId,
@@ -2890,14 +2948,22 @@ impl NativeAgentConnection {
         let driver_completion = completion.clone();
         let receipt = cx.spawn(async move |cx| {
             let acceptance = async move {
+                let mut prepared = content.clone();
+                let has_images = match prepared.as_mut() {
+                    Some(prompt) => Self::prepare_prompt_images(prompt, cx).await?,
+                    None => false,
+                };
                 // Recheck after each wait: another queued submission may have accepted
                 // a successor while this one was waiting for the previous driver.
                 loop {
-                    let previous = agent.update(cx, |agent, _cx| -> Result<_> {
+                    let previous = agent.update(cx, |agent, cx| -> Result<_> {
                         let session = agent
                             .sessions
                             .get_mut(&session_id)
                             .context("Session not found")?;
+                        if has_images {
+                            Self::check_image_support(session.thread.read(cx))?;
+                        }
                         let Some(execution) = &mut session.execution else {
                             return Ok(None);
                         };
@@ -2942,17 +3008,15 @@ impl NativeAgentConnection {
                                 }),
                             ))
                         })??;
-                    let (message_id, retry_action) = if let Some(content) = content {
+                    let (message_id, retry_action) = if let Some((content, prepared)) =
+                        content.zip(prepared)
+                    {
                         let message_id = ClientUserMessageId::new();
                         let retry_action = agent.read_with(cx, |agent, cx| {
                             let project_state = agent
                                 .session_project_state(&session_id)
                                 .context("Project state not found for session")?;
-                            anyhow::Ok(NativeRetryAction::for_prompt(
-                                content.clone(),
-                                project_state,
-                                cx,
-                            ))
+                            anyhow::Ok(NativeRetryAction::for_prompt(prepared, project_state, cx))
                         })??;
                         let source = if matches!(retry_action, NativeRetryAction::Compact) {
                             Vec::new()
@@ -2998,6 +3062,22 @@ impl NativeAgentConnection {
                             .context("No user message to retry")?;
                         let retry_action =
                             previous_execution.and_then(|(_id, retry_action)| retry_action);
+                        // Before a command finishes preparation, its retained user
+                        // message is empty and only the retry action has its attachments.
+                        let has_images =
+                            match &retry_action {
+                                Some(action) => action.has_images(),
+                                None => thread.read(cx).user_message(&message_id).is_some_and(
+                                    |message| {
+                                        message.content.iter().any(|part| {
+                                            matches!(part, UserMessageContent::Image(_))
+                                        })
+                                    },
+                                ),
+                            };
+                        if has_images {
+                            Self::check_image_support(thread.read(cx))?;
+                        }
                         thread.update(cx, |thread, cx| thread.prepare_local_turn(cx));
                         (message_id, retry_action)
                     };
@@ -6410,6 +6490,185 @@ mod internal_tests {
         });
         assert!(acp_thread.read_with(cx, |thread, _| thread.entries().is_empty()));
         assert!(fake.pending_completions().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_native_image_prompt_reaches_the_model_with_png_pixels(cx: &mut TestAppContext) {
+        use language_model::{LanguageModelImage, LanguageModelImageExt as _, MessageContent};
+
+        let fake = init_test(cx);
+        fake.update_model("fake", |model| model.supports_images = true);
+        let (_connection, agent, _project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let model = fake.model("fake");
+        thread.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+        let bitmap =
+            "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AA==";
+        let png = LanguageModelImage::from_base64_image(bitmap, "image/bmp")
+            .expect("valid one-pixel bitmap")
+            .expect("small image");
+        let prompt = vec![
+            acp_v2::ContentBlock::Image(
+                acp_v2::ImageContent::new(png.source.clone(), "image/png")
+                    .uri("file:///a/attached.png"),
+            ),
+            "Compare with this image".into(),
+            acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(bitmap, "image/bmp")),
+            acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
+                "reference.png",
+                "file:///a/reference.png",
+            )),
+        ];
+        let send = acp_thread.update(cx, |thread, cx| thread.send(prompt.clone(), cx));
+        let send = cx.foreground_executor().spawn(send);
+        cx.run_until_parked();
+        let request = fake
+            .pending_completions_for(&model)
+            .pop()
+            .expect("image prompt reaches model");
+        let message = request.messages.last().expect("user message");
+        let [
+            MessageContent::Image(first),
+            MessageContent::Text(text),
+            MessageContent::Image(second),
+            MessageContent::Text(link),
+            ..,
+        ] = message.content.as_slice()
+        else {
+            panic!("expected image, text, image and a file link in that order");
+        };
+        assert_eq!(first, &png);
+        assert_eq!(second, &png);
+        assert_eq!(text, "Compare with this image");
+        assert!(link.contains("reference.png"));
+        assert_eq!(
+            message
+                .content
+                .iter()
+                .filter(|part| matches!(part, MessageContent::Image(_)))
+                .count(),
+            2
+        );
+        acp_thread.read_with(cx, |thread, _| {
+            let Some(acp_thread::AgentThreadEntry::UserMessage(message)) = thread.entries().first()
+            else {
+                panic!("missing source prompt");
+            };
+            assert_eq!(message.content.source_blocks(), prompt.as_slice());
+        });
+        fake.send_text(&model, &request, "done");
+        fake.end_stream(&model, &request);
+        send.await.expect("image prompt accepted");
+    }
+
+    #[gpui::test]
+    async fn test_native_image_prompt_rejects_text_only_model(cx: &mut TestAppContext) {
+        let fake = init_test(cx);
+        let (_connection, agent, _project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        thread.update(cx, |thread, cx| thread.set_model(fake.model("fake"), cx));
+        let prompt = vec![
+            "What color?".into(),
+            acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+                "image/png",
+            )),
+        ];
+        acp_thread
+            .update(cx, |thread, cx| thread.send(prompt, cx))
+            .await
+            .expect_err("text-only model cannot receive an image");
+        assert!(thread.read_with(cx, |thread, _| thread.is_empty()));
+        assert!(fake.pending_completions().is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_native_image_prompt_retry_checks_only_the_retried_message(
+        cx: &mut TestAppContext,
+    ) {
+        let fake = init_test(cx);
+        let vision = fake.update_model("fake", |model| model.supports_images = true);
+        let text = fake.update_model("text", |model| model.supports_images = false);
+        let (_connection, agent, _project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        let finish = |model: &LanguageModel, cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            let request = fake
+                .pending_completions_for(model)
+                .pop()
+                .expect("model request");
+            fake.send_text(model, &request, "done");
+            fake.end_stream(model, &request);
+            cx.run_until_parked();
+        };
+        thread.update(cx, |thread, cx| {
+            thread.set_model(vision.clone(), cx);
+            thread.set_title("Image retry".into(), cx);
+        });
+        let prompt = vec![
+            "Read this".into(),
+            acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+                "image/png",
+            )),
+        ];
+        acp_thread
+            .update(cx, |thread, cx| thread.send(prompt, cx))
+            .await
+            .expect("vision request");
+        finish(&vision, cx);
+        thread.update(cx, |thread, cx| thread.set_model(text.clone(), cx));
+        acp_thread
+            .update(cx, |thread, cx| thread.retry(cx))
+            .await
+            .expect_err("image retry must not reach a text-only model");
+        assert!(fake.pending_completions_for(&text).is_empty());
+        acp_thread
+            .update(cx, |thread, cx| thread.send(vec!["Text only".into()], cx))
+            .await
+            .expect("text follow-up");
+        finish(&text, cx);
+        acp_thread
+            .update(cx, |thread, cx| thread.retry(cx))
+            .await
+            .expect("older images do not block a text-only retry");
+        finish(&text, cx);
+    }
+
+    #[gpui::test]
+    async fn test_native_image_prompt_rejects_unreadable_image_before_dispatch(
+        cx: &mut TestAppContext,
+    ) {
+        let fake = init_test(cx);
+        let model = fake.update_model("fake", |model| model.supports_images = true);
+        let (_connection, agent, _project, acp_thread) = setup_native_agent_session(cx).await;
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let thread = cx.update(|cx| native_thread_for_session(&agent, &session_id, cx));
+        thread.update(cx, |thread, cx| thread.set_model(model.clone(), cx));
+        for (payload, mime) in [
+            ("broken-data", "image/jpeg"),
+            ("bm90IGEgcG5n", "image/png"),
+            ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ", "image/png"),
+            (
+                "Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AA==",
+                "image/png",
+            ),
+        ] {
+            let prompt = vec![
+                "Read this".into(),
+                acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(payload, mime)),
+            ];
+            let error = acp_thread
+                .update(cx, |thread, cx| thread.send(prompt, cx))
+                .await
+                .expect_err("bad image must not become a text-only message");
+            assert!(!error.to_string().contains(payload));
+            assert!(thread.read_with(cx, |thread, _| thread.is_empty()));
+            assert!(fake.pending_completions().is_empty());
+        }
     }
 
     #[gpui::test]

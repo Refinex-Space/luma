@@ -1,7 +1,8 @@
 mod activity;
+mod thread_menu;
 mod thread_switcher;
 
-use acp_thread::ThreadStatus;
+use acp_thread::{ThreadStatus, TurnProgress};
 use action_log::DiffStats;
 use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
@@ -75,7 +76,7 @@ use workspace::{
     ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, sidebar_side_context_menu,
 };
 
-use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
+use git_ui_core::worktree_labels::{WorkspaceMenuWorktreeLabel, workspace_menu_worktree_labels};
 use git_ui_core::worktree_picker::WorktreePicker;
 use git_ui_core::worktree_service::{RemoteBranchName, worktree_create_targets};
 use zed_actions::editor::{MoveDown, MoveUp};
@@ -83,6 +84,7 @@ use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, OpenRecent};
 
 use zed_actions::agents_sidebar::{FocusSidebarFilter, ToggleThreadSwitcher};
 
+use crate::thread_menu::ThreadMenuOrigin;
 use crate::thread_switcher::{
     ThreadSwitcher, ThreadSwitcherEntry, ThreadSwitcherEvent, ThreadSwitcherSelection,
     ThreadSwitcherTerminalEntry, ThreadSwitcherThreadEntry,
@@ -136,6 +138,10 @@ struct SerializedSidebar {
     width_set_by_user: bool,
     #[serde(default)]
     active_view: SerializedSidebarView,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pinned_threads: HashSet<ThreadId>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    manually_unread_threads: HashSet<ThreadId>,
 }
 
 #[derive(Debug, Default)]
@@ -372,6 +378,17 @@ struct TerminalEntry {
 }
 
 impl ThreadEntry {
+    fn can_request_stop(&self) -> bool {
+        match self.status {
+            AgentThreadStatus::Running
+            | AgentThreadStatus::Finalizing
+            | AgentThreadStatus::WaitingForConfirmation
+            | AgentThreadStatus::WaitingForInput
+            | AgentThreadStatus::Unconfirmed => true,
+            AgentThreadStatus::Completed | AgentThreadStatus::Error => false,
+        }
+    }
+
     /// Updates this thread entry with active thread information.
     ///
     /// The existing [`ThreadEntry`] was likely deserialized from the database
@@ -787,6 +804,43 @@ fn root_paths_tooltip(root_paths: impl IntoIterator<Item = impl AsRef<Path>>) ->
         .into()
 }
 
+fn worktree_menu_row(
+    id: impl Into<ElementId>,
+    labels: &[WorkspaceMenuWorktreeLabel],
+    active: bool,
+    tooltip: SharedString,
+    cx: &App,
+) -> gpui::Div {
+    let name = labels.iter().map(|label| label.text()).join(" • ");
+    let icon = labels
+        .iter()
+        .find_map(|label| label.icon)
+        .unwrap_or(IconName::Folder);
+    h_flex()
+        .w_full()
+        .min_h(DynamicSpacing::Base32.rems(cx))
+        .px_1()
+        .gap_2()
+        .justify_between()
+        .child(
+            h_flex()
+                .id(id)
+                .min_w_0()
+                .max_w(rems_from_px(300_f32))
+                .gap_2()
+                .child(Icon::new(icon).color(Color::Muted))
+                .child(Label::new(name).truncate_middle())
+                .tooltip(Tooltip::text(tooltip)),
+        )
+        .when(active, |row| {
+            row.child(
+                Icon::new(IconName::Check)
+                    .size(IconSize::Small)
+                    .color(Color::Accent),
+            )
+        })
+}
+
 // Enter runs an entry's handler while the menu is being updated, so dismissing it directly would panic.
 fn defer_menu_dismissal(menu: &WeakEntity<ContextMenu>, window: &mut Window, cx: &mut App) {
     let menu = menu.clone();
@@ -942,6 +996,9 @@ pub struct Sidebar {
     selection: Option<usize>,
     /// Tracks which sidebar entry is currently active (highlighted).
     active_entry: Option<ActiveEntry>,
+    pinned_threads: HashSet<ThreadId>,
+    manually_unread_threads: HashSet<ThreadId>,
+    last_active_thread: Option<ThreadId>,
     hovered_thread_index: Option<usize>,
     rename_target: Option<RenameTarget>,
     /// Threads in the database-backed regeneration path need their own loading
@@ -1134,6 +1191,9 @@ impl Sidebar {
             contents: SidebarContents::default(),
             selection: None,
             active_entry: None,
+            pinned_threads: HashSet::new(),
+            manually_unread_threads: HashSet::new(),
+            last_active_thread: None,
             hovered_thread_index: None,
             rename_target: None,
             regenerating_titles: HashMap::default(),
@@ -1363,6 +1423,28 @@ impl Sidebar {
             self.sync_active_entry_from_panel(agent_panel, cx);
         }
         let workspace = workspace.downgrade();
+        let sidebar = cx.weak_entity();
+        agent_panel.update(cx, |panel, panel_cx| {
+            let workspace = workspace.clone();
+            panel.set_thread_menu_builder(
+                move |thread_id, window, cx| {
+                    let workspace = workspace.upgrade()?;
+                    let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
+                    if panel.read(cx).active_thread_id(cx) != Some(thread_id) {
+                        return None;
+                    }
+                    Some(Self::thread_menu(
+                        sidebar.clone(),
+                        thread_id,
+                        ThreadEntryWorkspace::Open(workspace),
+                        ThreadMenuOrigin::Title,
+                        window,
+                        cx,
+                    ))
+                },
+                panel_cx,
+            );
+        });
         cx.subscribe_in(
             agent_panel,
             window,
@@ -1380,6 +1462,7 @@ impl Sidebar {
                     }
                 }
                 AgentPanelEvent::ThreadInteracted { thread_id } => {
+                    this.clear_manual_unread(*thread_id, cx);
                     this.record_thread_interacted(thread_id, cx);
                     this.schedule_update_entries(false, cx);
                 }
@@ -1648,6 +1731,7 @@ impl Sidebar {
 
         let mut entries = Vec::new();
         let mut notified_threads = previous.notified_threads;
+        notified_threads.extend(&self.manually_unread_threads);
         let mut notified_terminals: HashSet<TerminalId> = HashSet::new();
         let mut activity = activity::Activity::default();
         let mut new_live_statuses: HashMap<acp::SessionId, (AgentThreadStatus, ThreadId)> =
@@ -1665,17 +1749,15 @@ impl Sidebar {
             .any(|ws| !workspace_path_list(ws, cx).paths().is_empty());
 
         let resolve_agent_icon = |agent_id: &AgentId| -> (IconName, Option<SharedString>) {
-            let agent = Agent::from(agent_id.clone());
-            let icon = match agent {
-                Agent::NativeAgent => IconName::LumaAgent,
-                Agent::Custom { .. } => IconName::Terminal,
-
-                _ => IconName::LumaAgent,
-            };
-            let icon_from_external_svg = agent_server_store
-                .as_ref()
-                .and_then(|store| store.read(cx).agent_icon(&agent_id));
-            (icon, icon_from_external_svg)
+            match Agent::from(agent_id.clone()) {
+                Agent::Custom { .. } => (
+                    IconName::Terminal,
+                    agent_server_store
+                        .as_ref()
+                        .and_then(|store| store.read(cx).agent_icon(agent_id)),
+                ),
+                agent => (agent.icon().unwrap_or(IconName::LumaAgent), None),
+            }
         };
 
         let groups = mw.project_groups(cx);
@@ -2005,7 +2087,7 @@ impl Sidebar {
                     if info.status == AgentThreadStatus::Running {
                         has_running_threads = true;
                     }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                    if info.status.is_waiting() {
                         waiting_thread_count += 1;
                     }
                     live_info_by_session.insert(info.session_id.clone(), info);
@@ -2036,12 +2118,17 @@ impl Sidebar {
                         && session_id
                             .as_ref()
                             .and_then(|sid| old_statuses.get(sid))
-                            .is_some_and(|(s, _)| *s == AgentThreadStatus::Running)
+                            .is_some_and(|(status, _)| should_notify_on_completion(*status))
                     {
                         notified_threads.insert(thread.metadata.thread_id);
                     }
 
-                    if is_active_thread && !thread.is_background {
+                    if is_active_thread
+                        && !thread.is_background
+                        && !self
+                            .manually_unread_threads
+                            .contains(&thread.metadata.thread_id)
+                    {
                         notified_threads.remove(&thread.metadata.thread_id);
                     }
                 }
@@ -2056,7 +2143,7 @@ impl Sidebar {
                     if info.status == AgentThreadStatus::Running {
                         has_running_threads = true;
                     }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                    if info.status.is_waiting() {
                         waiting_thread_count += 1;
                     }
                     // Resolve the thread_id for this session so we can
@@ -2076,7 +2163,7 @@ impl Sidebar {
                         let old_status = old_statuses.get(&info.session_id).map(|(s, _)| *s);
                         new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
                         if info.status == AgentThreadStatus::Completed
-                            && old_status == Some(AgentThreadStatus::Running)
+                            && old_status.is_some_and(should_notify_on_completion)
                         {
                             notified_threads.insert(thread_id);
                         }
@@ -2085,6 +2172,7 @@ impl Sidebar {
 
                 if is_active
                     && let Some(ActiveEntry::Thread { thread_id, .. }) = self.active_entry.as_ref()
+                    && !self.manually_unread_threads.contains(thread_id)
                 {
                     notified_threads.remove(thread_id);
                 }
@@ -2193,6 +2281,7 @@ impl Sidebar {
                     &mut entries,
                     matched_terminals,
                     matched_threads,
+                    &self.pinned_threads,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2243,6 +2332,7 @@ impl Sidebar {
                     &mut entries,
                     terminals,
                     threads,
+                    &self.pinned_threads,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2301,6 +2391,21 @@ impl Sidebar {
         regroup_unused_legacy_delta_project_groups(&multi_workspace, cx);
 
         let had_notifications = self.has_notifications(cx);
+        let active_thread = match &self.active_entry {
+            Some(ActiveEntry::Thread {
+                thread_id,
+                workspace,
+                ..
+            }) if self.is_active_workspace(workspace, cx) => Some(*thread_id),
+            _ => None,
+        };
+        // Refreshes of a visible conversation must not undo an explicit unread mark.
+        if active_thread != self.last_active_thread {
+            self.last_active_thread = active_thread;
+            if let Some(thread_id) = active_thread {
+                self.clear_manual_unread(thread_id, cx);
+            }
+        }
         let previous_shapes: Vec<EntryShape> =
             self.entry_shapes(multi_workspace.read(cx)).collect();
 
@@ -2525,8 +2630,8 @@ impl Sidebar {
         if self.compact_rows {
             div()
                 .map(|row| match entry {
-                    ListEntry::ProjectHeader { .. } => row.pt_1p5(),
-                    _ => row.pl_4().pr_2().py(px(1.)),
+                    ListEntry::ProjectHeader { .. } => row.pt_1(),
+                    _ => row.pl_5().pr_2().py(px(1.)),
                 })
                 .w_full()
                 .child(rendered)
@@ -2547,6 +2652,7 @@ impl Sidebar {
         &self,
         ix: usize,
         host: Option<&RemoteConnectionOptions>,
+        menu_open: bool,
     ) -> Option<AnyElement> {
         let remote_icon_per_type = match host? {
             RemoteConnectionOptions::Wsl(_) => IconName::Linux,
@@ -2562,7 +2668,9 @@ impl Sidebar {
                         .size(IconSize::XSmall)
                         .color(Color::Muted),
                 )
-                .tooltip(Tooltip::text(ui::t("Remote Project")))
+                .when(!menu_open, |icon| {
+                    icon.tooltip(Tooltip::text(ui::t("Remote Project")))
+                })
                 .into_any_element(),
         )
     }
@@ -2602,7 +2710,9 @@ impl Sidebar {
         let key_for_focus = key.clone();
 
         let color = cx.theme().colors();
-        let sidebar_base_bg = if is_sticky {
+        let sidebar_base_bg = if embedded {
+            color.editor_background
+        } else if is_sticky {
             color.panel_background_for_overlay()
         } else {
             color.panel_background
@@ -2640,15 +2750,27 @@ impl Sidebar {
         let hover_solid = base_bg.blend(color.ghost_element_hover);
         let active_solid = base_bg.blend(color.ghost_element_active);
 
+        let menu_open = self
+            .project_header_menu_handles
+            .get(&ix)
+            .is_some_and(PopoverMenuHandle::is_deployed)
+            || self
+                .project_header_new_thread_menu_handles
+                .get(&ix)
+                .is_some_and(PopoverMenuHandle::is_deployed);
         let group_name_for_gradient = group_name.clone();
         let gradient_overlay = move || {
-            GradientFade::new(base_bg, hover_solid, active_solid)
-                .width(px(92.0))
-                .right(px(-2.0))
-                .gradient_stop(0.7)
-                .when(!has_filter, |this| {
-                    this.group_name(group_name_for_gradient.clone())
-                })
+            GradientFade::new(
+                if menu_open { hover_solid } else { base_bg },
+                hover_solid,
+                active_solid,
+            )
+            .width(px(92.0))
+            .right(px(-2.0))
+            .gradient_stop(0.7)
+            .when(!has_filter, |this| {
+                this.group_name(group_name_for_gradient.clone())
+            })
         };
 
         let header = h_flex()
@@ -2660,6 +2782,7 @@ impl Sidebar {
             .w_full()
             .pl_2()
             .pr_1p5()
+            .when(embedded, |row| row.pl_0().pr_0p5().rounded_md())
             .justify_between()
             .border_1()
             .border_r_2()
@@ -2670,6 +2793,7 @@ impl Sidebar {
                     this.border_color(gpui::transparent_black())
                 }
             })
+            .when(menu_open, |row| row.bg(color.ghost_element_hover))
             .when(embedded || !has_filter, |this| {
                 this.hover(|s| s.bg(color.ghost_element_hover))
                     .group_active(&group_name, |s| s.bg(color.ghost_element_active))
@@ -2691,8 +2815,10 @@ impl Sidebar {
                         } else {
                             Color::Muted
                         };
+                        let icon = Self::agent_navigation_icon()
+                            .debug_selector(|| format!("{id_prefix}agent-project-icon-{ix}"));
                         if has_filter {
-                            return row.child(Icon::new(folder).size(IconSize::Small).color(tint));
+                            return row.child(icon.child(Icon::new(folder).color(tint)));
                         }
                         let key = key.clone();
                         let action = if is_collapsed {
@@ -2701,16 +2827,19 @@ impl Sidebar {
                             ui::t("Collapse")
                         };
                         row.child(
-                            IconButton::new(format!("{id_prefix}project-fold-{ix}"), folder)
-                                .icon_size(IconSize::Small)
-                                .icon_color(tint)
-                                .aria_label(format!("{action} {project_name}"))
-                                .aria_expanded(!is_collapsed)
-                                .tooltip(Tooltip::text(action))
-                                .on_click(cx.listener(move |sidebar, _, window, cx| {
-                                    cx.stop_propagation();
-                                    sidebar.toggle_collapse(&key, window, cx);
-                                })),
+                            icon.child(
+                                IconButton::new(format!("{id_prefix}project-fold-{ix}"), folder)
+                                    .icon_color(tint)
+                                    .aria_label(format!("{action} {project_name}"))
+                                    .aria_expanded(!is_collapsed)
+                                    .when(!menu_open, |button| {
+                                        button.tooltip(Tooltip::text(action))
+                                    })
+                                    .on_click(cx.listener(move |sidebar, _, window, cx| {
+                                        cx.stop_propagation();
+                                        sidebar.toggle_collapse(&key, window, cx);
+                                    })),
+                            ),
                         )
                     })
                     .map(|row| {
@@ -2718,18 +2847,24 @@ impl Sidebar {
                             row.child(
                                 div()
                                     .id(format!("{id_prefix}project-name-{ix}"))
+                                    .debug_selector(|| {
+                                        format!("{id_prefix}agent-project-label-{ix}")
+                                    })
                                     .min_w_0()
                                     .overflow_hidden()
                                     .child(label)
-                                    .tooltip(Tooltip::text(project_name.clone())),
+                                    .when(!menu_open, |name| {
+                                        name.tooltip(Tooltip::text(project_name.clone()))
+                                    }),
                             )
                         } else {
                             row.child(label)
                         }
                     })
-                    .when_some(self.render_remote_project_icon(ix, host), |this, icon| {
-                        this.child(icon)
-                    })
+                    .when_some(
+                        self.render_remote_project_icon(ix, host, menu_open),
+                        |this, icon| this.child(icon),
+                    )
                     .when(is_collapsed, |this| {
                         this.when(has_running_threads, |this| {
                             this.child(
@@ -2741,13 +2876,11 @@ impl Sidebar {
                         })
                         .when(waiting_thread_count > 0, |this| {
                             let tooltip_text = if ui::is_chinese() {
-                                format!("{waiting_thread_count} 个会话正在等待确认")
+                                format!("{waiting_thread_count} 个会话需要处理")
                             } else if waiting_thread_count == 1 {
-                                "1 thread is waiting for confirmation".to_string()
+                                "1 thread needs your attention".to_string()
                             } else {
-                                format!(
-                                    "{waiting_thread_count} threads are waiting for confirmation",
-                                )
+                                format!("{waiting_thread_count} threads need your attention",)
                             };
                             this.child(
                                 div()
@@ -2757,7 +2890,9 @@ impl Sidebar {
                                             .size(IconSize::XSmall)
                                             .color(Color::Warning),
                                     )
-                                    .tooltip(Tooltip::text(tooltip_text)),
+                                    .when(!menu_open, |indicator| {
+                                        indicator.tooltip(Tooltip::text(tooltip_text))
+                                    }),
                             )
                         })
                         .when(
@@ -2842,6 +2977,10 @@ impl Sidebar {
             )
             .block_mouse_except_scroll();
 
+        let header = div()
+            .w_full()
+            .when(embedded, |row| row.px_2p5())
+            .child(header);
         if !is_collapsed && !has_threads {
             v_flex()
                 .w_full()
@@ -2852,9 +2991,12 @@ impl Sidebar {
                         .pt_1()
                         .pb_2()
                         .gap(px(7.))
-                        .child(Icon::new(IconName::Circle).size(IconSize::Small).color(
-                            Color::Custom(cx.theme().colors().icon_placeholder.opacity(0.1)),
-                        ))
+                        .when(embedded, |row| row.pl_10().pt_0().pb_1())
+                        .when(!embedded, |row| {
+                            row.child(Icon::new(IconName::Circle).size(IconSize::Small).color(
+                                Color::Custom(cx.theme().colors().icon_placeholder.opacity(0.1)),
+                            ))
+                        })
                         .child(
                             Label::new(ui::t("No threads yet"))
                                 .size(LabelSize::Small)
@@ -2887,13 +3029,21 @@ impl Sidebar {
 
         let button = IconButton::new(
             SharedString::from(format!("{id_prefix}project-header-new-thread-{ix}")),
-            IconName::Plus,
+            if embedded {
+                IconName::Compose
+            } else {
+                IconName::Plus
+            },
         )
+        .aria_label(if embedded {
+            ui::t("Choose Thread Type")
+        } else {
+            ui::t("Start New Agent Thread")
+        })
+        .icon_color(Color::Muted)
+        .hover_color(Color::Default)
         .when(embedded, |button| {
-            button
-                .aria_label(ui::t("Choose Thread Type"))
-                .aria_expanded(is_menu_open)
-                .tab_index(0isize)
+            button.aria_expanded(is_menu_open).tab_index(0isize)
         })
         .when(!is_menu_open && !self.has_filter_query(cx), |button| {
             let color = cx.theme().colors();
@@ -2902,8 +3052,10 @@ impl Sidebar {
                 .active_background(color.element_active)
         })
         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-        .icon_size(IconSize::Small)
-        .when(!is_menu_open, |this| this.visible_on_hover(group_name));
+        .icon_size(IconSize::Medium)
+        .when(!is_menu_open && self.selection != Some(ix), |this| {
+            this.visible_on_hover(group_name)
+        });
 
         if !embedded
             && !self.multi_workspace.upgrade().is_some_and(|multi| {
@@ -3095,61 +3247,44 @@ impl Sidebar {
                         let is_active_workspace = active_workspace.as_ref() == Some(&workspace);
                         if embedded {
                             let label = labels.iter().map(|label| label.text()).join(" • ");
-                            let icon = if target.as_ref() == Some(&workspace) {
-                                IconName::Check
+                            let (icon, color) = if target.as_ref() == Some(&workspace) {
+                                (IconName::Check, Color::Accent)
                             } else {
-                                IconName::GitWorktree
+                                (IconName::GitWorktree, Color::Muted)
                             };
                             let workspace = workspace.downgrade();
                             let this = this.clone();
                             let key = key.clone();
-                            menu = menu.submenu_with_icon(label, icon, move |submenu, _, cx| {
-                                let Some(workspace) = workspace.upgrade() else {
-                                    return submenu;
-                                };
-                                Self::thread_type_choices(
-                                    submenu,
-                                    this.clone(),
-                                    key.clone(),
-                                    &workspace,
-                                    cx,
-                                )
-                            });
+                            menu = menu.submenu_with_colored_icon(
+                                label,
+                                icon,
+                                color,
+                                move |submenu, _, cx| {
+                                    let Some(workspace) = workspace.upgrade() else {
+                                        return submenu;
+                                    };
+                                    Self::thread_type_choices(
+                                        submenu,
+                                        this.clone(),
+                                        key.clone(),
+                                        &workspace,
+                                        cx,
+                                    )
+                                },
+                            );
                             continue;
                         }
                         let tooltip = root_paths_tooltip(&workspace.read(cx).root_paths(cx));
                         menu = menu.custom_entry(
-                            move |_window, _cx| {
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .justify_between()
-                                    .child(
-                                        h_flex()
-                                            .id(("new-thread-worktree", workspace_index))
-                                            .min_w_0()
-                                            .gap_1()
-                                            .children(labels.iter().enumerate().map(
-                                                |(label_ix, label)| {
-                                                    h_flex()
-                                                        .gap_1()
-                                                        .when(label_ix > 0, |this| {
-                                                            this.child(Label::new("•").alpha(0.25))
-                                                        })
-                                                        .child(label.render())
-                                                        .into_any_element()
-                                                },
-                                            ))
-                                            .tooltip(Tooltip::text(tooltip.clone())),
-                                    )
-                                    .when(is_active_workspace, |this| {
-                                        this.child(
-                                            Icon::new(IconName::Check)
-                                                .size(IconSize::Small)
-                                                .color(Color::Accent),
-                                        )
-                                    })
-                                    .into_any_element()
+                            move |_window, cx| {
+                                worktree_menu_row(
+                                    ("new-thread-worktree", workspace_index),
+                                    &labels,
+                                    is_active_workspace,
+                                    tooltip.clone(),
+                                    cx,
+                                )
+                                .into_any_element()
                             },
                             {
                                 let this = this.clone();
@@ -3206,7 +3341,7 @@ impl Sidebar {
                             has_creation_submenu = true;
                         }
                         let this = this.clone();
-                        menu = menu.submenu(submenu_label, {
+                        menu = menu.submenu_with_icon(submenu_label, IconName::GitBranchPlus, {
                             move |mut submenu, _window, submenu_cx| {
                                 let project = base_workspace.read(submenu_cx).project().clone();
                                 let project_ref = project.read(submenu_cx);
@@ -3243,14 +3378,18 @@ impl Sidebar {
                                     };
                                     let branch_target = target.branch_target();
                                     let workspace = base_workspace.clone();
-                                    submenu = submenu.entry(label, None, move |window, cx| {
-                                        create_worktree_in_workspace(
-                                            &workspace,
-                                            branch_target.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    });
+                                    submenu = submenu.item(
+                                        ContextMenuEntry::new(label)
+                                            .icon(IconName::GitBranch)
+                                            .handler(move |window, cx| {
+                                                create_worktree_in_workspace(
+                                                    &workspace,
+                                                    branch_target.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                    );
                                 }
 
                                 submenu
@@ -3332,6 +3471,41 @@ impl Sidebar {
         .detach();
     }
 
+    fn project_new_thread_entry(
+        sidebar: WeakEntity<Self>,
+        menu: WeakEntity<ContextMenu>,
+        key: ProjectGroupKey,
+        index: usize,
+    ) -> ContextMenuEntry {
+        ContextMenuEntry::new(ui::t("New Thread"))
+            .icon(IconName::Compose)
+            .handler(move |window, cx| {
+                defer_menu_dismissal(&menu, window, cx);
+                let sidebar = sidebar.clone();
+                let key = key.clone();
+                window.defer(cx, move |window, cx| {
+                    // A live list refresh can reuse the row for a different project.
+                    let Ok(Some(picker)) = sidebar.read_with(cx, |sidebar, cx| {
+                        let ListEntry::ProjectHeader { key: current, .. } =
+                            sidebar.contents.entries.get(index)?
+                        else {
+                            return None;
+                        };
+                        if current != &key || !sidebar.in_agent_workspace(cx) {
+                            return None;
+                        }
+                        sidebar
+                            .project_header_new_thread_menu_handles
+                            .get(&index)
+                            .cloned()
+                    }) else {
+                        return;
+                    };
+                    picker.show(window, cx);
+                });
+            })
+    }
+
     fn render_project_header_ellipsis_menu(
         &self,
         ix: usize,
@@ -3361,10 +3535,23 @@ impl Sidebar {
             .unwrap_or_default();
         let is_menu_open = menu_handle.is_deployed();
 
+        let embedded = self.compact_rows;
+        let focus_handle = self.focus_handle.clone();
         PopoverMenu::new(format!("{id_prefix}project-header-menu-{ix}"))
             .with_handle(menu_handle)
-            .trigger(
+            .on_open(Rc::new({
+                let this = this.clone();
+                move |_window, cx| {
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                }
+            }))
+            .trigger_with_tooltip(
                 IconButton::new(trigger_id, IconName::Ellipsis)
+                    .aria_label(ui::t("More Options"))
+                    .aria_expanded(is_menu_open)
+                    .icon_color(Color::Muted)
+                    .hover_color(Color::Default)
+                    .when(embedded, |button| button.tab_index(0isize))
                     .when(!is_menu_open && !self.has_filter_query(cx), |button| {
                         let color = cx.theme().colors();
                         button
@@ -3372,15 +3559,12 @@ impl Sidebar {
                             .active_background(color.element_active)
                     })
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .icon_size(IconSize::Small)
-                    .when(!is_menu_open, |el| el.visible_on_hover(group_name)),
+                    .icon_size(IconSize::Medium)
+                    .when(!is_menu_open && self.selection != Some(ix), |el| {
+                        el.visible_on_hover(group_name)
+                    }),
+                Tooltip::text(ui::t("More Options")),
             )
-            .on_open(Rc::new({
-                let this = this.clone();
-                move |_window, cx| {
-                    this.update(cx, |_, cx| cx.notify()).ok();
-                }
-            }))
             .menu(move |window, cx| {
                 let multi_workspace = multi_workspace.clone();
                 let project_group_key = project_group_key.clone();
@@ -3422,32 +3606,47 @@ impl Sidebar {
                     .map(|workspace| active_workspace.as_ref() == Some(workspace))
                     .collect();
 
+                let focus_handle = focus_handle.clone();
                 let menu =
                     ContextMenu::build_persistent(window, cx, move |menu, _window, menu_cx| {
-                        let menu = menu.end_slot_action(Box::new(menu::SecondaryConfirm));
+                        let menu = menu
+                            .context(focus_handle.clone())
+                            .end_slot_action(Box::new(menu::SecondaryConfirm));
                         let weak_menu = menu_cx.weak_entity();
 
+                        let menu = menu.when(embedded, |menu| {
+                            menu.item(Self::project_new_thread_entry(
+                                this_for_menu.clone(),
+                                weak_menu.clone(),
+                                project_group_key.clone(),
+                                ix,
+                            ))
+                        });
+
                         let menu = menu.when(show_multi_project_entries, |this| {
-                            this.entry(
-                                ui::t("Open Project in New Window"),
-                                Some(Box::new(workspace::MoveProjectToNewWindow)),
-                                {
-                                    let project_group_key = project_group_key.clone();
-                                    let multi_workspace = multi_workspace.clone();
-                                    move |window, cx| {
-                                        multi_workspace
-                                            .update(cx, |multi_workspace, cx| {
+                            this.item(
+                                ContextMenuEntry::new(ui::t("Open Project in New Window"))
+                                    .icon(IconName::ArrowUpRight)
+                                    .handler_for_action(
+                                        Box::new(workspace::MoveProjectToNewWindow),
+                                        {
+                                            let project_group_key = project_group_key.clone();
+                                            let multi_workspace = multi_workspace.clone();
+                                            move |window, cx| {
                                                 multi_workspace
-                                                    .open_project_group_in_new_window(
-                                                        &project_group_key,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                    .detach_and_log_err(cx);
-                                            })
-                                            .ok();
-                                    }
-                                },
+                                                    .update(cx, |multi_workspace, cx| {
+                                                        multi_workspace
+                                                            .open_project_group_in_new_window(
+                                                                &project_group_key,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                            .detach_and_log_err(cx);
+                                                    })
+                                                    .ok();
+                                            }
+                                        },
+                                    ),
                             )
                         });
 
@@ -3455,32 +3654,53 @@ impl Sidebar {
                             .custom_entry(
                                 {
                                     move |_window, cx| {
-                                        let action = h_flex()
-                                            .opacity(0.6)
-                                            .children(render_modifiers(
-                                                &Modifiers::secondary_key(cx),
-                                                PlatformStyle::platform(),
-                                                None,
-                                                Some(TextSize::Default.rems(cx).into()),
-                                                false,
-                                            ))
-                                            .child(Label::new("-click").color(Color::Muted));
-
                                         let label = if has_threads {
                                             ui::t("Focus Last Project")
                                         } else {
                                             ui::t("Focus Project")
                                         };
+                                        let color = if is_active {
+                                            Color::Disabled
+                                        } else {
+                                            Color::Muted
+                                        };
 
                                         h_flex()
                                             .w_full()
-                                            .justify_between()
-                                            .gap_4()
+                                            .min_h(DynamicSpacing::Base32.rems(cx))
+                                            .px_1()
+                                            .gap_2()
+                                            .child(Icon::new(IconName::Crosshair).color(color))
                                             .child(
                                                 Label::new(label)
+                                                    .truncate()
+                                                    .flex_grow()
                                                     .when(is_active, |s| s.color(Color::Disabled)),
                                             )
-                                            .child(action)
+                                            .when(KeyBinding::default_visibility(cx), |row| {
+                                                row.child(
+                                                    h_flex()
+                                                        .flex_none()
+                                                        .ml_2()
+                                                        .gap_0p5()
+                                                        .when(!embedded, |hint| {
+                                                            hint.children(render_modifiers(
+                                                                &Modifiers::secondary_key(cx),
+                                                                PlatformStyle::platform(),
+                                                                Some(color),
+                                                                Some(
+                                                                    TextSize::Small.rems(cx).into(),
+                                                                ),
+                                                                false,
+                                                            ))
+                                                        })
+                                                        .child(
+                                                            Label::new(ui::t("Click"))
+                                                                .size(LabelSize::Small)
+                                                                .color(color),
+                                                        ),
+                                                )
+                                            })
                                             .into_any_element()
                                     }
                                 },
@@ -3529,7 +3749,7 @@ impl Sidebar {
                                 );
 
                                 menu = menu.custom_entry(
-                                    move |_window, _cx| {
+                                    move |_window, cx| {
                                         let close_multi_workspace = close_multi_workspace.clone();
                                         let close_weak_menu = close_weak_menu.clone();
                                         let close_workspace = workspace.clone();
@@ -3537,79 +3757,53 @@ impl Sidebar {
                                             "workspace-menu-row-{workspace_index}"
                                         ));
 
-                                        h_flex()
-                                            .group(&row_group_name)
-                                            .w_full()
-                                            .gap_2()
-                                            .justify_between()
-                                            .child(
-                                                h_flex()
-                                                    .id(("open-worktree", workspace_index))
-                                                    .min_w_0()
-                                                    .gap_1()
-                                                    .children(
-                                                        workspace_label.iter().enumerate().map(
-                                                            |(label_ix, label)| {
-                                                                h_flex()
-                                                                    .gap_1()
-                                                                    .when(label_ix > 0, |this| {
-                                                                        this.child(
-                                                                            Label::new("•")
-                                                                                .alpha(0.25),
-                                                                        )
-                                                                    })
-                                                                    .child(label.render())
-                                                                    .into_any_element()
-                                                            },
-                                                        ),
-                                                    )
-                                                    .tooltip(Tooltip::text(tooltip.clone())),
-                                            )
-                                            .when(is_active_workspace, |this| {
-                                                this.pr_1().child(
-                                                    Icon::new(IconName::Check)
-                                                        .size(IconSize::Small)
-                                                        .color(Color::Accent),
-                                                )
-                                            })
-                                            .when(!is_active_workspace, |this| {
-                                                let close_multi_workspace =
-                                                    close_multi_workspace.clone();
-                                                let close_weak_menu = close_weak_menu.clone();
-                                                let close_workspace = close_workspace.clone();
+                                        worktree_menu_row(
+                                            ("open-worktree", workspace_index),
+                                            &workspace_label,
+                                            is_active_workspace,
+                                            tooltip.clone(),
+                                            cx,
+                                        )
+                                        .group(&row_group_name)
+                                        .when(!is_active_workspace, |this| {
+                                            let close_multi_workspace =
+                                                close_multi_workspace.clone();
+                                            let close_weak_menu = close_weak_menu.clone();
+                                            let close_workspace = close_workspace.clone();
 
-                                                this.child(
-                                                    IconButton::new(
-                                                        ("close-workspace", workspace_index),
-                                                        IconName::Close,
-                                                    )
-                                                    .icon_size(IconSize::Small)
-                                                    .visible_on_hover(&row_group_name)
-                                                    .tooltip(Tooltip::text(ui::t("Close Worktree")))
-                                                    .on_click(move |_, window, cx| {
-                                                        cx.stop_propagation();
-                                                        window.prevent_default();
-                                                        close_multi_workspace
-                                                            .update(cx, |multi_workspace, cx| {
-                                                                multi_workspace
-                                                                    .remove(
-                                                                        [close_workspace.clone()],
-                                                                        RemovalIntent::CloseProject,
-                                                                        window,
-                                                                        cx,
-                                                                    )
-                                                                    .detach_and_log_err(cx);
-                                                            })
-                                                            .ok();
-                                                        close_weak_menu
-                                                            .update(cx, |_, cx| {
-                                                                cx.emit(DismissEvent)
-                                                            })
-                                                            .ok();
-                                                    }),
+                                            this.child(
+                                                IconButton::new(
+                                                    ("close-workspace", workspace_index),
+                                                    IconName::Close,
                                                 )
-                                            })
-                                            .into_any_element()
+                                                .icon_size(IconSize::Small)
+                                                .icon_color(Color::Muted)
+                                                .hover_color(Color::Default)
+                                                .aria_label(ui::t("Close Worktree"))
+                                                .visible_on_hover(&row_group_name)
+                                                .tooltip(Tooltip::text(ui::t("Close Worktree")))
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.prevent_default();
+                                                    close_multi_workspace
+                                                        .update(cx, |multi_workspace, cx| {
+                                                            multi_workspace
+                                                                .remove(
+                                                                    [close_workspace.clone()],
+                                                                    RemovalIntent::CloseProject,
+                                                                    window,
+                                                                    cx,
+                                                                )
+                                                                .detach_and_log_err(cx);
+                                                        })
+                                                        .ok();
+                                                    close_weak_menu
+                                                        .update(cx, |_, cx| cx.emit(DismissEvent))
+                                                        .ok();
+                                                }),
+                                            )
+                                        })
+                                        .into_any_element()
                                     },
                                     move |window, cx| {
                                         activate_multi_workspace
@@ -3641,28 +3835,27 @@ impl Sidebar {
                                 let multi_workspace = multi_workspace.clone();
                                 let project_group_key = project_group_key.clone();
                                 let weak_menu = weak_menu.clone();
-                                menu = menu.separator();
-                                menu = menu.entry(
-                                    ui::t("Switch Worktree…"),
-                                    None,
-                                    move |window, cx| {
-                                        let multi_workspace = multi_workspace.clone();
-                                        let project_group_key = project_group_key.clone();
-                                        let weak_menu = weak_menu.clone();
-                                        window.defer(cx, move |window, cx| {
-                                            weak_menu
-                                                .update(cx, |_, cx| cx.emit(DismissEvent))
-                                                .ok();
+                                menu = menu.separator().item(
+                                    ContextMenuEntry::new(ui::t("Switch Worktree…"))
+                                        .icon(IconName::ArrowRightLeft)
+                                        .handler(move |window, cx| {
+                                            let multi_workspace = multi_workspace.clone();
+                                            let project_group_key = project_group_key.clone();
+                                            let weak_menu = weak_menu.clone();
                                             window.defer(cx, move |window, cx| {
-                                                open_worktree_picker(
-                                                    &multi_workspace,
-                                                    &project_group_key,
-                                                    window,
-                                                    cx,
-                                                );
+                                                weak_menu
+                                                    .update(cx, |_, cx| cx.emit(DismissEvent))
+                                                    .ok();
+                                                window.defer(cx, move |window, cx| {
+                                                    open_worktree_picker(
+                                                        &multi_workspace,
+                                                        &project_group_key,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
                                             });
-                                        });
-                                    },
+                                        }),
                                 );
                             }
 
@@ -3680,45 +3873,70 @@ impl Sidebar {
                             this.separator()
                                 .item(
                                     ContextMenuEntry::new(ui::t("Move Up"))
-                                        .action(Box::new(MoveProjectUp))
+                                        .icon(IconName::ArrowUp)
                                         .disabled(!can_move_up)
-                                        .handler(move |window, cx| {
-                                            move_up_multi_workspace
-                                                .update(cx, |mw, cx| {
-                                                    mw.move_project_group_up(&move_up_key, cx);
-                                                })
-                                                .ok();
-                                            defer_menu_dismissal(&move_up_weak_menu, window, cx);
-                                        }),
+                                        .handler_for_action(
+                                            Box::new(MoveProjectUp),
+                                            move |window, cx| {
+                                                move_up_multi_workspace
+                                                    .update(cx, |mw, cx| {
+                                                        mw.move_project_group_up(&move_up_key, cx);
+                                                    })
+                                                    .ok();
+                                                defer_menu_dismissal(
+                                                    &move_up_weak_menu,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
                                 )
                                 .item(
                                     ContextMenuEntry::new(ui::t("Move Down"))
-                                        .action(Box::new(MoveProjectDown))
+                                        .icon(IconName::ArrowDown)
                                         .disabled(!can_move_down)
-                                        .handler(move |window, cx| {
-                                            move_down_multi_workspace
-                                                .update(cx, |mw, cx| {
-                                                    mw.move_project_group_down(&move_down_key, cx);
-                                                })
-                                                .ok();
-                                            defer_menu_dismissal(&move_down_weak_menu, window, cx);
-                                        }),
+                                        .handler_for_action(
+                                            Box::new(MoveProjectDown),
+                                            move |window, cx| {
+                                                move_down_multi_workspace
+                                                    .update(cx, |mw, cx| {
+                                                        mw.move_project_group_down(
+                                                            &move_down_key,
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .ok();
+                                                defer_menu_dismissal(
+                                                    &move_down_weak_menu,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
                                 )
                         });
 
                         let project_group_key = project_group_key.clone();
                         let remove_multi_workspace = multi_workspace.clone();
-                        menu.separator()
-                            .entry(ui::t("Remove"), None, move |window, cx| {
-                                remove_multi_workspace
-                                    .update(cx, |multi_workspace, cx| {
-                                        multi_workspace
-                                            .remove_project_group(&project_group_key, window, cx)
-                                            .detach_and_log_err(cx);
-                                    })
-                                    .ok();
-                                defer_menu_dismissal(&weak_menu, window, cx);
-                            })
+                        menu.separator().item(
+                            ContextMenuEntry::new(ui::t("Remove"))
+                                .icon(IconName::SquareMinus)
+                                .destructive()
+                                .handler(move |window, cx| {
+                                    remove_multi_workspace
+                                        .update(cx, |multi_workspace, cx| {
+                                            multi_workspace
+                                                .remove_project_group(
+                                                    &project_group_key,
+                                                    window,
+                                                    cx,
+                                                )
+                                                .detach_and_log_err(cx);
+                                        })
+                                        .ok();
+                                    defer_menu_dismissal(&weak_menu, window, cx);
+                                }),
+                        )
                     });
 
                 let this = this.clone();
@@ -3807,7 +4025,11 @@ impl Sidebar {
             .unwrap_or(px(0.));
 
         let color = cx.theme().colors();
-        let background = color.panel_background_for_overlay();
+        let background = if self.compact_rows {
+            color.editor_background
+        } else {
+            color.panel_background_for_overlay()
+        };
 
         let element = v_flex()
             .absolute()
@@ -3881,7 +4103,7 @@ impl Sidebar {
             if !has_selection {
                 archive.update(cx, |view, cx| view.focus_filter_editor(window, cx));
             }
-        } else if self.selection.is_none() {
+        } else if self.selection.is_none() && !self.in_agent_workspace(cx) {
             self.filter_editor.focus_handle(cx).focus(window, cx);
         }
     }
@@ -3889,6 +4111,19 @@ impl Sidebar {
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if self.rename_target.is_some() {
             self.finish_entry_rename(window, cx);
+            return;
+        }
+
+        if self.in_agent_workspace(cx) {
+            if matches!(self.view, SidebarView::Archive(_)) {
+                self.show_thread_list(window, cx);
+            } else if self.filter_editor.read(cx).is_focused(window) || self.has_filter_query(cx) {
+                self.dismiss_agent_search(window, cx);
+            } else if self.selection.take().is_some() {
+                cx.notify();
+            } else {
+                cx.propagate();
+            }
             return;
         }
 
@@ -3930,10 +4165,19 @@ impl Sidebar {
                 view.clear_selection();
                 view.focus_filter_editor(window, cx);
             });
-        } else {
+        } else if self.contents.has_open_projects || !self.in_agent_workspace(cx) {
             self.filter_editor.focus_handle(cx).focus(window, cx);
         }
 
+        cx.notify();
+    }
+
+    fn dismiss_agent_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reset_filter_editor_text(window, cx) {
+            self.selection = None;
+            self.update_entries(cx);
+        }
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
@@ -4312,46 +4556,6 @@ impl Sidebar {
         .detach_and_log_err(cx);
     }
 
-    fn open_closed_native_thread_as_markdown(
-        session_id: &acp::SessionId,
-        title: Option<SharedString>,
-        workspace: &Entity<Workspace>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let thread_store = ThreadStore::global(cx);
-        let load_task =
-            thread_store.update(cx, |store, cx| store.load_thread(session_id.clone(), cx));
-
-        let thread_title = title
-            .map(|t| t.to_string())
-            .unwrap_or_else(|| DEFAULT_THREAD_TITLE.to_string());
-
-        let workspace = workspace.clone();
-
-        window
-            .spawn(cx, async move |cx| {
-                let db_thread = load_task.await?;
-                let Some(db_thread) = db_thread else {
-                    anyhow::bail!("Thread not found in database");
-                };
-
-                let markdown = db_thread.to_markdown();
-
-                cx.update(|window, cx| {
-                    agent_ui::open_markdown_in_workspace(
-                        thread_title,
-                        markdown,
-                        workspace,
-                        window,
-                        cx,
-                    )
-                })?
-                .await
-            })
-            .detach_and_log_err(cx);
-    }
-
     fn show_thread_title_toast(workspace: Entity<Workspace>, message: &'static str, cx: &mut App) {
         workspace.update(cx, |workspace, cx| {
             let toast = StatusToast::new(message, cx, |this, _cx| {
@@ -4502,6 +4706,7 @@ impl Sidebar {
         };
 
         if self.is_thread_active_in_workspace(&metadata.thread_id, workspace, cx) {
+            self.clear_manual_unread(metadata.thread_id, cx);
             workspace.update(cx, |workspace, cx| {
                 workspace.focus_panel::<AgentPanel>(window, cx);
             });
@@ -4631,31 +4836,15 @@ impl Sidebar {
         // reconciliation cannot synthesize an empty fallback draft.
         self.pending_thread_activation = Some(pending_thread_id);
 
-        let host = project_group_key.host().cloned();
-        let provisional_key = Some(project_group_key.clone());
-        let active_workspace = multi_workspace.read(cx).workspace().clone();
-        let modal_workspace = active_workspace.clone();
-
-        let open_task = multi_workspace.update(cx, |this, cx| {
-            this.find_or_create_workspace(
-                folder_paths,
-                host,
-                provisional_key,
-                |options, window, cx| connect_remote(active_workspace, options, window, cx),
-                None,
-                OpenMode::Activate,
-                None,
-                window,
-                cx,
-            )
-        });
-
+        let open_task = Self::open_thread_workspace(
+            &multi_workspace,
+            folder_paths,
+            project_group_key,
+            window,
+            cx,
+        );
         cx.spawn_in(window, async move |this, cx| {
             let result = open_task.await;
-            // Dismiss the modal as soon as the open attempt completes so
-            // failures or cancellations do not leave a stale connection modal behind.
-            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
-
             if result.is_err() {
                 this.update(cx, |this, _cx| {
                     if this.pending_thread_activation == Some(pending_thread_id) {
@@ -4672,6 +4861,36 @@ impl Sidebar {
             anyhow::Ok(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn open_thread_workspace(
+        multi_workspace: &Entity<MultiWorkspace>,
+        folder_paths: PathList,
+        project_group_key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Entity<Workspace>>> {
+        let active_workspace = multi_workspace.read(cx).workspace().clone();
+        let modal_workspace = active_workspace.clone();
+        let open_task = multi_workspace.update(cx, |this, cx| {
+            this.find_or_create_workspace(
+                folder_paths,
+                project_group_key.host().cloned(),
+                Some(project_group_key.clone()),
+                |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                None,
+                OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        });
+        window.spawn(cx, async move |cx| {
+            let result = open_task.await;
+            // Cancellation and failed connections both leave the modal in the old workspace.
+            remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+            result
+        })
     }
 
     fn find_open_workspace_for_thread(
@@ -5878,6 +6097,52 @@ impl Sidebar {
         close_item_tasks
     }
 
+    fn request_thread_archive(
+        &mut self,
+        thread_id: ThreadId,
+        session_id: &acp::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Menus and hover actions may outlive a queued message or a new draft. Validate
+        // both identifiers and the current input before starting worktree cleanup.
+        let store = ThreadMetadataStore::global(cx);
+        if store
+            .read(cx)
+            .entry_by_session(session_id)
+            .is_none_or(|metadata| {
+                metadata.thread_id != thread_id
+                    || metadata.archived
+                    || metadata.session_id.as_ref() != Some(session_id)
+            })
+        {
+            return;
+        }
+        let Some(multi) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let pending = multi
+            .read(cx)
+            .workspaces()
+            .filter_map(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+            .any(|panel| {
+                panel
+                    .read(cx)
+                    .thread_has_pending_work_or_input(thread_id, cx)
+            });
+        if pending {
+            Self::show_thread_title_toast(
+                multi.read(cx).workspace().clone(),
+                ui::t(
+                    "Finish or stop pending work and save or clear unsent input before archiving.",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.archive_thread(session_id, window, cx);
+    }
+
     fn archive_thread(
         &mut self,
         session_id: &acp::SessionId,
@@ -5903,6 +6168,7 @@ impl Sidebar {
             None,
             cx,
         ) {
+            let expected_id = metadata.thread_id;
             let session_id = session_id.clone();
             self.open_workspace_for_archive(
                 folder_paths.clone(),
@@ -5912,6 +6178,12 @@ impl Sidebar {
                 move |this, _workspace, window, cx| {
                     this.update_entries(cx);
                     let (metadata, thread_entry) = this.thread_to_archive(&session_id, cx);
+                    if metadata
+                        .as_ref()
+                        .is_none_or(|entry| entry.thread_id != expected_id || entry.archived)
+                    {
+                        return;
+                    }
                     this.archive_thread_in_loaded_workspace(
                         &session_id,
                         metadata,
@@ -5957,6 +6229,14 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The agent can enter finalization while an archive menu is open.
+        if self
+            .live_thread_statuses
+            .get(session_id)
+            .is_some_and(|(status, _)| *status == AgentThreadStatus::Finalizing)
+        {
+            return;
+        }
         let metadata_thread_id = metadata.as_ref().map(|metadata| metadata.thread_id);
         let thread_id = metadata_thread_id.or_else(|| {
             thread_entry
@@ -6109,6 +6389,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         if let Some(thread_id) = thread_id {
+            self.clear_manual_unread(thread_id, cx);
             ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                 store.archive(thread_id, in_flight_archive, cx);
             });
@@ -6309,20 +6590,15 @@ impl Sidebar {
         };
         match self.contents.entries.get(ix) {
             Some(ListEntry::Thread(thread)) => {
-                match thread.status {
-                    AgentThreadStatus::Running
-                    | AgentThreadStatus::WaitingForConfirmation
-                    | AgentThreadStatus::Unconfirmed => {
-                        return;
-                    }
-                    AgentThreadStatus::Completed | AgentThreadStatus::Error => {}
+                if thread.can_request_stop() {
+                    return;
                 }
                 if thread.draft.is_some() {
                     let workspace = thread.workspace.clone();
                     let draft_id = thread.metadata.thread_id;
                     self.remove_draft(draft_id, &workspace, window, cx);
                 } else if let Some(session_id) = thread.metadata.session_id.clone() {
-                    self.archive_thread(&session_id, window, cx);
+                    self.request_thread_archive(thread.metadata.thread_id, &session_id, window, cx);
                 }
             }
             Some(ListEntry::Terminal(terminal)) => {
@@ -6377,6 +6653,7 @@ impl Sidebar {
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
         threads: Vec<Arc<ThreadEntry>>,
+        pinned_threads: &HashSet<ThreadId>,
         current_session_ids: &mut HashSet<acp::SessionId>,
         current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
     ) {
@@ -6395,7 +6672,10 @@ impl Sidebar {
             .into_iter()
             .map(ListEntry::Terminal)
             .chain(threads.into_iter().map(ListEntry::Thread))
-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
+            .sorted_by_key(|entry| {
+                let pinned = matches!(entry, ListEntry::Thread(thread) if pinned_threads.contains(&thread.metadata.thread_id));
+                std::cmp::Reverse((pinned, display_time(entry)))
+            });
 
         for entry in row_entries {
             if let ListEntry::Thread(thread) = &entry {
@@ -6806,6 +7086,29 @@ impl Sidebar {
             .into_any_element()
     }
 
+    fn rename_menu_entry(sidebar: WeakEntity<Self>, target: RenameTarget) -> ContextMenuEntry {
+        ContextMenuEntry::new(ui::t("Rename Title"))
+            .icon(IconName::Pencil)
+            .handler_for_action(Box::new(RenameSelectedThread), move |window, cx| {
+                sidebar
+                    .update(cx, |sidebar, cx| {
+                        // Background activity can reorder rows while the menu is open.
+                        let Some((index, title)) =
+                            sidebar.contents.entries.iter().enumerate().find_map(
+                                |(index, entry)| {
+                                    let (candidate, title) = RenameTarget::from_entry(entry)?;
+                                    (candidate == target).then_some((index, title))
+                                },
+                            )
+                        else {
+                            return;
+                        };
+                        sidebar.start_renaming_entry(index, target, title, window, cx);
+                    })
+                    .log_err();
+            })
+    }
+
     fn render_thread(
         &self,
         ix: usize,
@@ -6824,12 +7127,7 @@ impl Sidebar {
         let is_selected = is_active;
         let is_draft = thread.draft.is_some();
         let is_empty_draft = thread.draft == Some(DraftKind::Empty);
-        let can_request_stop = matches!(
-            thread.status,
-            AgentThreadStatus::Running
-                | AgentThreadStatus::WaitingForConfirmation
-                | AgentThreadStatus::Unconfirmed
-        );
+        let can_request_stop = thread.can_request_stop();
         let is_renaming =
             self.rename_target == Some(RenameTarget::Thread(thread.metadata.thread_id));
 
@@ -6841,7 +7139,11 @@ impl Sidebar {
         let id = SharedString::from(format!("thread-entry-{}", ix));
 
         let color = cx.theme().colors();
-        let sidebar_bg = color.panel_background;
+        let sidebar_bg = if self.compact_rows {
+            color.editor_background
+        } else {
+            color.panel_background
+        };
         let button_hover_bg = color.element_background;
         let button_active_bg = color.element_active;
 
@@ -6860,10 +7162,15 @@ impl Sidebar {
         );
 
         let embedded = self.compact_rows;
-        let (icon, icon_svg) = if is_draft && embedded {
-            (IconName::Thread, None)
-        } else if is_draft {
+        let (icon, icon_svg) = if is_draft && !embedded {
             (IconName::Circle, None)
+        } else if is_draft
+            && !matches!(
+                Agent::from(thread.metadata.agent_id.clone()),
+                Agent::NativeRuntime(_)
+            )
+        {
+            (IconName::Thread, None)
         } else {
             (thread.icon, thread.icon_from_external_svg.clone())
         };
@@ -6879,6 +7186,9 @@ impl Sidebar {
             .base_bg(sidebar_bg)
             .icon(icon)
             .when(is_draft && embedded, |this| this.icon_color(Color::Muted))
+            .when(embedded && is_selected, |this| {
+                this.icon_color(Color::Accent)
+            })
             .when(is_draft && !embedded, |this| {
                 this.icon_color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.2)))
             })
@@ -6908,14 +7218,41 @@ impl Sidebar {
                 }
                 cx.notify();
             }))
+            .when(
+                self.pinned_threads.contains(&thread_id_for_actions)
+                    && !is_renaming
+                    && !title_generating,
+                |this| {
+                    this.title_slot(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::Pin)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                HighlightedLabel::new(
+                                    title.clone(),
+                                    thread.highlight_positions.clone(),
+                                )
+                                .truncate(),
+                            ),
+                    )
+                },
+            )
             .when_some(rename_title_editor, |this, title_editor| {
                 this.is_truncated(false).title_slot(title_editor)
             })
             .when(is_hovered && !is_renaming, |this| {
                 let rename_button = IconButton::new(("rename-thread", ix), IconName::Pencil)
+                    .aria_label(ui::t("Rename Thread"))
+                    .icon_color(Color::Muted)
+                    .hover_color(Color::Default)
                     .hover_background(button_hover_bg)
                     .active_background(button_active_bg)
-                    .icon_size(IconSize::Small)
+                    .icon_size(IconSize::Medium)
                     .tooltip({
                         let focus_handle = focus_handle.clone();
                         move |_window, cx| {
@@ -6941,18 +7278,18 @@ impl Sidebar {
                     });
 
                 let contextual_action: Option<AnyElement> = if can_request_stop {
+                    let stop_label = if thread.status == AgentThreadStatus::Unconfirmed {
+                        ui::t("Request Stop (Activity Unconfirmed)")
+                    } else {
+                        ui::t("Stop Generation")
+                    };
                     Some(
                         IconButton::new("stop-thread", IconName::Stop)
-                            .icon_size(IconSize::Small)
+                            .icon_size(IconSize::Medium)
                             .icon_color(Color::Error)
                             .style(ButtonStyle::Tinted(TintColor::Error))
-                            .tooltip(Tooltip::text(
-                                if thread.status == AgentThreadStatus::Unconfirmed {
-                                    ui::t("Request Stop (Activity Unconfirmed)")
-                                } else {
-                                    ui::t("Stop Generation")
-                                },
-                            ))
+                            .aria_label(stop_label)
+                            .tooltip(Tooltip::text(stop_label))
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.stop_thread(&thread_id_for_actions, cx);
                             }))
@@ -6963,9 +7300,12 @@ impl Sidebar {
                         Some(DraftKind::Empty) => None,
                         Some(DraftKind::WithContent) => Some(
                             IconButton::new("discard_thread", IconName::Close)
+                                .aria_label(ui::t("Discard Draft"))
+                                .icon_color(Color::Muted)
+                                .hover_color(Color::Error)
                                 .hover_background(button_hover_bg)
                                 .active_background(button_active_bg)
-                                .icon_size(IconSize::Small)
+                                .icon_size(IconSize::Medium)
                                 .tooltip(Tooltip::text(ui::t("Discard Draft")))
                                 .on_click({
                                     let thread_workspace = thread_workspace.clone();
@@ -6982,9 +7322,12 @@ impl Sidebar {
                         ),
                         None => Some(
                             IconButton::new("archive-thread", IconName::Archive)
+                                .aria_label(ui::t("Archive Thread"))
+                                .icon_color(Color::Muted)
+                                .hover_color(Color::Default)
                                 .hover_background(button_hover_bg)
                                 .active_background(button_active_bg)
-                                .icon_size(IconSize::Small)
+                                .icon_size(IconSize::Medium)
                                 .tooltip({
                                     let focus_handle = focus_handle.clone();
                                     move |_window, cx| {
@@ -7000,7 +7343,12 @@ impl Sidebar {
                                     let session_id = session_id_for_delete.clone();
                                     cx.listener(move |this, _, window, cx| {
                                         if let Some(ref session_id) = session_id {
-                                            this.archive_thread(session_id, window, cx);
+                                            this.request_thread_archive(
+                                                thread_id_for_actions,
+                                                session_id,
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     })
                                 })
@@ -7019,24 +7367,7 @@ impl Sidebar {
             .on_click({
                 let thread_workspace = thread_workspace.clone();
                 cx.listener(move |this, _, window, cx| {
-                    this.selection = None;
-                    match &thread_workspace {
-                        ThreadEntryWorkspace::Open(workspace) => {
-                            this.activate_thread(metadata.clone(), workspace, false, window, cx);
-                        }
-                        ThreadEntryWorkspace::Closed {
-                            folder_paths,
-                            project_group_key,
-                        } => {
-                            this.open_workspace_and_activate_thread(
-                                metadata.clone(),
-                                folder_paths.clone(),
-                                project_group_key,
-                                window,
-                                cx,
-                            );
-                        }
-                    }
+                    this.open_thread_entry(metadata.clone(), &thread_workspace, window, cx);
                 })
             });
 
@@ -7044,142 +7375,63 @@ impl Sidebar {
             return thread_item.into_any_element();
         }
 
-        let Some(session_id) = thread.metadata.session_id.clone() else {
-            return thread_item.into_any_element();
-        };
-
-        let context_menu_id = SharedString::from(format!("thread-context-menu-{}", ix));
+        let context_menu_id = SharedString::from(format!(
+            "thread-context-menu-{}",
+            thread.metadata.thread_id.to_key_string()
+        ));
         let sidebar = cx.weak_entity();
 
-        let active_workspace = self.active_workspace(cx);
-        let thread_workspace = match &thread_workspace {
-            ThreadEntryWorkspace::Open(workspace) => Some(workspace.clone()),
-            ThreadEntryWorkspace::Closed { .. } => None,
-        };
-
-        let is_zed_thread = thread.metadata.agent_id.as_ref() == ZED_AGENT_ID.as_ref();
-        let can_open_as_markdown = thread.is_live || is_zed_thread;
-        let folder_paths = thread.metadata.folder_paths().clone();
-
         right_click_menu(context_menu_id)
-            .trigger(move |_, _, _| thread_item)
-            .menu({
-                let thread_id = thread.metadata.thread_id;
-                let markdown_title = Some(thread.metadata.display_title());
-                let rename_title = title;
-                move |_window, cx| {
-                    let session_id = session_id.clone();
-                    let sidebar = sidebar.clone();
-                    let active_workspace = active_workspace.clone();
-                    let thread_workspace = thread_workspace.clone();
-                    let markdown_title = markdown_title.clone();
-                    let rename_title = rename_title.clone();
-                    let folder_paths = folder_paths.clone();
-                    ContextMenu::build(_window, cx, move |mut menu, _window, cx| {
-                        menu = menu.entry(ui::t("Rename Title"), None, {
-                            let sidebar = sidebar.clone();
-                            let rename_title = rename_title.clone();
-                            move |window, cx| {
-                                sidebar
-                                    .update(cx, |sidebar, cx| {
-                                        sidebar.start_renaming_entry(
-                                            ix,
-                                            RenameTarget::Thread(thread_id),
-                                            rename_title.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                            }
-                        });
-
-                        if is_zed_thread {
-                            menu = menu.entry(ui::t("Regenerate Thread Title"), None, {
-                                let session_id = session_id.clone();
-                                let sidebar = sidebar.clone();
-                                let thread_workspace = thread_workspace.clone();
-                                let folder_paths = folder_paths.clone();
-                                move |_window, cx| {
-                                    sidebar
-                                        .update(cx, |sidebar, cx| {
-                                            sidebar.regenerate_thread_title(
-                                                &session_id,
-                                                thread_id,
-                                                folder_paths.clone(),
-                                                thread_workspace.clone(),
-                                                cx,
-                                            );
-                                        })
-                                        .ok();
-                                }
-                            });
-                        }
-
-                        if can_open_as_markdown {
-                            menu = menu.entry(ui::t("Open Thread as Markdown"), None, {
-                                let session_id = session_id.clone();
-                                let markdown_title = markdown_title.clone();
-                                let thread_workspace = thread_workspace.clone();
-                                move |window, cx| {
-                                    if let Some(thread_workspace) = thread_workspace.as_ref()
-                                        && let Some(panel) =
-                                            thread_workspace.read(cx).panel::<AgentPanel>(cx)
-                                    {
-                                        let opened = panel.update(cx, |panel, cx| {
-                                            panel.open_thread_as_markdown(
-                                                thread_id,
-                                                thread_workspace.clone(),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                        if opened {
-                                            return;
-                                        }
-                                    }
-
-                                    if is_zed_thread
-                                        && let Some(active_workspace) = &active_workspace
-                                    {
-                                        Self::open_closed_native_thread_as_markdown(
-                                            &session_id,
-                                            markdown_title.clone(),
-                                            active_workspace,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                }
-                            });
-                        }
-
-                        if !is_zed_thread
-                            && let Some(workspace) = &thread_workspace
-                            && let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
-                            && let Some(view) =
-                                panel.read(cx).conversation_view_for_id(&thread_id, cx)
-                            && let Some(entry) = view
-                                .read(cx)
-                                .close_external_thread_entry(panel.downgrade(), cx)
-                        {
-                            menu = menu.item(entry);
-                        }
-
-                        menu.separator().entry(ui::t("Archive Thread"), None, {
-                            let session_id = session_id.clone();
-                            move |window, cx| {
-                                sidebar
-                                    .update(cx, |sidebar, cx| {
-                                        sidebar.archive_thread(&session_id, window, cx);
-                                    })
-                                    .ok();
-                            }
-                        })
-                    })
-                }
+            .trigger(move |menu_open, _, _| {
+                thread_item
+                    .selected(is_selected || menu_open)
+                    .hovered(is_hovered && !menu_open)
+                    .tooltip_enabled(!menu_open)
+            })
+            .menu(move |window, cx| {
+                Self::thread_menu(
+                    sidebar.clone(),
+                    thread_id_for_actions,
+                    thread_workspace.clone(),
+                    ThreadMenuOrigin::Sidebar,
+                    window,
+                    cx,
+                )
             })
             .into_any_element()
+    }
+
+    fn close_terminal_menu_entry(
+        sidebar: WeakEntity<Self>,
+        terminal_id: TerminalId,
+    ) -> ContextMenuEntry {
+        ContextMenuEntry::new(ui::t("Close Terminal"))
+            .icon(IconName::Close)
+            .handler_for_action(Box::new(ArchiveSelectedThread), move |window, cx| {
+                sidebar
+                    .update(cx, |sidebar, cx| {
+                        let terminal =
+                            sidebar
+                                .contents
+                                .entries
+                                .iter()
+                                .find_map(|entry| match entry {
+                                    ListEntry::Terminal(terminal)
+                                        if terminal.metadata.terminal_id == terminal_id =>
+                                    {
+                                        Some((
+                                            terminal.metadata.clone(),
+                                            terminal.workspace.clone(),
+                                        ))
+                                    }
+                                    _ => None,
+                                });
+                        if let Some((metadata, workspace)) = terminal {
+                            sidebar.close_terminal(&metadata, &workspace, window, cx);
+                        }
+                    })
+                    .log_err();
+            })
     }
 
     fn render_terminal(
@@ -7194,7 +7446,11 @@ impl Sidebar {
         let timestamp = format_history_entry_timestamp(terminal.metadata.created_at);
         let is_hovered = self.hovered_thread_index == Some(ix);
         let color = cx.theme().colors();
-        let sidebar_bg = color.panel_background;
+        let sidebar_bg = if self.compact_rows {
+            color.editor_background
+        } else {
+            color.panel_background
+        };
         let button_hover_bg = color.element_background;
         let button_active_bg = color.element_active;
         let metadata = terminal.metadata.clone();
@@ -7220,6 +7476,9 @@ impl Sidebar {
             .compact(self.compact_rows)
             .base_bg(sidebar_bg)
             .icon(IconName::Terminal)
+            .when(self.compact_rows && is_active, |this| {
+                this.icon_color(Color::Accent)
+            })
             .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
             .worktrees(worktrees)
             .timestamp(timestamp)
@@ -7242,9 +7501,11 @@ impl Sidebar {
             .when(is_hovered && !is_renaming, |this| {
                 this.action_slot(
                     IconButton::new("close-terminal", IconName::Close)
+                        .aria_label(ui::t("Close Terminal"))
+                        .hover_color(Color::Default)
                         .hover_background(button_hover_bg)
                         .active_background(button_active_bg)
-                        .icon_size(IconSize::Small)
+                        .icon_size(IconSize::Medium)
                         .icon_color(Color::Muted)
                         .tooltip({
                             let focus_handle = focus_handle.clone();
@@ -7277,30 +7538,25 @@ impl Sidebar {
                 }
             }));
 
-        let context_menu_id = SharedString::from(format!("terminal-context-menu-{ix}"));
         let terminal_id = terminal.metadata.terminal_id;
-        let rename_title = terminal.metadata.editable_title();
         let sidebar = cx.weak_entity();
-
-        right_click_menu(context_menu_id)
-            .trigger(move |_, _, _| terminal_item)
+        right_click_menu(format!("terminal-context-menu-{terminal_id}"))
+            .trigger(move |menu_open, _, _| {
+                terminal_item
+                    .selected(is_active || menu_open)
+                    .hovered(is_hovered && !menu_open)
+                    .tooltip_enabled(!menu_open)
+            })
             .menu(move |window, cx| {
                 let sidebar = sidebar.clone();
-                let rename_title = rename_title.clone();
-                ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                    menu.entry(ui::t("Rename Title"), None, move |window, cx| {
-                        sidebar
-                            .update(cx, |sidebar, cx| {
-                                sidebar.start_renaming_entry(
-                                    ix,
-                                    RenameTarget::Terminal(terminal_id),
-                                    rename_title.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .ok();
-                    })
+                ContextMenu::build(window, cx, |menu, _, _| {
+                    menu.context(focus_handle.clone())
+                        .item(Self::rename_menu_entry(
+                            sidebar.clone(),
+                            RenameTarget::Terminal(terminal_id),
+                        ))
+                        .separator()
+                        .item(Self::close_terminal_menu_entry(sidebar, terminal_id))
                 })
             })
             .into_any_element()
@@ -7318,36 +7574,86 @@ impl Sidebar {
             .child(self.filter_editor.clone())
     }
 
-    fn render_agent_projects_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_agent_projects_header(
+        &self,
+        search_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let total = self.contents.project_count;
         let count = if self.has_filter_query(cx) {
             format!("{}/{total}", self.contents.project_header_indices.len())
         } else {
             total.to_string()
         };
+        let search_label = ui::t("Search Thread");
         h_flex()
             .flex_none()
             .w_full()
             .pl_3()
             .pr_2()
-            .gap_1p5()
+            .py_1()
+            .gap_1()
             .child(
-                Label::new(ui::t("Projects"))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        Label::new(ui::t("Projects"))
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .px_1p5()
+                            .rounded_md()
+                            .bg(cx.theme().colors().element_background)
+                            .child(Label::new(count).size(LabelSize::Small).color(Color::Muted)),
+                    ),
             )
-            .child(Label::new(count).size(LabelSize::Small).color(Color::Muted))
-            .child(div().flex_1())
             .child(
                 div()
                     .debug_selector(|| "agent-add-project".into())
+                    .flex_none()
                     .child(self.render_recent_projects_button(true, cx)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "agent-search-threads".into())
+                    .flex_none()
+                    .child(
+                        IconButton::new("search-threads", IconName::MagnifyingGlass)
+                            .aria_label(search_label)
+                            .aria_expanded(search_visible)
+                            .toggle_state(search_visible)
+                            .disabled(!self.contents.has_open_projects)
+                            .tab_index(0isize)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::for_action_title(search_label, &FocusSidebarFilter))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.filter_editor.read(cx).is_focused(window) {
+                                    this.dismiss_agent_search(window, cx);
+                                } else {
+                                    this.focus_sidebar_filter(&FocusSidebarFilter, window, cx);
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "agent-thread-history".into())
+                    .flex_none()
+                    .child(self.render_history_button(cx)),
             )
     }
 
     fn render_recent_projects_button(
         &self,
-        labelled: bool,
+        in_header: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let multi_workspace = self.multi_workspace.upgrade();
@@ -7369,7 +7675,7 @@ impl Sidebar {
 
         let popover_handle = self.recent_projects_popover_handle.clone();
 
-        let menu = PopoverMenu::new("sidebar-recent-projects-menu")
+        PopoverMenu::new("sidebar-recent-projects-menu")
             .with_handle(popover_handle)
             .menu(move |window, cx| {
                 workspace.as_ref().map(|ws| {
@@ -7381,39 +7687,24 @@ impl Sidebar {
                         cx,
                     )
                 })
-            });
-        if labelled {
-            return menu
-                .trigger_with_tooltip(
-                    Button::new("open-project", ui::t("Add Project"))
-                        .start_icon(
-                            Icon::new(IconName::FolderAdd)
-                                .size(IconSize::Small)
-                                .color(Color::Accent),
-                        )
-                        .color(Color::Accent)
-                        .label_size(LabelSize::Small)
-                        .tab_index(0isize),
-                    Tooltip::for_action_title(
-                        ui::t("Open Project in This Window"),
-                        &OpenRecent::default(),
-                    ),
-                )
-                .anchor(gpui::Anchor::TopLeft);
-        }
-        menu.trigger_with_tooltip(
-            IconButton::new("open-project", IconName::FolderAdd)
-                .aria_label(ui::t("Add Project"))
-                .tab_index(0isize)
-                .icon_size(IconSize::Small)
-                .selected_style(ButtonStyle::Tinted(TintColor::Accent)),
-            |_window, cx| Tooltip::for_action(ui::t("Add Project"), &OpenRecent::default(), cx),
-        )
-        .offset(gpui::Point {
-            x: px(-2.0),
-            y: px(-2.0),
-        })
-        .anchor(gpui::Anchor::BottomRight)
+            })
+            .trigger_with_tooltip(
+                IconButton::new("open-project", IconName::FolderAdd)
+                    .aria_label(ui::t("Add Project"))
+                    .tab_index(0isize)
+                    .icon_size(IconSize::Small)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent)),
+                |_window, cx| Tooltip::for_action(ui::t("Add Project"), &OpenRecent::default(), cx),
+            )
+            .map(|menu| {
+                if in_header {
+                    menu.anchor(gpui::Anchor::TopRight)
+                        .offset(gpui::point(px(0.), px(2.)))
+                } else {
+                    menu.anchor(gpui::Anchor::BottomRight)
+                        .offset(gpui::point(px(-2.), px(-2.)))
+                }
+            })
     }
 
     fn new_thread_in_group(
@@ -8079,6 +8370,7 @@ impl Sidebar {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let has_query = self.has_filter_query(cx);
         row.child(
             div()
                 .debug_selector(|| "sidebar-header-search".into())
@@ -8096,19 +8388,67 @@ impl Sidebar {
                 && !self.filter_editor.focus_handle(cx).is_focused(window),
             |row| row.child(KeyBinding::for_action(&FocusSidebarFilter, cx)),
         )
-        .when(self.has_filter_query(cx), |row| {
-            row.child(
-                IconButton::new("clear_filter", IconName::Close)
-                    .icon_size(IconSize::Small)
-                    .aria_label(ui::t("Clear Search"))
-                    .tab_index(0isize)
-                    .tooltip(Tooltip::text(ui::t("Clear Search")))
-                    .on_click(cx.listener(|this, _, window, cx| {
+        .when(embedded || has_query, |row| {
+            let label = if has_query {
+                ui::t("Clear Search")
+            } else {
+                ui::t("Close Search")
+            };
+            let button = IconButton::new("clear_filter", IconName::Close)
+                .icon_size(IconSize::Small)
+                .aria_label(label)
+                .tab_index(0isize)
+                .tooltip(Tooltip::text(label))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if embedded {
+                        this.dismiss_agent_search(window, cx);
+                    } else {
                         this.reset_filter_editor_text(window, cx);
                         this.update_entries(cx);
-                    })),
+                    }
+                }));
+            row.child(
+                div()
+                    .debug_selector(|| "sidebar-clear-search".into())
+                    .child(button),
             )
         })
+    }
+
+    fn render_agent_search(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let field = h_flex()
+            .min_w_0()
+            .h_8()
+            .gap_1()
+            .px_1()
+            .rounded_md()
+            .bg(colors.editor_background)
+            .border_1()
+            .border_color(if self.filter_editor.focus_handle(cx).is_focused(window) {
+                colors.border_focused
+            } else {
+                colors.border_variant
+            })
+            .cursor_text()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    // The surrounding sidebar would otherwise take focus from the search icon.
+                    window.prevent_default();
+                    this.focus_sidebar_filter(&FocusSidebarFilter, window, cx);
+                }),
+            );
+        div()
+            .px_2p5()
+            .py_1()
+            .flex_none()
+            .child(self.with_sidebar_search(field, true, window, cx))
+    }
+
+    fn agent_navigation_icon() -> Div {
+        // Reserve the same column for a clickable folder and a plain icon while filtering.
+        h_flex().flex_none().w_7().justify_center()
     }
 
     fn render_agent_new_thread(
@@ -8123,16 +8463,29 @@ impl Sidebar {
             .aria_label(label)
             .tab_index(0isize)
             .style(ButtonStyle::Filled)
-            .size(ButtonSize::Large)
+            .size(ButtonSize::None)
+            .height(ButtonSize::Large.rems().into())
             .full_width()
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
-                    .pl_2()
-                    .gap_2()
-                    .child(Icon::new(IconName::Plus).size(IconSize::Small))
-                    .child(Label::new(label).truncate()),
+                    .gap_1()
+                    .child(
+                        Self::agent_navigation_icon()
+                            .debug_selector(|| "agent-compose-icon".into())
+                            .child(Icon::new(IconName::Compose)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .debug_selector(|| "agent-compose-label".into())
+                            .child(
+                                Label::new(label)
+                                    .weight(gpui::FontWeight::MEDIUM)
+                                    .truncate(),
+                            ),
+                    ),
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 if let Some(workspace) = this.active_workspace(cx) {
@@ -8176,7 +8529,9 @@ impl Sidebar {
         h_flex()
             .debug_selector(|| "sidebar-agent-new-thread".into())
             .flex_none()
-            .p_3()
+            .px_2p5()
+            .pt_2p5()
+            .pb_2()
             .gap_px()
             .child(div().min_w_0().flex_1().child(primary))
             .child(
@@ -8257,49 +8612,40 @@ impl Sidebar {
             })
     }
 
-    fn render_sidebar_bottom_bar(
-        &self,
-        embedded: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_history_button(&self, cx: &mut Context<Self>) -> IconButton {
         let is_archive = matches!(self.view, SidebarView::Archive(..));
-        let on_right = !embedded && self.side(cx) == SidebarSide::Right;
-        let show_search = embedded && !is_archive && self.contents.has_open_projects;
         let history = if is_archive {
             ui::t("Hide Thread History")
         } else {
             ui::t("Show Thread History")
         };
 
+        IconButton::new("history", IconName::Clock)
+            .aria_label(history)
+            .tab_index(0isize)
+            .icon_size(IconSize::Small)
+            .toggle_state(is_archive)
+            .tooltip(Tooltip::for_action_title(history, &ToggleThreadHistory))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_archive(&ToggleThreadHistory, window, cx);
+            }))
+    }
+
+    fn render_sidebar_footer(&self, embedded: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_right = !embedded && self.side(cx) == SidebarSide::Right;
         h_flex()
             .p_1()
             .gap_1()
-            .when(embedded, |row| row.flex_none().p_2())
+            .when(embedded, |row| row.flex_none().px_2p5().py_2())
             .when(on_right, |this| this.flex_row_reverse())
             .border_t_1()
             .border_color(cx.theme().colors().border)
             .when(!embedded, |row| {
                 row.child(self.render_sidebar_toggle_button(cx))
             })
-            .when(show_search, |row| {
-                self.with_sidebar_search(row, true, window, cx)
-            })
-            .child(
-                IconButton::new("history", IconName::Clock)
-                    .aria_label(history)
-                    .tab_index(0isize)
-                    .icon_size(IconSize::Small)
-                    .toggle_state(is_archive)
-                    .tooltip(Tooltip::for_action_title(history, &ToggleThreadHistory))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_archive(&ToggleThreadHistory, window, cx);
-                    })),
-            )
-            .when(!show_search, |row| row.child(div().flex_1()))
-            .when(!embedded || is_archive, |row| {
-                row.child(self.render_recent_projects_button(false, cx))
-            })
+            .child(self.render_history_button(cx))
+            .child(div().flex_1())
+            .child(self.render_recent_projects_button(false, cx))
     }
 
     fn in_agent_workspace(&self, cx: &App) -> bool {
@@ -8548,8 +8894,11 @@ impl Sidebar {
     fn show_thread_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.view = SidebarView::ThreadList;
         self._subscriptions.clear();
-        let handle = self.filter_editor.read(cx).focus_handle(cx);
-        handle.focus(window, cx);
+        if self.in_agent_workspace(cx) {
+            self.focus_handle.focus(window, cx);
+        } else {
+            self.filter_editor.focus_handle(cx).focus(window, cx);
+        }
         self.serialize(cx);
         cx.notify();
     }
@@ -8733,6 +9082,8 @@ impl WorkspaceSidebar for Sidebar {
 
     fn serialized_state(&self, _cx: &App) -> Option<String> {
         let serialized = SerializedSidebar {
+            pinned_threads: self.pinned_threads.clone(),
+            manually_unread_threads: self.manually_unread_threads.clone(),
             width: self.width_set_by_user.then(|| f32::from(self.width)),
             width_set_by_user: self.width_set_by_user,
             active_view: match self.view {
@@ -8750,6 +9101,9 @@ impl WorkspaceSidebar for Sidebar {
         cx: &mut Context<Self>,
     ) {
         if let Some(serialized) = serde_json::from_str::<SerializedSidebar>(state).log_err() {
+            self.pinned_threads = serialized.pinned_threads;
+            self.manually_unread_threads = serialized.manually_unread_threads;
+            self.schedule_update_entries(false, cx);
             // Legacy widths other than the old 300-pixel default imply a manual resize
             if let Some(width) = serialized
                 .width
@@ -8796,7 +9150,11 @@ impl Render for Sidebar {
         let sticky_header = self.render_sticky_header(window, cx);
 
         let color = cx.theme().colors();
-        let bg = color.background.blend(color.panel_background);
+        let bg = if embedded {
+            color.editor_background
+        } else {
+            color.background.blend(color.panel_background)
+        };
 
         let no_open_projects = !self.contents.has_open_projects;
         let no_search_results = self.contents.entries.is_empty();
@@ -8895,7 +9253,13 @@ impl Render for Sidebar {
                         this.child(self.render_agent_new_thread(key, window, cx))
                     })
                     .when(embedded, |this| {
-                        this.child(self.render_agent_projects_header(cx))
+                        let search_visible = !no_open_projects
+                            && (self.filter_editor.focus_handle(cx).is_focused(window)
+                                || self.has_filter_query(cx));
+                        this.child(self.render_agent_projects_header(search_visible, cx))
+                            .when(search_visible, |this| {
+                                this.child(self.render_agent_search(window, cx))
+                            })
                     })
                     .children(self.render_activity(cx))
                     .map(|this| {
@@ -8945,7 +9309,10 @@ impl Render for Sidebar {
                     this.child(self.render_cross_channel_import_onboarding(verbose, cx))
                 })
             })
-            .child(self.render_sidebar_bottom_bar(embedded, window, cx))
+            .when(
+                !embedded || matches!(self.view, SidebarView::Archive(..)),
+                |this| this.child(self.render_sidebar_footer(embedded, cx)),
+            )
     }
 }
 
@@ -8961,9 +9328,7 @@ fn all_thread_infos_for_workspace(
         .conversation_views()
         .into_iter()
         .filter_map(|conversation_view| {
-            let is_waiting_for_input = conversation_view
-                .read(cx)
-                .root_thread_is_waiting_for_input(cx);
+            let waiting_status = conversation_view.read(cx).root_thread_waiting_status(cx);
             let conversation_thread_id = conversation_view.read(cx).parent_id();
             let thread_view = conversation_view.read(cx).root_thread_view()?;
             let thread_view_ref = thread_view.read(cx);
@@ -8980,15 +9345,19 @@ fn all_thread_infos_for_workspace(
             let session_id = thread.session_id().clone();
             let is_background = agent_panel.is_retained_thread(&conversation_thread_id);
 
-            let status = if is_waiting_for_input {
-                AgentThreadStatus::WaitingForConfirmation
+            let status = if let Some(waiting) = waiting_status {
+                waiting
             } else if thread.had_error() {
                 AgentThreadStatus::Error
             } else {
-                match thread.status() {
-                    ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
-                    ThreadStatus::Generating => AgentThreadStatus::Running,
-                    ThreadStatus::Idle => AgentThreadStatus::Completed,
+                match (thread.status(), thread.turn_progress()) {
+                    (ThreadStatus::Unconfirmed, _) => AgentThreadStatus::Unconfirmed,
+                    (
+                        ThreadStatus::Generating,
+                        Some(TurnProgress::Finalizing | TurnProgress::RunningHook),
+                    ) => AgentThreadStatus::Finalizing,
+                    (ThreadStatus::Generating, _) => AgentThreadStatus::Running,
+                    (ThreadStatus::Idle, _) => AgentThreadStatus::Completed,
                 }
             };
 
@@ -9012,6 +9381,21 @@ fn all_thread_infos_for_workspace(
         });
 
     Some(threads).into_iter().flatten()
+}
+
+fn should_notify_on_completion(previous: AgentThreadStatus) -> bool {
+    matches!(
+        previous,
+        AgentThreadStatus::Running | AgentThreadStatus::Finalizing
+    ) || previous.is_waiting()
+}
+
+fn waiting_description(waiting: AgentThreadStatus) -> &'static str {
+    match waiting {
+        AgentThreadStatus::WaitingForInput => ", awaiting input",
+        AgentThreadStatus::WaitingForConfirmation => ", awaiting confirmation",
+        _ => "",
+    }
 }
 
 pub fn dump_workspace_info(
@@ -9207,15 +9591,11 @@ fn dump_single_workspace(workspace: &Workspace, output: &mut String, cx: &gpui::
             let entry_count = thread.entries().len();
             write!(output, "Active thread: {title} (session: {session_id})").ok();
             write!(output, " [{status}, {entry_count} entries").ok();
-            if panel
+            if let Some(waiting) = panel
                 .active_conversation_view()
-                .is_some_and(|conversation_view| {
-                    conversation_view
-                        .read(cx)
-                        .root_thread_is_waiting_for_input(cx)
-                })
+                .and_then(|conversation| conversation.read(cx).root_thread_waiting_status(cx))
             {
-                write!(output, ", awaiting confirmation").ok();
+                output.push_str(waiting_description(waiting));
             }
             writeln!(output, "]").ok();
         } else {
@@ -9242,11 +9622,9 @@ fn dump_single_workspace(workspace: &Workspace, output: &mut String, cx: &gpui::
                     let entry_count = thread.entries().len();
                     write!(output, "  - {title} (thread: {session_id:?})").ok();
                     write!(output, " [{status}, {entry_count} entries").ok();
-                    if conversation_view
-                        .read(cx)
-                        .root_thread_is_waiting_for_input(cx)
+                    if let Some(waiting) = conversation_view.read(cx).root_thread_waiting_status(cx)
                     {
-                        write!(output, ", awaiting confirmation").ok();
+                        output.push_str(waiting_description(waiting));
                     }
                     writeln!(output, "]").ok();
                 } else {

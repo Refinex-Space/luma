@@ -1,6 +1,6 @@
 # Code Quality internals
 
-This document records the Luma development build evaluated on 2026-12-12. See the [user guide](../code-quality.md) and [offline bundle guide](./code-quality-bundle.md) for operation and upgrades.
+This document covers the offline analysis engine and Java project support. See the [user guide](../code-quality.md) and [offline bundle guide](./code-quality-bundle.md) for operation and upgrades.
 
 ## Engine choice
 
@@ -23,8 +23,24 @@ The VS Code [4.12.0 dependency list](https://github.com/SonarSource/sonarlint-vs
 4. Rust sends one UTF-8 JSON object per line. Requests carry an ID, worktree root, absolute file path, full current text, Sonar language key, test flag, properties and rule overrides. The Java bridge loads the plugins once with PluginsLoader, reads RulesDefinitionExtractor metadata, uses the official default activations plus overrides and posts an AnalyzeCommand. One command covers one file. File-level scheduling is incremental. Each request supplies a full snapshot.
 5. Responses carry the ID, issues, an optional error and a degraded-context reason. The bridge checks indexing, recognized language, failed files and analysis errors. Each issue includes the original rule key, name, severity, type, impact data, message, plain-text description, range, related locations and supported edits. It limits findings to 250 per file, related locations to 32 and description length to 6,000 Java characters. HTML is converted to inert text. No webview loads resources from a rule.
 6. Reject malformed, oversized or mismatched replies. Transport failure or a 90-second request timeout gets one fresh-process retry. Cancel drops the work and kills the process tree. No automatic retries for invalid inputs. Document identity, version, path, trust and service generation guard publication. There is no second LSP document-version counter.
-7. Publish through LspStore with a dedicated ID. BLOCKER maps to error, CRITICAL and MAJOR to warning, MINOR to information and INFO to hint. Deduplicate identical rule/range/message tuples within this provider. The native panel preserves the original level. The project diagnostics view can omit low severities. Invalidate local reports when inputs change. The last scan is in memory only.
+7. Publish through LspStore with a dedicated ID. BLOCKER maps to error, CRITICAL and MAJOR to warning, MINOR to information and INFO to hint. Remove only exact duplicates within this provider, including severity, associated edits and related information in the comparison. The native panel preserves the original level. The project diagnostics view can omit low severities. Invalidate local reports when inputs change. The last scan is in memory only.
 8. Validate all fix ranges in UTF-16, file identity, capability, version, issue ID and edit overlap before mutating the buffer. Apply all edits in one undoable operation. Cross-file fixes are withheld because one request provides only one verified input snapshot. No synthetic edits are generated.
+
+## Java inspection lifecycle {#java-inspection-lifecycle}
+
+The Java view in Code Quality reads primary diagnostics for active local JDT LS instances from LspStore and the current per-file Sonar report. The inspection index updates one path per publication. It groups the five verified pairs below only when their original UTF-16 ranges are equal in the same file. Related information stays with the primary diagnostic. The editor uses the JDT diagnostic for an exact pair. The Sonar report and its actions stay accessible. Clearing either provider restores the other provider independently.
+
+| JDT problem | Sonar rule | Finding           |
+| ----------- | ---------- | ----------------- |
+| 268435844   | java:S1128 | Unused import     |
+| 570425421   | java:S1068 | Unused field      |
+| 536870974   | java:S1172 | Unused parameter  |
+| 536870973   | java:S1481 | Unused local      |
+| 67108967    | java:S1874 | Deprecated method |
+
+JDT can highlight a whole method signature while Sonar highlights its name. Similarly, a resource variable and its initializer can have separate positions. Keep these findings separate. The same applies to related null-dereference locations. Code actions use the selected server's own diagnostic, including its opaque data, tags and original locations. A previous open session cannot supply a fix for a new one. Versioned notifications must match the current synchronized document. JDT LS 1.62 also sends notifications without versions. Luma can associate these with the document on receipt but cannot reconstruct the server's analysis time.
+
+Code Quality batches are explicit and use the file count and size limits. Ordinary edits replace the per-file debounce timer. Import cleanup is a separate opt-in preview over eligible open files. Luma resolves one document's edits before querying the next, validates the full batch before applying, and never executes a workspace command from this preview. Tests use GPUI's deterministic clock and an optional offline Spring fixture.
 
 ## Supported analysis {#matrix}
 
@@ -49,11 +65,38 @@ C-family and OmniSharp packages requiring credentials are excluded. No claims ar
 
 ## Java project model
 
-The [IntelliJ configurator](https://github.com/SonarSource/sonarlint-intellij/blob/bc5d71f/src/main/java/org/sonarlint/intellij/java/JavaAnalysisConfigurator.java) can query platform modules, SDKs, order entries and compiler settings. [VS Code’s client](https://github.com/SonarSource/sonarlint-vscode/blob/6.5.0%2B91377/src/java/java.ts) consults the Java extension. Luma does not own a full Java build model. A JDTLS classpath request can invoke a build integration. The bridge reads local descriptors and existing class files without invoking a project build.
+The [IntelliJ configurator](https://github.com/SonarSource/sonarlint-intellij/blob/bc5d71f/src/main/java/org/sonarlint/intellij/java/JavaAnalysisConfigurator.java) can query platform modules, SDKs, order entries and compiler settings. [VS Code’s client](https://github.com/SonarSource/sonarlint-vscode/blob/6.5.0%2B91377/src/java/java.ts) consults the Java extension. Luma keeps its [live JDT LS import](../languages/java.md#java-project-import) separate from the offline bridge. The bridge reads local descriptors and existing class files without invoking a project build. It never substitutes cached Maven or Gradle guesses for the active language server’s classpath.
 
-JavaModel selects the nearest module and reads simple Maven compiler options, one local parent, reactor module coordinates, literal Gradle levels and project dependencies, Eclipse preferences and .classpath entries. It rejects external paths, linked descriptors, external XML entities and oversized metadata. Main and test outputs are distinguished. The host infers a test from path components or a Java test filename. Dynamic Gradle evaluation, dependency resolution, generated-source discovery, full transitive dependencies, freshness checks and Spring-specific imports remain outside this model.
+For trusted local Java requests, the host supplies validated JDK homes and
+local repository roots. Only the selected platform is passed to SonarJava
+as `sonar.java.jdkHome`. The Java 21 engine keeps its isolated environment.
+The separate JDT LS process uses JDK 25 and receives project runtimes
+through `java.configuration.runtimes`. See [Java settings](../languages/java.md).
 
-The bundled Temurin 21 runs the analyzer. It is separate from the project target, build JDK and JDTLS JVM. The test suite verifies effective source levels 8, 17 and 21. Missing corresponding JDKs or class files are reported. The Maven test calls a deprecated method in a compiled sibling. With S1874 enabled the finding disappears and the context is marked incomplete when the dependency output is unavailable. The finding returns when the output returns. This demonstrates dependency-sensitive analysis, not general IDE equivalence.
+The bridge selects the nearest module. For Maven it follows local and
+cached parent POMs, properties, compiler levels, imported BOMs and nested
+reactor modules. It resolves compile and test paths separately, including
+transitive dependencies, exclusions and sibling outputs. Cache artifacts
+are read as analysis data. The bridge never puts them on its own JVM launch
+classpath. It rejects linked paths, unsafe coordinates, external entities
+and oversized or cyclic inputs. A new request reads current outputs.
+
+Gradle support covers literal compiler levels, project references and
+fixed versions in the local dependency cache. Gradle scripts are never
+evaluated, so transitive or dynamic classpaths can remain incomplete.
+Eclipse preferences and local `.classpath` entries are also supported.
+Active Maven profiles, custom plugins, generated sources, nonstandard
+output layouts and stale classes may require separate build validation.
+A successful scan does not guarantee that every type was resolved.
+
+The [Spring multi-module sample](https://github.com/spring-guides/gs-multi-module/tree/ef45093909f4997d25c7a25ce0300745cef7b8c0/complete)
+provides a Java 8 test for cross-module and JUnit types. After compiling
+the sample with its dependencies available locally, use absolute paths
+for `LUMA_TEST_SPRING_ROOT` (the complete directory), `JAVA_8_HOME` and
+`MAVEN_REPO_LOCAL`. The integration test checks both production and test
+sources in both directions, including the four expected S5786 locations.
+The offline engine suite can additionally check the Java 8 platform API
+against the Java 21 fallback by setting `LUMA_TEST_JDK_8`.
 
 ## Agent interaction and upstream comparisons
 
@@ -71,7 +114,10 @@ Run the [bundle tests](./code-quality-bundle.md), then the following commands fr
 
 ```sh
 cargo test --locked -p diagnostics -p settings_content -p settings_ui --lib
-LUMA_TEST_QUALITY_BUNDLE="$PWD/target/debug/code-quality" cargo test --locked -p diagnostics --lib code_quality_real -- --ignored
+LUMA_TEST_QUALITY_BUNDLE="$PWD/target/debug/code-quality" cargo test --locked -p diagnostics --lib code_quality_real_engine -- --ignored
+LUMA_TEST_QUALITY_BUNDLE="$PWD/target/debug/code-quality" cargo test --locked -p diagnostics --lib code_quality_real_java8_spring_modules -- --ignored
+python3 tooling/code_quality/test_maven.py
+python3 tooling/code_quality/test_packaging.py
 cargo test --locked -p agent_ui --lib quality_context
 cargo build --locked -p zed --bin zed
 ```

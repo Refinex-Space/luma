@@ -230,8 +230,18 @@ fn layout_menu(
                         false,
                     ),
                     DockPosition::Right if agent_mode => {
-                        (ui::t("Editor"), state.agent_editor_open(), false)
+                        let open = state.agent_editor_open();
+                        (
+                            if open {
+                                ui::t("Hide tool area")
+                            } else {
+                                ui::t("Show tool area")
+                            },
+                            open,
+                            false,
+                        )
                     }
+                    DockPosition::Bottom if agent_mode => continue,
                     position => {
                         let label = match position {
                             DockPosition::Left => ui::t("Left dock"),
@@ -341,9 +351,9 @@ impl TitleBar {
     pub(super) fn agent_editor_button(&self, open: bool) -> Div {
         let workspace = self.workspace.clone();
         let label = if open {
-            ui::t("Hide Editor")
+            ui::t("Hide tool area")
         } else {
-            ui::t("Show Editor")
+            ui::t("Show tool area")
         };
         div()
             .debug_selector(|| "titlebar-agent-editor".into())

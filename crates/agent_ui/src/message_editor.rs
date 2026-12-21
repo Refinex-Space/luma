@@ -26,7 +26,10 @@ use editor::{
     display_map::{CreaseId, CreaseSnapshot},
     scroll::Autoscroll,
 };
-use futures::{FutureExt as _, future::join_all};
+use futures::{
+    FutureExt as _,
+    future::{Shared, join_all},
+};
 use gpui::{
     AppContext, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
     Focusable, Image, ImageFormat, KeyContext, SharedString, Subscription, Task, TaskExt,
@@ -162,6 +165,7 @@ impl SessionCapabilities {
 }
 
 pub type SharedSessionCapabilities = Arc<RwLock<SessionCapabilities>>;
+type PendingPaste = Shared<Task<Result<(), String>>>;
 
 pub(crate) struct QualityContext {
     pub buffer: Entity<Buffer>,
@@ -172,7 +176,10 @@ pub(crate) struct QualityContext {
 
 pub struct MessageEditor {
     pub(crate) in_transcript: bool,
+    placeholder: SharedString,
+    prediction: Option<SharedString>,
     attachments: attachments::AttachmentStrip,
+    pending_paste: Option<PendingPaste>,
     mention_set: Entity<MentionSet>,
     editor: Entity<Editor>,
     workspace: WeakEntity<Workspace>,
@@ -427,13 +434,13 @@ fn completion_text_for_terminal_selections(
 
 enum ResolvedPastedContextItem {
     Image(gpui::Image, gpui::SharedString),
+    UnreadableImage,
     ProjectPath(ProjectPath),
 }
 
 async fn resolve_pasted_context_items(
     project: Entity<Project>,
     project_is_local: bool,
-    supports_images: bool,
     entries: Vec<ClipboardEntry>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> (Vec<ResolvedPastedContextItem>, Vec<Entity<Worktree>>) {
@@ -450,16 +457,14 @@ async fn resolve_pasted_context_items(
         match entry {
             ClipboardEntry::String(_) => {}
             ClipboardEntry::Image(image) => {
-                if supports_images {
-                    items.push(ResolvedPastedContextItem::Image(
-                        image,
-                        default_image_name.clone(),
-                    ));
-                }
+                items.push(ResolvedPastedContextItem::Image(
+                    image,
+                    default_image_name.clone(),
+                ));
             }
             ClipboardEntry::ExternalPaths(paths) => {
                 for path in paths.paths().iter() {
-                    if let Some((image, name)) = cx
+                    match cx
                         .background_spawn({
                             let path = path.clone();
                             let default_image_name = default_image_name.clone();
@@ -472,19 +477,24 @@ async fn resolve_pasted_context_items(
                         })
                         .await
                     {
-                        if supports_images && !has_clipboard_image {
-                            items.push(ResolvedPastedContextItem::Image(image, name));
+                        Ok(Some((image, name))) => {
+                            if !has_clipboard_image {
+                                items.push(ResolvedPastedContextItem::Image(image, name));
+                            }
+                            continue;
                         }
-                        continue;
+                        Ok(None) if project_is_local => {}
+                        Ok(None) | Err(_) => {
+                            if !has_clipboard_image {
+                                items.push(ResolvedPastedContextItem::UnreadableImage);
+                            }
+                            continue;
+                        }
                     }
 
-                    if !project_is_local {
-                        continue;
-                    }
-
-                    let path = path.clone();
                     let Ok(resolve_task) = cx.update({
                         let project = project.clone();
+                        let path = path.clone();
                         move |_, cx| Workspace::project_path_for_path(project, &path, false, cx)
                     }) else {
                         continue;
@@ -493,6 +503,8 @@ async fn resolve_pasted_context_items(
                     if let Some((worktree, project_path)) = resolve_task.await.log_err() {
                         added_worktrees.push(worktree);
                         items.push(ResolvedPastedContextItem::ProjectPath(project_path));
+                    } else if crate::mention_set::is_raster_image_path(path) {
+                        items.push(ResolvedPastedContextItem::UnreadableImage);
                     }
                 }
             }
@@ -537,20 +549,30 @@ async fn insert_resolved_pasted_context_items(
     workspace: WeakEntity<Workspace>,
     supports_images: bool,
     cx: &mut gpui::AsyncWindowContext,
-) {
+) -> Result<(), String> {
     let mut path_mention_tasks = Vec::new();
+    let mut result = Ok(());
 
     for item in items {
         match item {
+            ResolvedPastedContextItem::UnreadableImage => {
+                result = Err(crate::mention_set::unreadable_image_message());
+            }
+            ResolvedPastedContextItem::Image(..) if !supports_images => {
+                result = Err(crate::mention_set::unsupported_image_message());
+            }
             ResolvedPastedContextItem::Image(image, name) => {
-                crate::mention_set::insert_images_as_context(
+                if let Err(error) = crate::mention_set::insert_images_as_context(
                     vec![(image, name)],
                     editor.clone(),
                     mention_set.clone(),
                     workspace.clone(),
                     cx,
                 )
-                .await;
+                .await
+                {
+                    result = Err(error);
+                }
             }
             ResolvedPastedContextItem::ProjectPath(project_path) => {
                 if let Some(task) = insert_project_path_as_context(
@@ -569,6 +591,7 @@ async fn insert_resolved_pasted_context_items(
 
     join_all(path_mention_tasks).await;
     drop(added_worktrees);
+    result
 }
 
 impl MessageEditor {
@@ -720,7 +743,10 @@ impl MessageEditor {
 
         Self {
             in_transcript: false,
+            placeholder: placeholder.to_owned().into(),
+            prediction: None,
             attachments: Default::default(),
+            pending_paste: None,
             editor,
             mention_set,
             workspace,
@@ -874,6 +900,9 @@ impl MessageEditor {
     }
 
     pub fn is_empty(&self, cx: &App) -> bool {
+        if self.pending_paste().is_some() {
+            return false;
+        }
         self.editor
             .read(cx)
             .buffer()
@@ -991,6 +1020,7 @@ impl MessageEditor {
             )
         };
         let agent_id = self.agent_id.clone();
+        let capabilities = self.session_capabilities.clone();
         let build_task = self.build_content_blocks(full_mention_content, cx);
 
         cx.spawn(async move |_, _cx| {
@@ -1000,7 +1030,20 @@ impl MessageEditor {
                 &available_skills,
                 &agent_id,
             )?;
-            build_task.await
+            let (blocks, tracked_buffers) = build_task.await?;
+            for block in &blocks {
+                if let acp_v2::ContentBlock::Image(image) = block {
+                    if !capabilities.read().supports_images() {
+                        return Err(anyhow!(crate::mention_set::unsupported_image_message()));
+                    }
+                    if image.data.is_empty()
+                        || ImageFormat::from_mime_type(image.mime_type.as_ref()).is_none()
+                    {
+                        return Err(anyhow!(crate::mention_set::unreadable_image_message()));
+                    }
+                }
+            }
+            Ok((blocks, tracked_buffers))
         })
     }
 
@@ -1020,15 +1063,21 @@ impl MessageEditor {
         full_mention_content: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>> {
-        let contents = self
-            .mention_set
-            .update(cx, |store, cx| store.contents(full_mention_content, cx));
+        let pending_paste = self.pending_paste();
+        let mention_set = self.mention_set.clone();
         let editor = self.editor.clone();
         let supports_embedded_context =
             self.session_capabilities.read().supports_embedded_context();
 
         cx.spawn(async move |_, cx| {
-            let mut contents = contents.await?;
+            // File selection and paste insert their creases asynchronously. Resolving
+            // mentions earlier could send just the editor's raw link for a new image.
+            if let Some(pending) = pending_paste {
+                pending.await.map_err(anyhow::Error::msg)?;
+            }
+            let mut contents = mention_set
+                .update(cx, |store, cx| store.contents(full_mention_content, cx))
+                .await?;
             Ok(editor.update(cx, |editor, cx| {
                 let crease_snapshot = editor.display_map.read(cx).crease_snapshot();
                 let buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
@@ -1076,6 +1125,7 @@ impl MessageEditor {
     }
 
     fn clear_mentions(&mut self, cx: &mut Context<Self>) {
+        self.pending_paste.take();
         self.editor.update(cx, |editor, cx| {
             editor.remove_creases(
                 self.mention_set
@@ -1505,17 +1555,38 @@ impl MessageEditor {
         });
     }
 
+    fn pending_paste(&self) -> Option<PendingPaste> {
+        self.pending_paste
+            .clone()
+            .filter(|paste| paste.clone().now_or_never().is_none())
+    }
+
     fn handle_pasted_context(
         &mut self,
         clipboard: &ClipboardItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if matches!(
-            clipboard.entries().first(),
-            Some(ClipboardEntry::String(_)) | None
-        ) {
-            return false;
+        // Windows can enumerate the file name ahead of a bitmap or file drop.
+        // A path in plain text alone must never trigger a file read.
+        match clipboard.entries() {
+            [ClipboardEntry::String(name), ClipboardEntry::Image(_)]
+                if name.metadata.is_none()
+                    && !name.text().contains(char::is_whitespace)
+                    && !name.text().contains(['/', '\\', '<', '>', ':'])
+                    && crate::mention_set::is_raster_image_path(std::path::Path::new(
+                        name.text(),
+                    )) => {}
+            [
+                ClipboardEntry::String(name),
+                ClipboardEntry::ExternalPaths(paths),
+            ] if name.metadata.is_none()
+                && let [path] = paths.paths()
+                && crate::mention_set::is_raster_image_path(path)
+                && (path == std::path::Path::new(name.text())
+                    || path.file_name() == Some(std::ffi::OsStr::new(name.text()))) => {}
+            [] | [ClipboardEntry::String(_), ..] => return false,
+            _ => {}
         }
 
         let Some(workspace) = self.workspace.upgrade() else {
@@ -1525,36 +1596,55 @@ impl MessageEditor {
         let project_is_local = project.read(cx).is_local();
         let supports_images = self.session_capabilities.read().supports_images();
         if !project_is_local && !supports_images {
-            return false;
+            let has_image = clipboard.entries().iter().any(|entry| match entry {
+                ClipboardEntry::Image(_) => true,
+                ClipboardEntry::ExternalPaths(paths) => paths
+                    .paths()
+                    .iter()
+                    .any(|path| crate::mention_set::is_raster_image_path(path)),
+                ClipboardEntry::String(_) => false,
+            });
+            if has_image {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_error(crate::mention_set::unsupported_image_message(), cx);
+                });
+            }
+            return has_image;
         }
         let editor = self.editor.clone();
         let mention_set = self.mention_set.clone();
         let workspace = self.workspace.clone();
         let entries = clipboard.clone().into_entries().collect::<Vec<_>>();
 
-        window
-            .spawn(cx, async move |mut cx| {
-                let (items, added_worktrees) = resolve_pasted_context_items(
-                    project,
-                    project_is_local,
-                    supports_images,
-                    entries,
-                    &mut cx,
-                )
-                .await;
-                insert_resolved_pasted_context_items(
-                    items,
-                    added_worktrees,
-                    editor,
-                    mention_set,
-                    workspace,
-                    supports_images,
-                    &mut cx,
-                )
-                .await;
-                Ok::<(), anyhow::Error>(())
-            })
-            .detach_and_log_err(cx);
+        let previous = self.pending_paste();
+        self.pending_paste = Some(
+            window
+                .spawn(cx, async move |cx| {
+                    let previous_result = match previous {
+                        Some(paste) => paste.await,
+                        None => Ok(()),
+                    };
+                    let (items, added_worktrees) =
+                        resolve_pasted_context_items(project, project_is_local, entries, cx).await;
+                    let result = insert_resolved_pasted_context_items(
+                        items,
+                        added_worktrees,
+                        editor,
+                        mention_set,
+                        workspace.clone(),
+                        supports_images,
+                        cx,
+                    )
+                    .await;
+                    if let Err(error) = &result {
+                        workspace
+                            .update(cx, |workspace, cx| workspace.show_error(error.clone(), cx))
+                            .log_err();
+                    }
+                    result.and(previous_result)
+                })
+                .shared(),
+        );
 
         true
     }
@@ -1971,20 +2061,18 @@ impl MessageEditor {
                     mime_type,
                     ..
                 }) => {
-                    let mention_uri = if let Some(uri) = uri {
-                        MentionUri::parse(&uri, path_style)
-                    } else {
-                        Ok(MentionUri::PastedImage {
-                            name: "Image".to_string(),
+                    let mention_uri = uri
+                        .as_deref()
+                        .and_then(|uri| MentionUri::parse(uri, path_style).ok())
+                        .filter(|uri| {
+                            matches!(
+                                uri,
+                                MentionUri::File { .. } | MentionUri::PastedImage { .. }
+                            )
                         })
-                    };
-                    let Some(mention_uri) = mention_uri.log_err() else {
-                        continue;
-                    };
-                    let Some(format) = ImageFormat::from_mime_type(&mime_type.0) else {
-                        log::error!("failed to parse MIME type for image: {mime_type:?}");
-                        continue;
-                    };
+                        .unwrap_or_else(|| MentionUri::PastedImage {
+                            name: "Image".to_string(),
+                        });
                     let start = text.len();
                     append_normalized(&mut text, mention_uri.as_link().to_string());
                     let end = text.len();
@@ -1993,7 +2081,7 @@ impl MessageEditor {
                         mention_uri,
                         Mention::Image(MentionImage {
                             data: data.into(),
-                            format,
+                            mime_type,
                         }),
                     ));
                 }
@@ -2130,6 +2218,40 @@ impl MessageEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.placeholder = placeholder.to_owned().into();
+        if self.prediction.is_none() {
+            self.editor.update(cx, |editor, cx| {
+                editor.set_placeholder_text(placeholder, window, cx);
+            });
+        }
+    }
+
+    pub(crate) fn accepts_prediction(&self, cx: &App) -> bool {
+        let editor = self.editor.read(cx);
+        !self.in_transcript
+            && !editor.read_only(cx)
+            && editor.is_empty(cx)
+            && editor.selections.count() == 1
+            && !editor.context_menu_visible()
+            && editor
+                .text_highlights(editor::HighlightKey::InputComposition, cx)
+                .is_none()
+            && self.pending_paste().is_none()
+            && self.mention_set.read(cx).is_empty()
+    }
+
+    pub fn prediction(&self) -> Option<&SharedString> {
+        self.prediction.as_ref()
+    }
+
+    pub(crate) fn set_prediction(
+        &mut self,
+        text: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prediction = text;
+        let placeholder = self.prediction.as_ref().unwrap_or(&self.placeholder);
         self.editor.update(cx, |editor, cx| {
             editor.set_placeholder_text(placeholder, window, cx);
         });
@@ -2237,15 +2359,15 @@ impl Focusable for MessageEditor {
 impl MessageEditor {
     fn text_style(cx: &App) -> TextStyle {
         let settings = ThemeSettings::get_global(cx);
-
+        let font = settings.agent_message_font();
         TextStyle {
             color: cx.theme().colors().text,
-            font_family: settings.agent_buffer_font_family().clone(),
-            font_fallbacks: settings.buffer_font.fallbacks.clone(),
-            font_features: settings.buffer_font.features.clone(),
+            font_family: font.family,
+            font_fallbacks: font.fallbacks,
+            font_features: font.features,
             font_size: settings.agent_buffer_font_size(cx).into(),
-            font_weight: settings.buffer_font.weight,
-            line_height: relative(settings.buffer_line_height.value()),
+            font_weight: font.weight,
+            line_height: relative(1.48),
             ..Default::default()
         }
     }
@@ -2301,16 +2423,7 @@ impl Render for MessageEditor {
                 EditorElement::new(
                     &self.editor,
                     EditorStyle {
-                        background: if self.in_transcript
-                            || self
-                                .workspace
-                                .upgrade()
-                                .is_some_and(|workspace| workspace.read(cx).is_agent_mode())
-                        {
-                            gpui::transparent_black()
-                        } else {
-                            cx.theme().colors().editor_background
-                        },
+                        background: gpui::transparent_black(),
                         local_player: cx.theme().players().local(),
                         text: Self::text_style(cx),
                         syntax: cx.theme().syntax().clone(),
@@ -2407,6 +2520,7 @@ fn image_preview_task_for_mention(
     let Mention::Image(mention_image) = mention else {
         return None;
     };
+    let format = ImageFormat::from_mime_type(mention_image.mime_type.as_ref())?;
 
     let bytes =
         match base64::engine::general_purpose::STANDARD.decode(mention_image.data.as_bytes()) {
@@ -2419,8 +2533,7 @@ fn image_preview_task_for_mention(
 
     Some(
         Task::ready(Ok::<Arc<Image>, String>(Arc::new(Image::from_bytes(
-            mention_image.format,
-            bytes,
+            format, bytes,
         ))))
         .shared(),
     )
@@ -2455,7 +2568,7 @@ fn mention_to_content_block(
             }
         }
         Some(Mention::Image(mention_image)) => acp_v2::ContentBlock::Image(
-            acp_v2::ImageContent::new(mention_image.data.clone(), mention_image.format.mime_type())
+            acp_v2::ImageContent::new(mention_image.data.clone(), mention_image.mime_type.clone())
                 .uri(match uri {
                     MentionUri::File { .. } | MentionUri::PastedImage { .. } => {
                         Some(uri.to_uri().to_string())
@@ -2576,6 +2689,24 @@ mod tests {
             Mention, MessageEditor, MessageEditorEvent, SessionCapabilities, parse_mention_links,
         },
     };
+
+    #[gpui::test]
+    fn composer_respects_agent_buffer_font_overrides(cx: &mut TestAppContext) {
+        use gpui::{UpdateGlobal as _, px};
+        init_test(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.theme.agent_buffer_font_family =
+                        Some("Luma Test Mono".to_string().into());
+                    content.theme.agent_buffer_font_size = Some(19_f32.into());
+                });
+            });
+            let style = MessageEditor::text_style(cx);
+            assert_eq!(style.font_family, "Luma Test Mono");
+            assert_eq!(style.font_size.to_pixels(px(16.)), px(19.));
+        });
+    }
 
     #[test]
     fn test_session_capabilities_keep_commands_and_skills_separate() {
@@ -5921,6 +6052,15 @@ mod tests {
         assert_eq!(first.size.height, file.size.height);
         assert_eq!(first.size, last.size);
         assert!(file.size.width > first.size.width);
+        let before = message.read_with(&cx, |editor, cx| editor.text(cx));
+        cx.simulate_click(first.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("preview draft image");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        assert_eq!(before, message.read_with(&cx, |editor, cx| editor.text(cx)));
         for index in [0, 1] {
             let card = if index == 0 {
                 "attachment-0"
@@ -5940,6 +6080,7 @@ mod tests {
             cx.run_until_parked();
             cx.simulate_click(remove.center(), Default::default());
             cx.run_until_parked();
+            assert!(cx.debug_bounds("inspector-viewport").is_none());
             let current = message.read_with(&cx, |m, cx| m.text(cx));
             assert_eq!(current.matches("[@Image]").count(), 1 - index);
         }
@@ -5954,6 +6095,342 @@ mod tests {
             matches!(sent.as_slice(), [acp_v2::ContentBlock::ResourceLink(file), acp_v2::ContentBlock::Text(text)] if file.name == "table.csv" && text.text.trim() == "分析图片和文件")
         );
         assert!(cx.debug_bounds("attachment-1").is_none());
+    }
+
+    #[gpui::test]
+    async fn image_attachment_paste_and_picker_warn_for_text_only_models(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"notes.txt": "notes"}), cx).await;
+        let workspace = message.read_with(&cx, |message, _| {
+            message.workspace.upgrade().expect("workspace")
+        });
+        let (_, image) = paste_test_image();
+        workspace.update(&mut cx, |workspace, cx| {
+            workspace.clear_all_notifications(cx)
+        });
+        message.update_in(&mut cx, |message, window, cx| {
+            message.paste_item(&ClipboardItem::new_image(&image), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(message.read_with(&cx, |message, cx| message.is_empty(cx)));
+        workspace.update(&mut cx, |workspace, cx| {
+            assert_eq!(
+                workspace.notification_ids().len(),
+                1,
+                "unsupported pasted bitmap"
+            );
+            workspace.clear_all_notifications(cx);
+        });
+        let file = write_test_png_file(Some("png"));
+        message.update_in(&mut cx, |message, window, cx| {
+            message.add_attachments_from_picker(window, cx);
+        });
+        cx.simulate_path_prompt_response(|_| {
+            Some(vec![file.clone(), path!("/project/notes.txt").into()])
+        });
+        cx.run_until_parked();
+        std::fs::remove_file(file).expect("remove temporary image");
+        assert_eq!(
+            workspace.read_with(&cx, |workspace, _| workspace.notification_ids().len()),
+            1
+        );
+        let contents = message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect("non-image attachment")
+            .0;
+        assert!(
+            matches!(contents.as_slice(), [acp_v2::ContentBlock::ResourceLink(file)] if file.name == "notes.txt")
+        );
+    }
+
+    #[gpui::test]
+    async fn image_attachment_survives_a_model_change_without_sending_text_only(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (message, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let (expected, image) = paste_test_image();
+        paste_image_context(&message, vec![ClipboardEntry::Image(image)], &mut cx);
+        message.update_in(&mut cx, |message, window, cx| {
+            message.insert_text("Describe the image", window, cx);
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(Default::default());
+        });
+        message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect_err("text-only model should not accept this draft");
+        let draft = message
+            .update(&mut cx, |message, cx| message.draft_contents(cx))
+            .await
+            .expect("draft retained");
+        let sent = message
+            .update(&mut cx, |message, cx| {
+                message
+                    .session_capabilities
+                    .write()
+                    .set_prompt_capabilities(
+                        acp_v2::PromptCapabilities::new()
+                            .image(acp_v2::PromptImageCapabilities::new()),
+                    );
+                message.contents(false, cx)
+            })
+            .await
+            .expect("image-capable model")
+            .0;
+        assert_eq!(draft, sent);
+        let [
+            acp_v2::ContentBlock::Image(image),
+            acp_v2::ContentBlock::Text(text),
+        ] = sent.as_slice()
+        else {
+            panic!("expected image followed by prompt");
+        };
+        assert_eq!(text.text.trim(), "Describe the image");
+        assert_png_attachment(image, &expected);
+    }
+
+    #[gpui::test]
+    async fn image_attachment_immediate_send_awaits_paste(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let (expected, image) = paste_test_image();
+        let sent = message
+            .update_in(&mut cx, |message, window, cx| {
+                message
+                    .session_capabilities
+                    .write()
+                    .set_prompt_capabilities(
+                        acp_v2::PromptCapabilities::new()
+                            .image(acp_v2::PromptImageCapabilities::new()),
+                    );
+                message.insert_text("Describe ", window, cx);
+                message.paste_item(&ClipboardItem::new_image(&image), window, cx);
+                message.contents(false, cx)
+            })
+            .await
+            .expect("immediate submission")
+            .0;
+        let [
+            acp_v2::ContentBlock::Text(text),
+            acp_v2::ContentBlock::Image(image),
+        ] = sent.as_slice()
+        else {
+            panic!("expected prompt and complete image, without a filename fallback");
+        };
+        assert_eq!(text.text, "Describe ");
+        assert_png_attachment(image, &expected);
+    }
+
+    #[gpui::test]
+    async fn image_attachment_prefers_a_bitmap_to_its_clipboard_filename(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let (expected, image) = paste_test_image();
+        let filename = "Screenshot.png";
+        paste_image_context(
+            &message,
+            vec![
+                ClipboardEntry::from(filename.to_string()),
+                ClipboardEntry::Image(image),
+            ],
+            &mut cx,
+        );
+        let sent = message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect("bitmap paste")
+            .0;
+        let [acp_v2::ContentBlock::Image(image)] = sent.as_slice() else {
+            panic!("clipboard bitmap was replaced by its file name");
+        };
+        assert_png_attachment(image, &expected);
+        message.update_in(&mut cx, |message, window, cx| {
+            message.clear(window, cx);
+            message.paste_item(&ClipboardItem::new_string(filename.into()), window, cx);
+        });
+        let sent = message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect("plain text paste")
+            .0;
+        assert_eq!(sent, vec![acp_v2::ContentBlock::from(filename)]);
+    }
+
+    #[gpui::test]
+    async fn image_attachment_preserves_text_when_a_bitmap_is_incidental(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let (_, bitmap) = paste_test_image();
+        for text in [
+            gpui::ClipboardString::new("Please review diagram.png".into()),
+            gpui::ClipboardString::new("https://example.invalid/diagram.png".into()),
+            gpui::ClipboardString::new("<img src='diagram.png'>".into()),
+            gpui::ClipboardString::new("diagram.png".into())
+                .with_json_metadata(json!({"selection":true})),
+        ] {
+            let expected = text.text().clone();
+            paste_image_context(
+                &message,
+                vec![
+                    ClipboardEntry::String(text),
+                    ClipboardEntry::Image(bitmap.clone()),
+                ],
+                &mut cx,
+            );
+            let sent = message
+                .update(&mut cx, |message, cx| message.contents(false, cx))
+                .await
+                .expect("normal text paste")
+                .0;
+            assert_eq!(sent, vec![acp_v2::ContentBlock::from(expected)]);
+            message.update_in(&mut cx, |message, window, cx| message.clear(window, cx));
+        }
+    }
+
+    #[gpui::test]
+    async fn image_attachment_rejects_restored_placeholder_without_data(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let missing = MentionUri::PastedImage {
+            name: "missing.png".to_string(),
+        };
+        message.update_in(&mut cx, |message, window, cx| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new().image(acp_v2::PromptImageCapabilities::new()),
+                );
+            message.set_message(
+                vec![
+                    "Read ".into(),
+                    acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
+                        missing.name(),
+                        missing.to_uri().to_string(),
+                    )),
+                ],
+                window,
+                cx,
+            );
+        });
+        message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect_err("placeholder must not be submitted as an image");
+        assert!(message.read_with(&cx, |message, cx| message.text(cx).contains("missing.png")));
+    }
+
+    #[gpui::test]
+    async fn image_attachment_pending_paste_is_not_an_empty_submission(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let (expected, image) = paste_test_image();
+        let sent = message
+            .update_in(&mut cx, |message, window, cx| {
+                message
+                    .session_capabilities
+                    .write()
+                    .set_prompt_capabilities(
+                        acp_v2::PromptCapabilities::new()
+                            .image(acp_v2::PromptImageCapabilities::new()),
+                    );
+                message.paste_item(&ClipboardItem::new_image(&image), window, cx);
+                assert!(!message.accepts_prediction(cx));
+                assert!(
+                    !message.is_empty(cx),
+                    "an immediate send must wait for this paste"
+                );
+                message.contents(false, cx)
+            })
+            .await
+            .expect("image-only submission")
+            .0;
+        let [acp_v2::ContentBlock::Image(image)] = sent.as_slice() else {
+            panic!("missing lone pasted image");
+        };
+        assert_png_attachment(image, &expected);
+    }
+
+    #[gpui::test]
+    async fn image_attachment_unknown_mime_cannot_be_resent_as_plain_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        message.update_in(&mut cx, |message, window, cx| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new().image(acp_v2::PromptImageCapabilities::new()),
+                );
+            message.set_message(
+                vec![
+                    "Read this".into(),
+                    acp_v2::ContentBlock::Image(acp_v2::ImageContent::new("AA==", "image/unknown")),
+                ],
+                window,
+                cx,
+            );
+        });
+        message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect_err("unsupported image was silently dropped");
+    }
+
+    #[gpui::test]
+    async fn image_attachment_dragged_from_project_sends_pixels(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let (expected, image) = paste_test_image();
+        let fs = message.read_with(&cx, |message, cx| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new().image(acp_v2::PromptImageCapabilities::new()),
+                );
+            message
+                .workspace
+                .upgrade()
+                .expect("workspace")
+                .read(cx)
+                .project()
+                .read(cx)
+                .fs()
+                .clone()
+        });
+        fs.as_fake()
+            .insert_file(path!("/project/diagram.BMP"), image.bytes)
+            .await;
+        cx.run_until_parked();
+        insert_dragged_project_paths(&message, vec!["diagram.BMP"], &mut cx);
+        let sent = message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect("project attachment")
+            .0;
+        let [acp_v2::ContentBlock::Image(image)] = sent.as_slice() else {
+            panic!("expected an image block for the project file");
+        };
+        assert_png_attachment(image, &expected);
+    }
+
+    fn assert_png_attachment(image: &acp_v2::ImageContent, expected: &image::DynamicImage) {
+        assert_eq!(image.mime_type.as_ref(), "image/png");
+        let bytes = base64::prelude::BASE64_STANDARD
+            .decode(&image.data)
+            .expect("base64 attachment");
+        assert_eq!(
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .expect("PNG image")
+                .to_rgb8(),
+            expected.to_rgb8(),
+        );
     }
 
     #[gpui::test]
@@ -6345,6 +6822,31 @@ mod tests {
             assert_eq!(message.text(cx), "请检查输入法\n及其配置");
             message.insert_text("中文", window, cx);
             assert_eq!(message.text(cx), "请检查中文输入法\n及其配置");
+        });
+    }
+
+    #[gpui::test]
+    async fn prediction_never_overwrites_composition_or_whitespace(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, cx) = setup_message_editor(cx).await;
+        message.update_in(cx, |message, window, cx| {
+            assert!(message.accepts_prediction(cx));
+            message.set_read_only(true, cx);
+            assert!(!message.accepts_prediction(cx));
+            message.set_read_only(false, cx);
+            for text in [" ", "\n", "第一行\n第二行"] {
+                message.set_text(text, window, cx);
+                assert!(!message.accepts_prediction(cx));
+            }
+            message.set_text("", window, cx);
+            message.editor.update(cx, |editor, cx| {
+                editor.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+            });
+            assert!(!message.accepts_prediction(cx));
+            message.editor.update(cx, |editor, cx| {
+                editor.replace_text_in_range(None, "中", window, cx);
+            });
+            assert_eq!(message.text(cx), "中");
         });
     }
 

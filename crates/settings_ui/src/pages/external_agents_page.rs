@@ -12,13 +12,11 @@ use project::agent_server_store::{AgentId, AgentServerStore, ExternalAgentSource
 use settings::{
     AgentConfigOptionValue, CustomAgentServerSettings, SettingsStore, update_settings_file,
 };
-use ui::{
-    AiSettingItem, AiSettingItemSource, AiSettingItemStatus, ContextMenu, ContextMenuEntry,
-    Divider, PopoverMenu, Tooltip, prelude::*,
-};
+use ui::{ContextMenu, ContextMenuEntry, PopoverMenu, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{MultiWorkspace, Workspace, create_and_open_local_file};
 
+use super::agent_catalog::{self as catalog, CatalogQuery, Filter};
 use crate::SettingsWindow;
 
 pub(crate) fn render_external_agents_page(
@@ -27,35 +25,115 @@ pub(crate) fn render_external_agents_page(
     _window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let agent_server_store = get_agent_server_store(settings_window, cx);
-
-    let agent_list = if let Some(store) = agent_server_store.as_ref() {
-        let agents = collect_agents(store, cx);
-        if agents.is_empty() {
-            render_empty_state(cx)
-        } else {
-            render_agent_list(agents, cx)
-        }
-    } else {
-        render_no_project_state(cx)
-    };
-
-    v_flex()
+    let page = v_flex()
         .id("external-agents-page")
         .size_full()
-        .pt_2p5()
+        .min_w_0()
+        .gap_4()
         .px_8()
         .pb_16()
         .track_scroll(scroll_handle)
-        .overflow_y_scroll()
-        .child(Label::new(ui::t("External Agents")))
-        .child(
-            Label::new(ui::t("Agents connected through the Agent Client Protocol."))
-                .size(LabelSize::Small)
-                .color(Color::Muted),
-        )
-        .child(agent_list)
-        .into_any_element()
+        .overflow_y_scroll();
+    let Some(store) = get_agent_server_store(settings_window, cx) else {
+        return page
+            .child(catalog::empty(
+                IconName::AgentPlugin,
+                ui::t("No active project found. Open a workspace to manage external agents."),
+                cx,
+            ))
+            .into_any_element();
+    };
+
+    let agents = collect_agents(&store, cx);
+    let query = settings_window.catalog_query(cx);
+    let original_window = settings_window.original_window;
+    let page = page.child(
+        h_flex()
+            .min_w_0()
+            .gap_2()
+            .justify_between()
+            .flex_wrap()
+            .child(
+                Label::new(ui::t("Agents connected through the Agent Client Protocol."))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                Button::new("browse-acp-registry", ui::t("Install from Registry"))
+                    .size(ButtonSize::Medium)
+                    .tab_index(0_isize)
+                    .label_size(LabelSize::Small)
+                    .start_icon(Icon::new(IconName::AgentPlugin).color(Color::Muted))
+                    .end_icon(
+                        Icon::new(IconName::ArrowUpRight)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .on_click(move |_, _, cx| open_agent_registry(original_window, cx)),
+            ),
+    );
+    if agents.is_empty() {
+        return page
+            .child(catalog::empty(
+                IconName::AgentPlugin,
+                ui::t("No external agents added yet. Click \"Add Agent\" to get started."),
+                cx,
+            ))
+            .into_any_element();
+    }
+
+    let mut registry = Vec::new();
+    let mut custom = Vec::new();
+    for (id, icon, name, source) in agents {
+        if !agent_matches(&query, &id, &name, source) {
+            continue;
+        }
+        let rows = match source {
+            ExternalAgentSource::Registry => &mut registry,
+            ExternalAgentSource::Custom => &mut custom,
+        };
+        rows.push(render_agent(id, icon, name, source, cx).into_any_element());
+    }
+    if registry.is_empty() && custom.is_empty() {
+        return page
+            .child(catalog::no_matches(
+                ui::t("No agents match your search."),
+                cx,
+            ))
+            .into_any_element();
+    }
+    page.when(!registry.is_empty(), |this| {
+        this.child(catalog::group(Filter::Registry.label(), registry, cx))
+    })
+    .when(!custom.is_empty(), |this| {
+        this.child(catalog::group(Filter::Custom.label(), custom, cx))
+    })
+    .into_any_element()
+}
+
+fn agent_matches(
+    query: &CatalogQuery,
+    id: &AgentId,
+    name: &str,
+    source: ExternalAgentSource,
+) -> bool {
+    let source = match source {
+        ExternalAgentSource::Registry => Filter::Registry,
+        ExternalAgentSource::Custom => Filter::Custom,
+    };
+    query.includes(source) && query.matches(&[name, &id.0, source.label()])
+}
+
+fn open_agent_registry(original_window: Option<WindowHandle<MultiWorkspace>>, cx: &mut App) {
+    if let Some(original_window) = original_window {
+        cx.activate(true);
+        original_window
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                window.dispatch_action(Box::new(zed_actions::AcpRegistry), cx);
+            })
+            .log_err();
+    }
 }
 
 fn get_agent_server_store(
@@ -106,55 +184,6 @@ fn custom_agent_settings(id: &AgentId, cx: &App) -> Option<CustomAgentServerSett
         .cloned()
 }
 
-fn render_empty_state(cx: &App) -> AnyElement {
-    h_flex()
-        .p_4()
-        .justify_center()
-        .border_1()
-        .border_dashed()
-        .border_color(cx.theme().colors().border.opacity(0.6))
-        .rounded_sm()
-        .child(
-            Label::new(ui::t(
-                "No external agents added yet. Click \"Add Agent\" to get started.",
-            ))
-            .color(Color::Muted)
-            .size(LabelSize::Small),
-        )
-        .into_any_element()
-}
-
-fn render_no_project_state(cx: &App) -> AnyElement {
-    h_flex()
-        .p_4()
-        .justify_center()
-        .border_1()
-        .border_dashed()
-        .border_color(cx.theme().colors().border.opacity(0.6))
-        .rounded_sm()
-        .child(
-            Label::new(ui::t(
-                "No active project found. Open a workspace to manage external agents.",
-            ))
-            .color(Color::Muted)
-            .size(LabelSize::Small),
-        )
-        .into_any_element()
-}
-
-fn render_agent_list(agents: Vec<AgentRow>, cx: &mut Context<SettingsWindow>) -> AnyElement {
-    v_flex()
-        .w_full()
-        .gap_1()
-        .children(itertools::intersperse_with(
-            agents.into_iter().map(|(id, icon, display_name, source)| {
-                render_agent(id, icon, display_name, source, cx).into_any_element()
-            }),
-            || Divider::horizontal().into_any_element(),
-        ))
-        .into_any_element()
-}
-
 fn render_agent(
     id: AgentId,
     icon: Option<SharedString>,
@@ -164,16 +193,33 @@ fn render_agent(
 ) -> impl IntoElement {
     let id_string = id.0.clone();
 
-    let icon = match icon {
-        Some(icon_path) => Icon::from_external_svg(icon_path),
-        None => Icon::new(IconName::Sparkle),
-    }
-    .size(IconSize::Small)
-    .color(Color::Muted);
-
-    let source_kind = match source {
-        ExternalAgentSource::Registry => AiSettingItemSource::Registry,
-        ExternalAgentSource::Custom => AiSettingItemSource::Custom,
+    let (icon, color) = match icon {
+        Some(icon) => (Icon::from_external_svg(icon), Color::Default),
+        None if source == ExternalAgentSource::Registry => {
+            (Icon::new(IconName::AgentPlugin), Color::Accent)
+        }
+        None => (Icon::new(IconName::Terminal), Color::Info),
+    };
+    // The project can report a remote agent that has no corresponding user settings.
+    // Do not let a row edit or remove a different local entry with the same id.
+    let settings = custom_agent_settings(&id, cx);
+    let editable = matches!(
+        (&settings, source),
+        (
+            Some(CustomAgentServerSettings::Custom { .. }),
+            ExternalAgentSource::Custom
+        ) | (
+            Some(CustomAgentServerSettings::Registry { .. }),
+            ExternalAgentSource::Registry
+        )
+    );
+    let subtitle = match &settings {
+        _ if !editable => ui::t("Not configured in user settings").to_owned(),
+        Some(CustomAgentServerSettings::Custom { path, .. }) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ui::t("Custom").to_owned()),
+        _ => id.0.to_string(),
     };
 
     // Only custom agents are editable here; registry agents are managed via the
@@ -181,16 +227,20 @@ fn render_agent(
     let configure_button = (source == ExternalAgentSource::Custom).then(|| {
         IconButton::new(format!("configure-{}", id_string), IconName::Settings)
             .icon_color(Color::Muted)
-            .icon_size(IconSize::Small)
+            .icon_size(IconSize::Medium)
+            .aria_label(format!("{} {}", ui::t("Configure Agent"), display_name))
+            .disabled(!editable)
             .size(ButtonSize::Medium)
             .tab_index(0isize)
             .tooltip(Tooltip::text(ui::t("Configure Agent")))
             .on_click(cx.listener({
                 let id = id.clone();
                 move |this, _event, window, cx| {
-                    let existing =
-                        custom_agent_settings(&id, cx).map(|settings| (id.clone(), settings));
-                    open_custom_agent_form(this, existing, window, cx);
+                    if let Some(settings @ CustomAgentServerSettings::Custom { .. }) =
+                        custom_agent_settings(&id, cx)
+                    {
+                        open_custom_agent_form(this, Some((id.clone(), settings)), window, cx);
+                    }
                 }
             }))
     });
@@ -202,27 +252,56 @@ fn render_agent(
 
     let remove_button = IconButton::new(format!("uninstall-{}", id_string), IconName::Trash)
         .icon_color(Color::Muted)
-        .icon_size(IconSize::Small)
+        .hover_color(Color::Error)
+        .icon_size(IconSize::Medium)
+        .aria_label(format!("{remove_tooltip} {display_name}"))
+        .disabled(!editable)
         .size(ButtonSize::Medium)
         .tab_index(0isize)
         .tooltip(Tooltip::text(remove_tooltip))
-        .on_click(move |_event, _window, cx| {
-            remove_agent(&id, source, cx);
+        .on_click({
+            let name = display_name.clone();
+            move |_, window, cx| {
+                let id = id.clone();
+                let title = ui::t("Remove agent “{name}”?").replace("{name}", name.as_ref());
+                catalog::confirm_removal(
+                    &title,
+                    ui::t("This removes the agent and its configuration from your user settings."),
+                    ui::t("Remove"),
+                    window,
+                    cx,
+                    move |cx| remove_agent(&id, source, cx),
+                );
+            }
         });
 
-    // The connection status of an external agent is tracked per agent-panel
-    // session (via the agent panel's `AgentConnectionStore`), which isn't
-    // available from the settings window. We therefore render a neutral status;
-    // the row still shows the agent's source and supports configure/removal.
-    AiSettingItem::new(
-        id_string,
+    // Session connection status lives in the Agent panel. Only show configuration data here.
+    catalog::row(
+        id_string.clone(),
+        catalog::icon_tile(icon, color, cx),
         display_name,
-        AiSettingItemStatus::Stopped,
-        source_kind,
+        div()
+            .id("agent-source")
+            .min_w_0()
+            .child(
+                Label::new(subtitle.clone())
+                    .size(LabelSize::Small)
+                    .color(if editable {
+                        Color::Muted
+                    } else {
+                        Color::Warning
+                    })
+                    .truncate(),
+            )
+            .tooltip(Tooltip::text(subtitle)),
+        h_flex()
+            .gap_1()
+            .flex_none()
+            .children(configure_button)
+            .child(remove_button),
+        cx,
     )
-    .icon(icon)
-    .when_some(configure_button, |this, button| this.action(button))
-    .action(remove_button)
+    .debug_selector(|| format!("external-agent-{id_string}"))
 }
 
 fn remove_agent(id: &AgentId, source: ExternalAgentSource, cx: &mut App) {
@@ -270,6 +349,7 @@ pub(crate) fn render_add_agent_popover(
     let popover = PopoverMenu::new("add-agent-server-popover")
         .trigger(
             Button::new("add-agent", ui::t("Add Agent"))
+                .size(ButtonSize::Medium)
                 .style(ButtonStyle::Outlined)
                 .track_focus(&focus_handle)
                 .start_icon(
@@ -283,24 +363,23 @@ pub(crate) fn render_add_agent_popover(
         .menu(move |window, cx| {
             let settings_window = settings_window.clone();
             Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                menu.entry(ui::t("Install from Registry"), None, move |_window, cx| {
-                    if let Some(original_window) = original_window {
-                        cx.activate(true);
-                        original_window
-                            .update(cx, |_, window, cx| {
-                                window.activate_window();
-                                window.dispatch_action(Box::new(zed_actions::AcpRegistry), cx);
-                            })
-                            .log_err();
-                    }
-                })
-                .entry(ui::t("Add Custom Agent"), None, move |window, cx| {
-                    settings_window
-                        .update(cx, |this, cx| {
-                            open_custom_agent_form(this, None, window, cx);
-                        })
-                        .log_err();
-                })
+                menu.item(
+                    ContextMenuEntry::new(ui::t("Install from Registry"))
+                        .icon(IconName::AgentPlugin)
+                        .disabled(original_window.is_none())
+                        .handler(move |_, cx| open_agent_registry(original_window, cx)),
+                )
+                .item(
+                    ContextMenuEntry::new(ui::t("Add Custom Agent"))
+                        .icon(IconName::Terminal)
+                        .handler(move |window, cx| {
+                            settings_window
+                                .update(cx, |this, cx| {
+                                    open_custom_agent_form(this, None, window, cx);
+                                })
+                                .log_err();
+                        }),
+                )
                 .separator()
                 .header(ui::t("Learn More"))
                 .item(
@@ -1064,6 +1143,33 @@ mod tests {
 
     fn id(name: &str) -> AgentId {
         AgentId(name.into())
+    }
+
+    #[test]
+    fn agents_match_display_name_and_id_only_within_the_selected_source() {
+        let query = CatalogQuery {
+            filter: Filter::Registry,
+            text: "code assistant".into(),
+        };
+        let id = id("code-tool");
+        assert!(agent_matches(
+            &query,
+            &id,
+            "Assistant",
+            ExternalAgentSource::Registry
+        ));
+        assert!(!agent_matches(
+            &query,
+            &id,
+            "Assistant",
+            ExternalAgentSource::Custom
+        ));
+        assert!(!agent_matches(
+            &query,
+            &id,
+            "Other",
+            ExternalAgentSource::Registry
+        ));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod auth_status;
 mod debug_log;
+mod prompt_suggestions;
 mod quota;
 mod runtime;
 mod session_updates;
@@ -660,6 +661,19 @@ fn with_v2_client_ingress<Handler: HandleDispatchFrom<Agent>>(
     builder: V2Builder<Client, Handler>,
     dispatch_sender: mpsc::UnboundedSender<ForegroundWork>,
 ) -> V2Builder<Client, impl HandleDispatchFrom<Agent>> {
+    let builder = builder.on_receive_notification(
+        {
+            let dispatch_sender = dispatch_sender.clone();
+            async move |message: UntypedMessage, connection| {
+                Ok(prompt_suggestions::route(
+                    message,
+                    connection,
+                    &dispatch_sender,
+                ))
+            }
+        },
+        agent_client_protocol::on_receive_notification!(),
+    );
     let dispatch = {
         let dispatch_sender = dispatch_sender.clone();
         move |notification, encoded_bytes| {
@@ -970,6 +984,30 @@ fn apply_subagent_update(
     Ok(subagent)
 }
 
+fn legacy_codex_replay_image(
+    connection: &dyn acp_thread::AgentConnection,
+    text: &str,
+) -> Option<acp_v2::ImageContent> {
+    // Before 2.16.1 codex-acp replayed each native image as its own @image link chunk.
+    // Newer adapters preserve literal links as user text and send real images separately.
+    let url = text.strip_prefix("[@image](")?.strip_suffix(')')?;
+    if connection.agent_id().as_ref() != crate::CODEX_ID {
+        return None;
+    }
+    let version = connection.agent_version()?;
+    let (major, rest) = version.split_once('.')?;
+    let (minor, patch) = rest.split_once('.')?;
+    let version = (
+        major.parse::<u32>().ok()?,
+        minor.parse::<u32>().ok()?,
+        patch.parse::<u32>().ok()?,
+    );
+    if version >= (2, 16, 1) {
+        return None;
+    }
+    acp_thread::content::image_from_data_url(url)
+}
+
 fn apply_v2_session_notification(
     mut notification: InboundSessionNotification,
     thread: &WeakEntity<AcpThread>,
@@ -1045,7 +1083,18 @@ fn apply_v2_session_notification(
         *config_options.config_options.borrow_mut() = update.config_options.clone();
         config_options.tx.borrow_mut().send(()).log_err();
     }
-    thread.update(cx, |thread, cx| notification.apply(thread, cx))?
+    thread.update(cx, |thread, cx| {
+        if replaying
+            && let InboundSessionUpdate::UserMessageChunk(chunk) = &mut notification.update
+            && let acp_v2::ContentBlock::Text(text) = &chunk.content
+            && text.annotations.is_none()
+            && text.meta.is_none()
+            && let Some(image) = legacy_codex_replay_image(thread.connection().as_ref(), &text.text)
+        {
+            chunk.content = acp_v2::ContentBlock::Image(image);
+        }
+        notification.apply(thread, cx)
+    })?
 }
 
 fn handle_v2_session_notification(

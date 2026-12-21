@@ -1,0 +1,234 @@
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.Configuration
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.plugins.JavaPluginExtension
+import org.gradle.api.plugins.jvm.JvmTestSuite
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.testing.base.TestingExtension
+
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
+import java.util.zip.ZipFile
+
+import static java.nio.charset.StandardCharsets.UTF_8
+
+class LumaProcessingReport {
+    private static final String SERVICE = 'META-INF/services/javax.annotation.processing.Processor'
+    private static final int SERVICE_LIMIT = 64 * 1024
+    private static final int REPORT_LIMIT = 16 * 1024 * 1024
+    private final Map<File, List<String>> services = [:]
+    private long archiveBudget = 256L * 1024 * 1024
+
+    private static boolean className(String name) {
+        name.length() <= 512 && name.getBytes(UTF_8).length <= 512 &&
+            name ==~ /[\p{L}_$][\p{L}\p{N}_$]*(\.[\p{L}_$][\p{L}\p{N}_$]*)*/
+    }
+
+    private static List<String> descriptor(InputStream stream) {
+        def bytes = stream.readNBytes(SERVICE_LIMIT + 1)
+        if (bytes.length > SERVICE_LIMIT) return null
+        def names = [] as Set
+        def text = UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
+        for (String line : text.readLines()) {
+            def comment = line.indexOf('#')
+            def name = (comment < 0 ? line : line.substring(0, comment)).trim()
+            if (!name) continue
+            if (!className(name)) return null
+            names.add(name)
+            if (names.size() > 512) return null
+        }
+        names.toList()
+    }
+
+    // Read the service declaration without loading a class or running a processor.
+    private List<String> providers(File file) {
+        def path = file.toPath()
+        if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
+            def service = path.resolve(SERVICE)
+            if (Files.notExists(service)) return []
+            if (!Files.isRegularFile(service, LinkOption.NOFOLLOW_LINKS) ||
+                !service.toRealPath().startsWith(path.toRealPath())) return null
+            return Files.newInputStream(service).withCloseable { descriptor(it) }
+        }
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null
+        def size = Files.size(path)
+        if (size > 64L * 1024 * 1024 || size > archiveBudget) return null
+        archiveBudget -= size
+        new ZipFile(file).withCloseable { archive ->
+            def entry = archive.getEntry(SERVICE)
+            if (entry == null) return []
+            if (entry.size < 0 || entry.size > SERVICE_LIMIT) return null
+            archive.getInputStream(entry).withCloseable { descriptor(it) }
+        }
+    }
+
+    private void addArtifact(Map model, File file, component) {
+        String label = component instanceof ModuleComponentIdentifier ?
+            "${component.group}:${component.module}:${component.version}" : null
+        if (!label || !(label ==~ /[A-Za-z0-9._:+-]{1,1024}/)) {
+            model.incomplete = true
+            label = file.name
+            if (!(label ==~ /[A-Za-z0-9._:+-]{1,1024}/)) return
+        }
+        model.path << label
+        if (!services.containsKey(file)) {
+            if (services.size() >= 1024) {
+                model.incomplete = true
+                return
+            }
+            try {
+                services[file] = providers(file)
+            } catch (IOException | SecurityException | IllegalArgumentException ignored) {
+                services[file] = null
+            }
+        }
+        def names = services[file]
+        if (names == null) {
+            model.incomplete = true
+            return
+        }
+        for (String name : names) {
+            if (model.providers.contains(name)) continue
+            if (model.providers.size() >= 512) {
+                model.incomplete = true
+                break
+            }
+            model.providers << name
+        }
+    }
+
+    private void processorPath(Map model, path) {
+        // Resolve only the actual JavaCompile path, including a source set's custom override.
+        if (path == null) {
+            model.incomplete = true
+            return
+        }
+        def configuration = path instanceof Configuration
+        def view = configuration ? path.incoming.artifactView { lenient = true }.artifacts : null
+        if (view?.failures) model.incomplete = true
+        int count = 0
+        for (def entry : configuration ? view.artifacts : path) {
+            if (++count > 512) {
+                model.incomplete = true
+                break
+            }
+            if (configuration) addArtifact(model, entry.file, entry.id.componentIdentifier)
+            else addArtifact(model, entry, null)
+        }
+    }
+
+    private static void arguments(Map model, options) {
+        // Argument providers are arbitrary project code. Never ask them for their values.
+        if (options.compilerArgumentProviders) model.incomplete = true
+        def args = options.compilerArgs
+        int limit = Math.min(args.size(), 4096)
+        if (args.size() > limit) model.incomplete = true
+        for (int index = 0; index < limit; index++) {
+            String argument = args[index]
+            if (argument.startsWith('-proc:')) {
+                def mode = argument.substring(6)
+                if (model.procMode != null) model.incomplete = true
+                if (mode in ['none', 'only', 'full']) model.procMode = mode
+                else model.incomplete = true
+            } else if (argument == '-processor') {
+                if (index + 1 >= limit || args[index + 1].length() > 65536 ||
+                    args[index + 1].startsWith('-')) {
+                    model.incomplete = true
+                    continue
+                }
+                for (String name : args[++index].split(',', 129)) {
+                    if (model.processors.size() >= 128 || !className(name)) model.incomplete = true
+                    else model.processors << name
+                }
+            } else if (argument.startsWith('@') || argument.startsWith('--processor-') ||
+                       argument.startsWith('-processor') || argument == '-s') {
+                model.incomplete = true
+            }
+        }
+    }
+
+    private Map processingSet(Project module, String sourceSet, boolean test) {
+        def result = [sourceSet: sourceSet, test: test, generated: null, procMode: null,
+                      processors: [], path: [], providers: new LinkedHashSet<String>(), compiler: null, incomplete: false]
+        try {
+            def sets = module.extensions.getByType(JavaPluginExtension).sourceSets
+            def compile = module.tasks.findByName(sets.getByName(sourceSet).compileJavaTaskName)
+            if (!(compile instanceof JavaCompile)) return result + [incomplete: true]
+            def options = compile.options
+            def directory = options.generatedSourceOutputDirectory.orNull?.asFile?.toPath()?.normalize()
+            def base = module.projectDir.toPath()
+            if (directory != null && directory != base && directory.startsWith(base)) {
+                result.generated = directory.toString()
+            } else result.incomplete = true
+            arguments(result, options)
+            processorPath(result, options.annotationProcessorPath)
+            result.compiler = compile.javaCompiler.orNull?.metadata?.languageVersion?.asInt()
+            if (result.compiler == null) result.incomplete = true
+        } catch (Exception ignored) {
+            // Missing toolchains or unresolved files must not discard the other source sets.
+            result.incomplete = true
+        }
+        result
+    }
+
+    void write(String destination, Project root, List modules, int sourceBytes) {
+        def file = new File(destination).toPath()
+        if (!file.isAbsolute() || file.parent == null || file != file.normalize() ||
+            !Files.isDirectory(file.parent, LinkOption.NOFOLLOW_LINKS)) {
+            throw new GradleException('Expected an absolute path in an existing private directory')
+        }
+        // Bound accumulation across modules even when many source sets reuse the same large path.
+        long remaining = REPORT_LIMIT - sourceBytes
+        def projects = root.allprojects.collectEntries { [(it.projectDir.absolutePath): it] }
+        for (def module : modules) {
+            def roles = module.roots.collectEntries { [(it.sourceSet): it.test] }
+            remaining -= ',"annotationProcessing":[]'.length()
+            module.annotationProcessing = roles.collect { name, test ->
+                def model = processingSet(projects[module.directory], name, test)
+                remaining -= JsonOutput.toJson(model).getBytes(UTF_8).length + 1
+                if (remaining < 0) throw new GradleException('Gradle model exceeds 16 MiB')
+                model
+            }
+        }
+        byte[] bytes = JsonOutput.toJson(modules).getBytes(UTF_8)
+        if (bytes.length > REPORT_LIMIT) throw new GradleException('Gradle model exceeds 16 MiB')
+        try {
+            Files.write(file, bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+        } catch (IOException ignored) {
+            throw new GradleException('Could not create a new annotation processing report')
+        }
+    }
+}
+
+gradle.projectsEvaluated { build ->
+    if (build.parent != null) return
+    def root = build.rootProject
+    root.tasks.register('lumaJavaSourceSets') {
+        def modules = root.allprojects.collect { module ->
+            def roots = []
+            def java = module.extensions.findByType(JavaPluginExtension)
+            if (java != null) {
+                def suites = module.extensions.findByType(TestingExtension)?.suites
+                def tests = suites?.withType(JvmTestSuite)?.collect { it.sources.name } ?: []
+                java.sourceSets.each { sourceSet ->
+                    def test = sourceSet.name == 'test' || tests.contains(sourceSet.name)
+                    [Source: sourceSet.java, Resource: sourceSet.resources].each { kind, directories ->
+                        directories.srcDirs.each { directory ->
+                            roots << [path: directory.absolutePath, kind: kind, sourceSet: sourceSet.name, test: test]
+                        }
+                    }
+                }
+            }
+            [directory: module.projectDir.absolutePath, parent: module.parent?.projectDir?.absolutePath, roots: roots]
+        }
+        def json = JsonOutput.toJson(modules)
+        def output = build.startParameter.projectProperties['lumaProcessingReport']
+        if (output != null) {
+            notCompatibleWithConfigurationCache('Inspects JavaCompile metadata only at explicit execution')
+            doLast { new LumaProcessingReport().write(output, root, modules, json.getBytes(UTF_8).length) }
+        }
+        doLast { println json }
+    }
+}

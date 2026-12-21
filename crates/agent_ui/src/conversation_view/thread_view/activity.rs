@@ -93,6 +93,14 @@ fn elapsed_label(duration: Duration) -> String {
 }
 
 impl ActivityHistory {
+    pub(super) fn reveal(&mut self, index: usize) {
+        if let Some(group) = self.group(index) {
+            let first = group.range.start;
+            self.open.insert(group.first_tool.clone(), true);
+            self.invalidate(first);
+        }
+    }
+
     pub(in crate::conversation_view) fn invalidate(&mut self, index: usize) {
         self.dirty_from = Some(self.dirty_from.map_or(index, |first| first.min(index)));
     }
@@ -401,9 +409,19 @@ impl ThreadView {
                                         .text_left()
                                         .gap_1p5()
                                         .child(
-                                            Icon::new(IconName::ListTodo)
-                                                .size(IconSize::Small)
-                                                .color(Color::Muted),
+                                            Icon::new(if expanded || !group.includes_progress {
+                                                IconName::AgentTrace
+                                            } else {
+                                                IconName::Check
+                                            })
+                                            .size(IconSize::Small)
+                                            .color(
+                                                if expanded || !group.includes_progress {
+                                                    Color::Muted
+                                                } else {
+                                                    Color::Success
+                                                },
+                                            ),
                                         )
                                         .child(
                                             div().min_w_0().overflow_hidden().child(

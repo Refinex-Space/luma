@@ -10,6 +10,16 @@ use std::{
 #[test]
 #[ignore = "requires macOS Metal, LUMA_SSH_FIXTURE_DIR and VISUAL_TEST_OUTPUT_DIR"]
 fn servers_visual() -> Result<()> {
+    run_preview(false)
+}
+
+#[test]
+#[ignore = "requires an isolated loopback SSH fixture accepting random UUIDs for Bearer and LUMA_SSH_ASKPASS_EXE"]
+fn password_login_and_agent_access() -> Result<()> {
+    run_preview(true)
+}
+
+fn run_preview(password_login: bool) -> Result<()> {
     let fixture = PathBuf::from(env::var("LUMA_SSH_FIXTURE_DIR")?);
     let output = PathBuf::from(env::var("VISUAL_TEST_OUTPUT_DIR")?);
     std::fs::create_dir_all(&output)?;
@@ -122,6 +132,9 @@ fn servers_visual() -> Result<()> {
     pump(&mut cx, |cx| registry.read(cx).loaded)?;
     ensure!(cx.update(|cx| cx.theme().appearance.is_light()) == light);
     ensure!(panel.read_with(&cx, |panel, cx| panel.initial_local(cx)) == local);
+    if password_login {
+        return password_preview(&mut cx, handle, workspace, panel, host, screenshot);
+    }
     screenshot(&mut cx, "empty")?;
     let mut logs = host.clone();
     logs.id = Uuid::new_v4();
@@ -172,11 +185,12 @@ fn servers_visual() -> Result<()> {
         ("trust", trust.as_str()),
         ("password", "deploy@127.0.0.1's password: "),
     ] {
-        let (sender, receiver) = futures::channel::oneshot::channel();
+        let (sender, receiver) = async_channel::bounded(1);
         cx.update_window(handle, |_, window, cx| {
             workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
             transport::present(
-                prompt.to_owned(),
+                prompt,
+                None,
                 &host,
                 &workspace.downgrade(),
                 sender,
@@ -460,15 +474,233 @@ fn servers_visual() -> Result<()> {
     Ok(())
 }
 
-fn review_operation(
+fn password_preview(
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+    workspace: Entity<Workspace>,
+    panel: Entity<ServerPanel>,
+    mut host: Host,
+    screenshot: impl Fn(&mut HeadlessAppContext, &str) -> Result<()>,
+) -> Result<()> {
+    let registry = panel.read_with(cx, |panel, _| panel.registry.clone());
+    host.auth = Auth::Password;
+    host.user = "Bearer".into();
+    host.key.clear();
+    host.remember = true;
+    host.directory.clear();
+    host.validate()?;
+    registry.update(cx, |registry, cx| {
+        registry.change(|catalog| catalog.hosts.push(host.clone()), cx)
+    })?;
+    pump(cx, |cx| !registry.read(cx).saving)?;
+    askpass::set_askpass_program(env::var("LUMA_SSH_ASKPASS_EXE")?.into());
+    let keychain = Arc::new(credentials_provider::test_support::FakeCredentialsProvider::default());
+    cx.update(|cx| {
+        cx.set_global(zed_credentials_provider::ZedCredentialsProvider(
+            keychain.clone(),
+        ))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        connection::show(panel.clone(), Some(host.clone()), false, window, cx);
+    })?;
+    screenshot(cx, "remember")?;
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
+        panel.update(cx, |panel, cx| {
+            panel.terminal(host.clone(), None, false, window, cx)
+        });
+    })?;
+    let respond = |cx: &mut HeadlessAppContext, value: &str| -> Result<()> {
+        pump(cx, |cx| {
+            workspace
+                .read(cx)
+                .active_modal::<transport::Challenge>(cx)
+                .is_some()
+        })?;
+        cx.update_window(handle, |_, window, cx| {
+            let modal = workspace
+                .read(cx)
+                .active_modal::<transport::Challenge>(cx)
+                .context("Missing challenge")?;
+            modal.update(cx, |modal, cx| modal.answer_password(value, window, cx))
+        })?
+    };
+    let key = host.credential_key();
+    let value = Uuid::new_v4().to_string();
+    respond(cx, &value)?;
+    pump(cx, |cx| {
+        panel.read(cx).terminals.iter().any(|(id, tab)| {
+            *id == host.id
+                && tab
+                    .upgrade()
+                    .is_some_and(|tab| tab.read(cx).ready_for_agent(cx))
+        })
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !keychain.state.lock().keys.contains_key(&key) && Instant::now() < deadline {
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    ensure!(
+        keychain
+            .state
+            .lock()
+            .keys
+            .get(&key)
+            .is_some_and(|saved| saved == value.as_bytes()),
+        "Terminal login did not save the password"
+    );
+    panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+    cx.update_window(handle, |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.connect(host.clone(), false, window, cx)
+        });
+    })?;
+    pump(cx, |cx| !panel.read(cx).pending.contains_key(&host.id))?;
+    ensure!(panel.read_with(cx, |panel, _| panel.links.contains_key(&host.id)));
+    panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+    keychain.assert_reads(&[&key, &key]);
+    keychain.state.lock().keys.insert(
+        key.clone(),
+        Uuid::new_v4().simple().to_string().into_bytes(),
+    );
+    cx.update_window(handle, |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.connect(host.clone(), false, window, cx)
+        });
+    })?;
+    respond(cx, &value)?;
+    pump(cx, |cx| !panel.read(cx).pending.contains_key(&host.id))?;
+    ensure!(
+        keychain
+            .state
+            .lock()
+            .keys
+            .get(&key)
+            .is_some_and(|saved| saved == value.as_bytes())
+    );
+    keychain.assert_reads(&[&key, &key, &key]);
+    panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+    let agent = init_agent(cx, handle, &workspace)?;
+    cx.update_window(handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.close_panel::<ServerPanel>(window, cx);
+            workspace.focus_panel::<agent_ui::AgentPanel>(window, cx);
+        })
+    })?;
+    cx.run_until_parked();
+    let thread = cx.update(|cx| agent_ui::ssh_thread_id(&workspace, cx))?;
+    let dispatch = |cx: &mut HeadlessAppContext, action: Box<dyn Action>| -> Result<()> {
+        cx.update_window(handle, |_, window, cx| window.dispatch_action(action, cx))?;
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+            })?;
+        }
+        Ok(())
+    };
+    dispatch(cx, Box::new(agent_ui::OpenAddContextMenu))?;
+    dispatch(cx, Box::new(menu::SelectFirst))?;
+    for _ in 0..3 {
+        dispatch(cx, Box::new(menu::SelectNext))?;
+    }
+    dispatch(cx, Box::new(menu::SelectChild))?;
+    screenshot(cx, "saved-servers")?;
+    ensure!(panel.read_with(cx, |panel, _| panel.links.is_empty()
+        && panel.grants.is_empty()
+        && panel.pending.is_empty()));
+    let submit = |input, cx: &mut HeadlessAppContext| {
+        cx.update(|cx| {
+            let (events, _) = agent::ToolCallEventStream::test();
+            let project = workspace.read(cx).project().entity_id();
+            (cx.global::<agent::SshBridge>().0)(
+                project,
+                thread,
+                serde_json::from_value(input).expect("SSH input"),
+                events,
+                cx,
+            )
+        })
+    };
+    let list = serde_json::json!({"action":"list"});
+    let before = submit(list.clone(), cx);
+    ensure!(cx.foreground_executor().block_test(before).is_err());
+    dispatch(cx, Box::new(menu::Confirm))?;
+    ensure!(
+        panel.read_with(cx, |panel, _| panel.pending.contains_key(&host.id)
+            || panel.links.contains_key(&host.id)),
+        "Selecting a saved host did not initiate SSH"
+    );
+    pump(cx, |cx| !panel.read(cx).pending.contains_key(&host.id))?;
+    cx.run_until_parked();
+    ensure!(
+        panel.read_with(cx, |panel, _| panel.grants.contains_key(&host.id)),
+        "No access granted"
+    );
+    let after = submit(list.clone(), cx);
+    let output = cx
+        .foreground_executor()
+        .block_test(after)
+        .map_err(anyhow::Error::msg)?;
+    let servers: serde_json::Value = serde_json::from_str(&output)?;
+    let id = servers["untrusted_servers"][0]["server_id"]
+        .as_str()
+        .context("Missing grant")?;
+    let draft = agent
+        .read_with(cx, |panel, cx| {
+            panel.editor_text(panel.active_thread_id(cx)?, cx)
+        })
+        .context("Missing draft")?;
+    ensure!(draft.contains(id) && draft.contains(&host.target()) && !draft.contains(&value));
+    let command = submit(
+        serde_json::json!({"action":"execute","server_id":id,"command":"whoami"}),
+        cx,
+    );
+    let output = cx
+        .foreground_executor()
+        .block_test(command)
+        .map_err(anyhow::Error::msg)?;
+    ensure!(serde_json::from_str::<serde_json::Value>(&output)?["untrusted_stdout"] == "Bearer\n");
+    keychain.assert_reads(&[&key, &key, &key, &key]);
+    screenshot(cx, "server-added")?;
+    cx.update_window(handle, |_, window, cx| {
+        ops_integration::choose_server(&workspace, thread, window, cx)
+    })?;
+    let revoked = submit(list, cx);
+    ensure!(cx.foreground_executor().block_test(revoked).is_err());
+    panel.update(cx, |panel, cx| panel.disconnect(host.id, cx));
+
+    let waiting = keychain.defer_read(&key);
+    cx.update_window(handle, |_, window, cx| {
+        ops_integration::choose_server(&workspace, thread, window, cx)
+    })?;
+    pump(cx, |_| keychain.state.lock().reads.len() == 5)?;
+    cx.update_window(handle, |_, window, cx| {
+        agent.update(cx, |agent, cx| {
+            agent.activate_new_thread(true, agent_ui::AgentThreadSource::AgentPanel, window, cx)
+        })
+    })?;
+    cx.run_until_parked();
+    ensure!(cx.update(|cx| agent_ui::ssh_thread_id(&workspace, cx))? != thread);
+    ensure!(
+        waiting.is_canceled(),
+        "Previous conversation still reading credentials"
+    );
+    ensure!(panel.read_with(cx, |panel, _| panel.grants.is_empty()
+        && panel.pending.is_empty()
+        && panel.links.is_empty()));
+    Ok(())
+}
+
+fn init_agent(
     cx: &mut HeadlessAppContext,
     handle: AnyWindowHandle,
     workspace: &Entity<Workspace>,
-    file: &Path,
-) -> Result<()> {
+) -> Result<Entity<agent_ui::AgentPanel>> {
     use agent_ui::{AgentPanel, AgentThreadSource};
-    use serde_json::{Value, json};
-
     let agent = cx.update_window(handle, |_, window, cx| {
         agent::ThreadStore::init_global(cx);
         agent_ui::thread_metadata_store::ThreadMetadataStore::init_global(cx);
@@ -487,6 +719,19 @@ fn review_operation(
         });
     })?;
     cx.run_until_parked();
+    Ok(agent)
+}
+
+fn review_operation(
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+    workspace: &Entity<Workspace>,
+    file: &Path,
+) -> Result<()> {
+    use agent_ui::AgentPanel;
+    use serde_json::{Value, json};
+
+    init_agent(cx, handle, workspace)?;
     let thread = cx.update(|cx| agent_ui::ssh_thread_id(workspace, cx))?;
     cx.update_window(handle, |_, window, cx| {
         ops_integration::choose_server(workspace, thread, window, cx)

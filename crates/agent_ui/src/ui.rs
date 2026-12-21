@@ -54,7 +54,10 @@ pub(crate) fn fast_mode_button(id: impl Into<ElementId>, enabled: bool, cx: &App
         )
     };
     IconButton::new(id, icon)
-        .icon_size(IconSize::Small)
+        .icon_size(IconSize::Medium)
+        .width(rems_from_px(28_f32))
+        .size(ButtonSize::Medium)
+        .tab_index(0isize)
         .icon_color(color)
 }
 
@@ -88,7 +91,10 @@ pub(crate) fn thinking_effort_trigger(
             .child(label)
             .child(chevron)
     };
-    trigger.selected_style(ButtonStyle::Tinted(TintColor::Accent))
+    trigger
+        .size(ButtonSize::Medium)
+        .tab_index(0isize)
+        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
 }
 
 /// Returns the appropriate [`DocumentationSide`] for documentation asides

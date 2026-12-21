@@ -243,6 +243,19 @@ impl Editor {
                     let multi_buffer_snapshot = editor.buffer().read(cx).snapshot(cx);
 
                     for (buffer_id, query_version, tokens) in all_semantic_tokens {
+                        let Some(buffer) = editor.buffer().read(cx).buffer(buffer_id) else {
+                            continue;
+                        };
+                        let buffer = buffer.read(cx);
+                        if buffer.version() != query_version
+                            || !editor.registered_buffers.contains_key(&buffer_id)
+                            || !LanguageSettings::for_buffer(buffer, cx)
+                                .semantic_tokens
+                                .enabled()
+                        {
+                            continue;
+                        }
+                        let language_name = buffer.language().map(|language| language.name());
                         let tokens = match tokens {
                             Ok(BufferSemanticTokens {
                                 tokens: Some(tokens),
@@ -278,12 +291,6 @@ impl Editor {
                                 v.insert(query_version);
                             }
                         }
-
-                        let language_name = editor
-                            .buffer()
-                            .read(cx)
-                            .buffer(buffer_id)
-                            .and_then(|buf| buf.read(cx).language().map(|l| l.name()));
 
                         let Some(project) = project.upgrade() else {
                             return;
@@ -489,18 +496,20 @@ fn convert_token(
             }
         });
 
-        overwrite!(
-            highlight.strikethrough,
-            SemanticTokenRule::strikethrough,
-            |s| StrikethroughStyle {
+        highlight.strikethrough = match rule.strikethrough {
+            Some(SemanticTokenColorOverride::InheritForeground(false)) => None,
+            Some(override_color) => Some(StrikethroughStyle {
                 thickness: 1.0.into(),
-                color: match s {
-                    SemanticTokenColorOverride::InheritForeground(true) => highlight.color,
-                    SemanticTokenColorOverride::InheritForeground(false) => None,
+                color: match override_color {
+                    SemanticTokenColorOverride::InheritForeground(_) => highlight.color,
                     SemanticTokenColorOverride::Replace(c) => Some(c.into()),
                 },
-            },
-        );
+            }),
+            None => style
+                .as_ref()
+                .and_then(|s| s.strikethrough)
+                .or(highlight.strikethrough),
+        };
     }
     Some(highlight)
 }
@@ -542,6 +551,284 @@ mod tests {
     };
 
     use super::*;
+
+    async fn java_semantic_tokens_context(
+        cx: &mut TestAppContext,
+        delta: bool,
+    ) -> EditorLspTestContext {
+        init_test(cx, |settings| {
+            settings
+                .languages
+                .0
+                .entry("Java".into())
+                .or_default()
+                .semantic_tokens = Some(SemanticTokens::Combined);
+        });
+        EditorLspTestContext::new(
+            Language::new(
+                LanguageConfig {
+                    name: "Java".into(),
+                    matcher: LanguageMatcher {
+                        path_suffixes: vec!["java".into()],
+                        ..Default::default()
+                    }
+                    .into(),
+                    ..Default::default()
+                },
+                None,
+            ),
+            lsp::ServerCapabilities {
+                semantic_tokens_provider: Some(
+                    lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(
+                        lsp::SemanticTokensOptions {
+                            legend: lsp::SemanticTokensLegend {
+                                token_types: vec![
+                                    "record".into(),
+                                    "recordComponent".into(),
+                                    "annotationMember".into(),
+                                    "class".into(),
+                                ],
+                                token_modifiers: vec![
+                                    "abstract".into(),
+                                    "static".into(),
+                                    "readonly".into(),
+                                    "deprecated".into(),
+                                ],
+                            },
+                            full: Some(lsp::SemanticTokensFullOptions::Delta {
+                                delta: Some(delta),
+                            }),
+                            ..Default::default()
+                        },
+                    ),
+                ),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await
+    }
+
+    #[gpui::test]
+    async fn java_semantic_tokens_styles_obey_user_overrides(cx: &mut TestAppContext) {
+        use theme_settings::{HighlightStyleContent, ThemeStyleContent};
+
+        let mut cx = java_semantic_tokens_context(cx, false).await;
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.theme.experimental_theme_overrides = Some(ThemeStyleContent {
+                        syntax: [("type", "#ff0000"), ("property", "#0000ff")]
+                            .into_iter()
+                            .map(|(name, color)| {
+                                (
+                                    name.into(),
+                                    HighlightStyleContent {
+                                        color: Some(color.into()),
+                                        ..Default::default()
+                                    },
+                                )
+                            })
+                            .collect(),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        let mut requests = cx.set_request_handler::<lsp::request::SemanticTokensFullRequest, _, _>(
+            |_, _, _| async {
+                Ok(Some(lsp::SemanticTokensResult::Tokens(
+                    lsp::SemanticTokens {
+                        data: vec![0, 7, 1, 0, 8, 0, 6, 1, 1, 0, 0, 9, 1, 2, 0],
+                        result_id: None,
+                    },
+                )))
+            },
+        );
+        cx.set_state("ˇrecord R(int x) {} @A(y=1) class C {}");
+        assert!(requests.next().await.is_some());
+        cx.run_until_parked();
+        let styles = extract_semantic_highlight_styles(&cx.editor, &cx);
+        assert_eq!(styles.len(), 3);
+        assert_eq!(
+            styles.iter().map(|style| style.color).collect::<Vec<_>>(),
+            [0xff0000, 0x0000ff, 0x0000ff].map(|color| Some(gpui::rgb(color).into()))
+        );
+        assert!(
+            styles
+                .first()
+                .is_some_and(|style| style.strikethrough.is_some())
+        );
+        assert!(
+            styles
+                .iter()
+                .skip(1)
+                .all(|style| style.strikethrough.is_none())
+        );
+
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.global_lsp_settings = Some(GlobalLspSettingsContent {
+                        semantic_token_rules: Some(SemanticTokenRules {
+                            rules: vec![
+                                SemanticTokenRule {
+                                    token_type: Some("record".into()),
+                                    strikethrough: Some(
+                                        SemanticTokenColorOverride::InheritForeground(false),
+                                    ),
+                                    font_weight: Some(SemanticTokenFontWeight::Bold),
+                                    ..Default::default()
+                                },
+                                SemanticTokenRule {
+                                    token_type: Some("recordComponent".into()),
+                                    ..Default::default()
+                                },
+                            ],
+                        }),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        let styles = extract_semantic_highlight_styles(&cx.editor, &cx);
+        assert_eq!(styles.len(), 2);
+        let record = styles.first().expect("record should still be styled");
+        assert_eq!(record.font_weight, Some(FontWeight::BOLD));
+        assert!(record.strikethrough.is_none());
+    }
+
+    #[gpui::test]
+    async fn java_semantic_tokens_distinguish_null_from_empty_delta(cx: &mut TestAppContext) {
+        let mut cx = java_semantic_tokens_context(cx, true).await;
+        let mut full = cx.set_request_handler::<lsp::request::SemanticTokensFullRequest, _, _>(
+            |_, _, _| async {
+                Ok(Some(lsp::SemanticTokensResult::Tokens(
+                    lsp::SemanticTokens {
+                        data: vec![0, 6, 1, 3, 0],
+                        result_id: Some("first".into()),
+                    },
+                )))
+            },
+        );
+        let mut delta = cx
+            .set_request_handler::<lsp::request::SemanticTokensFullDeltaRequest, _, _>(
+                |_, params, _| async move {
+                    Ok((params.previous_result_id == "first").then(|| {
+                        lsp::SemanticTokensFullDeltaResult::TokensDelta(lsp::SemanticTokensDelta {
+                            edits: Vec::new(),
+                            result_id: Some("second".into()),
+                        })
+                    }))
+                },
+            );
+        cx.set_state("ˇclass X {}");
+        assert!(full.next().await.is_some());
+        cx.run_until_parked();
+        cx.set_state("ˇclass X { }");
+        assert!(delta.next().await.is_some());
+        cx.run_until_parked();
+        assert_eq!(extract_semantic_highlights(&cx.editor, &cx).len(), 1);
+        cx.set_state("ˇclass Y { }");
+        assert!(delta.next().await.is_some());
+        cx.run_until_parked();
+        assert!(extract_semantic_highlights(&cx.editor, &cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn java_semantic_tokens_discard_a_response_for_an_edited_buffer(cx: &mut TestAppContext) {
+        let mut cx = java_semantic_tokens_context(cx, false).await;
+        let mut requests = cx.set_request_handler::<lsp::request::SemanticTokensFullRequest, _, _>(
+            |_, _, _| async {
+                Ok(Some(lsp::SemanticTokensResult::Tokens(
+                    lsp::SemanticTokens {
+                        data: vec![0, 6, 1, 3, 0],
+                        result_id: None,
+                    },
+                )))
+            },
+        );
+        cx.set_state("ˇclass X {}");
+        assert!(requests.next().await.is_some());
+        cx.run_until_parked();
+        let outdated = cx.update_editor(|editor, window, cx| {
+            editor.set_text("class Y {}", window, cx);
+            let buffer = editor
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("single file");
+            let store = editor.project().expect("test project").read(cx).lsp_store();
+            let request = store.update(cx, |store, cx| store.semantic_tokens(buffer, cx));
+            editor.set_text("class Z {}", window, cx);
+            request
+        });
+        assert!(
+            outdated
+                .await
+                .expect("semantic tokens response")
+                .tokens
+                .is_none()
+        );
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(
+            extract_semantic_highlights(&cx.editor, &cx),
+            vec![MultiBufferOffset(6)..MultiBufferOffset(7)]
+        );
+    }
+
+    #[gpui::test]
+    async fn java_semantic_tokens_discard_a_response_after_refresh(cx: &mut TestAppContext) {
+        let mut cx = java_semantic_tokens_context(cx, false).await;
+        let (release, wait) = futures::channel::oneshot::channel::<()>();
+        let mut wait = Some(wait);
+        let _requests = cx.set_request_handler::<lsp::request::SemanticTokensFullRequest, _, _>(
+            move |_, _, _| {
+                let wait = wait.take();
+                async move {
+                    let data = if let Some(wait) = wait {
+                        wait.await?;
+                        vec![0, 0, 5, 3, 0]
+                    } else {
+                        vec![0, 6, 1, 3, 0]
+                    };
+                    Ok(Some(lsp::SemanticTokensResult::Tokens(
+                        lsp::SemanticTokens {
+                            data,
+                            result_id: None,
+                        },
+                    )))
+                }
+            },
+        );
+        cx.set_state("ˇclass X {}");
+        let pending = cx.update_editor(|editor, _, cx| {
+            let buffer = editor
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("single file");
+            let store = editor.project().expect("test project").read(cx).lsp_store();
+            store.update(cx, |store, cx| store.semantic_tokens(buffer, cx))
+        });
+        cx.run_until_parked();
+        cx.lsp
+            .request::<lsp::request::SemanticTokensRefresh>((), lsp::DEFAULT_LSP_REQUEST_TIMEOUT)
+            .await
+            .into_response()
+            .expect("refresh request");
+        release.send(()).expect("first request is pending");
+        assert!(pending.await.expect("old response").tokens.is_none());
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(
+            extract_semantic_highlights(&cx.editor, &cx),
+            vec![MultiBufferOffset(6)..MultiBufferOffset(7)]
+        );
+    }
 
     #[gpui::test]
     async fn lsp_semantic_tokens_full_capability(cx: &mut TestAppContext) {

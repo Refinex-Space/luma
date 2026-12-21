@@ -203,6 +203,23 @@ To restore, select an existing compatible target database and choose **Run SQL f
 
 The runner accepts ordinary comments and a restricted subset of SQL. It rejects executable comments, database switches, cross-database targets, transaction control, DROP and TRUNCATE. Writes require eligible InnoDB tables and sufficient metadata visibility to check triggers and possible cascades. Each statement commits separately. If execution stops, check the completed count and the reported statement before continuing.
 
+## Check Java mappings using cached metadata {#java-mapping-cache}
+
+Open [Java Persistence](languages/java.md#java-persistence) from a saved Java
+or XML file. Entity, attribute and query details can show how a mapping
+compares with the catalog already visible in the Database panel.
+
+The comparison uses only the selected, active relational database. It does
+not connect, read credentials, send SQL or grant access to an Agent. A closed
+connection, an incomplete catalog, an unverified schema or a production
+connection cannot establish a match. An object missing from a complete
+cached page may still exist outside the account's visibility.
+
+To update the comparison, refresh the catalog in the Database panel and
+expand the table to load its columns. After a database switch or session
+change, the view waits for metadata from the new selection. Inferred names
+stay unverified when the cache cannot confirm them.
+
 ## Work with the native Agent {#agent}
 
 The sparkle button on a connected source controls access for native Agent threads in this workspace. **Metadata only** allows structure discovery. **Include data** also allows bounded reads and proposals for changes. Redis key names require data access. Each change still requires approval. Use **Revoke** or disconnect to stop further access.

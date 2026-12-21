@@ -101,12 +101,25 @@ impl Browser {
                     ),
             );
         v_flex()
-            .w(px(312.))
-            .max_w(relative(0.52))
             .flex_none()
-            .h_full()
+            .when_else(
+                self.layout == Layout::Wide,
+                |panel| {
+                    panel
+                        .w(px(312.))
+                        .max_w(relative(0.52))
+                        .h_full()
+                        .border_l_1()
+                },
+                |panel| {
+                    panel
+                        .w_full()
+                        .h(relative(0.48))
+                        .max_h(px(390.))
+                        .border_t_1()
+                },
+            )
             .overflow_hidden()
-            .border_l_1()
             .border_color(cx.theme().colors().border_variant)
             .child(header)
             .when_else(

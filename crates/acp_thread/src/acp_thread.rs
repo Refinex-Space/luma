@@ -468,7 +468,13 @@ impl AssistantMessageChunk {
         Self::Message {
             identity: MessageIdentity::Legacy(None),
             meta: None,
-            block: MessageContent::new(chunk.into(), language_registry, path_style, cx),
+            block: MessageContent::from_block(
+                chunk.into(),
+                true,
+                language_registry,
+                path_style,
+                cx,
+            ),
         }
     }
 
@@ -2238,6 +2244,7 @@ fn elicitation_status_for_response(
 #[derive(Debug)]
 pub struct MessageContent {
     sent_at: Option<DateTime<Utc>>,
+    is_assistant_reply: bool,
     source_blocks: Vec<acp_v2::ContentBlock>,
     source_version: MessageContentVersion,
     blocks: Vec<RenderedMessageBlock>,
@@ -2258,6 +2265,7 @@ impl Default for MessageContent {
     fn default() -> Self {
         Self {
             sent_at: None,
+            is_assistant_reply: false,
             source_blocks: Vec::new(),
             source_version: MessageContentVersion::next(),
             blocks: Vec::new(),
@@ -2289,7 +2297,20 @@ impl MessageContent {
         path_style: PathStyle,
         cx: &mut App,
     ) -> Self {
-        let mut content = Self::default();
+        Self::from_block(block, false, language_registry, path_style, cx)
+    }
+
+    fn from_block(
+        block: acp_v2::ContentBlock,
+        is_assistant_reply: bool,
+        language_registry: &Arc<LanguageRegistry>,
+        path_style: PathStyle,
+        cx: &mut App,
+    ) -> Self {
+        let mut content = Self {
+            is_assistant_reply,
+            ..Self::default()
+        };
         content.append(block, language_registry, path_style, cx);
         content
     }
@@ -2452,7 +2473,12 @@ impl MessageContent {
         } else {
             self.blocks.push(RenderedMessageBlock {
                 render: RenderBlock::Markdown {
-                    markdown: ContentBlock::create_markdown(text.to_owned(), language_registry, cx),
+                    markdown: ContentBlock::create_message_markdown(
+                        text.to_owned(),
+                        self.is_assistant_reply,
+                        language_registry,
+                        cx,
+                    ),
                 },
                 source_index: None,
             });
@@ -2543,7 +2569,12 @@ impl MessageContent {
                                 update_markdown_in_place(markdown, &text, cx);
                                 markdown.clone()
                             }
-                            _ => ContentBlock::create_markdown(text, language_registry, cx),
+                            _ => ContentBlock::create_message_markdown(
+                                text,
+                                self.is_assistant_reply,
+                                language_registry,
+                                cx,
+                            ),
                         };
                         RenderedMessageBlock {
                             render: RenderBlock::Markdown { markdown },
@@ -2937,12 +2968,22 @@ impl ContentBlock {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) -> Entity<Markdown> {
+        Self::create_message_markdown(content, false, language_registry, cx)
+    }
+
+    fn create_message_markdown(
+        content: String,
+        is_assistant_reply: bool,
+        language_registry: &Arc<LanguageRegistry>,
+        cx: &mut App,
+    ) -> Entity<Markdown> {
         cx.new(|cx| {
             Markdown::new_with_options(
                 content.into(),
                 Some(language_registry.clone()),
                 None,
                 MarkdownOptions {
+                    allow_cjk_strong: is_assistant_reply,
                     render_mermaid_diagrams: true,
                     render_metadata_blocks: true,
                     defer_parsing: true,
@@ -3872,8 +3913,18 @@ pub fn refusal_fallback_model_from_meta(meta: &Option<acp_v2::Meta>) -> Option<S
         .map(|s| SharedString::from(s.to_owned()))
 }
 
+/// A provider can finish writing its answer before the underlying turn ends.
+/// Keep this hint scoped to the local submission that owns it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnProgress {
+    Finalizing,
+    RunningHook,
+    Reconnecting,
+}
+
 struct RunningTurn {
     id: u32,
+    progress: Option<TurnProgress>,
     first_entry_index: usize,
     send_task: Task<()>,
 }
@@ -3922,6 +3973,7 @@ pub struct AcpThread {
     subagent_outcomes: Vec<(usize, acp_v2::StateUpdate)>,
     reported_usage: Option<ReportedTokenUsage>,
     token_usage: Option<TokenUsage>,
+    reported_quota: Option<language_model::AccountQuota>,
     usage_meta: Option<acp_v2::Meta>,
     cost: Option<SessionCost>,
     prompt_capabilities: acp_v2::PromptCapabilities,
@@ -4113,6 +4165,52 @@ pub enum AcpThreadEvent {
 
 impl EventEmitter<AcpThreadEvent> for AcpThread {}
 
+/// Ephemeral replacement for a single local submission. None withdraws the offer.
+/// Never route this through an entry, a notice, or a replayable runtime journal.
+pub struct PromptSuggestionUpdate {
+    pub submission: SubmissionId,
+    pub text: Option<String>,
+}
+
+impl EventEmitter<PromptSuggestionUpdate> for AcpThread {}
+
+impl AcpThread {
+    pub fn publish_prompt_suggestion(
+        &self,
+        submission: SubmissionId,
+        text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.latest_submission_id() == Some(submission)
+            && self.parent_session_id().is_none()
+            && !self.is_observation_closed()
+        {
+            cx.emit(PromptSuggestionUpdate { submission, text });
+        }
+    }
+}
+
+pub fn prompt_suggestions_enabled(agent_id: &str, cx: &App) -> bool {
+    AgentSettings::try_get(cx).is_some_and(|settings| {
+        let policy = &settings.prompt_predictions;
+        policy.enabled == Some(true)
+            && settings.enabled(cx)
+            && policy.providers.as_ref().and_then(|map| map.get(agent_id)) != Some(&false)
+    })
+}
+
+pub fn acp_prompt_suggestions_enabled(agent_id: &str, cx: &App) -> bool {
+    if !prompt_suggestions_enabled(agent_id, cx) {
+        return false;
+    }
+    let policy = &AgentSettings::get_global(cx).prompt_predictions;
+    policy.acp != Some(false)
+        && !policy
+            .fallback_agents
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| id == agent_id))
+}
+
 #[derive(Debug, Clone)]
 pub enum TerminalProviderEvent {
     Created {
@@ -4292,6 +4390,7 @@ impl AcpThread {
             reported_usage: None,
             connection,
             token_usage: None,
+            reported_quota: None,
             usage_meta: None,
             cost: None,
             prompt_capabilities,
@@ -4685,6 +4784,20 @@ impl AcpThread {
             .map(|(_, state)| state)
     }
 
+    pub fn turn_progress(&self) -> Option<TurnProgress> {
+        self.running_turn.as_ref()?.progress
+    }
+
+    pub fn update_turn_progress(&mut self, progress: Option<TurnProgress>, cx: &mut Context<Self>) {
+        if let Some(turn) = self.running_turn.as_mut()
+            && turn.progress != progress
+        {
+            turn.progress = progress;
+            cx.emit(AcpThreadEvent::StatusChanged);
+            cx.notify();
+        }
+    }
+
     pub fn foreground_activity(&self) -> ForegroundActivity {
         self.activity.phase()
     }
@@ -4785,6 +4898,19 @@ impl AcpThread {
         false
     }
 
+    pub fn reported_quota(&self) -> Option<&language_model::AccountQuota> {
+        self.reported_quota.as_ref()
+    }
+
+    pub fn update_reported_quota(
+        &mut self,
+        quota: Option<language_model::AccountQuota>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reported_quota = quota;
+        cx.notify();
+    }
+
     pub fn token_usage(&self) -> Option<&TokenUsage> {
         self.token_usage.as_ref()
     }
@@ -4837,6 +4963,7 @@ impl AcpThread {
 
     /// Ends receipt and cancellation observations without declaring remote execution stopped.
     pub fn handle_connection_lost(&mut self, cx: &mut Context<Self>) {
+        self.reported_quota = None;
         let was_observable = self.activity.ensure_observable().is_ok();
         self.activity.close_observation();
         self.invalidate_live_state(cx);
@@ -5843,6 +5970,7 @@ impl AcpThread {
                         meta: None,
                         block: MessageContent {
                             sent_at,
+                            is_assistant_reply: true,
                             ..Default::default()
                         },
                     }
@@ -6096,7 +6224,13 @@ impl AcpThread {
                     block.append(chunk, &language_registry, path_style, cx)
                 }
                 _ => {
-                    let mut block = MessageContent::new(chunk, &language_registry, path_style, cx);
+                    let mut block = MessageContent::from_block(
+                        chunk,
+                        !is_thought,
+                        &language_registry,
+                        path_style,
+                        cx,
+                    );
                     block.sent_at = sent_at;
                     if is_thought {
                         chunks.push(AssistantMessageChunk::Thought {
@@ -6114,7 +6248,8 @@ impl AcpThread {
                 }
             }
         } else {
-            let mut block = MessageContent::new(chunk, &language_registry, path_style, cx);
+            let mut block =
+                MessageContent::from_block(chunk, !is_thought, &language_registry, path_style, cx);
             block.sent_at = sent_at;
             let chunk = if is_thought {
                 AssistantMessageChunk::Thought {
@@ -6567,6 +6702,16 @@ impl AcpThread {
                 }
             });
         self.token_usage = usage;
+        cx.emit(AcpThreadEvent::TokenUsageUpdated(output));
+    }
+
+    /// A provider snapshot replaces the last measurement, even when resent after compaction.
+    pub fn update_usage_snapshot(&mut self, usage: TokenUsage, cx: &mut Context<Self>) {
+        let output = OutputTokensUpdate::Snapshot {
+            activity_generation: self.activity.generation(),
+            output_tokens: usage.output_tokens,
+        };
+        self.token_usage = Some(usage);
         cx.emit(AcpThreadEvent::TokenUsageUpdated(output));
     }
 
@@ -7717,7 +7862,15 @@ impl AcpThread {
         message: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Submission {
-        self.submit(message, true, cx)
+        self.submit(message, true, false, cx)
+    }
+
+    pub fn send_with_prediction(
+        &mut self,
+        message: Vec<acp_v2::ContentBlock>,
+        cx: &mut Context<Self>,
+    ) -> Submission {
+        self.submit(message, true, true, cx)
     }
 
     /// Sends a prompt without displaying a user-message bubble for it.
@@ -7729,13 +7882,14 @@ impl AcpThread {
         message: Vec<acp_v2::ContentBlock>,
         cx: &mut Context<Self>,
     ) -> Submission {
-        self.submit(message, false, cx)
+        self.submit(message, false, false, cx)
     }
 
     fn submit(
         &mut self,
         message: Vec<acp_v2::ContentBlock>,
         push_user_message: bool,
+        allow_prediction: bool,
         cx: &mut Context<Self>,
     ) -> Submission {
         let id = self.register_submission(message.clone().into(), cx);
@@ -7744,7 +7898,9 @@ impl AcpThread {
                 let request = submissions.submit(message, cx);
                 self.track_receipt_submission(id, request, cx)
             }
-            SubmissionTransport::Completion => self.send_inner(id, message, push_user_message, cx),
+            SubmissionTransport::Completion => {
+                self.send_inner(id, message, push_user_message, allow_prediction, cx)
+            }
             SubmissionTransport::AgentOwned => self.reject_agent_owned_submission(id, cx),
         }
     }
@@ -7827,7 +7983,8 @@ impl AcpThread {
     }
 
     pub fn validate_prompt_content(&self, content: &[acp_v2::ContentBlock]) -> Result<()> {
-        self.connection.validate_prompt_content(content)
+        self.connection
+            .validate_session_prompt(self.session_id(), content)
     }
 
     fn send_inner(
@@ -7835,6 +7992,7 @@ impl AcpThread {
         id: SubmissionId,
         message: Vec<acp_v2::ContentBlock>,
         push_user_message: bool,
+        allow_prediction: bool,
         cx: &mut Context<Self>,
     ) -> Submission {
         let request = acp_v2::PromptRequest::new(self.session_id().clone(), message);
@@ -7877,7 +8035,11 @@ impl AcpThread {
                 if let (Some(prompt), Some(client_id)) = (client_user_message_ids, client_id) {
                     prompt.prompt(client_id, request, cx)
                 } else {
-                    this.connection.prompt(request, cx)
+                    this.connection.prompt_with_prediction(
+                        request,
+                        allow_prediction.then_some(id),
+                        cx,
+                    )
                 }
             })?
             .await
@@ -7956,6 +8118,7 @@ impl AcpThread {
         let first_entry_index = self.entries.len().saturating_sub(1);
         self.running_turn = Some(RunningTurn {
             id: turn_id,
+            progress: None,
             first_entry_index,
             send_task: cx.spawn(async move |this, cx| {
                 let response = match cancel_task.await {
@@ -8154,6 +8317,17 @@ impl AcpThread {
             .cancel_terminal(self.session_id(), terminal_id, cx)
     }
 
+    fn wait_for_cancellation(&mut self, cx: &mut Context<Self>) -> Result<Task<Result<()>>> {
+        let Some(receiver) = self.activity.wait_for_idle()? else {
+            return Ok(Task::ready(Ok(())));
+        };
+        Ok(cx.spawn(async move |_, _| {
+            receiver
+                .await
+                .context("Agent connection lost before cancellation was confirmed")
+        }))
+    }
+
     fn request_cancellation(
         &mut self,
         permission_outcome: RequestPermissionOutcome,
@@ -8190,15 +8364,7 @@ impl AcpThread {
                     self.cancel_generic_permission_requests(cx);
                 }
             }
-            let receiver = self.activity.wait_for_idle()?;
-            let Some(receiver) = receiver else {
-                return Ok(Task::ready(Ok(())));
-            };
-            return Ok(cx.spawn(async move |_, _| {
-                receiver
-                    .await
-                    .context("Agent connection lost before cancellation was confirmed")
-            }));
+            return self.wait_for_cancellation(cx);
         }
         // A v1 parent can act on a child's results after its own prompt response. An
         // explicit stop still names the parent; starting a new prompt is not such a stop.
@@ -8210,6 +8376,16 @@ impl AcpThread {
             self.connection.cancel(self.session_id(), cx)?;
         }
         self.cancel_outstanding_elicitations(cx);
+
+        if self.connection.waits_for_interrupt_completion()
+            && self.running_turn.is_some()
+            && matches!(permission_outcome, RequestPermissionOutcome::Cancelled)
+        {
+            // Exposing Idle now would let the composer discard a new draft while
+            // the native server still rejects prompts for the previous turn.
+            self.mark_pending_entries_as_canceled(permission_outcome, cx);
+            return self.wait_for_cancellation(cx);
+        }
 
         let Some(turn) = self.running_turn.take() else {
             let request_ids = self.permission_requests.keys().copied().collect::<Vec<_>>();
@@ -10420,6 +10596,57 @@ mod tests {
         drop(thread);
         cx.update(|_, _| {});
         assert!(!cx.read(|cx| image.is_asset_cached(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_agent_strong_only_applies_to_assistant_replies(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            let source = "**说明。**这是正文";
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("user").content(vec![source.into()]),
+                    cx,
+                )
+                .expect("user message");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("reply").content(vec![source.into()]),
+                    cx,
+                )
+                .expect("assistant snapshot");
+            thread.push_assistant_content_block(source.into(), true, cx);
+            thread.push_assistant_content_block(source.into(), false, cx);
+
+            let [
+                AgentThreadEntry::UserMessage(user),
+                AgentThreadEntry::AssistantMessage(assistant),
+            ] = thread.entries()
+            else {
+                panic!("expected a user and an assistant message");
+            };
+            let [
+                AssistantMessageChunk::Message {
+                    block: snapshot, ..
+                },
+                AssistantMessageChunk::Thought { block: thought, .. },
+                AssistantMessageChunk::Message { block: legacy, .. },
+            ] = assistant.chunks.as_slice()
+            else {
+                panic!("expected a keyed reply, a thought and a legacy reply");
+            };
+            for (content, expected) in [
+                (&user.content, false),
+                (snapshot, true),
+                (thought, false),
+                (legacy, true),
+            ] {
+                let markdown = content.trailing_text().expect("text content").read(cx);
+                assert_eq!(markdown.options().allow_cjk_strong, expected);
+                assert_eq!(content.to_markdown(cx), source);
+            }
+        });
     }
 
     #[gpui::test]
@@ -22262,7 +22489,7 @@ mod tests {
         let (mut tx, mut rx) = mpsc::channel::<usize>(1);
 
         let subscription = cx.update(|cx| {
-            cx.subscribe(thread, move |thread, _, cx| {
+            cx.subscribe(thread, move |thread, _: &AcpThreadEvent, cx| {
                 for (ix, entry) in thread.read(cx).entries.iter().enumerate() {
                     if matches!(entry, AgentThreadEntry::ToolCall(_)) {
                         return tx.try_send(ix).unwrap();

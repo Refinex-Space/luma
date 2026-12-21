@@ -15,12 +15,17 @@ use util::maybe;
 use workspace::{ShutdownDebugAdapters, Workspace};
 use zed_actions::debug_panel::{Toggle, ToggleFocus};
 
+pub mod annotation_processing;
 pub mod attach_modal;
 pub mod debugger_panel;
 mod dropdown_menus;
+pub mod gradle;
+pub mod java;
+pub mod jvm;
 mod new_process_modal;
 mod persistence;
 pub(crate) mod session;
+pub mod spring_dashboard;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests;
@@ -108,10 +113,57 @@ actions!(
     ]
 );
 
+actions!(
+    java,
+    [
+        /// Rebuild changed Java classes and request Hot Code Replace from the active JVM.
+        HotCodeReplace,
+    ]
+);
+
 pub fn init(cx: &mut App) {
     workspace::FollowableViewRegistry::register::<DebugSession>(cx);
 
-    cx.observe_new(|workspace: &mut Workspace, _, _| {
+    cx.observe_new(|workspace: &mut Workspace, _, cx| {
+        java::register(workspace, cx);
+        annotation_processing::register(workspace, cx);
+        gradle::register(workspace, cx);
+        jvm::register(workspace, cx);
+        spring_dashboard::register(workspace, cx);
+        workspace.register_action(|workspace, _: &HotCodeReplace, window, cx| {
+            let active = workspace
+                .panel::<DebugPanel>(cx)
+                .and_then(|panel| panel.read(cx).active_session())
+                .map(|session| session.read(cx).session(cx));
+            let Some(session) =
+                active.filter(|session| session.read(cx).adapter().as_ref() == dap::JAVA_JDT)
+            else {
+                drop(window.prompt(
+                    gpui::PromptLevel::Info,
+                    ui::t("Start a local Java debug session first"),
+                    None,
+                    &[ui::t("OK")],
+                    cx,
+                ));
+                return;
+            };
+            let task = session.update(cx, |session, cx| session.java_hot_replace(cx));
+            cx.spawn_in(window, async move |_, cx| {
+                let (level, message) = match task.await {
+                    Ok(changed) if changed.is_empty() => (
+                        gpui::PromptLevel::Info,
+                        ui::t("No classes were replaced").to_string(),
+                    ),
+                    Ok(changed) => (
+                        gpui::PromptLevel::Info,
+                        format!("{} {}", ui::t("Replaced classes"), changed.join(", ")),
+                    ),
+                    Err(error) => (gpui::PromptLevel::Warning, error.to_string()),
+                };
+                cx.prompt(level, &message, None, &[ui::t("OK")]).await.ok();
+            })
+            .detach();
+        });
         workspace
             .register_action(spawn_task_or_modal)
             .register_action(|workspace, _: &ToggleFocus, window, cx| {

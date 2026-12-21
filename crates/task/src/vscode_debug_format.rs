@@ -24,9 +24,11 @@ impl VsCodeDebugTaskDefinition {
         let mut config = replacer.replace_value(self.other_attributes);
         let adapter = task_type_to_adapter_name(&self.r#type);
         if let Some(config) = config.as_object_mut()
-            && adapter == "JavaScript"
+            && matches!(adapter.as_str(), "JavaScript" | "Java (JDT)")
         {
-            config.insert("type".to_owned(), self.r#type.clone().into());
+            if adapter == "JavaScript" {
+                config.insert("type".to_owned(), self.r#type.clone().into());
+            }
             if let Some(port) = self.port.take() {
                 config.insert("port".to_owned(), port.into());
             }
@@ -90,6 +92,7 @@ fn task_type_to_adapter_name(task_type: &str) -> String {
     match task_type {
         "pwa-node" | "node" | "node-terminal" | "chrome" | "pwa-chrome" | "edge" | "pwa-edge"
         | "msedge" | "pwa-msedge" => "JavaScript",
+        "java" => "Java (JDT)",
         "go" => "Delve",
         "php" => "Xdebug",
         "cppdbg" | "lldb" => "CodeLLDB",
@@ -107,6 +110,34 @@ mod tests {
     use crate::{DebugScenario, DebugTaskFile, VariableName};
 
     use super::VsCodeDebugTaskFile;
+
+    #[test]
+    fn java_attach_keeps_jdwp_port_separate_from_dap_transport() -> anyhow::Result<()> {
+        let file: VsCodeDebugTaskFile = serde_json::from_value(json!({
+            "configurations": [{
+                "type": "java",
+                "name": "Orders",
+                "projectName": "orders-app",
+                "request": "attach",
+                "hostName": "127.0.0.1",
+                "port": 5005
+            }]
+        }))?;
+        let scenarios = DebugTaskFile::try_from(file)?;
+        let [scenario] = scenarios.0.as_slice() else {
+            anyhow::bail!("Expected exactly one Java scenario");
+        };
+        assert_eq!(scenario.adapter.as_ref(), "Java (JDT)");
+        assert!(scenario.tcp_connection.is_none());
+        assert_eq!(
+            scenario.config,
+            json!({
+                "projectName": "orders-app", "request": "attach",
+                "hostName": "127.0.0.1", "port": 5005
+            })
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_parsing_vscode_launch_json() {

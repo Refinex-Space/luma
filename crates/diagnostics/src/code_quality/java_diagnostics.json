@@ -1,0 +1,155 @@
+{
+  "unused": {
+    "diagnostics": [
+      {"range":{"start":{"line":2,"character":7},"end":{"line":2,"character":24}},"severity":2,"code":"268435844","source":"Java","message":"The import java.util.HashMap is never used","tags":[1]},
+      {"range":{"start":{"line":14,"character":16},"end":{"line":14,"character":30}},"severity":2,"code":"570425421","source":"Java","message":"The value of the field DemoApplication.abandonedField is not used","tags":[1]},
+      {"range":{"start":{"line":15,"character":14},"end":{"line":15,"character":53}},"severity":2,"code":"603979894","source":"Java","message":"The method abandonedMethod(int) from the type DemoApplication is never used locally","tags":[1]},
+      {"range":{"start":{"line":15,"character":34},"end":{"line":15,"character":52}},"severity":2,"code":"536870974","source":"Java","message":"The value of the parameter abandonedParameter is not used","tags":[1]},
+      {"range":{"start":{"line":15,"character":71},"end":{"line":15,"character":85}},"severity":2,"code":"536870973","source":"Java","message":"The value of the local variable abandonedLocal is not used","tags":[1]},
+      {"range":{"start":{"line":16,"character":27},"end":{"line":16,"character":40}},"severity":2,"code":"536870974","source":"Java","message":"The value of the parameter unusedRequest is not used","tags":[1]}
+    ],
+    "issues": [
+      {"rule":"java:S1144","name":"Unused \"private\" methods should be removed","severity":"MAJOR","kind":"CODE_SMELL","message":"Remove this unused private \"abandonedMethod\" method.","range":[15,14,15,29],"impacts":"MAINTAINABILITY MEDIUM","fixes":[{"message":"Remove the unused method","edits":[{"range":[14,31,15,92],"text":""}]}],"related":[],"description":""},
+      {"rule":"java:S1186","name":"Methods should not be empty","severity":"CRITICAL","kind":"CODE_SMELL","message":"Add a nested comment explaining why this method is empty, throw an UnsupportedOperationException or complete the implementation.","range":[16,13,16,22],"impacts":"MAINTAINABILITY HIGH","fixes":[{"message":"Insert placeholder comment","edits":[{"range":[16,43,16,43],"text":" /* TODO document why this method is empty */ "}]}],"related":[],"description":""},
+      {"rule":"java:S1172","name":"Unused method parameters should be removed","severity":"MAJOR","kind":"CODE_SMELL","message":"Remove this unused method parameter \"abandonedParameter\".","range":[15,34,15,52],"impacts":"MAINTAINABILITY MEDIUM","fixes":[{"message":"Remove \"abandonedParameter\"","edits":[{"range":[15,30,15,52],"text":""}]}],"related":[],"description":""},
+      {"rule":"java:S1481","name":"Unused local variables should be removed","severity":"MINOR","kind":"CODE_SMELL","message":"Remove this unused \"abandonedLocal\" local variable.","range":[15,71,15,85],"impacts":"MAINTAINABILITY LOW","fixes":[{"message":"Remove unused local variable","edits":[{"range":[15,67,15,90],"text":""}]}],"related":[],"description":""},
+      {"rule":"java:S1128","name":"Unnecessary imports should be removed","severity":"MINOR","kind":"CODE_SMELL","message":"Remove this unused import 'java.util.HashMap'.","range":[2,7,2,24],"impacts":"MAINTAINABILITY LOW","fixes":[{"message":"Remove the import","edits":[{"range":[2,0,3,0],"text":""}]}],"related":[],"description":""},
+      {"rule":"java:S1068","name":"Unused \"private\" fields should be removed","severity":"MAJOR","kind":"CODE_SMELL","message":"Remove this unused \"abandonedField\" private field.","range":[14,16,14,30],"impacts":"MAINTAINABILITY MEDIUM","fixes":[{"message":"Remove this unused private field","edits":[{"range":[14,1,14,31],"text":""}]}],"related":[],"description":""}
+    ]
+  },
+  "sameRange": {
+    "diagnostics": [
+      {"range":{"start":{"line":20,"character":17},"end":{"line":20,"character":25}},"severity":2,"code":"536870973","source":"Java","message":"The value of the local variable BAD_NAME is not used","tags":[1]}
+    ],
+    "issues": [
+      {"rule":"java:S117","name":"Local variable and method parameter names should comply with a naming convention","severity":"MINOR","kind":"CODE_SMELL","message":"Rename this local variable to match the regular expression '^[a-z][a-zA-Z0-9]*$'.","range":[20,17,20,25],"impacts":"MAINTAINABILITY LOW","fixes":[],"related":[],"description":""},
+      {"rule":"java:S1481","name":"Unused local variables should be removed","severity":"MINOR","kind":"CODE_SMELL","message":"Remove this unused \"BAD_NAME\" local variable.","range":[20,17,20,25],"impacts":"MAINTAINABILITY LOW","fixes":[{"message":"Remove unused local variable","edits":[{"range":[20,13,20,30],"text":""}]}],"related":[],"description":""}
+    ]
+  },
+  "crlf": {
+    "diagnostics": [
+      {"range":{"start":{"line":20,"character":17},"end":{"line":20,"character":25}},"severity":2,"code":"536870973","source":"Java","message":"The value of the local variable BAD_NAME is not used","tags":[1]}
+    ],
+    "issues": [
+      {"rule":"java:S117","name":"Local variable and method parameter names should comply with a naming convention","severity":"MINOR","kind":"CODE_SMELL","message":"Rename this local variable to match the regular expression '^[a-z][a-zA-Z0-9]*$'.","range":[20,17,20,25],"impacts":"MAINTAINABILITY LOW","fixes":[],"related":[],"description":""},
+      {"rule":"java:S1481","name":"Unused local variables should be removed","severity":"MINOR","kind":"CODE_SMELL","message":"Remove this unused \"BAD_NAME\" local variable.","range":[20,17,20,25],"impacts":"MAINTAINABILITY LOW","fixes":[{"message":"Remove unused local variable","edits":[{"range":[20,13,20,30],"text":""}]}],"related":[],"description":""}
+    ]
+  },
+  "jdtSuppression": {
+    "diagnostics": [
+    ],
+    "issues": [
+      {"rule":"java:S117","name":"Local variable and method parameter names should comply with a naming convention","severity":"MINOR","kind":"CODE_SMELL","message":"Rename this local variable to match the regular expression '^[a-z][a-zA-Z0-9]*$'.","range":[20,45,20,53],"impacts":"MAINTAINABILITY LOW","fixes":[],"related":[],"description":""}
+    ]
+  },
+  "sonarSuppression": {
+    "diagnostics": [
+      {"range":{"start":{"line":20,"character":49},"end":{"line":20,"character":57}},"severity":2,"code":"536870973","source":"Java","message":"The value of the local variable BAD_NAME is not used","tags":[1]}
+    ],
+    "issues": [
+      {"rule":"java:S117","name":"Local variable and method parameter names should comply with a naming convention","severity":"MINOR","kind":"CODE_SMELL","message":"Rename this local variable to match the regular expression '^[a-z][a-zA-Z0-9]*$'.","range":[20,49,20,57],"impacts":"MAINTAINABILITY LOW","fixes":[],"related":[],"description":""}
+    ]
+  },
+  "noSonar": {
+    "diagnostics": [
+      {"range":{"start":{"line":20,"character":17},"end":{"line":20,"character":25}},"severity":2,"code":"536870973","source":"Java","message":"The value of the local variable BAD_NAME is not used","tags":[1]}
+    ],
+    "issues": [
+    ]
+  },
+  "deadDeprecated": {
+    "diagnostics": [
+      {"range":{"start":{"line":20,"character":13},"end":{"line":20,"character":31}},"severity":2,"code":"536871061","source":"Java","message":"Dead code"},
+      {"range":{"start":{"line":21,"character":23},"end":{"line":21,"character":30}},"severity":2,"code":"67108967","source":"Java","message":"The method getYear() from the type Date is deprecated","tags":[2]}
+    ],
+    "issues": [
+      {"rule":"java:S1874","name":"\"@Deprecated\" code should not be used","severity":"MINOR","kind":"CODE_SMELL","message":"Remove this use of \"getYear\"; it is deprecated.","range":[21,23,21,30],"impacts":"MAINTAINABILITY LOW","fixes":[],"related":[],"description":""}
+    ]
+  },
+  "unreachable": {
+    "diagnostics": [
+      {"range":{"start":{"line":21,"character":2},"end":{"line":21,"character":23}},"severity":1,"code":"536871073","source":"Java","message":"Unreachable code"}
+    ],
+    "issues": [
+    ]
+  },
+  "null": {
+    "diagnostics": [
+      {"range":{"start":{"line":12,"character":25},"end":{"line":12,"character":34}},"severity":2,"code":"570425421","source":"Java","message":"The value of the field DemoApplication.myService is not used","tags":[1]},
+      {"range":{"start":{"line":21,"character":9},"end":{"line":21,"character":15}},"severity":2,"code":"536871363","source":"Java","message":"Null pointer access: The variable absent can only be null at this location"}
+    ],
+    "issues": [
+      {"rule":"java:S2259","name":"Null pointers should not be dereferenced","severity":"MAJOR","kind":"BUG","message":"A \"NullPointerException\" could be thrown; \"absent\" is nullable here.","range":[21,9,21,20],"impacts":"RELIABILITY MEDIUM","fixes":[],"related":[{"message":"'absent' is dereferenced.","range":[21,9,21,20]},{"message":"Implies 'absent' is null.","range":[20,2,20,23]}],"description":""},
+      {"rule":"java:S1068","name":"Unused \"private\" fields should be removed","severity":"MAJOR","kind":"CODE_SMELL","message":"Remove this unused \"myService\" private field.","range":[12,25,12,34],"impacts":"MAINTAINABILITY MEDIUM","fixes":[{"message":"Remove this unused private field","edits":[{"range":[15,2,15,19],"text":"MyService valueFormerlyAssignedToMyService1 = "},{"range":[12,1,12,35],"text":""}]}],"related":[],"description":""}
+    ]
+  },
+  "resource": {
+    "diagnostics": [
+      {"range":{"start":{"line":12,"character":25},"end":{"line":12,"character":34}},"severity":2,"code":"570425421","source":"Java","message":"The value of the field DemoApplication.myService is not used","tags":[1]},
+      {"range":{"start":{"line":20,"character":20},"end":{"line":20,"character":27}},"severity":2,"code":"536871799","source":"Java","message":"Resource leak: 'scanner' is never closed"}
+    ],
+    "issues": [
+      {"rule":"java:S2095","name":"Resources should be closed","severity":"BLOCKER","kind":"BUG","message":"Use try-with-resources or close this \"Scanner\" in a \"finally\" clause.","range":[20,30,20,59],"impacts":"RELIABILITY HIGH","fixes":[],"related":[],"description":""},
+      {"rule":"java:S1068","name":"Unused \"private\" fields should be removed","severity":"MAJOR","kind":"CODE_SMELL","message":"Remove this unused \"myService\" private field.","range":[12,25,12,34],"impacts":"MAINTAINABILITY MEDIUM","fixes":[{"message":"Remove this unused private field","edits":[{"range":[15,2,15,19],"text":"MyService valueFormerlyAssignedToMyService1 = "},{"range":[12,1,12,35],"text":""}]}],"related":[],"description":""}
+    ]
+  },
+  "closedResource": {
+    "diagnostics": [
+    ],
+    "issues": [
+    ]
+  },
+  "concurrency": {
+    "diagnostics": [
+    ],
+    "issues": [
+      {"rule":"java:S1217","name":"\"Thread.run()\" should not be called directly","severity":"MAJOR","kind":"BUG","message":"Call the method Thread.start() to execute the content of the run() method in a dedicated thread.","range":[20,40,20,43],"impacts":"RELIABILITY MEDIUM","fixes":[{"message":"Replace run() with start()","edits":[{"range":[20,40,20,43],"text":"start"}]}],"related":[],"description":""},
+      {"rule":"java:S1612","name":"Lambdas should be replaced with method references","severity":"MINOR","kind":"CODE_SMELL","message":"Replace this lambda with method reference 'myService::message'.","range":[20,16,20,18],"impacts":"MAINTAINABILITY LOW","fixes":[{"message":"Replace with \"myService::message\"","edits":[{"range":[20,13,20,38],"text":"myService::message"}]}],"related":[],"description":""}
+    ]
+  },
+  "typeReference": {
+    "diagnostics": [
+      {"range":{"start":{"line":20,"character":14},"end":{"line":20,"character":28}},"severity":1,"code":"16777233","source":"Java","message":"Type mismatch: cannot convert from String to int"},
+      {"range":{"start":{"line":21,"character":19},"end":{"line":21,"character":32}},"severity":1,"code":"67108964","source":"Java","message":"The method unknownMethod() is undefined for the type MyService"}
+    ],
+    "issues": [
+      {"rule":"java:S1854","name":"Unused assignments should be removed","severity":"MAJOR","kind":"CODE_SMELL","message":"Remove this useless assignment to local variable \"wrong\".","range":[20,12,20,28],"impacts":"MAINTAINABILITY MEDIUM","fixes":[],"related":[],"description":""},
+      {"rule":"java:S1481","name":"Unused local variables should be removed","severity":"MINOR","kind":"CODE_SMELL","message":"Remove this unused \"wrong\" local variable.","range":[20,6,20,11],"impacts":"MAINTAINABILITY LOW","fixes":[{"message":"Remove unused local variable","edits":[{"range":[20,2,20,29],"text":""}]}],"related":[],"description":""}
+    ]
+  },
+  "syntaxRecovered": {
+    "diagnostics": [
+    ],
+    "issues": [
+    ]
+  },
+  "springInjection": {
+    "diagnostics": [
+      {"range":{"start":{"line":15,"character":19},"end":{"line":15,"character":28}},"severity":2,"code":"570425421","source":"Java","message":"The value of the field DemoApplicationTest.myService is not used","tags":[1]}
+    ],
+    "issues": [
+      {"rule":"java:S5786","name":"JUnit5 test classes and methods should have default package visibility","severity":"INFO","kind":"CODE_SMELL","message":"Remove this 'public' modifier.","range":[18,1,18,7],"impacts":"MAINTAINABILITY LOW","fixes":[{"message":"Remove \"public\" modifier","edits":[{"range":[18,1,18,8],"text":""}]}],"related":[],"description":""},
+      {"rule":"java:S5786","name":"JUnit5 test classes and methods should have default package visibility","severity":"INFO","kind":"CODE_SMELL","message":"Remove this 'public' modifier.","range":[12,0,12,6],"impacts":"MAINTAINABILITY LOW","fixes":[{"message":"Remove \"public\" modifier","edits":[{"range":[12,0,12,7],"text":""}]}],"related":[],"description":""},
+      {"rule":"java:S3415","name":"Assertion arguments should be passed in the correct order","severity":"MAJOR","kind":"CODE_SMELL","message":"Replace this literal with the actual expression you want to assert.","range":[19,13,19,23],"impacts":"MAINTAINABILITY MEDIUM","fixes":[],"related":[],"description":""}
+    ]
+  },
+  "reflection": {
+    "diagnostics": [
+      {"range":{"start":{"line":13,"character":14},"end":{"line":13,"character":35}},"severity":2,"code":"603979894","source":"Java","message":"The method invokedReflectively() from the type DemoApplication is never used locally","tags":[1]}
+    ],
+    "issues": [
+      {"rule":"java:S112","name":"Generic exceptions should never be thrown","severity":"MAJOR","kind":"CODE_SMELL","message":"Define and throw a dedicated exception instead of using a generic one.","range":[14,31,14,40],"impacts":"MAINTAINABILITY MEDIUM","fixes":[],"related":[],"description":""},
+      {"rule":"java:S1144","name":"Unused \"private\" methods should be removed","severity":"MAJOR","kind":"CODE_SMELL","message":"Remove this unused private \"invokedReflectively\" method.","range":[13,14,13,33],"impacts":"MAINTAINABILITY MEDIUM","fixes":[{"message":"Remove the unused method","edits":[{"range":[12,35,13,38],"text":""}]}],"related":[],"description":""},
+      {"rule":"java:S1186","name":"Methods should not be empty","severity":"CRITICAL","kind":"CODE_SMELL","message":"Add a nested comment explaining why this method is empty, throw an UnsupportedOperationException or complete the implementation.","range":[13,14,13,33],"impacts":"MAINTAINABILITY HIGH","fixes":[{"message":"Insert placeholder comment","edits":[{"range":[13,37,13,37],"text":" /* TODO document why this method is empty */ "}]}],"related":[],"description":""},
+      {"rule":"java:S1186","name":"Methods should not be empty","severity":"CRITICAL","kind":"CODE_SMELL","message":"Add a nested comment explaining why this method is empty, throw an UnsupportedOperationException or complete the implementation.","range":[16,14,16,22],"impacts":"MAINTAINABILITY HIGH","fixes":[{"message":"Insert placeholder comment","edits":[{"range":[16,26,16,26],"text":" /* TODO document why this method is empty */ "}]}],"related":[],"description":""},
+      {"rule":"java:S3751","name":"\"@RequestMapping\" methods should not be \"private\"","severity":"MAJOR","kind":"CODE_SMELL","message":"Make this method non \"private\".","range":[15,41,15,57],"impacts":"MAINTAINABILITY MEDIUM","fixes":[],"related":[],"description":""}
+    ]
+  },
+  "callback": {
+    "diagnostics": [
+    ],
+    "issues": [
+      {"rule":"java:S1186","name":"Methods should not be empty","severity":"CRITICAL","kind":"CODE_SMELL","message":"Add a nested comment explaining why this method is empty, throw an UnsupportedOperationException or complete the implementation.","range":[11,23,11,29],"impacts":"MAINTAINABILITY HIGH","fixes":[{"message":"Insert placeholder comment","edits":[{"range":[11,56,11,56],"text":" /* TODO document why this method is empty */ "}]}],"related":[],"description":""}
+    ]
+  }
+}

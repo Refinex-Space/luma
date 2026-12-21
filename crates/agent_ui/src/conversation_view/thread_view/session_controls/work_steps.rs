@@ -354,17 +354,34 @@ impl ThreadView {
         v_flex()
             .w_full()
             .min_w_0()
-            .border_t_1()
-            .border_color(cx.theme().colors().border_variant)
-            .py_1()
-            .gap_0p5()
+            .rounded_lg()
+            .bg(cx.theme().colors().surface_background)
+            .p_2()
+            .gap_1()
             .child(
                 h_flex()
                     .gap_1()
                     .items_start()
-                    .child(div().flex_1().min_w_0().child(
-                        Label::new(format!("{}. {title}", index + 1)).size(LabelSize::Small),
-                    ))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .justify_center()
+                            .rounded_full()
+                            .size_5()
+                            .bg(color.color(cx).opacity(0.12))
+                            .child(
+                                Label::new((index + 1).to_string())
+                                    .size(LabelSize::Small)
+                                    .color(color),
+                            ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(title.to_owned())
+                                .size(LabelSize::Small)
+                                .weight(gpui::FontWeight::MEDIUM),
+                        ),
+                    )
                     .when(idle && plan.phase == WorkPhase::Planning, |row| {
                         row.child(
                             IconButton::new(("edit-step", index), IconName::Pencil)
@@ -524,21 +541,23 @@ impl ThreadView {
             v_flex()
                 .id("work-plan")
                 .debug_selector(|| "work-plan".into())
-                .border_t_1()
+                .border_1()
+                .rounded_xl()
+                .bg(cx.theme().colors().elevated_surface_background)
                 .border_color(cx.theme().colors().border_variant)
                 .mx_2()
-                .px_2()
-                .py_1()
-                .gap_1()
+                .when(self.in_agent_workspace(cx), |panel| panel.mx_5())
+                .p_3()
+                .gap_2()
                 .min_h_0()
-                .max_h(relative(0.35))
+                .max_h(relative(0.42))
                 .overflow_y_scroll()
                 .child(
                     h_flex()
                         .gap_1()
                         .flex_wrap()
                         .child(
-                            Icon::new(IconName::ListTodo)
+                            Icon::new(IconName::AgentTask)
                                 .size(IconSize::Small)
                                 .color(Color::Accent),
                         )
@@ -594,6 +613,24 @@ impl ThreadView {
                             )
                         }),
                 )
+                .when(!plan.steps.is_empty(), |panel| {
+                    panel.child(
+                        div()
+                            .w_full()
+                            .h_1()
+                            .rounded_full()
+                            .bg(cx.theme().colors().border_variant)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(cx.theme().status().success)
+                                    .w(relative(
+                                        plan.verified_count() as f32 / plan.steps.len() as f32,
+                                    )),
+                            ),
+                    )
+                })
                 .child(
                     Label::new(hint.to_owned())
                         .size(LabelSize::Small)
@@ -660,9 +697,10 @@ impl ThreadView {
                             .child(div().flex_1())
                             .child(
                                 Label::new(format!(
-                                    "{} / {} · 250k tokens · 30 min",
+                                    "{} / {} · {}",
                                     plan.requests,
-                                    WorkPlan::REQUEST_LIMIT
+                                    WorkPlan::REQUEST_LIMIT,
+                                    ui::t("250k tokens · 30 min")
                                 ))
                                 .size(LabelSize::Small)
                                 .color(Color::Muted),

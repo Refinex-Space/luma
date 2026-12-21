@@ -36,11 +36,11 @@ pub(super) fn render_heading(project: &Project, editor: &Entity<MessageEditor>, 
         .child(
             div()
                 .max_w_full()
-                .text_size(rems_from_px(24_f32))
+                .text_size(rems_from_px(22_f32))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .overflow_x_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis_middle()
+                .text_center()
+                .line_clamp(2)
+                .text_ellipsis()
                 .child(heading),
         )
 }
@@ -85,8 +85,7 @@ pub(super) fn render_shortcuts(
         .px_1()
         .flex_wrap()
         .justify_center()
-        .gap_x_3()
-        .gap_y_1()
+        .gap_2()
         .mt_1()
         .children(
             shortcuts
@@ -98,6 +97,8 @@ pub(super) fn render_shortcuts(
                     div().debug_selector(move || id.into()).child(
                         Button::new(id, label)
                             .tab_index(0isize)
+                            .size(ButtonSize::Medium)
+                            .style(ButtonStyle::OutlinedGhost)
                             .label_size(LabelSize::Small)
                             .start_icon(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
                             .color(Color::Muted)
@@ -158,7 +159,7 @@ impl ConversationView {
             self.connection_store.clone(),
             self.connection_key.clone(),
             None,
-            None,
+            self.local_draft_dirs.clone(),
             None,
             self.project.clone(),
             None,
@@ -175,11 +176,15 @@ impl ConversationView {
         let Some(editor) = self.local_draft.as_ref() else {
             return div();
         };
-        let name = self
-            .agent_server_store
-            .read(cx)
-            .agent_display_name(&self.connection_key.id())
-            .unwrap_or_else(|| self.connection_key.label());
+        let name = match &self.connection_key {
+            Agent::Custom { id } => self
+                .agent_server_store
+                .read(cx)
+                .agent_display_name(id)
+                .map(Agent::external_label)
+                .unwrap_or_else(|| self.connection_key.label()),
+            agent => agent.label(),
+        };
         let label = ui::t("Connect to {agent}").replace("{agent}", &name);
         v_flex()
             .size_full()

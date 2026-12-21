@@ -231,17 +231,17 @@ A font family name, or leave unset to inherit the configured `ui_font_family`.
 
 - Description: Font family for the Agent Panel's message editor, user messages, and code.
 - Setting: `agent_buffer_font_family`
-- Default: `null` (inherits `buffer_font_family`)
+- Default: `null`
 
 **Options**
 
-A font family name, or leave unset to inherit the configured `buffer_font_family`.
+Choose a font family for both messages and code. By default, the message editor and user messages inherit `agent_ui_font_family` and code inherits `buffer_font_family`.
 
 ## Agent Buffer Font Size {#agent-buffer-font-size}
 
 - Description: Font size for the Agent Panel's message editor, user messages, and code, in pixels.
 - Setting: `agent_buffer_font_size`
-- Default: `12`
+- Default: `14`
 
 **Options**
 
@@ -7101,7 +7101,7 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar 
 | `thinking_display`                     | `"auto"`                                        | Thinking-block presentation: `"auto"`, `"preview"`, `"always_expanded"`, or `"always_collapsed"`.                 |
 | `cancel_generation_on_terminal_stop`   | `true`                                          | Cancel generation when clicking the terminal tool's Stop button.                                                  |
 | `use_modifier_to_send`                 | `false`                                         | Require the platform's primary modifier with Enter to send messages.                                              |
-| `message_editor_min_lines`             | `4`                                             | Minimum message-editor height in lines.                                                                           |
+| `message_editor_min_lines`             | `2`                                             | Minimum message-editor height in lines. The input grows to at least eight lines before scrolling.                 |
 | `show_turn_stats`                      | `false`                                         | Show generation time and completed-turn duration.                                                                 |
 | `show_merge_conflict_indicator`        | `true`                                          | Show the status-bar merge-conflict indicator for agent-assisted resolution.                                       |
 

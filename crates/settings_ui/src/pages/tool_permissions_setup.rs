@@ -1,5 +1,5 @@
 use agent::{AgentTool, TerminalTool, ToolPermissionDecision};
-use agent_settings::AgentSettings;
+use agent_settings::{AgentSettings, ToolPermissions};
 use gpui::{
     Focusable, HighlightStyle, ReadGlobal, ScrollHandle, StyledText, TextStyleRefinement, point,
     prelude::*,
@@ -8,10 +8,13 @@ use settings::{Settings as _, SettingsStore, ToolPermissionMode};
 use shell_command_parser::extract_commands;
 use std::sync::Arc;
 use theme_settings::ThemeSettings;
-use ui::{Banner, ContextMenu, Divider, PopoverMenu, Severity, Tooltip, prelude::*};
+use ui::{
+    Banner, ContextMenu, ContextMenuEntry, Divider, PopoverMenu, Severity, Tooltip, prelude::*,
+};
 use util::ResultExt as _;
 use util::shell::ShellKind;
 
+use super::agent_catalog::{self as catalog, CatalogQuery, Filter};
 use crate::{SettingsWindow, components::SettingsInputField};
 
 const HARDCODED_RULES_DESCRIPTION: &str =
@@ -22,86 +25,139 @@ const SETTINGS_DISCLAIMER: &str = "Note: custom tool permissions only apply to t
 const TOOLS: &[ToolInfo] = &[
     ToolInfo {
         id: "terminal",
+        group: ToolGroup::Commands,
+        icon: IconName::Terminal,
         name: "Terminal",
         description: "Commands executed in the terminal",
         regex_explanation: "Patterns are matched against each command in the input. Commands chained with &&, ||, ;, or pipes are split and checked individually.",
     },
     ToolInfo {
         id: "edit_file",
+        group: ToolGroup::Files,
+        icon: IconName::Pencil,
         name: "Edit File",
         description: "File editing operations",
         regex_explanation: "Patterns are matched against the file path being edited.",
     },
     ToolInfo {
         id: "write_file",
+        group: ToolGroup::Files,
+        icon: IconName::FileDoc,
         name: "Write File",
         description: "File creation and overwrite operations",
         regex_explanation: "Patterns are matched against the file path being written.",
     },
     ToolInfo {
         id: "delete_path",
+        group: ToolGroup::Files,
+        icon: IconName::Trash,
         name: "Delete Path",
         description: "File and directory deletion",
         regex_explanation: "Patterns are matched against the path being deleted.",
     },
     ToolInfo {
         id: "copy_path",
+        group: ToolGroup::Files,
+        icon: IconName::Copy,
         name: "Copy Path",
         description: "File and directory copying",
         regex_explanation: "Patterns are matched independently against the source path and the destination path. Enter either path below to test.",
     },
     ToolInfo {
         id: "move_path",
+        group: ToolGroup::Files,
+        icon: IconName::ArrowRightLeft,
         name: "Move Path",
         description: "File and directory moves/renames",
         regex_explanation: "Patterns are matched independently against the source path and the destination path. Enter either path below to test.",
     },
     ToolInfo {
         id: "create_directory",
+        group: ToolGroup::Files,
+        icon: IconName::FolderAdd,
         name: "Create Directory",
         description: "Directory creation",
         regex_explanation: "Patterns are matched against the directory path being created.",
     },
     ToolInfo {
         id: "fetch",
+        group: ToolGroup::Network,
+        icon: IconName::Link,
         name: "Fetch",
         description: "HTTP requests to URLs",
         regex_explanation: "Patterns are matched against the URL being fetched.",
     },
     ToolInfo {
         id: "browser",
+        group: ToolGroup::Network,
+        icon: IconName::ToolWeb,
         name: "Browser",
         description: "Open a local preview or control a shared browser tab",
         regex_explanation: "Match open followed by the origin, such as open http://localhost:5173, or an action name such as snapshot. Existing tabs require sharing.",
     },
     ToolInfo {
         id: "ssh",
+        group: ToolGroup::Network,
+        icon: IconName::Server,
         name: "SSH",
         description: "Operate explicitly shared Linux servers",
         regex_explanation: "Patterns match commands, subcommands, and paths. Routine diagnostics on shared servers run directly. Risky operations always require one-time approval.",
     },
     ToolInfo {
+        id: "java_context",
+        group: ToolGroup::Files,
+        icon: IconName::Code,
+        name: "Java Project Context",
+        description: "Read Java symbols, dependencies and framework relationships",
+        regex_explanation: "Patterns match the query operation and worktree path together.",
+    },
+    ToolInfo {
         id: "database",
+        group: ToolGroup::Network,
+        icon: IconName::Database,
         name: "Database",
         description: "Access explicitly shared database sources",
         regex_explanation: "Patterns match the operation and data source ID. Changes still require separate approval.",
     },
     ToolInfo {
         id: "search_web",
+        group: ToolGroup::Network,
+        icon: IconName::MagnifyingGlass,
         name: "Web Search",
         description: "Web search queries",
         regex_explanation: "Patterns are matched against the search query.",
     },
     ToolInfo {
         id: "skill",
+        group: ToolGroup::Commands,
+        icon: IconName::AgentSkill,
         name: "Skill",
         description: "Loading agent skill instructions",
         regex_explanation: "Patterns are matched against the absolute path to the skill's SKILL.md file.",
     },
 ];
 
+#[derive(Clone, Copy, PartialEq)]
+enum ToolGroup {
+    Commands,
+    Files,
+    Network,
+}
+
+impl ToolGroup {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Commands => ui::t("Commands · Skills"),
+            Self::Files => ui::t("Files"),
+            Self::Network => ui::t("Network and data"),
+        }
+    }
+}
+
 pub(crate) struct ToolInfo {
     id: &'static str,
+    group: ToolGroup,
+    icon: IconName,
     name: &'static str,
     description: &'static str,
     regex_explanation: &'static str,
@@ -168,161 +224,235 @@ fn render_inline_code_markdown(text: &str, cx: &App) -> StyledText {
     StyledText::new(plain).with_highlights(highlights)
 }
 
-/// Renders the main tool permissions setup page showing a list of tools
+struct ToolSummary {
+    tool: &'static ToolInfo,
+    mode: ToolPermissionMode,
+    rule_count: usize,
+    invalid_count: usize,
+}
+
+impl ToolSummary {
+    fn new(tool: &'static ToolInfo, permissions: &ToolPermissions) -> Self {
+        let rules = permissions.tools.get(tool.id);
+        Self {
+            tool,
+            mode: rules
+                .and_then(|rules| rules.default)
+                .unwrap_or(permissions.default),
+            rule_count: rules.map_or(0, |rules| {
+                rules.always_allow.len() + rules.always_confirm.len() + rules.always_deny.len()
+            }),
+            invalid_count: rules.map_or(0, |rules| rules.invalid_patterns.len()),
+        }
+    }
+
+    fn filter(&self) -> Filter {
+        // The permission engine blocks a tool with an invalid pattern, regardless of its default.
+        if self.invalid_count > 0 {
+            Filter::Invalid
+        } else {
+            Filter::Permission(self.mode)
+        }
+    }
+
+    fn matches(&self, query: &CatalogQuery) -> bool {
+        query.includes(self.filter())
+            && query.matches(&[
+                self.tool.id,
+                self.tool.name,
+                ui::t(self.tool.name),
+                self.tool.description,
+                ui::t(self.tool.description),
+                self.tool.group.label(),
+                self.filter().label(),
+            ])
+    }
+}
+
 pub(crate) fn render_tool_permissions_setup_page(
     settings_window: &SettingsWindow,
     scroll_handle: &ScrollHandle,
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let tool_items: Vec<AnyElement> = TOOLS
+    let permissions = &AgentSettings::get_global(cx).tool_permissions;
+    let global_default = permissions.default;
+    let query = settings_window.catalog_query(cx);
+    let tools = TOOLS
         .iter()
-        .enumerate()
-        .map(|(i, tool)| render_tool_list_item(settings_window, tool, i, window, cx))
-        .collect();
-
-    let settings = AgentSettings::get_global(cx);
-    let global_default = settings.tool_permissions.default;
-
-    let scroll_step = px(40.);
+        .map(|tool| ToolSummary::new(tool, permissions))
+        .collect::<Vec<_>>();
+    let groups = [ToolGroup::Commands, ToolGroup::Files, ToolGroup::Network]
+        .into_iter()
+        .filter_map(|group| {
+            let rows = tools
+                .iter()
+                .filter(|summary| summary.tool.group == group && summary.matches(&query))
+                .map(|summary| render_tool_list_item(summary, scroll_handle, window, cx))
+                .collect::<Vec<_>>();
+            (!rows.is_empty()).then(|| catalog::group(group.label(), rows, cx))
+        })
+        .collect::<Vec<_>>();
 
     v_flex()
         .id("tool-permissions-page")
-        .on_action({
-            let scroll_handle = scroll_handle.clone();
-            move |_: &menu::SelectNext, window, cx| {
-                window.focus_next(cx);
-                let current_offset = scroll_handle.offset();
-                scroll_handle.set_offset(point(current_offset.x, current_offset.y - scroll_step));
-            }
-        })
-        .on_action({
-            let scroll_handle = scroll_handle.clone();
-            move |_: &menu::SelectPrevious, window, cx| {
-                window.focus_prev(cx);
-                let current_offset = scroll_handle.offset();
-                scroll_handle.set_offset(point(current_offset.x, current_offset.y + scroll_step));
-            }
-        })
         .min_w_0()
         .size_full()
-        .pt_2p5()
+        .gap_4()
         .px_8()
         .pb_16()
         .overflow_y_scroll()
         .track_scroll(scroll_handle)
-        .child(
-            Banner::new().child(
-                Label::new(ui::t(SETTINGS_DISCLAIMER))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .mt_0p5(),
-            ),
-        )
-        .child(
-            v_flex()
-                .child(render_global_default_mode_section(global_default))
-                .child(Divider::horizontal())
-                .children(tool_items.into_iter().enumerate().flat_map(|(i, item)| {
-                    let mut elements: Vec<AnyElement> = vec![item];
-                    if i + 1 < TOOLS.len() {
-                        elements.push(Divider::horizontal().into_any_element());
-                    }
-                    elements
-                })),
-        )
+        .child(render_global_default_mode_section(
+            global_default,
+            &tools,
+            cx,
+        ))
+        .when(groups.is_empty(), |this| {
+            this.child(catalog::no_matches(ui::t("No matching tools"), cx))
+        })
+        .children(groups)
         .into_any_element()
 }
 
+struct PermissionRowFocus {
+    handle: gpui::FocusHandle,
+    bounds: std::cell::Cell<Option<gpui::Bounds<Pixels>>>,
+    _subscription: gpui::Subscription,
+}
+
+impl PermissionRowFocus {
+    fn new(scroll: ScrollHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let handle = cx.focus_handle().tab_stop(true).tab_index(0);
+        // Descriptions wrap in narrow windows and filters can hide entire groups.
+        // Reveal the focused row by its measured bounds, not by a fixed line height.
+        let subscription = cx.on_focus(&handle, window, move |this, window, _| {
+            let Some(bounds) = this.bounds.get() else {
+                return;
+            };
+            let viewport = scroll.bounds();
+            let delta =
+                if bounds.top() < viewport.top() || bounds.size.height > viewport.size.height {
+                    viewport.top() - bounds.top()
+                } else if bounds.bottom() > viewport.bottom() {
+                    viewport.bottom() - bounds.bottom()
+                } else {
+                    return;
+                };
+            let offset = scroll.offset();
+            scroll.set_offset(point(offset.x, offset.y + delta));
+            window.refresh();
+        });
+        Self {
+            handle,
+            bounds: Default::default(),
+            _subscription: subscription,
+        }
+    }
+}
+
 fn render_tool_list_item(
-    _settings_window: &SettingsWindow,
-    tool: &'static ToolInfo,
-    tool_index: usize,
-    _window: &mut Window,
+    summary: &ToolSummary,
+    scroll_handle: &ScrollHandle,
+    window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let rules = get_tool_rules(tool.id, cx);
-    let rule_count =
-        rules.always_allow.len() + rules.always_deny.len() + rules.always_confirm.len();
-    let invalid_count = rules.invalid_patterns.len();
-
-    let rule_summary = if rule_count > 0 || invalid_count > 0 {
-        let mut parts = Vec::new();
-        if rule_count > 0 {
-            if rule_count == 1 {
-                parts.push(ui::t("1 rule").to_string());
-            } else {
-                parts.push(if ui::is_chinese() {
-                    format!("{rule_count} 条规则")
-                } else {
-                    format!("{} rules", rule_count)
-                });
-            }
-        }
-        if invalid_count > 0 {
-            parts.push(if ui::is_chinese() {
-                format!("{invalid_count} 条无效")
-            } else {
-                format!("{} invalid", invalid_count)
-            });
-        }
-        Some(parts.join(", "))
-    } else {
-        None
-    };
-
+    let tool = summary.tool;
     let render_fn = get_tool_render_fn(tool.id);
-
-    h_flex()
+    let mode = summary.filter();
+    let color = if summary.invalid_count > 0 {
+        Color::Error
+    } else {
+        verdict_color(summary.mode)
+    };
+    let count = summary.rule_count;
+    let invalid = summary.invalid_count;
+    let description = h_flex()
+        .min_w_0()
+        .flex_wrap()
+        .gap_1p5()
+        .child(
+            Label::new(ui::t(tool.description))
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+        )
+        .when(count > 0, |this| {
+            let label = if count == 1 {
+                ui::t("1 rule").to_string()
+            } else if ui::is_chinese() {
+                format!("{count} 条规则")
+            } else {
+                format!("{count} rules")
+            };
+            this.child(
+                Label::new(label)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+            )
+        })
+        .when(invalid > 0, |this| {
+            let label = if ui::is_chinese() {
+                format!("{invalid} 条无效")
+            } else {
+                format!("{invalid} invalid")
+            };
+            this.child(
+                Label::new(label)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Error),
+            )
+        });
+    let action_label = format!("{} {}", ui::t("Configure"), ui::t(tool.name));
+    let tint = match tool.group {
+        ToolGroup::Commands => Color::Accent,
+        ToolGroup::Files => Color::Custom(cx.theme().accents().color_for_index(4)),
+        ToolGroup::Network => Color::Info,
+    };
+    let focus =
+        window.use_keyed_state(format!("permission-focus-{}", tool.id), cx, |window, cx| {
+            PermissionRowFocus::new(scroll_handle.clone(), window, cx)
+        });
+    let row = catalog::row(
+        format!("configure-{}", tool.id),
+        catalog::icon_tile(Icon::new(tool.icon), tint, cx),
+        ui::t(tool.name),
+        description,
+        h_flex()
+            .gap_2()
+            .flex_none()
+            .child(catalog::badge(mode.label(), color, cx))
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            ),
+        cx,
+    )
+    .role(gpui::Role::Button)
+    .debug_selector(|| format!("configure-{}", tool.id))
+    .aria_label(format!("{action_label} · {}", mode.label()))
+    .tooltip(Tooltip::text(action_label))
+    .cursor_pointer()
+    .track_focus(&focus.read(cx).handle)
+    .focus_visible(|style| style.bg(cx.theme().colors().element_selected))
+    .on_click(cx.listener(move |this, _, window, cx| {
+        this.push_dynamic_sub_page(
+            tool.name,
+            "Tool Permissions",
+            None,
+            true,
+            render_fn,
+            window,
+            cx,
+        );
+    }));
+    div()
         .w_full()
         .min_w_0()
-        .py_3()
-        .justify_between()
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(Label::new(ui::t(tool.name)))
-                        .when_some(rule_summary, |this, summary| {
-                            this.child(
-                                Label::new(summary)
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                        }),
-                )
-                .child(
-                    Label::new(ui::t(tool.description))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                ),
-        )
-        .child({
-            let tool_name = tool.name;
-            Button::new(format!("configure-{}", tool.id), ui::t("Configure"))
-                .tab_index(tool_index as isize)
-                .style(ButtonStyle::OutlinedGhost)
-                .size(ButtonSize::Medium)
-                .end_icon(
-                    Icon::new(IconName::ChevronRight)
-                        .size(IconSize::Small)
-                        .color(Color::Muted),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.push_dynamic_sub_page(
-                        tool_name,
-                        "Tool Permissions",
-                        None,
-                        true,
-                        render_fn,
-                        window,
-                        cx,
-                    );
-                }))
+        .on_children_prepainted(move |bounds, _, cx| {
+            focus.read(cx).bounds.set(bounds.first().copied());
         })
+        .child(row)
         .into_any_element()
 }
 
@@ -341,6 +471,7 @@ fn get_tool_render_fn(
         "browser" => render_browser_tool_config,
         "ssh" => render_ssh_tool_config,
         "database" => render_database_tool_config,
+        "java_context" => render_java_context_config,
         "search_web" => render_web_search_tool_config,
         "skill" => render_skill_tool_config,
         _ => render_terminal_tool_config, // fallback
@@ -391,7 +522,9 @@ pub(crate) fn render_tool_config_page(
         .child(
             v_flex()
                 .min_w_0()
-                .child(Label::new(page_title).size(LabelSize::Large))
+                .child(h_flex().gap_2().mb_2()
+                    .child(catalog::icon_tile(Icon::new(tool.icon), Color::Accent, cx))
+                    .child(Label::new(page_title).size(LabelSize::Large).weight(gpui::FontWeight::MEDIUM)))
                 .child(
                     Label::new(ui::t(tool.regex_explanation))
                         .size(LabelSize::Small)
@@ -814,7 +947,7 @@ fn implied_mode_from_patterns(
     }
 }
 
-fn mode_display_label(mode: ToolPermissionMode) -> &'static str {
+pub(super) fn mode_display_label(mode: ToolPermissionMode) -> &'static str {
     match mode {
         ToolPermissionMode::Allow => "Allow",
         ToolPermissionMode::Deny => "Deny",
@@ -966,7 +1099,21 @@ fn render_rule_section(
 
     v_flex()
         .id(section_id)
-        .child(Label::new(title))
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Icon::new(mode_icon(rule_type))
+                        .size(IconSize::Medium)
+                        .color(verdict_color(rule_type)),
+                )
+                .child(Label::new(title).weight(gpui::FontWeight::MEDIUM))
+                .child(
+                    Label::new(patterns.len().to_string())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                ),
+        )
         .child(
             Label::new(description)
                 .size(LabelSize::Small)
@@ -1119,50 +1266,60 @@ fn render_add_pattern_input(
         .into_any_element()
 }
 
-fn render_global_default_mode_section(current_mode: ToolPermissionMode) -> AnyElement {
-    let mode_label = ui::t(mode_display_label(current_mode));
+fn mode_icon(mode: ToolPermissionMode) -> IconName {
+    match mode {
+        ToolPermissionMode::Confirm => IconName::AgentShield,
+        ToolPermissionMode::Allow => IconName::Check,
+        ToolPermissionMode::Deny => IconName::XCircle,
+    }
+}
 
-    h_flex()
-        .my_4()
-        .min_w_0()
-        .justify_between()
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .child(Label::new(ui::t("Default Permission")))
-                .child(
-                    Label::new(
-                        ui::t("Controls the default behavior for all tool actions. Per-tool rules and patterns can override this."),
-                    )
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-                ),
-        )
-        .child(
-            PopoverMenu::new("global-default-mode")
-                .trigger(
-                    Button::new("global-mode-trigger", mode_label)
-                        .tab_index(0_isize)
-                        .style(ButtonStyle::Outlined)
-                        .size(ButtonSize::Medium)
-                        .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small)),
-                )
-                .menu(move |window, cx| {
-                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                        menu.entry(ui::t("Confirm"), None, move |_, cx| {
-                            set_global_default_permission(ToolPermissionMode::Confirm, cx);
-                        })
-                        .entry(ui::t("Allow"), None, move |_, cx| {
-                            set_global_default_permission(ToolPermissionMode::Allow, cx);
-                        })
-                        .entry(ui::t("Deny"), None, move |_, cx| {
-                            set_global_default_permission(ToolPermissionMode::Deny, cx);
-                        })
-                    }))
-                })
-                .anchor(gpui::Anchor::TopRight),
-        )
+fn render_global_default_mode_section(
+    current_mode: ToolPermissionMode,
+    tools: &[ToolSummary],
+    cx: &App,
+) -> AnyElement {
+    let counts = [
+        (
+            Filter::Permission(ToolPermissionMode::Confirm),
+            Color::Warning,
+        ),
+        (
+            Filter::Permission(ToolPermissionMode::Allow),
+            Color::Success,
+        ),
+        (Filter::Permission(ToolPermissionMode::Deny), Color::Error),
+        (Filter::Invalid, Color::Error),
+    ]
+    .into_iter()
+    .filter_map(|(filter, color)| {
+        let count = tools.iter().filter(|tool| tool.filter() == filter).count();
+        (count > 0).then_some((filter, color, count))
+    })
+    .collect::<Vec<_>>();
+
+    catalog::panel(cx).p_3().gap_2()
+        .child(h_flex().min_w_0().gap_2().justify_between().flex_wrap()
+            .child(h_flex().gap_2()
+                .child(catalog::icon_tile(Icon::new(IconName::AgentShield), Color::Accent, cx))
+                .child(Label::new(ui::t("Default Permission")).weight(gpui::FontWeight::MEDIUM)))
+            .child(render_mode_picker(None, current_mode)))
+        .child(Label::new(ui::t("Controls the default behavior for all tool actions. Per-tool rules and patterns can override this."))
+            .size(LabelSize::Small).color(Color::Muted))
+        .child(Label::new(ui::t(SETTINGS_DISCLAIMER)).size(LabelSize::Small).color(Color::Muted))
+        .child(Divider::horizontal().color(ui::DividerColor::BorderFaded))
+        .child(h_flex().min_w_0().gap_3().flex_wrap()
+            .child(Label::new(ui::t("Tool defaults")).size(LabelSize::Small).color(Color::Muted))
+            .children(counts.iter().map(|(filter, color, count)| {
+                h_flex().gap_1()
+                    .child(div().size_1p5().rounded_full().bg(color.color(cx)))
+                    .child(Label::new(filter.label()).size(LabelSize::Small))
+                    .child(Label::new(count.to_string()).weight(gpui::FontWeight::MEDIUM).size(LabelSize::Small))
+            })))
+        .child(h_flex().w_full().gap_0p5()
+            .children(counts.iter().map(|(_, color, count)| {
+                div().h_1().rounded_full().flex_grow(*count as f32).bg(color.color(cx))
+            })))
         .into_any_element()
 }
 
@@ -1171,17 +1328,14 @@ fn render_default_mode_section(
     current_mode: ToolPermissionMode,
     _cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let mode_label = ui::t(mode_display_label(current_mode));
-
-    let tool_id_owned = tool_id.to_string();
-
     h_flex()
         .min_w_0()
+        .gap_2()
         .justify_between()
         .child(
             v_flex()
-                .w_full()
                 .min_w_0()
+                .flex_1()
                 .child(Label::new(ui::t("Default Action")))
                 .child(
                     Label::new(ui::t("Action to take when no patterns match."))
@@ -1189,36 +1343,60 @@ fn render_default_mode_section(
                         .color(Color::Muted),
                 ),
         )
-        .child(
-            PopoverMenu::new(format!("default-mode-{}", tool_id))
-                .trigger(
-                    Button::new(format!("mode-trigger-{}", tool_id), mode_label)
-                        .tab_index(0_isize)
-                        .style(ButtonStyle::Outlined)
-                        .size(ButtonSize::Medium)
-                        .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small)),
-                )
-                .menu(move |window, cx| {
-                    let tool_id = tool_id_owned.clone();
-                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                        let tool_id_confirm = tool_id.clone();
-                        let tool_id_allow = tool_id.clone();
-                        let tool_id_deny = tool_id;
-
-                        menu.entry(ui::t("Confirm"), None, move |_, cx| {
-                            set_default_mode(&tool_id_confirm, ToolPermissionMode::Confirm, cx);
-                        })
-                        .entry(ui::t("Allow"), None, move |_, cx| {
-                            set_default_mode(&tool_id_allow, ToolPermissionMode::Allow, cx);
-                        })
-                        .entry(ui::t("Deny"), None, move |_, cx| {
-                            set_default_mode(&tool_id_deny, ToolPermissionMode::Deny, cx);
-                        })
-                    }))
-                })
-                .anchor(gpui::Anchor::TopRight),
-        )
+        .child(render_mode_picker(Some(tool_id), current_mode))
         .into_any_element()
+}
+
+fn render_mode_picker(
+    tool_id: Option<&'static str>,
+    current_mode: ToolPermissionMode,
+) -> impl IntoElement {
+    let (menu_id, button_id) = match tool_id {
+        Some(id) => (format!("default-mode-{id}"), format!("mode-trigger-{id}")),
+        None => (
+            "global-default-mode".to_owned(),
+            "global-mode-trigger".to_owned(),
+        ),
+    };
+    PopoverMenu::new(menu_id)
+        .trigger(
+            Button::new(button_id, ui::t(mode_display_label(current_mode)))
+                .tab_index(0_isize)
+                .style(ButtonStyle::Outlined)
+                .size(ButtonSize::Medium)
+                .start_icon(
+                    Icon::new(mode_icon(current_mode))
+                        .size(IconSize::Small)
+                        .color(verdict_color(current_mode)),
+                )
+                .end_icon(
+                    Icon::new(IconName::ChevronDown)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                ),
+        )
+        .menu(move |window, cx| {
+            Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                for mode in [
+                    ToolPermissionMode::Confirm,
+                    ToolPermissionMode::Allow,
+                    ToolPermissionMode::Deny,
+                ] {
+                    menu = menu.item(
+                        ContextMenuEntry::new(ui::t(mode_display_label(mode)))
+                            .icon(mode_icon(mode))
+                            .icon_color(verdict_color(mode))
+                            .toggleable(IconPosition::End, mode == current_mode)
+                            .handler(move |_, cx| match tool_id {
+                                Some(id) => set_default_mode(id, mode, cx),
+                                None => set_global_default_permission(mode, cx),
+                            }),
+                    );
+                }
+                menu
+            }))
+        })
+        .anchor(gpui::Anchor::TopRight)
 }
 
 struct InvalidPatternView {
@@ -1436,6 +1614,7 @@ tool_config_page_fn!(render_create_directory_tool_config, "create_directory");
 tool_config_page_fn!(render_fetch_tool_config, "fetch");
 tool_config_page_fn!(render_browser_tool_config, "browser");
 tool_config_page_fn!(render_database_tool_config, "database");
+tool_config_page_fn!(render_java_context_config, "java_context");
 tool_config_page_fn!(render_ssh_tool_config, "ssh");
 tool_config_page_fn!(render_web_search_tool_config, "search_web");
 tool_config_page_fn!(render_skill_tool_config, "skill");
@@ -1443,6 +1622,42 @@ tool_config_page_fn!(render_skill_tool_config, "skill");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_filters_use_inherited_defaults_overrides_and_invalid_rule_priority() {
+        let tool = TOOLS
+            .iter()
+            .find(|tool| tool.id == "terminal")
+            .expect("terminal metadata");
+        let mut permissions = ToolPermissions::default();
+        let mut query = CatalogQuery {
+            filter: Filter::Permission(ToolPermissionMode::Confirm),
+            text: "term".into(),
+        };
+        assert!(ToolSummary::new(tool, &permissions).matches(&query));
+        permissions
+            .tools
+            .entry("terminal".into())
+            .or_default()
+            .default = Some(ToolPermissionMode::Allow);
+        assert!(!ToolSummary::new(tool, &permissions).matches(&query));
+        query.filter = Filter::Permission(ToolPermissionMode::Allow);
+        assert!(ToolSummary::new(tool, &permissions).matches(&query));
+        permissions
+            .tools
+            .entry("terminal".into())
+            .or_default()
+            .invalid_patterns
+            .push(agent_settings::InvalidRegexPattern {
+                pattern: "(".into(),
+                rule_type: "always_deny".into(),
+                error: "unclosed group".into(),
+            });
+        let blocked = ToolSummary::new(tool, &permissions);
+        assert!(!blocked.matches(&query));
+        query.filter = Filter::Invalid;
+        assert!(blocked.matches(&query));
+    }
 
     #[test]
     fn test_all_tools_are_in_tool_info_or_excluded() {

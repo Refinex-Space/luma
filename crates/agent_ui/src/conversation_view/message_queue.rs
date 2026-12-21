@@ -13,6 +13,8 @@ pub struct QueueEntry {
     /// instead of waiting for generation to fully complete. Only the front
     /// entry's value matters, since messages are delivered in FIFO order.
     pub steer: bool,
+    /// A missing receipt can also mean the runtime accepted this input before disconnecting.
+    pub requires_confirmation: bool,
     pub editor: Entity<MessageEditor>,
     pub _subscription: Subscription,
 }
@@ -33,6 +35,7 @@ pub struct MessageQueue {
     entries: VecDeque<QueueEntry>,
     processing_state: ProcessingState,
     can_fast_track: bool,
+    pending_steer: Option<QueueEntryId>,
     next_id: usize,
 }
 
@@ -42,6 +45,7 @@ impl Default for MessageQueue {
             entries: VecDeque::new(),
             processing_state: ProcessingState::AutoProcess,
             can_fast_track: false,
+            pending_steer: None,
             next_id: 0,
         }
     }
@@ -85,7 +89,40 @@ impl MessageQueue {
     }
 
     pub fn can_fast_track(&self) -> bool {
-        self.can_fast_track && !self.entries.is_empty()
+        self.can_fast_track
+            && self.pending_steer.is_none()
+            && self
+                .first()
+                .is_some_and(|entry| !entry.requires_confirmation)
+    }
+
+    pub fn pending_steer(&self) -> Option<QueueEntryId> {
+        self.pending_steer
+    }
+
+    pub fn begin_steering(&mut self, id: QueueEntryId) -> bool {
+        if self.pending_steer.is_some() || self.entry_by_id(id).is_none() {
+            return false;
+        }
+        self.pending_steer = Some(id);
+        self.can_fast_track = false;
+        true
+    }
+
+    pub fn finish_steering(&mut self, id: QueueEntryId, accepted: bool) -> Option<QueueEntry> {
+        if self.pending_steer != Some(id) {
+            return None;
+        }
+        self.pending_steer = None;
+        if accepted {
+            self.remove(id)
+        } else {
+            if let Some(entry) = self.entry_by_id_mut(id) {
+                entry.requires_confirmation = true;
+            }
+            self.pause();
+            None
+        }
     }
 
     pub fn entry_by_id(&self, id: QueueEntryId) -> Option<&QueueEntry> {
@@ -93,6 +130,9 @@ impl MessageQueue {
     }
 
     pub fn entry_by_id_mut(&mut self, id: QueueEntryId) -> Option<&mut QueueEntry> {
+        if self.pending_steer == Some(id) {
+            return None;
+        }
         self.entries.iter_mut().find(|entry| entry.id == id)
     }
 
@@ -114,6 +154,9 @@ impl MessageQueue {
     }
 
     pub fn remove(&mut self, id: QueueEntryId) -> Option<QueueEntry> {
+        if self.pending_steer == Some(id) {
+            return None;
+        }
         let index = self.entries.iter().position(|entry| entry.id == id)?;
         self.entries.remove(index)
     }
@@ -129,6 +172,9 @@ impl MessageQueue {
     }
 
     pub fn clear(&mut self) {
+        if self.pending_steer.is_some() {
+            return;
+        }
         self.entries.clear();
         self.can_fast_track = false;
     }
@@ -141,7 +187,7 @@ impl MessageQueue {
     /// the dispatch will cancel it, so we must absorb that cancellation's
     /// Stopped event to avoid double-sending the next entry.
     pub fn try_fast_track(&mut self, is_generating: bool) -> Option<QueueEntry> {
-        if !self.can_fast_track {
+        if !self.can_fast_track() {
             return None;
         }
         self.can_fast_track = false;
@@ -157,9 +203,13 @@ impl MessageQueue {
     /// Handles a generation Stopped event, returning the entry to auto-send,
     /// if any.
     pub fn auto_send_candidate(&self, is_first_editor_focused: bool) -> Option<&QueueEntry> {
-        if matches!(self.processing_state, ProcessingState::AutoProcess) && !is_first_editor_focused
+        if self.pending_steer.is_none()
+            && matches!(self.processing_state, ProcessingState::AutoProcess)
+            && !is_first_editor_focused
         {
-            self.entries.front()
+            self.entries
+                .front()
+                .filter(|entry| !entry.requires_confirmation)
         } else {
             None
         }
@@ -189,6 +239,9 @@ impl MessageQueue {
     /// flight, the dispatch will cancel it, so we must absorb that
     /// cancellation's Stopped event.
     pub fn send_now(&mut self, id: QueueEntryId, is_generating: bool) -> Option<QueueEntry> {
+        if self.pending_steer.is_some() {
+            return None;
+        }
         let entry = self.remove(id)?;
         if is_generating {
             self.processing_state = ProcessingState::AbsorbingCancel;

@@ -14,7 +14,7 @@ use theme_settings::ThemeSettings;
 use util::ResultExt;
 use workspace::{
     Workspace,
-    ui::{LabelLike, ListItem, ListItemSpacing, prelude::*},
+    ui::{self, LabelLike, ListItem, ListItemSpacing, prelude::*},
 };
 
 pub fn init(cx: &mut App) {
@@ -127,7 +127,25 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             let symbol = symbol.clone();
             let workspace = self.workspace.clone();
             cx.spawn_in(window, async move |_, cx| {
-                let buffer = buffer.await?;
+                let buffer = match buffer.await {
+                    Err(_) if matches!(symbol.path, SymbolLocation::JavaClass { .. }) => {
+                        workspace.update_in(cx, |workspace, _, cx| {
+                            workspace.show_toast(
+                                workspace::Toast::new(
+                                    workspace::notifications::NotificationId::unique::<
+                                        ProjectSymbolsDelegate,
+                                    >(),
+                                    ui::t(
+                                        "Could not open this class. Check its source attachment.",
+                                    ),
+                                ),
+                                cx,
+                            );
+                        })?;
+                        return Ok(());
+                    }
+                    result => result?,
+                };
                 workspace.update_in(cx, |workspace, window, cx| {
                     let position = buffer
                         .read(cx)
@@ -275,13 +293,14 @@ impl PickerDelegate for ProjectSymbolsDelegate {
                 }
                 path.display(path_style).into_owned().into()
             }
+            SymbolLocation::JavaClass { title, .. } => title.as_str().into(),
             SymbolLocation::OutsideProject {
                 abs_path,
                 signature: _,
             } => abs_path.to_string_lossy(),
         };
         let label = symbol.label.text.clone();
-        let line_number = symbol.range.start.0.row + 1;
+        let line_number = symbol.range.start.0.row.saturating_add(1);
         let path = path.into_owned();
 
         let settings = ThemeSettings::get_global(cx);
@@ -602,6 +621,102 @@ mod tests {
         symbols.update_in(cx, |p, window, cx| {
             assert!(p.delegate.render_match(0, false, window, cx).is_some());
         });
+    }
+
+    #[gpui::test]
+    async fn java_symbols_retain_library_handles_locally_and_require_trust(
+        cx: &mut TestAppContext,
+    ) {
+        use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+        init_test(cx);
+        cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({"Main.java":"", "classes.jar":"", "sources.jar":""}),
+        )
+        .await;
+        let project = Project::test_with_worktree_trust(fs, [path!("/dir").as_ref()], cx).await;
+        let (languages, store, tree) = project.read_with(cx, |project, cx| {
+            (
+                project.languages().clone(),
+                project.worktree_store(),
+                project.worktrees(cx).next().expect("tree").read(cx).id(),
+            )
+        });
+        let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust"));
+        let paths = || [PathTrust::Worktree(tree)].into_iter().collect();
+        trust.update(cx, |trusted, cx| trusted.trust(&store, paths(), cx));
+        languages.add(Arc::new(Language::new(
+            LanguageConfig {
+                name: "Java".into(),
+                matcher: Arc::new(LanguageMatcher {
+                    path_suffixes: vec!["java".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        )));
+        let mut servers = languages.register_fake_lsp(
+            "Java",
+            FakeLspAdapter {
+                name: "jdtls",
+                capabilities: lsp::ServerCapabilities {
+                    workspace_symbol_provider: Some(OneOf::Left(true)),
+                    ..Default::default()
+                },
+                initializer: Some(Box::new(|server| {
+                    server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(
+                        |_, _| async { Ok(Some(json!([]))) },
+                    );
+                })),
+                ..Default::default()
+            },
+        );
+        let _buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/dir/Main.java"), cx)
+            })
+            .await
+            .expect("open Java");
+        let server = servers.next().await.expect("JDT LS");
+        cx.executor().run_until_parked();
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+            let local = symbol("Factory", path!("/dir/Main.java"));
+            let mut library = local.clone();
+            library.location.uri = concat!(
+                "jdt://contents/classes.jar/demo/Factory.java?",
+                "=project/classes.jar%3Cdemo%28Factory.class"
+            )
+            .parse()
+            .expect("class handle");
+            let mut invalid = local.clone();
+            invalid.location.uri = "jdt://external/other.jar/demo/Factory.java?test"
+                .parse()
+                .expect("invalid handle");
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+                local, library, invalid,
+            ])))
+        });
+        let symbols = project
+            .update(cx, |project, cx| project.symbols("Factory", cx))
+            .await
+            .expect("project symbols");
+        assert_eq!(symbols.len(), 2);
+        let library = symbols.iter().find(|symbol| {
+            matches!(&symbol.path, SymbolLocation::JavaClass {title,..} if title == "Factory.java · classes.jar")
+        }).expect("library symbol");
+        trust.update(cx, |trusted, cx| {
+            trusted.restrict(store.downgrade(), paths(), cx)
+        });
+        assert!(
+            project
+                .update(cx, |project, cx| project
+                    .open_buffer_for_symbol(library, cx))
+                .await
+                .is_err()
+        );
     }
 
     fn init_test(cx: &mut TestAppContext) {

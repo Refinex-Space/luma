@@ -46,7 +46,7 @@ use crate::conversation_view::elicitation::{
 };
 use crate::message_editor::SessionCapabilities;
 use crate::system_notifications::NotificationTag;
-use crate::{AgentThreadSource, DEFAULT_THREAD_TITLE, resolve_agent_image};
+use crate::{AgentThreadSource, DEFAULT_THREAD_TITLE};
 use lru::LruCache;
 use rope::Point;
 use settings::{NotifyWhenAgentWaiting, Settings as _, SettingsStore};
@@ -207,25 +207,94 @@ pub fn share_browser_tab(
     agent::browser::share(&thread, handler, cx)
 }
 
+fn focus_browser_draft(
+    workspace: &Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<Entity<ConversationView>> {
+    let conversation = browser_conversation(workspace, cx)?;
+    conversation.read(cx).browser_thread(workspace, cx)?;
+    if !workspace.read(cx).agent_conversation_visible() {
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.focus_panel::<AgentPanel>(window, cx)
+            })
+            .context(ui::t(
+                "Open an editable Agent conversation in this trusted local workspace.",
+            ))?;
+    }
+    anyhow::ensure!(
+        browser_conversation(workspace, cx)? == conversation,
+        ui::t("Open an editable Agent conversation in this trusted local workspace.")
+    );
+    Ok(conversation)
+}
+
+fn browser_image_editor(workspace: &Entity<Workspace>, cx: &App) -> Result<Entity<MessageEditor>> {
+    let conversation = browser_conversation(workspace, cx)?;
+    let view = conversation.read(cx);
+    let thread = view.browser_thread(workspace, cx)?;
+    anyhow::ensure!(
+        thread
+            .read(cx)
+            .session_capabilities
+            .read()
+            .supports_images(),
+        "{}",
+        crate::mention_set::unsupported_image_message()
+    );
+    view.browser_draft_editor(workspace, cx)
+}
+
+/// Capture the editor identity before requesting pixels from the browser process.
+pub fn browser_image_target(workspace: &Entity<Workspace>, cx: &App) -> Result<gpui::EntityId> {
+    Ok(browser_image_editor(workspace, cx)?.entity_id())
+}
+
+/// Adds an explicit user capture without reading the clipboard or submitting a message.
+pub fn append_browser_image(
+    workspace: &Entity<Workspace>,
+    target: gpui::EntityId,
+    base64_png: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<()> {
+    use base64::Engine as _;
+    let changed = ui::t("Browser tab or conversation changed. Capture the page again.");
+    let invalid = ui::t("Cannot capture this page.");
+    anyhow::ensure!(browser_image_target(workspace, cx)? == target, changed);
+    anyhow::ensure!(base64_png.len() <= 6 * 1024 * 1024, invalid);
+    let bytes = base64::prelude::BASE64_STANDARD
+        .decode(base64_png)
+        .map_err(|_| anyhow::anyhow!(invalid))?;
+    let (width, height) =
+        image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
+            .into_dimensions()
+            .map_err(|_| anyhow::anyhow!(invalid))?;
+    anyhow::ensure!(
+        (1..=2048).contains(&width) && (1..=2048).contains(&height),
+        invalid
+    );
+    focus_browser_draft(workspace, window, cx)?;
+    let editor = browser_image_editor(workspace, cx)?;
+    anyhow::ensure!(editor.entity_id() == target, changed);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes);
+    editor.update(cx, |editor, cx| {
+        let end = editor.editor().read(cx).buffer().read(cx).len(cx).0;
+        editor.set_cursor_offset(end, window, cx);
+        editor.paste_item(&ClipboardItem::new_image(&image), window, cx);
+    });
+    editor.focus_handle(cx).focus(window, cx);
+    Ok(())
+}
+
 pub fn append_browser_context(
     workspace: &Entity<Workspace>,
     context: &str,
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
-    let conversation = browser_conversation(workspace, cx)?;
-    conversation.read(cx).browser_thread(workspace, cx)?;
-    workspace
-        .update(cx, |workspace, cx| {
-            workspace.focus_panel::<AgentPanel>(window, cx)
-        })
-        .context(ui::t(
-            "Open an editable Agent conversation in this trusted local workspace.",
-        ))?;
-    anyhow::ensure!(
-        browser_conversation(workspace, cx)? == conversation,
-        ui::t("Open an editable Agent conversation in this trusted local workspace.")
-    );
+    let conversation = focus_browser_draft(workspace, window, cx)?;
     conversation.update(cx, |view, cx| {
         view.append_browser_draft(workspace, context, window, cx)
     })
@@ -233,10 +302,12 @@ pub fn append_browser_context(
 
 mod agent_workspace;
 pub(crate) mod elicitation;
+mod images;
 mod message_queue;
 mod subagent_card;
 mod thread_search_bar;
 mod thread_view;
+pub(crate) use images::expandable_image;
 pub use message_queue::*;
 pub use thread_view::*;
 
@@ -453,6 +524,18 @@ impl Conversation {
         for request in thread_state.pending_permission_requests() {
             self.add_permission_request(&session_id, &request.id);
         }
+        for entry in thread_state.entries() {
+            if let AgentThreadEntry::Elicitation(id) = entry
+                && thread_state.elicitation(id).is_some_and(|(_, item)| {
+                    matches!(item.status, ElicitationStatus::Pending { .. })
+                })
+            {
+                self.elicitation_requests
+                    .entry(session_id.clone())
+                    .or_default()
+                    .push(id.clone());
+            }
+        }
 
         let subscription = cx.subscribe(&thread, {
             let session_id = session_id.clone();
@@ -630,6 +713,41 @@ impl Conversation {
                 self.pending_permission_request_for_session(session_id, cx)?,
             ))
         })
+    }
+
+    fn waiting_status(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cx: &App,
+    ) -> Option<ui::AgentThreadStatus> {
+        // An unanswered question must not hide a permission decision in another
+        // entry or subagent in the same conversation.
+        if self.pending_permission_request(session_id, cx).is_some() {
+            return Some(ui::AgentThreadStatus::WaitingForConfirmation);
+        }
+        for (id, requests) in &self.elicitation_requests {
+            let Some(thread) = self.threads.get(id) else {
+                continue;
+            };
+            let thread = thread.read(cx);
+            for request in requests {
+                if let Some((_, elicitation)) = thread.elicitation(request)
+                    && matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                {
+                    return Some(
+                        if agent_servers::NativeProvider::from_id(&thread.connection().agent_id())
+                            .is_some()
+                            && elicitation::is_native_form(elicitation)
+                        {
+                            ui::AgentThreadStatus::WaitingForInput
+                        } else {
+                            ui::AgentThreadStatus::WaitingForConfirmation
+                        },
+                    );
+                }
+            }
+        }
+        None
     }
 
     pub fn pending_tool_call<'a>(
@@ -967,12 +1085,13 @@ pub struct ConversationView {
     created_here: bool,
     server_state: ServerState,
     local_draft: Option<Entity<MessageEditor>>,
+    local_draft_dirs: Option<PathList>,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
     pending_selections: Vec<PendingSelection>,
     focus_handle: FocusHandle,
     notification_tag: Option<NotificationTag>,
-    notification_for_action: bool,
+    notification_for_action: Option<SharedString>,
     notification_subscriptions: Vec<Subscription>,
     auth_task: Option<Task<()>>,
     loading_status: Option<SharedString>,
@@ -983,6 +1102,7 @@ pub struct ConversationView {
     /// Cache + worktree snapshot for resolving paths in markdown code spans.
     /// Shared with the child [`ThreadView`] when one is constructed.
     pub(crate) code_span_resolver: AgentCodeSpanResolver,
+    images: images::ImageCache,
     request_elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -998,15 +1118,20 @@ pub struct ExternalDatabaseDraft {
 
 impl ConversationView {
     fn agent_display_name(&self, connection: &dyn AgentConnection, cx: &App) -> SharedString {
+        if let Agent::NativeRuntime(provider) = self.agent_key() {
+            return provider.label().into();
+        }
         let id = self.agent.agent_id();
         if id == *agent::ZED_AGENT_ID {
             return agent::NATIVE_AGENT_NAME.into();
         }
-        self.agent_server_store
+        let name = self
+            .agent_server_store
             .read(cx)
             .agent_display_name(&id)
             .or_else(|| connection.agent_display_name().map(SharedString::from))
-            .unwrap_or(id.0)
+            .unwrap_or(id.0);
+        Agent::external_label(name)
     }
 
     pub fn has_auth_methods(&self) -> bool {
@@ -1057,17 +1182,14 @@ impl ConversationView {
     }
 
     pub fn root_thread_is_waiting_for_input(&self, cx: &App) -> bool {
-        let Some(root_thread) = self.root_thread_view() else {
-            return false;
-        };
-        let root_session_id = root_thread.read(cx).thread.read(cx).session_id().clone();
-        self.as_connected().is_some_and(|connected| {
-            let conversation = connected.conversation.read(cx);
-            conversation
-                .pending_tool_call(&root_session_id, cx)
-                .is_some()
-                || !conversation.elicitation_requests.is_empty()
-        })
+        self.root_thread_waiting_status(cx).is_some()
+    }
+
+    pub fn root_thread_waiting_status(&self, cx: &App) -> Option<ui::AgentThreadStatus> {
+        self.as_connected()?
+            .conversation
+            .read(cx)
+            .waiting_status(self.root_session_id.as_ref()?, cx)
     }
 
     pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
@@ -1313,14 +1435,16 @@ impl ConversationView {
         let thread_id = thread_id.unwrap_or_else(ThreadId::new);
 
         // Opening a workspace must not launch the last selected external server.
-        let local_draft = (source == AgentThreadSource::AgentWorkspace
-            && !connection_key.is_native()
+        let handoff = source == AgentThreadSource::Handoff;
+        let local_draft = (!connection_key.is_native()
             && resume_session_id.is_none()
-            && initial_content.is_none()
-            && connection_store.read(cx).entry(&connection_key).is_none())
+            && (handoff
+                || (source == AgentThreadSource::AgentWorkspace
+                    && initial_content.is_none()
+                    && connection_store.read(cx).entry(&connection_key).is_none())))
         .then(|| {
             cx.new(|cx| {
-                MessageEditor::new(
+                let mut editor = MessageEditor::new(
                     workspace.clone(),
                     project.downgrade(),
                     None,
@@ -1335,7 +1459,15 @@ impl ConversationView {
                     },
                     window,
                     cx,
-                )
+                );
+                if let Some(AgentInitialContent::ContentBlock {
+                    blocks,
+                    auto_submit: false,
+                }) = &initial_content
+                {
+                    editor.set_message(blocks.clone(), window, cx);
+                }
+                editor
             })
         });
 
@@ -1350,6 +1482,7 @@ impl ConversationView {
             thread_id,
             root_session_id: resume_session_id.clone(),
             created_here: resume_session_id.is_none(),
+            local_draft_dirs: local_draft.as_ref().and(work_dirs.clone()),
             server_state: if local_draft.is_some() {
                 ServerState::LocalDraft
             } else {
@@ -1373,13 +1506,14 @@ impl ConversationView {
             saved_submissions: Vec::new(),
             pending_selections: Vec::new(),
             notification_tag: None,
-            notification_for_action: false,
+            notification_for_action: None,
             notification_subscriptions: Vec::new(),
             auth_task: None,
             loading_status: None,
             last_theme_id: Some(cx.theme().id.clone()),
             draft_prompt_persist_task: None,
             code_span_resolver,
+            images: images::ImageCache::default(),
             request_elicitation_form_states: HashMap::default(),
             _subscriptions: subscriptions,
             focus_handle: cx.focus_handle(),
@@ -1512,7 +1646,11 @@ impl ConversationView {
                         Some((Some(entry.folder_paths().clone()), entry.title()))
                     })
                     .unwrap_or((None, None));
-                (session_id, work_dirs, title)
+                (
+                    session_id,
+                    work_dirs.or_else(|| self.local_draft_dirs.clone()),
+                    title,
+                )
             });
 
         self.clear_resolved_request_elicitations(cx);
@@ -1704,10 +1842,54 @@ impl ConversationView {
                 Ok(thread) => Ok(thread),
             };
 
+            if let Ok(thread) = &result
+                && resume_session_id.is_some()
+                && connection.agent_id().as_ref() == agent_servers::CODEX_ID
+            {
+                use gpui::FutureExt as _;
+
+                // Resolve the advisory before building the picker or restoring queued input.
+                let restore = cx
+                    .update(|_, cx| {
+                        let state = thread.read(cx);
+                        if state.notices().is_empty()
+                            || state.parent_session_id().is_some()
+                            || state.status() != ThreadStatus::Idle
+                            || state.is_waiting_for_confirmation()
+                        {
+                            return None;
+                        }
+                        let config = connection.session_config_options(state.session_id(), cx)?;
+                        let notices = state.notices().to_vec();
+                        crate::config_options::restore_codex_model(
+                            connection.agent_id().as_ref(),
+                            &notices,
+                            config.as_ref(),
+                            cx,
+                        )
+                    })
+                    .log_err()
+                    .flatten();
+                if let Some(restore) = restore
+                    && let Ok(Some(id)) = restore
+                        .with_timeout(Duration::from_secs(3), cx.background_executor())
+                        .await
+                {
+                    thread.update(cx, |thread, cx| thread.dismiss_notice(id, cx));
+                }
+            }
+
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(thread) => {
                         if let Some(recovery) = &this.recovery {
+                            if !recovery.accepts(thread.read(cx)) {
+                                this.handle_load_error(
+                                    LoadError::Other(ui::t("The agent could not restore this session. Retry or start a new thread.").into()),
+                                    window, cx,
+                                );
+                                return;
+                            }
                             thread.update(cx, |thread, cx| {
                                 thread.set_draft_prompt(Some(recovery.draft.clone()), cx);
                             });
@@ -2072,18 +2254,21 @@ impl ConversationView {
         let agent_display_name = self.agent_display_name(connection.as_ref(), cx);
 
         let agent_icon = self.agent.logo();
-        let agent_icon_from_external_svg = self
-            .agent_server_store
-            .read(cx)
-            .agent_icon(&self.agent.agent_id())
-            .or_else(|| {
-                project::AgentRegistryStore::try_global(cx).and_then(|store| {
-                    store
-                        .read(cx)
-                        .agent(&self.agent.agent_id())
-                        .and_then(|a| a.icon_path().cloned())
+        let agent_icon_from_external_svg = if matches!(self.agent_key(), Agent::NativeRuntime(_)) {
+            None
+        } else {
+            self.agent_server_store
+                .read(cx)
+                .agent_icon(&self.agent.agent_id())
+                .or_else(|| {
+                    project::AgentRegistryStore::try_global(cx).and_then(|store| {
+                        store
+                            .read(cx)
+                            .agent(&self.agent.agent_id())
+                            .and_then(|a| a.icon_path().cloned())
+                    })
                 })
-            });
+        };
 
         let weak = cx.weak_entity();
         cx.new(|cx| {
@@ -2205,7 +2390,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         // Reattachment after observation loss must not reuse the cached, closed connection.
-        if self.recovery.is_some() {
+        if self.recovery.is_some() || matches!(self.agent_key(), Agent::NativeRuntime(_)) {
             return;
         }
         // If we're in a LoadError state OR have a thread_error set (which can happen
@@ -2256,6 +2441,11 @@ impl ConversationView {
                 .loading_status
                 .clone()
                 .unwrap_or_else(|| ui::t("Loading…").into()),
+            ServerState::LoadError { .. }
+                if matches!(self.agent_key(), Agent::NativeRuntime(_)) =>
+            {
+                self.agent_key().label()
+            }
             ServerState::LoadError { error, .. } => match error {
                 LoadError::Unsupported { .. } => {
                     format!("Upgrade {}", self.agent.agent_id()).into()
@@ -2425,6 +2615,34 @@ impl ConversationView {
             // The parent's card and permission rows read the association; the notify below
             // redraws them.
             AcpThreadEvent::SubagentAssociationUpdated => {}
+            AcpThreadEvent::ToolAuthorizationRequested(_)
+            | AcpThreadEvent::ToolAuthorizationReceived(_)
+            | AcpThreadEvent::ElicitationRequested(_)
+            | AcpThreadEvent::ElicitationResponded(_)
+                if agent_servers::NativeProvider::from_id(
+                    &thread.read(cx).connection().agent_id(),
+                )
+                .is_some() =>
+            {
+                let waiting = self.root_thread_waiting_status(cx);
+                let caption = match waiting {
+                    Some(ui::AgentThreadStatus::WaitingForInput) => {
+                        Some(ui::t("Waiting for input"))
+                    }
+                    Some(ui::AgentThreadStatus::WaitingForConfirmation) => {
+                        Some(ui::t("Waiting for tool confirmation"))
+                    }
+                    _ => None,
+                };
+                if self.notification_for_action.as_deref() != caption {
+                    if self.notification_for_action.is_some() {
+                        self.dismiss_notifications(cx);
+                    }
+                    if let Some(caption) = caption {
+                        self.notify_for_action(caption, window, cx);
+                    }
+                }
+            }
             AcpThreadEvent::ToolAuthorizationRequested(_) => {
                 self.notify_for_action(ui::t("Waiting for tool confirmation"), window, cx);
             }
@@ -3206,8 +3424,9 @@ impl ConversationView {
         let id = self.thread_id;
         let owner = self.root_thread(cx)?.downgrade();
         Some(ContextMenuEntry::new(ui::t("Close Thread"))
+            .icon(IconName::Close)
             .disabled(self.as_connected()?.closing)
-            .documentation_aside(crate::ui::documentation_aside_side(cx), |_| {
+            .documentation_aside(ui::DocumentationSide::Right, |_| {
                 Label::new(ui::t("Keeps the thread in history. The agent may stop background terminals for this thread."))
                     .into_any_element()
             })
@@ -3422,7 +3641,9 @@ impl ConversationView {
             {
                 self.request_elicitation_form_states.insert(
                     id,
-                    ElicitationFormState::with_v1_string_patterns(&schema, patterns, window, cx),
+                    ElicitationFormState::with_v1_string_patterns(
+                        &schema, patterns, false, window, cx,
+                    ),
                 );
             } else if !is_pending {
                 self.request_elicitation_form_states.remove(&id);
@@ -3887,14 +4108,15 @@ impl ConversationView {
         &self,
         markdown: Entity<Markdown>,
         style: MarkdownStyle,
-        cx: &App,
+        _cx: &App,
     ) -> MarkdownElement {
         render_agent_markdown(
             markdown,
             style,
             &self.workspace,
             &self.code_span_resolver,
-            cx,
+            &self.images,
+            None,
         )
     }
 
@@ -3916,9 +4138,10 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let had_notification = self.notification_tag.is_some();
-        self.notify_with_sound(caption, window, cx);
+        let caption = caption.into();
+        self.notify_with_sound(caption.clone(), window, cx);
         if !had_notification && self.notification_tag.is_some() {
-            self.notification_for_action = true;
+            self.notification_for_action = Some(caption);
         }
     }
 
@@ -4005,7 +4228,7 @@ impl ConversationView {
 
         let title = root_title
             .clone()
-            .unwrap_or_else(|| self.agent.agent_id().0);
+            .unwrap_or_else(|| self.agent_key().label());
 
         if settings.notify_when_agent_waiting != NotifyWhenAgentWaiting::Never {
             window.request_attention();
@@ -4042,7 +4265,7 @@ impl ConversationView {
         // until the agent reports progress.
         if !matches!(root_state, Some((ForegroundActivity::Running, _)))
             && !(request_resolved
-                && self.notification_for_action
+                && self.notification_for_action.is_some()
                 && matches!(
                     root_state,
                     Some((ForegroundActivity::Idle, _))
@@ -4175,7 +4398,7 @@ impl ConversationView {
         let Some(tag) = self.notification_tag.take() else {
             return false;
         };
-        self.notification_for_action = false;
+        self.notification_for_action = None;
         super::system_notifications::dismiss(cx, &tag);
         self.notification_subscriptions.clear();
         true
@@ -4283,13 +4506,11 @@ impl ConversationView {
             .context(unavailable)
     }
 
-    fn append_browser_draft(
+    fn browser_draft_editor(
         &self,
         workspace: &Entity<Workspace>,
-        context: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Result<()> {
+        cx: &App,
+    ) -> Result<Entity<MessageEditor>> {
         let thread = self.browser_thread(workspace, cx)?;
         let thread = thread.read(cx);
         let editor = thread.message_editor.clone();
@@ -4301,6 +4522,17 @@ impl ConversationView {
                 && !editor.read(cx).editor().read(cx).read_only(cx),
             ui::t("Open an editable Agent conversation in this trusted local workspace.")
         );
+        Ok(editor)
+    }
+
+    fn append_browser_draft(
+        &self,
+        workspace: &Entity<Workspace>,
+        context: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        let editor = self.browser_draft_editor(workspace, cx)?;
         let invalid = ui::t("Browser context is empty or too large. Select fewer items.");
         anyhow::ensure!(context.len() <= 64 * 1024, invalid);
         let context = crate::ExternalSourcePrompt::new(context.trim()).context(invalid)?;
@@ -4476,7 +4708,7 @@ impl ConversationView {
                 .unwrap_or_else(|| SharedString::from("The model"))
         } else {
             // ACP agent - use the agent name (e.g., "Claude Agent", "Gemini CLI")
-            self.agent.agent_id().0
+            self.agent_key().label()
         }
     }
 
@@ -4744,7 +4976,9 @@ impl Render for ConversationView {
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .when(agent_workspace, |this| {
-                this.max_w(px(796.)).mx_auto().px_4().pb_2().bg(cx.theme().colors().editor_background)
+                this.when(!active_thread_renders_request_elicitations, |this| {
+                    this.px_1().pb_3().when(self.active_thread().is_none(), |this| this.max_w(px(796.)).mx_auto())
+                }).bg(cx.theme().colors().editor_background)
             })
             .child(v_flex().flex_1().min_h_0().child(content))
             .when(self.has_saved_input(), |this| {
@@ -4800,10 +5034,10 @@ fn render_agent_markdown(
     style: MarkdownStyle,
     workspace: &WeakEntity<Workspace>,
     code_span_resolver: &AgentCodeSpanResolver,
-    cx: &App,
+    images: &images::ImageCache,
+    reply_index: Option<usize>,
 ) -> MarkdownElement {
     let workspace = workspace.clone();
-    let worktree_roots = code_span_resolver.worktree_roots(cx);
     let resolver = code_span_resolver.clone();
     MarkdownElement::new(markdown, style)
         .code_block_renderer(markdown::CodeBlockRenderer::Default {
@@ -4811,7 +5045,13 @@ fn render_agent_markdown(
             wrap_button_visibility: markdown::WrapButtonVisibility::VisibleOnHover,
             border: false,
         })
-        .image_resolver(move |dest_url, _cx| resolve_agent_image(dest_url, &worktree_roots))
+        .image_renderer(images.renderer(&workspace, reply_index))
+        .on_image_click({
+            let workspace = workspace.clone();
+            move |source, title, window, cx| {
+                workspace::ImageInspector::open(&workspace, source, title, window, cx);
+            }
+        })
         .on_url_click(move |text, window, cx| {
             thread_view::open_link(text, &workspace, window, cx);
         })
@@ -4848,22 +5088,6 @@ impl AgentCodeSpanResolver {
 
     pub(crate) fn clear_cache(&self) {
         self.inner.cache.lock().clear();
-    }
-
-    /// Absolute paths of every current worktree.
-    /// Used by the markdown image resolver, which needs the same set of roots.
-    fn worktree_roots(&self, cx: &App) -> Vec<PathBuf> {
-        self.inner
-            .project
-            .upgrade()
-            .map(|project| {
-                project
-                    .read(cx)
-                    .visible_worktrees(cx)
-                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     fn try_resolve(&self, text: &str, cx: &App) -> Option<SharedString> {
@@ -6611,6 +6835,159 @@ pub(crate) mod tests {
         }
     }
 
+    #[derive(Clone, Default)]
+    struct SteeringConnection {
+        turn: Arc<Mutex<Option<futures::channel::oneshot::Sender<()>>>>,
+        receipt: Arc<Mutex<Option<futures::channel::oneshot::Sender<Result<()>>>>>,
+    }
+
+    impl AgentConnection for SteeringConnection {
+        fn agent_id(&self) -> AgentId {
+            "steering".into()
+        }
+        fn telemetry_id(&self) -> SharedString {
+            "steering".into()
+        }
+        fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+            self
+        }
+        fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
+            &[]
+        }
+        fn authenticate(&self, _: acp_v2::AuthMethodId, _: &mut App) -> Task<Result<()>> {
+            Task::ready(Ok(()))
+        }
+        fn new_session(
+            self: Rc<Self>,
+            project: Entity<Project>,
+            _: PathList,
+            cx: &mut App,
+        ) -> Task<Result<Entity<AcpThread>>> {
+            Task::ready(Ok(build_test_thread(
+                self,
+                project,
+                "Steering",
+                acp_v2::SessionId::new("steering"),
+                cx,
+            )))
+        }
+        fn prompt(
+            &self,
+            request: acp_v2::PromptRequest,
+            cx: &mut App,
+        ) -> Task<Result<acp_v1::PromptResponse>> {
+            assert_eq!(
+                request.prompt,
+                vec![acp_v2::ContentBlock::from("start")],
+                "queued messages must not be submitted twice"
+            );
+            let (send, receive) = futures::channel::oneshot::channel();
+            assert!(self.turn.lock().replace(send).is_none());
+            cx.foreground_executor().spawn(async move {
+                receive.await?;
+                Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn))
+            })
+        }
+        fn supports_steering(&self, id: &acp_v2::SessionId) -> bool {
+            id.0.as_ref() == "steering"
+        }
+        fn steer(&self, request: acp_v2::PromptRequest, cx: &mut App) -> Task<Result<()>> {
+            assert_eq!(request.session_id.0.as_ref(), "steering");
+            assert_eq!(
+                request.prompt,
+                vec![acp_v2::ContentBlock::from("follow-up")]
+            );
+            let (send, receive) = futures::channel::oneshot::channel();
+            assert!(
+                self.receipt.lock().replace(send).is_none(),
+                "duplicate steering request"
+            );
+            cx.foreground_executor()
+                .spawn(async move { receive.await? })
+        }
+        fn cancel(&self, _: &acp_v2::SessionId, _: &mut App) -> Result<()> {
+            panic!("steering must keep the current turn running")
+        }
+    }
+
+    #[gpui::test]
+    async fn test_runtime_steering_waits_for_receipt_across_idle(cx: &mut TestAppContext) {
+        init_test(cx);
+        for accepted in [false, true] {
+            let connection = SteeringConnection::default();
+            let (conversation, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            add_to_workspace(conversation.clone(), cx);
+            let view = active_thread(&conversation, cx);
+            view.update_in(cx, |view, window, cx| {
+                view.message_editor
+                    .update(cx, |editor, cx| editor.set_text("start", window, cx));
+                view.send(window, cx);
+            });
+            cx.run_until_parked();
+            let id = view.update_in(cx, |view, window, cx| {
+                view.add_to_queue(vec!["follow-up".into()], vec![], window, cx);
+                let id = view.message_queue.first_id().expect("queued follow-up");
+                view.send_queued_message_now(id, window, cx);
+                view.send_queued_message_now(id, window, cx);
+                assert!(view.remove_from_queue(id, cx).is_none());
+                assert_eq!(view.message_queue.pending_steer(), Some(id));
+                id
+            });
+            connection
+                .turn
+                .lock()
+                .take()
+                .expect("running turn")
+                .send(())
+                .expect("finish turn");
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.message_queue.first_id(), Some(id))
+            });
+            let sidebar_queue = Rc::new(RefCell::new(None));
+            let _subscription = cx.update(|_, cx| {
+                let sidebar_queue = sidebar_queue.clone();
+                cx.observe(&conversation, move |conversation, cx| {
+                    *sidebar_queue.borrow_mut() = conversation
+                        .read(cx)
+                        .root_thread_view()
+                        .map(|view| view.read(cx).has_queued_messages());
+                })
+            });
+            let result = if accepted {
+                Ok(())
+            } else {
+                Err(anyhow!("missing receipt"))
+            };
+            connection
+                .receipt
+                .lock()
+                .take()
+                .expect("receipt")
+                .send(result)
+                .expect("deliver receipt");
+            cx.run_until_parked();
+            if accepted {
+                assert_eq!(
+                    *sidebar_queue.borrow(),
+                    Some(false),
+                    "notify the sidebar after steering"
+                );
+            }
+            view.update(cx, |view, _| {
+                assert_eq!(view.message_queue.pending_steer(), None);
+                assert_eq!(view.message_queue.is_empty(), accepted);
+                if !accepted {
+                    assert!(view.thread_error.is_some());
+                    view.message_queue.resume();
+                    assert!(view.message_queue.on_generation_stopped(false).is_none());
+                    assert_eq!(view.message_queue.first_id(), Some(id));
+                }
+            });
+        }
+    }
+
     #[gpui::test]
     async fn test_queued_message_steer_defaults_off_and_toggles(cx: &mut TestAppContext) {
         init_test(cx);
@@ -6807,7 +7184,7 @@ pub(crate) mod tests {
             editor.set_text("manual", window, cx);
         });
         cx.run_until_parked();
-        let button = cx.debug_bounds("ICON-Send").expect("manual send button");
+        let button = cx.debug_bounds("agent-submit").expect("manual send button");
         cx.simulate_click(button.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         assert_eq!(
@@ -7284,6 +7661,79 @@ pub(crate) mod tests {
             assert!(!view.has_saved_input());
         });
         assert!(connection.take_receipt_prompt().is_none());
+    }
+
+    #[gpui::test]
+    async fn native_completion_reconnect_keeps_draft_and_unconfirmed_steering(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        for steering in [false, true] {
+            let connection = StubAgentConnection::new()
+                .with_agent_id(agent_servers::NativeProvider::Codex.id())
+                .with_supports_load_session(true);
+            let (view, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            add_to_workspace_with_size(view.clone(), true, cx);
+            let original = active_thread(&view, cx);
+            let old_thread = original.read_with(cx, |thread, _| thread.thread.clone());
+            let id = old_thread.read_with(cx, |thread, _| thread.session_id().clone());
+            original.update_in(cx, |thread, window, cx| {
+                assert!(!thread.thread.read(cx).uses_reported_activity());
+                thread
+                    .message_editor
+                    .update(cx, |editor, cx| editor.set_text("draft", window, cx));
+                if steering {
+                    thread.add_to_queue(vec!["unconfirmed".into()], vec![], window, cx);
+                    let id = thread.message_queue.first_id().expect("queued input");
+                    assert!(thread.message_queue.begin_steering(id));
+                }
+            });
+            old_thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                let recovery = view.recovery.as_ref().expect("disconnected native session");
+                assert!(!recovery.recreate_draft);
+                assert!(recovery.has_input());
+                assert_eq!(recovery.session_id, id);
+            });
+            connection.set_next_load_error(anyhow!("transient failure"));
+            view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
+            cx.run_until_parked();
+            assert!(view.read_with(cx, |view, _| view.has_saved_input()));
+            view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
+            cx.run_until_parked();
+            let current = active_thread(&view, cx);
+            assert_ne!(current, original);
+            old_thread.update(cx, |_, cx| cx.emit(AcpThreadEvent::ConnectionLost));
+            cx.run_until_parked();
+            assert_eq!(active_thread(&view, cx), current);
+            current.update_in(cx, |thread, window, cx| {
+                assert_eq!(thread.thread.read(cx).session_id(), &id);
+                assert_eq!(thread.message_editor.read(cx).text(cx), "draft");
+                assert!(
+                    !thread
+                        .message_editor
+                        .read(cx)
+                        .editor()
+                        .read(cx)
+                        .read_only(cx)
+                );
+                if steering {
+                    let queued = thread.message_queue.first().expect("restored queue");
+                    assert!(queued.requires_confirmation);
+                    assert_eq!(
+                        queued.content,
+                        vec![acp_v2::ContentBlock::from("unconfirmed")]
+                    );
+                    thread.message_queue.resume();
+                    assert!(
+                        !thread.send_queued_message_after_generation_stopped(false, window, cx)
+                    );
+                }
+                assert!(thread.thread.read(cx).latest_submission_id().is_none());
+            });
+        }
     }
 
     #[gpui::test]
@@ -9274,6 +9724,82 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn native_form_response_and_withdrawal_follow_the_request(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection =
+            StubAgentConnection::new().with_agent_id(agent_servers::NativeProvider::Codex.id());
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        for withdraw in [true, false] {
+            let (id, response) = thread.update(cx, |thread, cx| {
+                let form = acp_v2::ElicitationSchema::new()
+                    .meta(acp_v2::Meta::from_iter([(
+                        "luma.native".into(),
+                        true.into(),
+                    )]))
+                    .property(
+                        "route",
+                        acp_v2::StringPropertySchema::new()
+                            .one_of(vec![acp_v2::EnumOption::new("preset", "Preset")])
+                            .meta(acp_v2::Meta::from_iter([(
+                                "luma.custom".into(),
+                                true.into(),
+                            )])),
+                        true,
+                    );
+                let request = acp_v2::CreateElicitationRequest::new(
+                    acp_v2::ElicitationFormMode::new(
+                        acp_v2::ElicitationSessionScope::new(thread.session_id().clone()),
+                        form,
+                    ),
+                    "Select a route",
+                );
+                thread
+                    .request_elicitation_with_id(request, cx)
+                    .expect("native question")
+            });
+            cx.run_until_parked();
+            assert!(
+                conversation.read_with(cx, |view, cx| view.root_thread_is_waiting_for_input(cx))
+            );
+            let choice = cx
+                .debug_bounds("elicitation-custom-choice-route")
+                .expect("custom choice");
+            cx.simulate_click(choice.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+            cx.simulate_input("custom");
+            cx.update(|window, cx| window.dispatch_action(menu::Confirm.boxed_clone(), cx));
+            if withdraw {
+                thread.update(cx, |thread, cx| thread.cancel_elicitation(&id, cx));
+            }
+            cx.run_until_parked();
+            assert!(!view.read_with(cx, |view, _| view.has_elicitation_form_state(&id)));
+            assert!(
+                !conversation.read_with(cx, |view, cx| view.root_thread_is_waiting_for_input(cx))
+            );
+            let expected = if withdraw {
+                acp_v2::ElicitationAction::Cancel
+            } else {
+                acp_v2::ElicitationAction::Accept(acp_v2::ElicitationAcceptAction::new().content(
+                    agent_client_protocol::schema::IndexMap::from([(
+                        "route".into(),
+                        acp_v2::ElicitationContentValue::from("custom"),
+                    )]),
+                ))
+            };
+            assert_eq!(
+                response.await,
+                acp_v2::CreateElicitationResponse::new(expected)
+            );
+            assert!(cx.debug_bounds("elicitation-custom-choice-route").is_none());
+            assert!(thread.read_with(cx, |thread, _| thread.latest_submission_id().is_none()));
+        }
+    }
+
+    #[gpui::test]
     async fn test_thread_view_seeds_existing_elicitation_form_state(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -10888,6 +11414,62 @@ pub(crate) mod tests {
                 .contains("Waiting for tool confirmation"),
             "the old permission notification should not suppress completion"
         );
+    }
+
+    #[gpui::test]
+    async fn native_form_status_notification_switches_to_approval_and_back(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection =
+            StubAgentConnection::new().with_agent_id(agent_servers::NativeProvider::Codex.id());
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        cx.deactivate_window();
+        let (question, reply) = thread.update(cx, |thread, cx| {
+            thread
+                .request_elicitation_with_id(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(thread.session_id().clone()),
+                            acp_v2::ElicitationSchema::new()
+                                .string("answer", true)
+                                .meta(acp_v2::Meta::from_iter([(
+                                    "luma.native".into(),
+                                    true.into(),
+                                )])),
+                        ),
+                        "Question",
+                    ),
+                    cx,
+                )
+                .expect("question")
+        });
+        cx.run_until_parked();
+        let check = |cx: &mut VisualTestContext, label: &str| {
+            let notifications = cx.delivered_system_notifications();
+            assert_eq!(notifications.len(), 1);
+            assert!(
+                notifications
+                    .first()
+                    .expect("notification")
+                    .body
+                    .contains(label)
+            );
+        };
+        check(cx, ui::t("Waiting for input"));
+        let request = generic_permission_prompt(&thread, None, cx);
+        let (id, permission) = request_test_generic_permission(&thread, request, cx);
+        cx.run_until_parked();
+        check(cx, ui::t("Waiting for tool confirmation"));
+        thread.update(cx, |thread, cx| thread.cancel_permission_request(id, cx));
+        permission.await;
+        cx.run_until_parked();
+        check(cx, ui::t("Waiting for input"));
+        thread.update(cx, |thread, cx| thread.cancel_elicitation(&question, cx));
+        reply.await;
+        cx.run_until_parked();
+        assert!(cx.delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -14523,6 +15105,427 @@ pub(crate) mod tests {
             image_bounds.size.width > px(0.) && image_bounds.size.height > px(0.),
             "decoded image must occupy nonzero rendered bounds, got {image_bounds:?}",
         );
+        cx.simulate_click(image_bounds.center(), Default::default());
+        cx.run_until_parked();
+        let viewport = cx
+            .debug_bounds("inspector-viewport")
+            .expect("open assistant image");
+        let fitted = cx.debug_bounds("inspector-image").expect("preview surface");
+        assert!(
+            fitted.size.width <= viewport.size.width + px(1.)
+                && fitted.size.height <= viewport.size.height + px(1.),
+            "fit must show the entire image: {fitted:?} vs {viewport:?}"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_agent_tool_output_image_opens_inspector(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new(acp_v1::ToolCallId::new("preview"), "Render chart")
+                .kind(acp_v1::ToolKind::Other)
+                .status(acp_v1::ToolCallStatus::Completed)
+                .content(vec![acp_v1::ToolCallContent::Content(
+                    acp_v1::Content::new(png_image()),
+                )]),
+        )]);
+        let (_view, cx) = setup_full_size_conversation_and_send(connection, "Render", cx).await;
+        if cx.debug_bounds("agent-output-image").is_none() {
+            let header = cx
+                .debug_bounds("tool-call-preview-standalone")
+                .expect("tool header");
+            cx.simulate_click(header.center(), Default::default());
+            cx.run_until_parked();
+        }
+        let image = cx.debug_bounds("agent-output-image").expect("tool image");
+        cx.simulate_click(image.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("open tool image");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        assert!(cx.debug_bounds("agent-output-image").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_embedded_image_expands_without_navigating(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let acp_v1::ContentBlock::Image(image) = png_image() else {
+            panic!("expected image fixture");
+        };
+        let source = format!(
+            "[![Photo](data:{};base64,{})](https://example.com/article)",
+            image.mime_type, image.data
+        );
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(source.into()),
+        )]);
+        let (_view, cx) = setup_full_size_conversation_and_send(connection, "Photo", cx).await;
+        let image = cx.debug_bounds("agent-inline-image").expect("inline photo");
+        cx.simulate_click(image.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("inline photo opens");
+        assert!(cx.opened_url().is_none());
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_invalid_image_has_no_external_fallback(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("![](data:image/png;base64,AA==)".into()),
+        )]);
+        let (_view, cx) = setup_full_size_conversation_and_send(connection, "Photo", cx).await;
+        let error = cx.debug_bounds("agent-image-error").expect("image error");
+        cx.simulate_click(error.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.opened_url().is_none());
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        assert!(cx.debug_bounds("agent-load-image").is_none());
+    }
+
+    fn init_reply_image_test(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            project::trusted_worktrees::init(Default::default(), cx);
+            cx.set_global(client::LocalProxy::default());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_reply_auto_shows_public_image_once_without_opening(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_reply_image_test(cx);
+        let connection = StubAgentConnection::new();
+        let photo = "![Photo](https://192.0.2.1/view.jpg)";
+        connection.set_next_prompt_updates(vec![
+            acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new(
+                "![](https://192.0.2.1/thought.jpg)".into(),
+            )),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                format!("{photo}\n\n{photo}").into(),
+            )),
+        ]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |request| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(request.uri().path(), "/view.jpg");
+                    for header in ["authorization", "cookie", "referer"] {
+                        assert!(!request.headers().contains_key(header));
+                    }
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    image::DynamicImage::new_rgb8(32, 32)
+                        .write_to(&mut png, image::ImageFormat::Png)?;
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/octet-stream")
+                        .body(png.into_inner().into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| cx.set_http_client(client));
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        let image = cx
+            .debug_bounds("agent-inline-image")
+            .expect("automatically loaded thumbnail");
+        cx.simulate_click(image.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("click opens the cached image");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_failed_auto_preview_does_not_retry_on_rerender(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_reply_image_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(
+                "![](https://192.0.2.1/gone.jpg)\n\n![](https://192.0.2.1/empty.jpg)".into(),
+            ),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |request| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(http_client::Response::builder()
+                        .status(if request.uri().path() == "/gone.jpg" {
+                            404
+                        } else {
+                            200
+                        })
+                        .body("not an image".into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| cx.set_http_client(client));
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        cx.debug_bounds("agent-retry-image").expect("manual retry");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(cx.opened_url().is_none());
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_verified_proxy_loads_image_via_configured_client(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_reply_image_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("![Photo](https://192.0.2.1/Jack%2BMa.jpg)".into()),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |request| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(request.uri().path(), "/Jack%2BMa.jpg");
+                    assert!(
+                        request
+                            .extensions()
+                            .get::<reqwest_client::PinnedDns>()
+                            .is_none()
+                    );
+                    for header in ["authorization", "cookie", "referer"] {
+                        assert!(!request.headers().contains_key(header));
+                    }
+                    let mut bytes = std::io::Cursor::new(Vec::new());
+                    image::DynamicImage::new_rgb8(48, 32)
+                        .write_to(&mut bytes, image::ImageFormat::WebP)?;
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .header("content-type", "image/webp")
+                        .body(bytes.into_inner().into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| {
+            let proxy = url::Url::parse("http://127.0.0.1:8080").expect("proxy");
+            cx.set_global(client::LocalProxy {
+                http: Some(proxy.clone()),
+                https: Some(proxy.clone()),
+            });
+            cx.set_http_client(Arc::new(http_client::HttpClientWithProxy::new_url(
+                client,
+                Some(proxy),
+            )));
+        });
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        cx.debug_bounds("agent-inline-image")
+            .expect("proxied image");
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_opt_out_and_proxy_keep_image_loading_manual(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_reply_image_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("![](https://192.0.2.1/photo.jpg)".into()),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(http_client::Response::builder()
+                        .status(404)
+                        .body("".into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| {
+            cx.set_http_client(client);
+            AgentSettings::override_global(
+                AgentSettings {
+                    auto_load_images: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        cx.update(|window, cx| {
+            cx.set_global(client::LocalProxy {
+                https: Some(url::Url::parse("http://127.0.0.1:8080").expect("proxy")),
+                http: None,
+            });
+            AgentSettings::override_global(
+                AgentSettings {
+                    auto_load_images: true,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        cx.update(|window, cx| {
+            cx.set_global(client::LocalProxy {
+                https: None,
+                http: Some(url::Url::parse("http://127.0.0.1:8080").expect("proxy")),
+            });
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        cx.update(|window, cx| {
+            cx.remove_global::<client::LocalProxy>();
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        cx.update(|window, cx| {
+            cx.set_global(client::LocalProxy::default());
+            cx.remove_global::<project::trusted_worktrees::TrustedWorktrees>();
+            window.refresh();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("agent-load-image").is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui::test]
+    async fn test_agent_markdown_image_load_is_explicit_and_retry_reuses_result(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(
+                "[![](https://192.0.2.1/asset?size=2)](https://example.com/article)".into(),
+            ),
+        )]);
+        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create({
+            let attempts = attempts.clone();
+            move |request| {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(
+                        request.uri().path_and_query().expect("path").as_str(),
+                        "/asset?size=2"
+                    );
+                    assert_eq!(
+                        request.extensions().get::<http_client::RedirectPolicy>(),
+                        Some(&http_client::RedirectPolicy::NoFollow)
+                    );
+                    for header in ["authorization", "cookie", "referer"] {
+                        assert!(!request.headers().contains_key(header));
+                    }
+                    if attempt == 0 {
+                        return Ok(http_client::Response::builder()
+                            .status(403)
+                            .body("untrusted response".into())?);
+                    }
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    image::DynamicImage::new_rgb8(32, 32)
+                        .write_to(&mut png, image::ImageFormat::Png)?;
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .body(png.into_inner().into())?)
+                }
+            }
+        });
+        cx.update(|_, cx| cx.set_http_client(client));
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let thread = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Image", cx))
+            .await
+            .expect("send");
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        let load = cx
+            .debug_bounds("agent-load-image")
+            .expect("load explicitly");
+        cx.simulate_click(load.center(), Default::default());
+        cx.run_until_parked();
+        let error = cx.debug_bounds("agent-image-error").expect("failed image");
+        cx.simulate_click(error.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.opened_url().is_none());
+        assert!(cx.debug_bounds("inspector-viewport").is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let retry = cx.debug_bounds("agent-retry-image").expect("manual retry");
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("open downloaded image");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        let thumbnail = cx
+            .debug_bounds("agent-inline-image")
+            .expect("cached thumbnail");
+        cx.simulate_click(thumbnail.center(), Default::default());
+        cx.run_until_parked();
+        cx.debug_bounds("inspector-viewport")
+            .expect("preview cached image");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(cx.opened_url().is_none());
     }
 
     #[gpui::test]
@@ -17218,7 +18221,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn attachment_strip_sent_above_text_or_alone(cx: &mut TestAppContext) {
+    async fn attachment_strip_sent_image_above_text_or_alone(cx: &mut TestAppContext) {
         init_test(cx);
         let (view, cx) = setup_conversation_view(StubAgentServer::default_response(), cx).await;
         add_to_workspace_with_size(view.clone(), true, cx);
@@ -17248,6 +18251,13 @@ pub(crate) mod tests {
             } else {
                 assert!(bubble.is_none(), "unexpected empty bubble");
             }
+            cx.simulate_click(image.center(), Default::default());
+            cx.run_until_parked();
+            cx.debug_bounds("inspector-viewport")
+                .expect("open sent image");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("inspector-viewport").is_none());
         }
     }
 
@@ -22001,6 +23011,34 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn native_permission_description_preserves_literal_command(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.update(cx, |view, cx| {
+            view.agent_id = agent_servers::NativeProvider::Codex.id();
+            cx.notify();
+            view.thread.clone()
+        });
+        let request = generic_permission_prompt(&thread, None, cx)
+            .description("printf '**[inspect](file.txt)**'\n# literal");
+        let (id, response) = request_test_generic_permission(&thread, request, cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("native-permission-literal").is_some());
+        assert!(conversation.read_with(cx, |view, cx| view.root_thread_is_waiting_for_input(cx)));
+        click_generic_permission(id, Some("reject"), cx);
+        assert_eq!(
+            response.await,
+            acp_v2::RequestPermissionOutcome::Selected(acp_v2::SelectedPermissionOutcome::new(
+                "reject"
+            ))
+        );
+        assert!(!conversation.read_with(cx, |view, cx| view.root_thread_is_waiting_for_input(cx)));
+    }
+
+    #[gpui::test]
     async fn v2_permission_description_click_does_not_answer_request(cx: &mut TestAppContext) {
         init_test(cx);
         let (conversation, cx) =
@@ -22233,6 +23271,13 @@ pub(crate) mod tests {
             .debug_bounds(second_selector)
             .expect("second same-subject request");
         assert!(first.top() < second.top());
+        let viewport = cx
+            .debug_bounds("standalone-generic-permissions")
+            .expect("approval list");
+        assert!(
+            second.bottom() <= viewport.bottom(),
+            "{second:?} outside {viewport:?}"
+        );
         click_generic_permission(second_id, Some("custom"), cx);
         let acp_v2::RequestPermissionOutcome::Selected(outcome) = second_response.await else {
             panic!("explicit unknown-kind option must return a selection");

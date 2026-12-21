@@ -1,6 +1,7 @@
 mod codelldb;
 mod gdb;
 mod go;
+mod java;
 mod javascript;
 mod python;
 
@@ -30,6 +31,7 @@ pub fn init(cx: &mut App) {
     cx.update_default_global(|registry: &mut DapRegistry, _cx| {
         registry.add_adapter(Arc::from(CodeLldbDebugAdapter::default()));
         registry.add_adapter(Arc::from(PythonDebugAdapter::default()));
+        registry.add_adapter(Arc::new(java::JavaAdapter));
         registry.add_adapter(Arc::from(JsDebugAdapter::default()));
         registry.add_adapter(Arc::from(GoDebugAdapter::default()));
         registry.add_adapter(Arc::from(GdbDebugAdapter));

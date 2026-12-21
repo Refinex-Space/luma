@@ -206,7 +206,7 @@ impl FollowableItem for Editor {
             .as_singleton()
             .and_then(|buffer| buffer.read(cx).file())
             .is_some_and(|file| file.is_private());
-        if is_private {
+        if is_private || self.contains_java_class(cx) {
             return None;
         }
 
@@ -275,6 +275,9 @@ impl FollowableItem for Editor {
         _: &mut Window,
         cx: &mut App,
     ) -> bool {
+        if self.contains_java_class(cx) {
+            return false;
+        }
         let update =
             update.get_or_insert_with(|| proto::update_view::Variant::Editor(Default::default()));
 

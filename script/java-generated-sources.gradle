@@ -1,0 +1,53 @@
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.plugins.ide.eclipse.model.EclipseModel
+import org.gradle.plugins.ide.eclipse.model.SourceFolder
+
+// Buildship asks for the Eclipse model. Adding a directory to Java's
+// sourceSets instead would feed a previous round's output back to javac.
+gradle.allprojects { module ->
+    module.pluginManager.withPlugin('eclipse') {
+        module.pluginManager.withPlugin('java-base') {
+            def eclipse = module.extensions.findByType(EclipseModel)
+            def sourceSets = module.extensions.findByName('sourceSets')
+            if (eclipse == null || sourceSets == null) return
+            eclipse.classpath.file.whenMerged { classpath ->
+                def candidates = []
+                def sources = classpath.entries.findAll { it instanceof SourceFolder }
+                sourceSets.each { sourceSet ->
+                    def compile = module.tasks.findByName(sourceSet.compileJavaTaskName)
+                    if (!(compile instanceof JavaCompile)) return
+                    if (!compile.options.hasProperty('generatedSourceOutputDirectory')) return
+                    if (compile.options.compilerArgs.contains('-proc:none')) return
+                    def generated = compile.options.generatedSourceOutputDirectory.orNull?.asFile
+                    if (generated == null) return
+                    def folder = generated.toPath().toAbsolutePath().normalize()
+                    def base = module.projectDir.toPath().toAbsolutePath().normalize()
+                    if (!folder.startsWith(base) || folder == base || generated.canonicalFile.toPath() != folder) return
+                    def relative = base.relativize(folder).toString().replace(File.separator, '/')
+                    def overlap = sources.any { entry ->
+                        entry.path == relative || entry.path.startsWith(relative + '/') || relative.startsWith(entry.path + '/')
+                    }
+                    if (overlap) return
+                    def original = sources.find { it.entryAttributes['gradle_scope'] == sourceSet.name }
+                    if (original == null) return
+                    def entry = new SourceFolder(relative, original.output)
+                    entry.entryAttributes['gradle_scope'] = sourceSet.name
+                    entry.entryAttributes['gradle_used_by_scope'] = original.entryAttributes['gradle_used_by_scope'] ?: sourceSet.name
+                    entry.entryAttributes['optional'] = 'true'
+                    entry.entryAttributes['generated'] = 'true'
+                    if (sourceSet.name == 'test' || original.entryAttributes['test'] == 'true') {
+                        entry.entryAttributes['test'] = 'true'
+                    }
+                    candidates.add(entry)
+                }
+                candidates.each { candidate ->
+                    def conflict = candidates.any { other ->
+                        !other.is(candidate) && (other.path == candidate.path ||
+                            other.path.startsWith(candidate.path + '/') || candidate.path.startsWith(other.path + '/'))
+                    }
+                    if (!conflict) classpath.entries.add(candidate)
+                }
+            }
+        }
+    }
+}

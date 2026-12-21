@@ -7,8 +7,10 @@ Open **Servers** in Luma to work with files or start a terminal on a Linux host.
 1. Open **Servers** from the dock, the tools menu or the command palette.
 2. Choose **New group** to organize servers by environment. Click **+** in the group row to add a server there. The **New server** button at the top uses **Default group** until you choose another group. You can leave a group empty.
 3. Enter the host, username and port. To fill the form from an SSH command, paste it into **Host** and click **Parse**. Check the resulting fields. You can also choose **Quick connect** to use a temporary entry.
-4. Pick the authentication method. With a key or certificate, choose files on this computer. With **Password**, enter the password when Luma asks. For direct password connections you can choose **Remember after SFTP login** to store it in the system keychain. Passphrases and verification codes are separate prompts.
+4. Pick the authentication method. With a key or certificate, choose files on this computer. For a direct connection with a password, select **Password** and check **Remember password after login**. On Windows, choose **Remember after SFTP login** and connect to SFTP once.
 5. Save, then select the folder or terminal icon beside the server. On the first connection, compare the fingerprint with one your administrator provided through a trusted channel. Click **Trust and connect** only when they match. If the key changes, stop and confirm the change with the administrator.
+
+Luma saves the password in your system keychain after a successful login. The terminal, SFTP and Agent can then use it automatically. If the server rejects it, enter the current password in Luma’s authentication dialog. A successful login updates the saved password. Quick connections, SSH config aliases, jump hosts and proxy routes do not use this option. Passphrases and verification codes stay separate.
 
 Click a folder to collapse or expand its group. Use **Move to group** in a server's menu to reorganize the list. Deleting a group moves its members to **Default group** and preserves their existing routes. It keeps the servers and their files. Search by name, address, group or tag. **Active** shows servers with an open terminal, file connection or tunnel. **Recent** sorts by recent use. Choose **All** to return to the groups.
 
@@ -51,7 +53,9 @@ Configure local, remote or dynamic forwarding under **Port forwarding**. Choose 
 
 In a trusted local workspace, start a built-in Agent conversation with the SSH tool enabled. To ask about a few lines, select them in the remote editor or terminal and choose **Add selection to Agent**. Review the text before adding it to the draft. Sharing text alone grants no server access.
 
-To let Agent work on a machine, open **Add context → SSH servers** and choose a connected server, or choose **Add server to Agent** from the file browser. The connection needs SFTP for file operations and a shell for commands. The selected directory is a starting point. The grant covers the connected account on that server for the current conversation. Only add a server if you are comfortable sharing relevant output with your model provider.
+Open **Add context → SSH Servers** in the conversation. Choose **Connect and add** beside a saved server, or select an existing connection. Luma connects in the background and adds the server to your draft. You can leave the Servers panel closed. From the file browser, choose **Add server to Agent** to start in the current directory.
+
+Agent only sees servers you add to this conversation. Adding a server requires SFTP. Running commands also requires a shell. Access covers the connected account on that server, including paths outside the starting directory. Only add a server if you are comfortable sharing relevant output with your model provider.
 
 For example, ask Agent to check disk usage, diagnose a failing container or upload the project's build directory and prepare a deployment. Recognized routine checks can run immediately. Deletions, privilege changes, installation, service changes, risky uploads and commands that cannot be classified as routine require a separate review. Check the target, directory and entire operation before choosing **Allow once**. Full access keeps this review in place. Explicit denials still apply.
 

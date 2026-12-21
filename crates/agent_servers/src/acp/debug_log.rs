@@ -105,11 +105,15 @@ impl AcpDebugMessage {
 
         let message = if let Some(method) = object.get("method").and_then(|method| method.as_str())
         {
+            let params = object.get("params").filter(|params| {
+                !super::prompt_suggestions::is_update(params)
+                    && params.pointer("/update/_meta/promptSuggestions").is_none()
+            });
             match parsed_id {
                 Some(Ok(id)) => AcpDebugMessageContent::Request {
                     id,
                     method: method.into(),
-                    params: object.get("params").cloned(),
+                    params: params.cloned(),
                 },
                 Some(Err(err)) => {
                     log::warn!("Skipping JSON-RPC message with unparsable id: {err}");
@@ -117,7 +121,7 @@ impl AcpDebugMessage {
                 }
                 None => AcpDebugMessageContent::Notification {
                     method: method.into(),
-                    params: object.get("params").cloned(),
+                    params: params.cloned(),
                 },
             }
         } else if let Some(parsed_id) = parsed_id {
@@ -220,6 +224,17 @@ impl AcpDebugLog {
         self.record_messages(messages);
     }
 
+    pub(super) fn record_stderr(&self, line: &str) {
+        // Some adapters mirror wire messages to stderr with a non-JSON prefix.
+        let line = if line.contains("prompt_suggestion") || line.contains("promptSuggestions") {
+            "[prompt suggestions redacted]"
+        } else {
+            line
+        };
+        log::warn!("agent stderr: {line}");
+        self.record_line(AcpDebugMessageDirection::Stderr, line);
+    }
+
     fn record_messages(&self, messages: Vec<ParsedDebugMessage>) {
         let mut state = self
             .state
@@ -319,6 +334,79 @@ impl AcpDebugLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_suggestions_mirrored_to_stderr_are_redacted_before_startup_diagnostics() {
+        let log = AcpDebugLog::default();
+        let (_, live) = log.subscribe();
+        log.record_stderr(
+            r#"debug: {"sessionUpdate":"prompt_suggestions_update","suggestions":["private"]}"#,
+        );
+        log.record_stderr(r#"debug: {"_meta":{"promptSuggestions":[{"text":"private"}]}}"#);
+        assert!(
+            !log.trailing_stderr()
+                .expect("diagnostic")
+                .contains("private")
+        );
+        for _ in 0..2 {
+            assert!(matches!(
+                live.try_recv().expect("live diagnostic").message,
+                AcpDebugMessageContent::Stderr { line } if !line.contains("private")
+            ));
+        }
+    }
+
+    #[test]
+    fn prompt_suggestions_never_reach_live_or_retained_debug_payloads() {
+        use serde_json::json;
+
+        let log = AcpDebugLog::default();
+        let (_, live) = log.subscribe();
+        let frame = |update| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "session", "update": update, "_meta": {"marker": "private"}}
+            })
+        };
+        let suggestion = frame(json!({
+            "sessionUpdate": "prompt_suggestions_update",
+            "suggestions": [{"prompt": [{"type": "text", "text": "private"}]}]
+        }));
+        let malformed = frame(json!({
+            "sessionUpdate": "prompt_suggestions_update",
+            "suggestions": "private"
+        }));
+        let legacy = frame(json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": {"promptSuggestions": [{"text": "private"}]}
+        }));
+        let ordinary = json!({
+            "jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "session", "update": {"sessionUpdate": "replay_complete"}}
+        });
+        log.record_line(AcpDebugMessageDirection::Incoming, &suggestion.to_string());
+        log.record_line(
+            AcpDebugMessageDirection::Incoming,
+            &json!([suggestion, malformed, legacy, ordinary]).to_string(),
+        );
+        for messages in [
+            log.subscribe().0,
+            std::iter::from_fn(|| live.try_recv().ok()).collect(),
+        ] {
+            assert_eq!(messages.len(), 5);
+            for (index, entry) in messages.into_iter().enumerate() {
+                let AcpDebugMessageContent::Notification { params, .. } = entry.message else {
+                    panic!("expected session notification");
+                };
+                if index == 4 {
+                    assert_eq!(params.as_ref(), ordinary.get("params"));
+                } else {
+                    assert!(params.is_none());
+                }
+            }
+        }
+    }
 
     #[test]
     fn quota_debug_log_omits_private_payloads() {

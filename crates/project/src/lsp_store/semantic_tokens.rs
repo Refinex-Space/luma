@@ -2,7 +2,6 @@ use std::{ops::Range, slice::ChunksExact, sync::Arc};
 
 use anyhow::Result;
 
-use clock::Global;
 use collections::{HashMap, HashSet};
 use futures::{
     FutureExt as _,
@@ -13,7 +12,8 @@ use language::{Buffer, LanguageName, language_settings::all_language_settings};
 use lsp::LanguageServerId;
 use rpc::{TypedEnvelope, proto};
 use settings::{
-    DefaultSemanticTokenRules, SemanticTokenRule, SemanticTokenRules, Settings as _, SettingsStore,
+    DefaultSemanticTokenRules, SemanticTokenColorOverride, SemanticTokenRule, SemanticTokenRules,
+    Settings as _, SettingsStore,
 };
 use smol::future::yield_now;
 
@@ -27,8 +27,9 @@ use crate::{
         SemanticTokensResponse,
     },
     lsp_store::{
-        DocumentSelectorPath, LanguageServerState, document_selector_context_for_language,
-        document_selector_matches, missing_servers_to_query,
+        DocumentSelectorPath, LanguageServerState, RunningFetch,
+        document_selector_context_for_language, document_selector_matches,
+        missing_servers_to_query, next_lsp_fetch_id,
     },
     project_settings::ProjectSettings,
 };
@@ -98,9 +99,22 @@ impl LspStore {
         let empty_current_servers_are_authoritative = self.as_local().is_some();
         let latest_lsp_data = self.latest_lsp_data(&buffer, cx);
         let semantic_tokens_data = latest_lsp_data.semantic_tokens.get_or_insert_default();
-        let pending_refreshes = std::mem::take(&mut semantic_tokens_data.pending_refreshes);
         let current_servers_are_authoritative =
             !current_servers.is_empty() || empty_current_servers_are_authoritative;
+        if let Some(fetch) = &semantic_tokens_data.update
+            && fetch.version == version_queried_for
+        {
+            if semantic_tokens_data.pending_refreshes.is_empty()
+                && (!current_servers_are_authoritative || fetch.servers == current_servers)
+            {
+                return fetch.task.clone();
+            }
+        } else {
+            // Older raw tokens are delta bases only. A simultaneous server refresh
+            // must not cause the other servers to skip this document version.
+            semantic_tokens_data.fetched_servers.clear();
+        }
+        let pending_refreshes = std::mem::take(&mut semantic_tokens_data.pending_refreshes);
         let server_set_shrank = current_servers_are_authoritative
             && (semantic_tokens_data
                 .raw_tokens
@@ -112,10 +126,6 @@ impl LspStore {
                     .iter()
                     .any(|server_id| !current_servers.contains(server_id)));
         let cache_invalidated = !pending_refreshes.is_empty() || server_set_shrank;
-        if cache_invalidated {
-            semantic_tokens_data.update = None;
-            semantic_tokens_data.generation += 1;
-        }
         for refreshed_server in &pending_refreshes {
             semantic_tokens_data
                 .raw_tokens
@@ -125,11 +135,7 @@ impl LspStore {
                 .fetched_servers
                 .remove(refreshed_server);
         }
-        let refreshed_servers = pending_refreshes
-            .into_iter()
-            .filter(|server_id| current_servers.contains(server_id))
-            .collect::<HashSet<_>>();
-        let missing_servers = if current_servers.is_empty() && current_servers_are_authoritative {
+        let servers_to_fetch = if current_servers.is_empty() && current_servers_are_authoritative {
             semantic_tokens_data.raw_tokens.servers.clear();
             semantic_tokens_data.fetched_servers.clear();
             HashSet::default()
@@ -141,20 +147,9 @@ impl LspStore {
             )
             .unwrap_or_default()
         };
-        if !missing_servers.is_empty() {
-            semantic_tokens_data.update = None;
-        }
-        let query_generation = semantic_tokens_data.generation;
-
-        if let Some((updating_for, task)) = &semantic_tokens_data.update
-            && !version_queried_for.changed_since(updating_for)
-        {
-            return task.clone();
-        }
-
-        let mut servers_to_fetch = refreshed_servers;
-        servers_to_fetch.extend(missing_servers);
-        let rebuild_from_cache_only = cache_invalidated && servers_to_fetch.is_empty();
+        let fetch_id = next_lsp_fetch_id();
+        let rebuild_from_cache_only =
+            cache_invalidated && current_servers_are_authoritative && servers_to_fetch.is_empty();
         let for_server = if servers_to_fetch.len() == 1 {
             servers_to_fetch.iter().next().copied()
         } else {
@@ -163,14 +158,6 @@ impl LspStore {
             // with cheap deltas.
             None
         };
-        if !rebuild_from_cache_only {
-            semantic_tokens_data
-                .fetched_servers
-                .extend(match for_server {
-                    Some(server_id) => HashSet::from_iter([server_id]),
-                    None => current_servers,
-                });
-        }
         let new_tokens = if rebuild_from_cache_only {
             Task::ready(None)
         } else {
@@ -178,108 +165,72 @@ impl LspStore {
         };
 
         let task_buffer = buffer.clone();
-        let task_version_queried_for = version_queried_for.clone();
         let task = cx
             .spawn(async move |lsp_store, cx| {
                 let buffer = task_buffer;
-                let version_queried_for = task_version_queried_for;
-                let res = if let Some(new_tokens) = new_tokens.await {
-                    let (raw_tokens, buffer_snapshot) = lsp_store
-                        .update(cx, |lsp_store, cx| {
-                            let lsp_data = lsp_store.latest_lsp_data(&buffer, cx);
-                            let semantic_tokens_data =
-                                lsp_data.semantic_tokens.get_or_insert_default();
-
-                            if version_queried_for == lsp_data.buffer_version
-                                && semantic_tokens_data.generation == query_generation
-                            {
-                                for (server_id, new_tokens_response) in new_tokens {
-                                    match new_tokens_response {
-                                        SemanticTokensResponse::Full { data, result_id } => {
-                                            semantic_tokens_data.raw_tokens.servers.insert(
-                                                server_id,
-                                                Arc::new(ServerSemanticTokens::from_full(
-                                                    data, result_id,
-                                                )),
-                                            );
-                                        }
-                                        SemanticTokensResponse::Delta { edits, result_id } => {
-                                            if let Some(tokens) = semantic_tokens_data
-                                                .raw_tokens
-                                                .servers
-                                                .get_mut(&server_id)
-                                            {
-                                                let tokens = Arc::make_mut(tokens);
-                                                tokens.result_id = result_id;
-                                                tokens.apply(&edits);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            let buffer_snapshot =
-                                buffer.read_with(cx, |buffer, _| buffer.snapshot());
-                            (semantic_tokens_data.raw_tokens.clone(), buffer_snapshot)
-                        })
-                        .map_err(Arc::new)?;
-                    Some(
-                        cx.background_spawn(raw_to_buffer_semantic_tokens(
-                            raw_tokens,
-                            buffer_snapshot.text.clone(),
-                        ))
-                        .await,
-                    )
-                } else {
-                    let remaining_tokens = lsp_store.update(cx, |lsp_store, cx| {
-                        let mut remaining_tokens = None;
-                        if let Some(current_lsp_data) =
-                            lsp_store.current_lsp_data(buffer.read(cx).remote_id())
-                            && current_lsp_data.buffer_version == version_queried_for
-                            && let Some(semantic_tokens) = current_lsp_data.semantic_tokens.as_mut()
-                            && semantic_tokens.generation == query_generation
-                        {
-                            if rebuild_from_cache_only {
-                                let buffer_snapshot =
-                                    buffer.read_with(cx, |buffer, _| buffer.snapshot());
-                                remaining_tokens =
-                                    Some((semantic_tokens.raw_tokens.clone(), buffer_snapshot));
-                            } else if for_server.is_none()
-                                || semantic_tokens.raw_tokens.servers.is_empty()
-                            {
-                                semantic_tokens.evict_all();
-                            } else {
-                                // A targeted fetch that sent no requests (e.g. the server
-                                // lost the capability or does not serve this buffer) must
-                                // not drop the other servers' cached tokens.
-                                let buffer_snapshot =
-                                    buffer.read_with(cx, |buffer, _| buffer.snapshot());
-                                remaining_tokens =
-                                    Some((semantic_tokens.raw_tokens.clone(), buffer_snapshot));
-                            }
-                        }
-                        remaining_tokens
-                    })?;
-                    match remaining_tokens {
-                        Some((raw_tokens, buffer_snapshot)) => Some(
-                            cx.background_spawn(raw_to_buffer_semantic_tokens(
-                                raw_tokens,
-                                buffer_snapshot.text.clone(),
-                            ))
-                            .await,
-                        ),
-                        None => None,
+                let response = new_tokens.await;
+                let Some((raw_tokens, snapshot)) = lsp_store.update(cx, |store, cx| {
+                    let buffer = buffer.read(cx);
+                    let data = store.current_semantic_token_query(buffer, fetch_id)?;
+                    if let Some(response) = response {
+                        data.raw_tokens.update(response, for_server);
+                        // A refresh can supersede a multi-server query before it
+                        // completes. Only completed requests can satisfy the next query.
+                        data.fetched_servers
+                            .extend(data.update.as_ref()?.servers.iter().copied());
+                    } else if !rebuild_from_cache_only
+                        && (for_server.is_none() || data.raw_tokens.servers.is_empty())
+                    {
+                        data.evict_all();
+                        return None;
                     }
+                    Some((data.raw_tokens.clone(), buffer.text_snapshot()))
+                })?
+                else {
+                    return Ok(BufferSemanticTokens::default());
                 };
-                Ok(BufferSemanticTokens { tokens: res })
+                let tokens = cx
+                    .background_spawn(raw_to_buffer_semantic_tokens(raw_tokens, snapshot))
+                    .await;
+                let current = lsp_store.update(cx, |store, cx| {
+                    store
+                        .current_semantic_token_query(buffer.read(cx), fetch_id)
+                        .is_some()
+                })?;
+                Ok(BufferSemanticTokens {
+                    tokens: current.then_some(tokens),
+                })
             })
             .shared();
 
-        self.latest_lsp_data(&buffer, cx)
+        let data = self
+            .latest_lsp_data(&buffer, cx)
             .semantic_tokens
-            .get_or_insert_default()
-            .update = Some((version_queried_for, task.clone()));
+            .get_or_insert_default();
+        data.update = Some(RunningFetch {
+            id: fetch_id,
+            version: version_queried_for,
+            servers: current_servers,
+            task: task.clone(),
+        });
 
         task
+    }
+
+    fn current_semantic_token_query(
+        &mut self,
+        buffer: &Buffer,
+        fetch_id: u64,
+    ) -> Option<&mut SemanticTokensData> {
+        let data = self
+            .current_lsp_data(buffer.remote_id())?
+            .semantic_tokens
+            .as_mut()?;
+        let update = data.update.as_ref()?;
+        (update.id == fetch_id
+            && data.pending_refreshes.is_empty()
+            && buffer.version() == update.version)
+            .then_some(data)
     }
 
     pub(super) fn fetch_semantic_tokens_for_buffer(
@@ -524,7 +475,10 @@ impl LspStore {
             let language_rules = language.and_then(|language| {
                 SettingsStore::global(cx).language_semantic_token_rules(language.as_ref())
             });
-            let stylizer = SemanticTokenStylizer::new(server_id, &legend, language_rules, cx);
+            let mut stylizer = SemanticTokenStylizer::new(server_id, &legend, language_rules, cx);
+            if language.is_some_and(|language| language.as_ref() == "Java") {
+                stylizer.add_java_defaults();
+            }
             self.semantic_token_config
                 .stylizers
                 .insert(key.clone(), (legend, stylizer));
@@ -681,6 +635,7 @@ impl SemanticTokenStylizer {
         let modifier_mask: HashMap<SharedString, u32> = legend
             .token_modifiers
             .iter()
+            .take(u32::BITS as usize)
             .enumerate()
             .map(|(i, modifier)| (SharedString::from(modifier.as_str().to_string()), 1 << i))
             .collect();
@@ -716,6 +671,40 @@ impl SemanticTokenStylizer {
             rules_by_token_type,
             token_type_names: token_types,
             modifier_mask,
+        }
+    }
+
+    fn add_java_defaults(&mut self) {
+        for (token_type, name) in &self.token_type_names {
+            let rules = self.rules_by_token_type.entry(*token_type).or_default();
+            let styles: &[&str] = match name.as_ref() {
+                "record" => &["type.class", "class", "type"],
+                "recordComponent" => &["property", "variable.parameter", "variable"],
+                "annotationMember" => &["property", "function.method", "function"],
+                _ => &[],
+            };
+            // The editor applies rules in reverse priority order, so explicit
+            // extension and user rules (including empty rules) win over these.
+            if self.modifier_mask.contains_key("deprecated") {
+                rules.insert(
+                    0,
+                    SemanticTokenRule {
+                        token_modifiers: vec!["deprecated".into()],
+                        strikethrough: Some(SemanticTokenColorOverride::InheritForeground(true)),
+                        ..Default::default()
+                    },
+                );
+            }
+            if !styles.is_empty() {
+                rules.insert(
+                    0,
+                    SemanticTokenRule {
+                        token_type: Some(name.to_string()),
+                        style: styles.iter().map(|style| style.to_string()).collect(),
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
 
@@ -765,7 +754,7 @@ async fn raw_to_buffer_semantic_tokens(
         // We don't do `collect` here due to the filter map not pre-allocating
         // we'd rather over allocate here than not since we have to re-allocate into an arc slice anyways
         let mut buffer_tokens = Vec::with_capacity(server_tokens.data.len() / 5);
-        let mut tokens = server_tokens.tokens();
+        let mut tokens = server_tokens.tokens().fuse();
         // 5000 was chosen by profiling, on a decent machine this will take about 1ms per chunk
         // This is to avoid blocking the main thread for hundreds of milliseconds at a time for very big files
         // If we every change the below code to not query the underlying rope 6 times per token we can bump this up
@@ -779,10 +768,17 @@ async fn raw_to_buffer_semantic_tokens(
                 .filter_map(|token| {
                     let start = Unclipped(PointUtf16::new(token.line, token.start));
                     let clipped_start = buffer_snapshot.clip_point_utf16(start, Bias::Left);
+                    if clipped_start != start.0 || token.length == 0 {
+                        return None;
+                    }
                     let start_offset = buffer_snapshot
                         .as_rope()
                         .point_utf16_to_offset_utf16(clipped_start);
-                    let end_offset = start_offset + OffsetUtf16(token.length as usize);
+                    let end_offset =
+                        OffsetUtf16(start_offset.0.checked_add(token.length as usize)?);
+                    if buffer_snapshot.clip_offset_utf16(end_offset, Bias::Left) != end_offset {
+                        return None;
+                    }
 
                     let start = buffer_snapshot
                         .as_rope()
@@ -822,10 +818,7 @@ pub struct SemanticTokensData {
     pub(super) raw_tokens: RawSemanticTokens,
     pub(super) pending_refreshes: HashSet<LanguageServerId>,
     fetched_servers: HashSet<LanguageServerId>,
-    update: Option<(Global, SemanticTokensTask)>,
-    /// Bumped on every eviction so that fetches started against the evicted state
-    /// cannot write their stale results into the new one.
-    generation: u64,
+    update: Option<RunningFetch<SemanticTokensTask>>,
 }
 
 impl SemanticTokensData {
@@ -834,14 +827,12 @@ impl SemanticTokensData {
         self.pending_refreshes.remove(&server_id);
         self.fetched_servers.remove(&server_id);
         self.update = None;
-        self.generation += 1;
     }
 
     fn evict_all(&mut self) {
         self.raw_tokens.servers.clear();
         self.fetched_servers.clear();
         self.update = None;
-        self.generation += 1;
     }
 }
 
@@ -852,6 +843,44 @@ impl SemanticTokensData {
 #[derive(Default, Debug, Clone)]
 pub(super) struct RawSemanticTokens {
     pub servers: HashMap<lsp::LanguageServerId, Arc<ServerSemanticTokens>>,
+}
+
+impl RawSemanticTokens {
+    fn update(
+        &mut self,
+        responses: HashMap<LanguageServerId, SemanticTokensResponse>,
+        for_server: Option<LanguageServerId>,
+    ) {
+        self.servers.retain(|server_id, _| {
+            for_server.is_some_and(|target| target != *server_id)
+                || responses.contains_key(server_id)
+        });
+        for (server_id, response) in responses {
+            let tokens = match response {
+                SemanticTokensResponse::Full { data, result_id } => {
+                    Arc::new(ServerSemanticTokens::from_full(data, result_id))
+                }
+                SemanticTokensResponse::Delta { edits, result_id } => {
+                    let Some(mut base) = self.servers.remove(&server_id) else {
+                        continue;
+                    };
+                    let tokens = Arc::make_mut(&mut base);
+                    if !tokens.apply(&edits) {
+                        log::warn!("Ignoring invalid semantic token edits from {server_id:?}");
+                        continue;
+                    }
+                    tokens.result_id = result_id;
+                    base
+                }
+            };
+            if tokens.data.len().is_multiple_of(5) {
+                self.servers.insert(server_id, tokens);
+            } else {
+                self.servers.remove(&server_id);
+                log::warn!("Ignoring malformed semantic token data from {server_id:?}");
+            }
+        }
+    }
 }
 
 /// All the semantic tokens for a buffer, from a single language server.
@@ -899,12 +928,23 @@ impl ServerSemanticTokens {
         ServerSemanticTokens { data, result_id }
     }
 
-    pub(crate) fn apply(&mut self, edits: &[SemanticTokensEdit]) {
-        for edit in edits {
+    pub(crate) fn apply(&mut self, edits: &[SemanticTokensEdit]) -> bool {
+        // LSP edit offsets refer to the original array, not earlier replacements.
+        let mut edits = edits.iter().collect::<Vec<_>>();
+        edits.sort_by_key(|edit| edit.start);
+        let mut limit = self.data.len();
+        let mut valid = true;
+        for edit in edits.into_iter().rev() {
+            let original_start = edit.start as usize;
+            valid &= original_start.saturating_add(edit.delete_count as usize) <= limit;
+            limit = original_start;
             let start = (edit.start as usize).min(self.data.len());
-            let end = (start + edit.delete_count as usize).min(self.data.len());
+            let end = start
+                .saturating_add(edit.delete_count as usize)
+                .min(self.data.len());
             self.data.splice(start..end, edit.data.iter().copied());
         }
+        valid
     }
 
     pub fn tokens(&self) -> SemanticTokensIter<'_> {
@@ -929,9 +969,9 @@ impl Iterator for SemanticTokensIter<'_> {
         };
 
         let (line, start) = if let Some((last_line, last_start)) = self.prev {
-            let line = last_line + token.delta_line;
+            let line = last_line.checked_add(token.delta_line)?;
             let start = if token.delta_line == 0 {
-                last_start + token.delta_start
+                last_start.checked_add(token.delta_start)?
             } else {
                 token.delta_start
             };
@@ -1247,6 +1287,119 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn malformed_deltas_discard_only_the_affected_server_and_its_result_id() {
+        let first = LanguageServerId(1);
+        let second = LanguageServerId(2);
+        for invalid in [
+            SemanticTokensEdit {
+                start: 8,
+                delete_count: 0,
+                data: vec![0, 3, 4, 1, 0],
+            },
+            SemanticTokensEdit {
+                start: 2,
+                delete_count: 1,
+                data: Vec::new(),
+            },
+        ] {
+            let mut raw = RawSemanticTokens::default();
+            for server in [first, second] {
+                raw.servers.insert(
+                    server,
+                    Arc::new(ServerSemanticTokens::from_full(
+                        vec![0, 1, 2, 1, 0],
+                        Some("base".into()),
+                    )),
+                );
+            }
+            raw.update(
+                HashMap::from_iter([(
+                    first,
+                    SemanticTokensResponse::Delta {
+                        edits: vec![invalid],
+                        result_id: Some("bad".into()),
+                    },
+                )]),
+                Some(first),
+            );
+            assert!(!raw.servers.contains_key(&first));
+            assert_eq!(
+                raw.servers
+                    .get(&second)
+                    .and_then(|tokens| tokens.result_id.as_deref()),
+                Some("base")
+            );
+        }
+    }
+
+    #[test]
+    fn applies_multiple_delta_edits_against_the_original_sequence() {
+        let mut tokens = ServerSemanticTokens::from_full(
+            vec![0, 2, 3, 0, 0, 0, 4, 2, 1, 0, 1, 1, 1, 2, 0],
+            None,
+        );
+        tokens.apply(&[
+            SemanticTokensEdit {
+                start: 0,
+                delete_count: 5,
+                data: Vec::new(),
+            },
+            SemanticTokensEdit {
+                start: 13,
+                delete_count: 1,
+                data: vec![9],
+            },
+        ]);
+        assert_eq!(tokens.data, vec![0, 4, 2, 1, 0, 1, 1, 1, 9, 0]);
+    }
+
+    #[test]
+    fn stops_on_overflowing_relative_positions() {
+        for (line, column) in [(u32::MAX, 0), (0, u32::MAX)] {
+            let tokens =
+                ServerSemanticTokens::from_full(vec![1, 1, 1, 0, 0, line, column, 1, 0, 0], None);
+            assert_eq!(tokens.tokens().count(), 1);
+        }
+    }
+
+    #[gpui::test]
+    async fn skips_invalid_utf16_ranges_and_keeps_multiline_tokens() {
+        use text::ToOffset as _;
+
+        let snapshot = text::Buffer::new(
+            clock::ReplicaId::LOCAL,
+            text::BufferId::new(1).expect("valid buffer id"),
+            "😀abc\nxyz",
+        )
+        .into_snapshot();
+        let server_id = LanguageServerId(1);
+        let mut raw = RawSemanticTokens::default();
+        raw.servers.insert(
+            server_id,
+            Arc::new(ServerSemanticTokens::from_full(
+                vec![
+                    0, 0, 1, 0, 0, // End inside a surrogate pair.
+                    0, 1, 1, 0, 0, // Start inside a surrogate pair.
+                    0, 2, 4, 0, 0, // "bc\nx".
+                    1, 1, 99, 0, 0, // End past EOF.
+                    0, 1, 1, 0, 0, // "z".
+                ],
+                None,
+            )),
+        );
+        let converted = raw_to_buffer_semantic_tokens(raw, snapshot.clone()).await;
+        let ranges = converted
+            .get(&server_id)
+            .expect("server's tokens")
+            .iter()
+            .map(|token| {
+                token.range.start.to_offset(&snapshot)..token.range.end.to_offset(&snapshot)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, vec![5..9, 10..11]);
     }
 
     #[test]

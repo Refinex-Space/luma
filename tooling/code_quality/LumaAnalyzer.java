@@ -24,6 +24,12 @@ import org.sonarsource.sonarlint.core.rule.extractor.RulesDefinitionExtractor;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.sonarsource.sonarlint.core.commons.api.SonarLanguage.*;
 
+/**
+ * 在独立进程内执行本地检查，将结果按请求标识返回给本机工作区。
+ * Java 安全热点属于待复核线索，规则启用状态由分析器配置与用户覆盖共同决定。
+ *
+ * @author refinex
+ */
 public final class LumaAnalyzer {
     private static final Gson JSON_CODEC = new GsonBuilder().serializeNulls().disableHtmlEscaping().create();
     private static final Set<SonarLanguage> LANGUAGES = EnumSet.of(JAVA, JS, TS, CSS, HTML, XML,
@@ -80,11 +86,22 @@ public final class LumaAnalyzer {
     private final Map<String, SonarLintRuleDefinition> definitions;
     private final Status status;
 
+    /**
+     * 为受信的离线组件建立规则目录。仅对 Java 保留安全热点，其他语言维持原有筛选。
+     *
+     * @param plugins 已通过组件校验并加载的插件集合
+     * @param work 本次运行专用的临时目录
+     * @param node 随离线组件提供的本地脚本运行时
+     * @param status 只记录本次分析是否完整的日志接收器
+     */
     private LumaAnalyzer(LoadedPlugins plugins, Path work, Path node, Status status) {
         this.status = status;
-        definitions = new RulesDefinitionExtractor()
-            .extractRules(plugins.getAllPluginInstancesByKeys(), LANGUAGES, false, false).stream()
-            .collect(Collectors.toMap(SonarLintRuleDefinition::getKey, rule -> rule));
+        var available = new RulesDefinitionExtractor().extractRules(
+                plugins.getAllPluginInstancesByKeys(), LANGUAGES, false, true);
+        definitions = available.stream()
+                .filter(rule -> rule.getLanguage() == JAVA
+                        || !"SECURITY_HOTSPOT".equals(rule.getType().name()))
+                .collect(Collectors.toMap(SonarLintRuleDefinition::getKey, rule -> rule));
         var config = AnalysisEngineConfiguration.builder().setClientPid(ProcessHandle.current().pid())
             .setWorkDir(work).setNodeJs(node).build();
         engine = new AnalysisEngine(config, plugins, status);
@@ -204,8 +221,22 @@ public final class LumaAnalyzer {
             range.getEndLine() - 1, range.getEndLineOffset()};
     }
 
+    /**
+     * 将检查结果转换为仅针对当前文档的诊断。凭据类规则只返回规则名称和范围，
+     * 防止原值随消息、关联位置或修复文本进入编辑器及外部草稿。
+     *
+     * @param issue 当前受信分析器返回的检查结果
+     * @return 可用于本地分组和定位的诊断
+     */
     private Finding finding(Issue issue) {
         var rule = definitions.get(issue.getRuleKey());
+        if (Set.of("java:S2068", "java:S6418", "java:S6437").contains(rule.getKey())) {
+            return new Finding(
+                    rule.getKey(), rule.getName(), rule.getDefaultSeverity().name(),
+                    rule.getType().name(), rule.getName(), range(issue.getTextRange()),
+                    description(rule, issue), "", List.of(), List.of()
+            );
+        }
         var fixes = new ArrayList<Fix>();
         for (var fix : issue.quickFixes()) {
             if (fix.inputFileEdits().stream().anyMatch(edit -> edit.target() != issue.getInputFile())) continue;

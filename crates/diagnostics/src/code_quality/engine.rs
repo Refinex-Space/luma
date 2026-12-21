@@ -295,6 +295,65 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires compiled Spring gs-multi-module, LUMA_TEST_QUALITY_BUNDLE, MAVEN_REPO_LOCAL and JAVA_8_HOME"]
+    fn code_quality_real_java8_spring_modules() -> Result<()> {
+        let root = PathBuf::from(env::var("LUMA_TEST_SPRING_ROOT")?).canonicalize()?;
+        let root = util::paths::SanitizedPath::new(&root).as_path();
+        let properties = project::java_runtime::JavaHomes::default().analysis_properties(root);
+        ensure!(properties.contains_key("luma.jdk.8"));
+        ensure!(properties.contains_key("luma.maven.repository"));
+        let cases: [(&str, &[u32]); 5] = [
+            (
+                "application/src/main/java/com/example/multimodule/application/DemoApplication.java",
+                &[],
+            ),
+            (
+                "library/src/test/java/com/example/multimodule/service/MyServiceTest.java",
+                &[12, 18],
+            ),
+            (
+                "library/src/main/java/com/example/multimodule/service/MyService.java",
+                &[],
+            ),
+            (
+                "application/src/test/java/com/example/multimodule/application/DemoApplicationTest.java",
+                &[13, 19],
+            ),
+            (
+                "library/src/main/java/com/example/multimodule/service/ServiceProperties.java",
+                &[],
+            ),
+        ];
+        smol::block_on(async {
+            let mut engine = None;
+            for (index, (relative, expected)) in cases.iter().chain(cases.iter().rev()).enumerate()
+            {
+                let path = root.join(relative);
+                let id = index as u64;
+                let request = serde_json::json!({
+                    "id": id, "root": root, "path": path, "text": fs::read_to_string(&path)?,
+                    "language": "java", "test": super::super::is_test_file(root, &path),
+                    "properties": properties,
+                    "rules": {"java:S5786":{"enabled":true}, "java:S2699":{"enabled":true}}
+                });
+                let (process, response) =
+                    Engine::analyze(engine, 512, request, id, std::future::pending).await;
+                engine = process;
+                let result = response?;
+                assert_eq!(result.degraded, None, "{relative}");
+                let mut lines = Vec::new();
+                for issue in result.issues {
+                    assert_eq!(issue.rule, "java:S5786", "{relative}");
+                    lines.push(issue.range[0] + 1);
+                }
+                lines.sort_unstable();
+                assert_eq!(lines, *expected, "{relative}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn rejects_incompatible_and_incomplete_manifests() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let manifest = dir.path().join("manifest.json");

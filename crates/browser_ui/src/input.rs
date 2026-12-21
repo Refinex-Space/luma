@@ -81,6 +81,129 @@ fn pick_request(start: Point<Pixels>, end: Point<Pixels>, zoom: f32) -> Value {
 }
 
 impl Browser {
+    fn start_page(&self, cx: &Context<Self>) -> Div {
+        let closed = self.engine.session.closed.borrow();
+        let colors = cx.theme().colors();
+        let page = v_flex()
+            .absolute()
+            .inset_0()
+            .items_center()
+            .bg(colors.editor_background)
+            .px_4()
+            .py_4();
+        if closed.is_empty() {
+            return page
+                .justify_center()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .size(px(48.))
+                        .justify_center()
+                        .rounded(px(14.))
+                        .bg(colors.element_background)
+                        .child(
+                            Icon::new(IconName::ToolWeb)
+                                .size(IconSize::Custom(rems_from_px(24_f32)))
+                                .color(Color::Muted),
+                        ),
+                )
+                .child(
+                    div().max_w_full().text_center().child(
+                        Label::new(t("Open a site or local development server"))
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .line_clamp(2),
+                    ),
+                )
+                .child(
+                    Button::new("focus-url", t("Enter address"))
+                        .key_binding(ui::KeyBinding::for_action_in(
+                            &FocusAddress,
+                            &self.address.focus_handle(cx),
+                            cx,
+                        ))
+                        .size(ButtonSize::Medium)
+                        .style(ButtonStyle::Outlined)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.focus_address(window, cx)),
+                        ),
+                );
+        }
+        let recent = v_flex()
+            .w_full()
+            .max_w(px(520.))
+            .min_h_0()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::HistoryRerun)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(t("Recently closed tabs"))
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::MEDIUM),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("recent-browser-tabs")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_1()
+                    .children(closed.iter().rev().enumerate().map(|(index, url)| {
+                        let reopen = url.clone();
+                        let remove = url.clone();
+                        let title = url.split(['?', '#']).next().unwrap_or(url).to_owned();
+                        h_flex()
+                            .flex_none()
+                            .w_full()
+                            .gap_1()
+                            .p_1()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(colors.border_variant)
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().child(
+                                    Button::new(("recent-browser-url", index), title)
+                                        .full_width()
+                                        .truncate(true)
+                                        .start_icon(
+                                            Icon::new(IconName::ToolWeb)
+                                                .size(IconSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(url) =
+                                                this.engine.session.take_closed(Some(&reopen))
+                                            {
+                                                this.engine.session.notify_tabs(cx);
+                                                this.navigate(url, window, cx);
+                                            }
+                                        })),
+                                ),
+                            )
+                            .child(
+                                IconButton::new(("forget-browser-url", index), IconName::Close)
+                                    .aria_label(t("Remove from recently closed"))
+                                    .tooltip(Tooltip::text(t("Remove from recently closed")))
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.engine.session.take_closed(Some(&remove)).is_some()
+                                        {
+                                            this.engine.session.notify_tabs(cx);
+                                        }
+                                    })),
+                            )
+                    })),
+            );
+        page.child(recent)
+    }
+
     fn local(&self, position: Point<Pixels>) -> Point<Pixels> {
         local_point(self.bounds, self.device.unwrap_or(self.size), position)
     }
@@ -206,8 +329,9 @@ impl Browser {
             .id("browser-page")
             .relative()
             .flex_1()
-            .h_full()
+            .when_else(self.layout == Layout::Wide, |page| page.h_full(), |page| page.w_full())
             .min_w_0()
+            .min_h_0()
             .overflow_hidden()
             .cursor(cursor)
             .when(self.device.is_some(), |page| page.bg(cx.theme().colors().background))
@@ -225,7 +349,7 @@ impl Browser {
                 this.send(json!({"op":"input","event":{"type":"keyUp","keyCode":key_name(&key.key),"modifiers":modifiers(key.modifiers)}}));
             }))
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
-                if !this.bounds.contains(&event.position) { return; }
+                if this.is_blank() || !this.bounds.contains(&event.position) { return; }
                 if this.picking {
                     this.hover_rect = Value::Null;
                     this.hover_point = Some(this.local(event.position));
@@ -240,6 +364,7 @@ impl Browser {
                 cx.stop_propagation();
             }))
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                if this.is_blank() { return; }
                 if !this.bounds.contains(&event.position) {
                     if this.hover_point.is_some() {
                         this.highlight(None);
@@ -307,6 +432,10 @@ impl Browser {
                 .on_mouse_down(
                     button,
                     cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        if this.is_blank() {
+                            window.focus(&this.address.focus_handle(cx), cx);
+                            return;
+                        }
                         if !this.bounds.contains(&event.position) {
                             return;
                         }
@@ -335,6 +464,9 @@ impl Browser {
                 .on_mouse_up(
                     button,
                     cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                        if this.is_blank() {
+                            return;
+                        }
                         if let Some(start) = this.anchor.take() {
                             if this.bounds.contains(&event.position) {
                                 let end = this.local(event.position);
@@ -448,28 +580,7 @@ impl Browser {
                     .bg(cx.theme().colors().element_selected.opacity(0.35)),
             )
         })
-        .when(self.url.is_empty() && self.frame.is_none(), |page| {
-            page.child(
-                v_flex()
-                    .absolute()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        Icon::new(IconName::ToolWeb)
-                            .size(IconSize::XLarge)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(t("Open a site or local development server"))
-                            .color(Color::Muted),
-                    )
-                    .child(Button::new("focus-url", t("Enter address")).on_click(
-                        cx.listener(|this, _, window, cx| this.focus_address(window, cx)),
-                    )),
-            )
-        })
+        .when(self.is_blank(), |page| page.child(self.start_page(cx)))
         .when(!self.marked.is_empty(), |page| {
             page.child(
                 div()

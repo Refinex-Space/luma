@@ -2607,6 +2607,7 @@ impl Thread {
 
         let code_action_store: CodeActionStore = cx.new(|_cx| None);
         self.add_tool(FindReferencesTool::new(self.project.clone()));
+        self.add_tool(crate::JavaContextTool::new(&self.project));
         self.add_tool(GetCodeActionsTool::new(
             self.project.clone(),
             code_action_store.clone(),
@@ -2937,6 +2938,11 @@ impl Thread {
         Some(*tokens)
     }
 
+    /// Last reported request for this user turn. Retries replace the snapshot.
+    pub fn request_usage_for_message(&self, id: &ClientUserMessageId) -> Option<TokenUsage> {
+        self.request_token_usage.get(id).copied()
+    }
+
     pub fn cumulative_token_usage(&self) -> language_model::TokenUsage {
         self.cumulative_token_usage
     }
@@ -3094,9 +3100,17 @@ impl Thread {
     }
 
     pub(crate) fn has_user_message(&self, id: &ClientUserMessageId) -> bool {
+        self.user_message(id).is_some()
+    }
+
+    pub(crate) fn user_message(&self, id: &ClientUserMessageId) -> Option<&UserMessage> {
         self.messages
             .iter()
-            .any(|message| matches!(message.as_ref(), Message::User(user) if &user.id == id))
+            .rev()
+            .find_map(|message| match message.as_ref() {
+                Message::User(user) if &user.id == id => Some(user),
+                _ => None,
+            })
     }
 
     pub fn send_existing(
@@ -4929,6 +4943,7 @@ impl Thread {
                         | "list_directory"
                         | "diagnostics"
                         | "find_references"
+                        | "java_context"
                         | "go_to_definition"
                         | "get_code_actions"
                 )
@@ -5010,6 +5025,12 @@ impl Thread {
             s.upgrade()
                 .map_or(false, |s| s.read(cx).id() != subagent_session_id)
         });
+    }
+
+    pub fn has_running_subagents(&self) -> bool {
+        self.running_subagents
+            .iter()
+            .any(|child| child.upgrade().is_some())
     }
 
     #[cfg(any(test, feature = "test-support"))]

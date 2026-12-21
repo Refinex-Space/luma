@@ -17,6 +17,7 @@ mod find_references_tool;
 mod get_code_actions_tool;
 mod go_to_definition_tool;
 mod grep_tool;
+mod java_context_tool;
 mod list_agents_and_models_tool;
 mod list_directory_tool;
 mod move_path_tool;
@@ -87,6 +88,7 @@ pub use find_references_tool::*;
 pub use get_code_actions_tool::*;
 pub use go_to_definition_tool::*;
 pub use grep_tool::*;
+pub use java_context_tool::*;
 pub use list_agents_and_models_tool::*;
 pub use list_directory_tool::*;
 pub use move_path_tool::*;
@@ -216,6 +218,7 @@ tools! {
     GetCodeActionsTool,
     GoToDefinitionTool,
     GrepTool,
+    JavaContextTool,
     ListAgentsAndModelsTool,
     ListDirectoryTool,
     MovePathTool,
@@ -285,6 +288,7 @@ mod tests {
             DiagnosticsTool::NAME,
             GoToDefinitionTool::NAME,
             FindReferencesTool::NAME,
+            JavaContextTool::NAME,
             GetCodeActionsTool::NAME,
             ApplyCodeActionTool::NAME,
             RenameTool::NAME,

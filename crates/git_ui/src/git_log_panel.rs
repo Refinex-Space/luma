@@ -648,7 +648,8 @@ impl GitLogPanel {
             .flex_shrink_0()
             .border_r_1()
             .border_color(colors.border_variant)
-            .bg(colors.panel_background)
+            .bg(Workspace::agent_surface_background(&self.workspace, cx)
+                .unwrap_or(colors.panel_background))
             .when_some(width, |sidebar, width| sidebar.w(width).overflow_hidden())
             .child(
                 h_flex()

@@ -22,7 +22,21 @@ Choose [Enhance Prompt](./prompt-enhancer.md) beside the attachment button to re
 
 ## Session details and local actions
 
-Use the **Session details** icon in the composer to check the current agent and model. The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. To work with the Codex runtime, open a Codex thread from the external agent menu or run its CLI in a terminal. Account quota is shown only when the connection reports it. Context use measures the current conversation.
+In the Agentic layout, select the list icon beside **Show tool area** in the upper-right corner. Select the same icon again to hide session details. In the Classic layout, use **Session details** below the composer.
+
+Drag the left edge of the inspector to resize it. Double-click the divider to restore the default width. Luma remembers the split while the thread view stays open. In a narrow pane the inspector moves above the composer. Press Escape to dismiss it without clearing your draft.
+
+- **Overview** shows the agent, model, workspace and quick actions. Select a recent tool call, image or linked resource to jump back to its message. When the agent exposes child threads, select one to open it.
+- **Context** lets you filter skills, commands and tools. Choose a skill or command to add it to the draft. Select a tool name to copy it. In a built-in agent thread, open **Project memory** to edit `.luma/memory.md`. Saved notes can be included in future requests.
+- **Usage** shows context occupancy, reported token counts and cost when available. Expand **Usage breakdown** for input and output. When multiple native turns have usage data, select a bar to revisit the corresponding prompt. Each bar represents the last reported request for that turn. A fresh conversation can show the model's capacity before it reports consumption.
+
+Hover over the context indicator below the composer to see the percentage used and token counts. Click it to open **Usage** directly. In the model picker, click outside the menu or press Escape to dismiss it without changing models.
+
+With the ChatGPT subscription provider in **Luma Agent**, opening **Usage** queries the account for its plan, quota windows and local reset times. Use **Refresh quota** for a new reading. A failed quota check leaves chat available. **Codex · ChatGPT** shows the latest limits reported by its own App Server. Other external agents can report quota through ACP. For supported five-hour and weekly windows, switch between **Remaining** and **Used** without refreshing. Other reported limits and balances appear below.
+
+Open the permissions menu in the built-in agent's composer to review the current mode or change the tool rules. **Full Access** requires confirmation. Choose **Default Permissions** to restore the configured rules for future tool calls.
+
+The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. For the Codex runtime and ChatGPT sign-in, choose **Codex · ChatGPT** under **Native runtimes**. See [Native agent runtimes](./native-runtimes.md) for Claude Code, OpenCode, approvals and editable handoff drafts. You can also use an installed ACP adapter or a terminal thread.
 
 When an agent is waiting for web sign-in, choose **Cancel** or press Escape in the panel to stop waiting. You can choose a sign-in method again later. For a login running in a terminal, stop it in that terminal.
 
@@ -30,15 +44,15 @@ If an ACP connection drops, choose **Retry**. For agents that report submissions
 
 Type `/` in either composer size to search commands and skills. An agent command or skill takes precedence over a local shortcut with the same name. The details panel keeps local actions accessible in that case.
 
-| Action | Result |
-| --- | --- |
-| `/status` | Check session details and the tools available to the current model. |
-| `/review` | Compare the session's edited files with existing changes. Files with mixed edits need manual review. |
-| `/test` | Inspect terminal task results or open the task picker. |
-| `/debug` | Preview the current paused frame's project location without variable values. |
-| `/quality` | Inspect local code quality findings. After asking the agent to fix an issue, use **Recheck Fix** to rerun analysis. |
+| Action      | Result                                                                                                                                  |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `/status`   | Toggle session details to check activity, context, tools and usage.                                                                     |
+| `/review`   | Compare the session's edited files with existing changes. Files with mixed edits need manual review.                                    |
+| `/test`     | Inspect terminal task results or open the task picker.                                                                                  |
+| `/debug`    | Preview the current paused frame's project location without variable values.                                                            |
+| `/quality`  | Inspect local code quality findings. After asking the agent to fix an issue, use **Recheck Fix** to rerun analysis.                     |
 | `/database` | Open the database panel. Use the database icon if a skill owns the command. Only explicitly shared sources are available to Luma Agent. |
-| `/verify` | Check a local web page and inspect a screenshot. |
+| `/verify`   | Check a local web page and inspect a screenshot.                                                                                        |
 
 **Add to draft** inserts a summary for you to review before sending. Use the editor's selection and diagnostics context actions to add more detail.
 
@@ -71,11 +85,11 @@ The sections below cover what you can do from here.
 
 By default, the Agent Panel uses Zed's first-party agent.
 
-Start a new thread with {#kb agent::NewThread}, or open the "New Thread…" menu using the agent selector button on the left (in the empty state) or the `+` icon in the top-right of the panel toolbar. You can also open that menu with {#kb agent::ToggleNewThreadMenu}.
+Start a new thread with {#kb agent::NewThread}. In the Agentic layout, hover over a project and select the compose icon, or right-click the project and choose **New Thread**. In the Classic layout, use the `+` icon on the panel toolbar. You can also open the menu with {#kb agent::ToggleNewThreadMenu}.
 
 From the "New Thread…" menu you can:
 
-- Pick **Zed Agent** or any installed [External Agent](./external-agents.md) to start a new thread with that agent.
+- Pick **Luma Agent**, a [native runtime](./native-runtimes.md) or an installed [ACP agent](./external-agents.md).
 - Choose **New From Summary** to start a fresh Zed Agent thread seeded with a summary of the current conversation — useful for compacting long threads as you approach the context window limit.
 - Choose **Terminal** to open a terminal thread directly in the Agent Panel — see [Terminal Threads](#terminal-threads) for details.
 
@@ -97,6 +111,46 @@ For more details on the Threads Sidebar and managing multiple projects, see [Par
 
 Any message that you send to the model is editable.
 You can click on the card that contains your message and re-submit it with an adjusted prompt and/or new pieces of context.
+
+### Composer Predictions {#composer-predictions}
+
+Turn on **Settings → AI → Composer Predictions → Enable Prompt Suggestions** to try this feature. It starts off because providers may charge for background requests. Reconnect Claude Code or an ACP agent after enabling the feature so the new connection can request suggestions.
+
+After a reply, a short suggestion may appear in gray in the empty composer. Press **Tab** or **Right Arrow** to put it in the draft. Edit it and send it when you're ready. Press **Escape** to dismiss it or type your own message. Leaving the suggestion untouched never sends it or saves it as a draft.
+
+For example, if the agent fixed a photo import bug and mentioned an untested format, you might see “Test the same file with a corrupt header.” If the task is complete, the composer can stay empty. Luma skips short or sensitive exchanges, attachments, automated queue dispatches, failed turns, and conversations waiting for approval. Editing, changing threads, or starting another turn clears the suggestion. **Suggest Less When Ignored** reduces the frequency after three dismissals. Accepting one restores the normal rate.
+
+| Agent                                            | How Luma gets the suggestion                                                                                                    |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Luma Agent                                       | Uses the current model for a separate text request. **Prediction Model** overrides it for predictions only.                     |
+| Codex · ChatGPT                                  | Asks a compatible App Server for an experimental sample on the last completed turn. The main thread keeps its model and effort. |
+| Claude Code · SDK                                | Listens for the SDK's optional follow-up after the result. Claude controls when to generate one.                                |
+| Claude Code via ACP and other ACP agents         | Offers experimental ACP support on connection. The agent can send, replace or withdraw suggestions.                             |
+| OpenCode · Server and other unsupported runtimes | Uses **External Prediction Fallback** only when you turn it on and choose a prediction model.                                   |
+
+**Where text goes.** A separate Luma request includes excerpts of your latest prompt, the reply, a short list of tool categories and outcomes, and, when available, the preceding exchange. It excludes raw tool output, files, attachments and private reasoning. The selected provider receives this text and may be different from your main agent's provider. Use a model and account you trust. Clearing the prediction model disables external fallback. The native Codex, Claude and ACP routes keep prediction inside the active provider.
+
+**Costs.** A sample or separate model request may consume credits, API tokens or plan allowance even if you ignore it. **Session details → Usage** shows reported prediction tokens for the open view separately from the main context. Providers can omit usage and a canceled request can still incur charges. Check the provider's billing page for the actual amount. **Prediction Reasoning Effort** defaults to low where the model supports it.
+
+Use the user settings file to disable individual agents. This example keeps Luma Agent and Codex enabled, disables Claude SDK and routes a known ACP agent without suggestions to the fallback model you choose in Settings.
+
+```json
+{
+  "agent": {
+    "prompt_predictions": {
+      "enabled": true,
+      "effort": "low",
+      "providers": { "luma.native.claude": false },
+      "acp": true,
+      "fallback": true,
+      "fallback_agents": ["my-acp-agent"],
+      "reduce_on_ignore": true
+    }
+  }
+}
+```
+
+Use the exact agent ID. Built-in IDs are `Zed Agent` for Luma Agent, `luma.native.codex`, `luma.native.claude` and `luma.native.opencode`. Reconnect after changing ACP negotiation. An agent that sometimes skips suggestions keeps its native route. Luma never retries a silent native prediction on a second model.
 
 ### Queueing Messages
 
@@ -199,7 +253,7 @@ It's also possible to attach images in your prompt for providers that support vi
 OpenAI GPT-4o and later, Anthropic Claude 3 and later, Google Gemini 1.5 and 2.0, and Bedrock vision models (Claude 3+, Amazon Nova Pro and Lite, Meta Llama 3.2 Vision, Mistral Pixtral) all support image inputs.
 
 To add an image, you can either search in your project's folder by @-mentioning it, or drag it from your file system directly into the Agent Panel message editor.
-Copying an image and pasting it is also supported.
+You can also paste an image or choose **Add screenshot to Agent draft** in [Luma Browser](../browser.md). The composer waits for pasted images to load before sending. If you switch to a text-only model, remove the image or select a model with image support to continue. A filename pasted as ordinary text does not attach the file.
 
 ## Token Usage and Compaction {#token-usage}
 
@@ -207,7 +261,7 @@ Zed surfaces how many tokens you are consuming for your currently active thread 
 
 Luma automatically compacts long threads near the configured token threshold. Eligible models can provide their own compacted context. Other configurations use a text summary. Changing models may require the original history. You can compact manually by typing `/compact` in the message editor.
 
-If the selected model's context window is too small for automatic compaction (less than 80000 tokens), a banner appears above the message editor as you approach the token limit. Use **Start New Thread** from that banner, or choose **New From Summary** from the New Thread menu (the `+` button on the top right), to continue in a new thread seeded with a summary. You can also @-mention a past thread in a new one.
+If the selected model's context window is too small for automatic compaction (less than 80000 tokens), a banner appears above the message editor as you approach the token limit. Use **Start New Thread** from that banner, or choose **New From Summary** from the New Thread menu, to continue in a new thread seeded with a summary. You can also @-mention a past thread in a new one.
 
 Configure automatic compaction with `agent.auto_compact`. See [Agent Settings](./agent-settings.md#automatic-compaction) for options.
 

@@ -3,7 +3,7 @@ description = "Luma, an AI-native developer workbench."
 repository = "https://github.com/Refinex-Space/luma"
 edition.workspace = true
 name = "zed"
-version = "1.39.0"
+version = "1.40.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
 default-run = "zed"
@@ -29,10 +29,16 @@ test-support = [
     "title_bar/test-support",
 ]
 visual-tests = [
+    "diagnostics/test-support",
+    "database_ui/test-support",
+    "lsp_locations/test-support",
+    "debugger_ui/test-support",
+    "dep:lsp",
     "gpui/test-support",
     "gpui_platform/screen-capture",
     "gpui_platform/test-support",
     "dep:image",
+    "dep:base64",
     "dep:tempfile",
     "dep:action_log",
     "dep:agent_servers",
@@ -46,6 +52,7 @@ visual-tests = [
     "acp_thread/test-support",
     "action_log/test-support",
     "agent_ui/test-support",
+    "settings_ui/test-support",
     "db/test-support",
     "agent/test-support",
     "language_model/test-support",
@@ -80,6 +87,7 @@ assets.workspace = true
 audio.workspace = true
 auto_update.workspace = true
 auto_update_ui.workspace = true
+base64 = { workspace = true, optional = true }
 breadcrumbs.workspace = true
 browser_ui.workspace = true
 call.workspace = true
@@ -161,6 +169,7 @@ languages = { workspace = true, features = ["load-grammars"] }
 line_ending_selector.workspace = true
 lsp_command_selector.workspace = true
 log.workspace = true
+lsp = { workspace = true, optional = true }
 lsp_locations.workspace = true
 managed_resources.workspace = true
 markdown.workspace = true

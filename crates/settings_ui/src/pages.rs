@@ -1,3 +1,4 @@
+mod agent_catalog;
 mod audio_input_output_setup;
 mod audio_test_window;
 mod edit_prediction_provider_setup;
@@ -6,11 +7,13 @@ mod feature_flags;
 mod git_prompt;
 mod llm_providers_page;
 mod mcp_servers_page;
+mod native_runtimes_page;
 mod sandbox_settings;
 mod skill_creator;
 mod skills_setup;
 mod tool_permissions_setup;
 
+pub(crate) use agent_catalog::{AgentCatalog, AgentCatalogKind};
 pub(crate) use audio_input_output_setup::{
     render_input_audio_device_dropdown, render_output_audio_device_dropdown,
 };
@@ -27,6 +30,7 @@ pub(crate) use llm_providers_page::{
 pub(crate) use mcp_servers_page::{
     McpServerForm, render_add_server_popover, render_mcp_servers_page,
 };
+pub(crate) use native_runtimes_page::render_native_runtimes_page;
 pub(crate) use sandbox_settings::render_sandbox_settings_page;
 pub use skill_creator::SkillCreatorOpenMode;
 pub(crate) use skill_creator::{

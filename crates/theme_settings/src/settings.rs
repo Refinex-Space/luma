@@ -58,7 +58,7 @@ pub struct ThemeSettings {
     /// The agent font size. Determines the size of text in the agent panel. Falls back to the UI font size if unset.
     agent_ui_font_size: Option<Pixels>,
     /// The agent buffer font family. Determines the family of user messages in the agent panel.
-    /// Falls back to the buffer font family if unset.
+    /// Messages inherit the Agent UI font and code inherits the buffer font when unset.
     agent_buffer_font_family: Option<SharedString>,
     /// The agent buffer font size. Determines the size of user messages in the agent panel.
     agent_buffer_font_size: Option<Pixels>,
@@ -415,6 +415,20 @@ impl ThemeSettings {
             .or(self.agent_buffer_font_size)
             .map(clamp_font_size)
             .unwrap_or_else(|| self.buffer_font_size(cx))
+    }
+
+    pub fn agent_message_font(&self) -> Font {
+        if let Some(family) = &self.agent_buffer_font_family {
+            Font {
+                family: family.clone(),
+                ..self.buffer_font.clone()
+            }
+        } else {
+            Font {
+                family: self.agent_ui_font_family().clone(),
+                ..self.ui_font.clone()
+            }
+        }
     }
 
     pub fn agent_buffer_font_family(&self) -> &SharedString {

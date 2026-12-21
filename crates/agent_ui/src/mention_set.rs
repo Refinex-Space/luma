@@ -54,7 +54,15 @@ pub enum Mention {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MentionImage {
     pub data: SharedString,
-    pub format: ImageFormat,
+    pub mime_type: acp::MediaType,
+}
+
+pub(super) fn unsupported_image_message() -> String {
+    ui::t("This model does not support images. Choose a model that supports images.").to_string()
+}
+
+pub(super) fn unreadable_image_message() -> String {
+    ui::t("Could not attach this image. Choose a readable image in a supported format.").to_string()
 }
 
 pub struct MentionSet {
@@ -95,6 +103,11 @@ impl MentionSet {
                     task.await.map_err(|e| anyhow!("{e}"))?
                 };
 
+                if matches!(mention_uri, MentionUri::PastedImage { .. })
+                    && !matches!(content, Mention::Image(_))
+                {
+                    return Err(anyhow!(unreadable_image_message()));
+                }
                 contents.insert(crease_id, (mention_uri, content));
             }
             Ok(contents)
@@ -259,7 +272,8 @@ impl MentionSet {
             start_anchor.to_offset(&snapshot.buffer_snapshot()) + content_len + 1usize,
         );
 
-        let crease = if let MentionUri::File { abs_path } = &mention_uri
+        let crease = if supports_images
+            && let MentionUri::File { abs_path } = &mention_uri
             && is_raster_image_path(abs_path)
         {
             let Some(project_path) = project
@@ -406,7 +420,7 @@ impl MentionSet {
 
         if is_raster_image_path(&abs_path) {
             if !supports_images {
-                return Task::ready(Err(anyhow!("This model does not support images yet")));
+                return Task::ready(Err(anyhow!(unsupported_image_message())));
             }
             let task = project.update(cx, |project, cx| project.open_image(project_path, cx));
             return cx.spawn(async move |_, cx| {
@@ -418,10 +432,10 @@ impl MentionSet {
                 if let Some(image) = image {
                     Ok(Mention::Image(MentionImage {
                         data: image.source,
-                        format: LanguageModelImage::FORMAT,
+                        mime_type: LanguageModelImage::FORMAT.mime_type().into(),
                     }))
                 } else {
-                    Err(anyhow!("Failed to convert image"))
+                    Err(anyhow!(unreadable_image_message()))
                 }
             });
         }
@@ -970,6 +984,14 @@ mod tests {
     }
 
     #[test]
+    fn image_attachment_unsupported_format_does_not_panic() {
+        assert_eq!(
+            image_format_from_external_content(image::ImageFormat::Avif),
+            None
+        );
+    }
+
+    #[test]
     fn test_disambiguated_labels_dedupe_identical_uris() {
         // Mentioning the same file twice must not escalate the duplicates to
         // their full path. Distinct files sharing a base name still disambiguate.
@@ -999,11 +1021,7 @@ pub(crate) async fn insert_images_as_context(
     mention_set: Entity<MentionSet>,
     workspace: WeakEntity<Workspace>,
     cx: &mut gpui::AsyncWindowContext,
-) {
-    if images.is_empty() {
-        return;
-    }
-
+) -> Result<(), String> {
     for (image, name) in images {
         let mention_uri = MentionUri::PastedImage {
             name: name.to_string(),
@@ -1043,7 +1061,7 @@ pub(crate) async fn insert_images_as_context(
                 IconName::Image.path().into(),
                 None,
                 None,
-                None,
+                Some(workspace.clone()),
                 Some(Task::ready(Ok(image.clone())).shared()),
                 editor.clone(),
                 window,
@@ -1062,10 +1080,10 @@ pub(crate) async fn insert_images_as_context(
                 if let Some(image) = image {
                     Ok(Mention::Image(MentionImage {
                         data: image.source,
-                        format: LanguageModelImage::FORMAT,
+                        mime_type: LanguageModelImage::FORMAT.mime_type().into(),
                     }))
                 } else {
-                    Err("Failed to convert image".into())
+                    Err(unreadable_image_message())
                 }
             })
             .shared();
@@ -1082,11 +1100,7 @@ pub(crate) async fn insert_images_as_context(
             )
         });
 
-        if task
-            .await
-            .notify_workspace_async_err(workspace.clone(), cx)
-            .is_none()
-        {
+        if let Err(error) = task.await {
             if !mention_set.read_with(cx, |store, _| store.mentions.contains_key(&crease_id)) {
                 continue;
             }
@@ -1096,8 +1110,10 @@ pub(crate) async fn insert_images_as_context(
             mention_set.update(cx, |mention_set, cx| {
                 mention_set.remove_mention(&crease_id, cx)
             });
+            return Err(error);
         }
     }
+    Ok(())
 }
 
 fn image_format_from_external_content(format: image::ImageFormat) -> Option<ImageFormat> {
@@ -1110,10 +1126,7 @@ fn image_format_from_external_content(format: image::ImageFormat) -> Option<Imag
         image::ImageFormat::Tiff => Some(ImageFormat::Tiff),
         image::ImageFormat::Ico => Some(ImageFormat::Ico),
         image::ImageFormat::Pnm => Some(ImageFormat::Pnm),
-        _ => {
-            debug_panic!("An unhandled image format: {format:?}");
-            None
-        }
+        _ => None,
     }
 }
 
@@ -1128,24 +1141,39 @@ pub(super) fn is_raster_image_path(path: &Path) -> bool {
     }
     Img::extensions()
         .iter()
+        .chain(["heic", "heif", "jfif", "apng"].iter())
         .any(|known| known.eq_ignore_ascii_case(extension))
 }
 
 pub(crate) fn load_external_image_from_path(
     path: &Path,
     default_name: &SharedString,
-) -> Option<(Image, SharedString)> {
-    let content = std::fs::read(path).ok()?;
-    let format = image::guess_format(&content)
-        .ok()
-        .and_then(image_format_from_external_content)?;
+) -> Result<Option<(Image, SharedString)>> {
+    use std::io::Read as _;
+
+    if !path.is_file() {
+        return Ok(None);
+    }
+    // Some pasted images have no extension. Probe the signature without reading
+    // every non-image attachment into memory before the project opens it.
+    let mut file = std::fs::File::open(path)?;
+    let mut content = Vec::new();
+    file.by_ref().take(32).read_to_end(&mut content)?;
+    let Ok(format) = image::guess_format(&content) else {
+        if is_raster_image_path(path) {
+            anyhow::bail!("Unrecognized image data");
+        }
+        return Ok(None);
+    };
+    let format = image_format_from_external_content(format).context("Unsupported image format")?;
+    file.read_to_end(&mut content)?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .map(|name| SharedString::from(name.to_owned()))
         .unwrap_or_else(|| default_name.clone());
 
-    Some((Image::from_bytes(format, content), name))
+    Ok(Some((Image::from_bytes(format, content), name)))
 }
 
 pub(crate) fn insert_crease_for_mention(
@@ -1510,11 +1538,14 @@ impl LoadingContext {
             .when_some(
                 self.mention_uri.clone().zip(self.workspace.clone()),
                 |card, (uri, workspace)| {
-                    card.when(matches!(uri, MentionUri::File { .. }), |card| {
-                        card.cursor_pointer().on_click(move |_, window, cx| {
-                            crate::ui::open_mention_uri(uri.clone(), &workspace, window, cx);
-                        })
-                    })
+                    card.when(
+                        !self.is_image && matches!(uri, MentionUri::File { .. }),
+                        |card| {
+                            card.cursor_pointer().on_click(move |_, window, cx| {
+                                crate::ui::open_mention_uri(uri.clone(), &workspace, window, cx);
+                            })
+                        },
+                    )
                 },
             );
         if self.is_image {
@@ -1523,7 +1554,10 @@ impl LoadingContext {
                     .color(Color::Muted)
                     .into_any_element()
             };
-            let image = self.image.clone();
+            let image = self
+                .image
+                .clone()
+                .filter(|image| image.format() != ImageFormat::Svg);
             return card
                 .justify_center()
                 .map(|card| {
@@ -1535,6 +1569,13 @@ impl LoadingContext {
                                 .object_fit(ObjectFit::Cover)
                                 .with_fallback(fallback),
                         )
+                        .when_some(self.workspace.clone(), |card, workspace| {
+                            crate::conversation_view::expandable_image(
+                                card,
+                                workspace,
+                                image.clone().into(),
+                            )
+                        })
                         .tooltip(move |_, cx| cx.new(|_| ImageHover(image.clone())).into())
                         .tooltip_show_delay(std::time::Duration::from_millis(850))
                     } else {

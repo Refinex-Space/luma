@@ -527,10 +527,14 @@ fn main() {
             std::env::consts::OS,
             std::env::consts::ARCH
         );
+        let mut proxy_known = true;
         let proxy = ProxySettings::get_global(cx).resolve_proxy(|| {
             cx.foreground_executor()
                 .block_with_timeout(Duration::from_millis(50), system_proxy)
-                .unwrap_or_default()
+                .unwrap_or_else(|_| {
+                    proxy_known = false;
+                    client::LocalProxy::default()
+                })
         });
         let http = {
             let _guard = Tokio::handle(cx).enter();
@@ -538,7 +542,10 @@ fn main() {
             ReqwestClient::with_proxies(proxy.http.clone(), proxy.https.clone(), &user_agent, None)
                 .expect("could not start HTTP client")
         };
-        cx.set_global(proxy);
+        // A timed-out system lookup is not permission for automatic direct image requests.
+        if proxy_known {
+            cx.set_global(proxy);
+        }
         cx.set_http_client(Arc::new(http));
 
         <dyn Fs>::set_global(fs.clone(), cx);

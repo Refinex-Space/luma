@@ -1303,7 +1303,8 @@ impl Element for TerminalElement {
 
                 let search_matches = self.terminal.read(cx).matches.clone();
 
-                let background_color = theme.colors().terminal_background;
+                let background_color = Workspace::agent_surface_background(&self.workspace, cx)
+                    .unwrap_or(theme.colors().terminal_background);
 
                 let mouse_input_mode = self.terminal_view.read(cx).mouse_input_mode();
                 let (hover_tooltip, hover_match) = self.terminal.update(cx, |terminal, cx| {

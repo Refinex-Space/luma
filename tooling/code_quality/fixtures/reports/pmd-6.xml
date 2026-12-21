@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<pmd xmlns="http://pmd.sourceforge.net/report/2.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://pmd.sourceforge.net/report/2.0.0 http://pmd.sourceforge.net/report_2_0_0.xsd" version="6.55.0">
+<file name="src/main/java/sample/QualitySample.java">
+<violation beginline="22" endline="22" begincolumn="16" endcolumn="32" rule="CompareObjectsWithEquals" ruleset="Error Prone" package="sample" class="QualitySample" method="isReady" externalInfoUrl="https://pmd.github.io/pmd-6.55.0/pmd_rules_java_errorprone.html#compareobjectswithequals" priority="3">
+Use equals() to compare object references.
+</violation>
+<violation beginline="22" endline="22" begincolumn="16" endcolumn="32" rule="UseEqualsToCompareStrings" ruleset="Error Prone" package="sample" class="QualitySample" method="isReady" externalInfoUrl="https://pmd.github.io/pmd-6.55.0/pmd_rules_java_errorprone.html#useequalstocomparestrings" priority="3">
+Use equals() to compare strings instead of '==' or '!='
+</violation>
+</file>
+</pmd>

@@ -566,6 +566,8 @@ pub struct MarkdownOptions {
     pub parse_links_only: bool,
     pub parse_html: bool,
     pub document_extensions: bool,
+    /// Accept an opening bold sentence ending in Chinese punctuation immediately before Han text.
+    pub allow_cjk_strong: bool,
     pub render_mermaid_diagrams: bool,
     pub parse_heading_slugs: bool,
     pub render_metadata_blocks: bool,
@@ -1353,6 +1355,7 @@ impl Markdown {
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_html = self.options.parse_html;
         let document_extensions = self.options.document_extensions;
+        let allow_cjk_strong = self.options.allow_cjk_strong;
         let previous_formulas = self.parsed_markdown.formulas.clone();
         let should_render_mermaid_diagrams = self.options.render_mermaid_diagrams;
         let should_parse_heading_slugs = self.options.parse_heading_slugs;
@@ -1392,7 +1395,10 @@ impl Markdown {
                 should_parse_metadata_blocks,
                 document_extensions,
             );
-            let events = parsed.events;
+            let mut events = parsed.events;
+            if allow_cjk_strong && source.contains("**") {
+                inline_styles::resolve_cjk_strong(&mut events, &source);
+            }
             let table_columns = if document_extensions {
                 document_layout::column_spans(&source, &events)
             } else {
@@ -2059,6 +2065,17 @@ impl RenderOnce for MarkdownLabel {
     }
 }
 
+/// An image embedded in Markdown or HTML, before resolving any external resource.
+pub struct MarkdownImage {
+    pub destination: SharedString,
+    pub embedded: Option<Arc<Image>>,
+    pub alt_text: Option<SharedString>,
+    pub link: Option<SharedString>,
+    pub width: Option<DefiniteLength>,
+    pub height: Option<DefiniteLength>,
+    pub interactive: bool,
+}
+
 pub struct MarkdownElement {
     markdown: Entity<Markdown>,
     style: MarkdownStyle,
@@ -2082,6 +2099,7 @@ pub struct MarkdownElement {
     on_checkbox_toggle: Option<CheckboxToggleCallback>,
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
+    image_renderer: Option<Box<dyn Fn(MarkdownImage) -> AnyElement>>,
     show_root_block_markers: bool,
     editing_block: Option<(Range<usize>, AnyElement)>,
     editing_paragraph: Option<(Range<usize>, AnyElement)>,
@@ -2127,6 +2145,7 @@ impl MarkdownElement {
             on_checkbox_toggle: None,
             on_mermaid_zoom: None,
             image_resolver: None,
+            image_renderer: None,
             show_root_block_markers: false,
             editing_block: None,
             editing_paragraph: None,
@@ -2278,6 +2297,15 @@ impl MarkdownElement {
         self
     }
 
+    /// Gives the host control over loading, fallback actions and link handling.
+    pub fn image_renderer(
+        mut self,
+        renderer: impl Fn(MarkdownImage) -> AnyElement + 'static,
+    ) -> Self {
+        self.image_renderer = Some(Box::new(renderer));
+        self
+    }
+
     /// Replaces the rendered blocks intersecting a source excerpt with its native editor.
     pub fn editing_block(mut self, range: Range<usize>, editor: impl IntoElement) -> Self {
         self.editing_block = Some((range, editor.into_any_element()));
@@ -2386,16 +2414,56 @@ impl MarkdownElement {
         &self,
         builder: &mut MarkdownElementBuilder,
         range: &Range<usize>,
-        source: ImageSource,
+        embedded: Option<Arc<Image>>,
         dest_url: SharedString,
         alt_text: Option<SharedString>,
         width: Option<DefiniteLength>,
         height: Option<DefiniteLength>,
-    ) {
+        cx: &App,
+    ) -> bool {
         let enclosing_link_url = (builder.link_depth > 0)
             .then(|| builder.rendered_links.last())
             .flatten()
             .map(|link| link.destination_url.clone());
+        let image_start = range.start;
+        let wrapper = div()
+            .id(("markdown-image-link", image_start))
+            .debug_selector(move || format!("markdown_image_{image_start}"))
+            .min_w_0()
+            .when_some(
+                enclosing_link_url
+                    .clone()
+                    .filter(|_| !self.style.prevent_mouse_interaction),
+                |wrapper, url| {
+                    let markdown = self.markdown.clone();
+                    wrapper.capture_any_mouse_down(move |event, _window, cx| {
+                        if event.button == MouseButton::Right {
+                            markdown.update(cx, |md, _| {
+                                md.capture_for_context_menu(Some(url.clone()), None)
+                            });
+                        }
+                    })
+                },
+            );
+        if let Some(render) = &self.image_renderer {
+            builder.push_image_child(wrapper.child(render(MarkdownImage {
+                destination: dest_url,
+                embedded,
+                alt_text,
+                link: enclosing_link_url,
+                width,
+                height,
+                interactive: !self.style.prevent_mouse_interaction,
+            })));
+            return true;
+        }
+        let Some(source) = embedded.map(ImageSource::from).or_else(|| {
+            self.image_resolver
+                .as_ref()
+                .and_then(|resolve| resolve(&dest_url, cx))
+        }) else {
+            return false;
+        };
         let fallback_opens_image_url = enclosing_link_url.is_none();
 
         let expand = self
@@ -2435,19 +2503,13 @@ impl MarkdownElement {
                     )
             });
         let image_element = {
-            let image_start = range.start;
-            let wrapper = div()
-                .id(("markdown-image-link", range.start))
-                .debug_selector(move || format!("markdown_image_{image_start}"))
-                .min_w_0();
             let wrapper = if !self.style.prevent_mouse_interaction
                 && let Some(url) = enclosing_link_url
             {
                 let click_url = url.clone();
-                let markdown = self.markdown.clone();
                 let url_click = self.on_url_click.clone();
                 let bounds = Rc::new(Cell::new(None));
-                builder.push_image_link(url.clone(), bounds.clone());
+                builder.push_image_link(url, bounds.clone());
                 wrapper
                     .relative()
                     .cursor_pointer()
@@ -2466,13 +2528,6 @@ impl MarkdownElement {
                             on_url_click(click_url.clone(), window, cx);
                         } else {
                             cx.open_url(&click_url);
-                        }
-                    })
-                    .capture_any_mouse_down(move |event, _window, cx| {
-                        if event.button == MouseButton::Right {
-                            markdown.update(cx, |md, _| {
-                                md.capture_for_context_menu(Some(url.clone()), None)
-                            });
                         }
                     })
             } else if !self.style.prevent_mouse_interaction
@@ -2518,6 +2573,7 @@ impl MarkdownElement {
         };
 
         builder.push_image_child(image_element);
+        true
     }
 
     fn push_markdown_paragraph(
@@ -3322,32 +3378,17 @@ impl Element for MarkdownElement {
                                 &parsed_markdown.events[index..],
                                 &parsed_markdown.source,
                             );
-                            if let Some(image) = images.get(&range.start) {
+                            if self.push_markdown_image(
+                                &mut builder,
+                                range,
+                                images.get(&range.start).cloned(),
+                                dest_url.clone(),
+                                alt_text,
+                                None,
+                                None,
+                                cx,
+                            ) {
                                 current_img_block_range = Some(range.clone());
-                                self.push_markdown_image(
-                                    &mut builder,
-                                    range,
-                                    image.clone().into(),
-                                    dest_url.clone(),
-                                    alt_text,
-                                    None,
-                                    None,
-                                );
-                            } else if let Some(source) = self
-                                .image_resolver
-                                .as_ref()
-                                .and_then(|resolve| resolve(dest_url.as_ref(), cx))
-                            {
-                                current_img_block_range = Some(range.clone());
-                                self.push_markdown_image(
-                                    &mut builder,
-                                    range,
-                                    source,
-                                    dest_url.clone(),
-                                    alt_text,
-                                    None,
-                                    None,
-                                );
                             }
                         }
                         MarkdownTag::Paragraph => {
@@ -6483,6 +6524,73 @@ mod tests {
                 assert!(!markdown.has_pending_render());
             });
         }
+    }
+
+    #[gpui::test]
+    fn test_agent_strong_after_chinese_punctuation(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let sentence = "Luma 是一个基于 Zed 独立演进的 AI 原生桌面开发工作台。";
+        let suffix = "它主要用 Rust 和 GPUI 构建。";
+        let prefix = format!("**{sentence}**");
+        let source = format!("{prefix}{suffix}");
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                prefix.clone().into(),
+                None,
+                None,
+                MarkdownOptions {
+                    allow_cjk_strong: true,
+                    defer_parsing: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        markdown.update(cx, |markdown, cx| markdown.ensure_parsed(cx));
+        cx.run_until_parked();
+        markdown.update(cx, |markdown, cx| markdown.append(suffix, cx));
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            let parsed = markdown.parsed_markdown();
+            assert_eq!(parsed.source().as_ref(), source);
+            assert!(
+                parsed
+                    .events()
+                    .contains(&(0..prefix.len(), MarkdownEvent::Start(MarkdownTag::Strong))),
+                "{:?}",
+                parsed.events()
+            );
+            assert_eq!(
+                parsed.rebalanced_markdown_for_selection(2..2 + sentence.len()),
+                prefix
+            );
+        });
+        let rendered =
+            render_markdown_entity_in_view(markdown, MarkdownStyle::default(), None, None, cx);
+        assert_eq!(
+            rendered.text_for_range(0..source.len()),
+            format!("{sentence}{suffix}")
+        );
+        assert_eq!(rendered.text_for_range(prefix.len()..source.len()), suffix);
+        assert_mappings(
+            &rendered,
+            vec![vec![
+                (0, 2),
+                (sentence.len(), prefix.len()),
+                (source.len() - 4, source.len()),
+            ]],
+        );
+        let standard = render_markdown_with_options(
+            &source,
+            None,
+            MarkdownOptions {
+                document_extensions: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(standard.text_for_range(0..source.len()), source);
     }
 
     #[gpui::test]

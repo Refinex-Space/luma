@@ -251,12 +251,6 @@ impl Render for TitleBar {
         let navigation_open =
             workspace.is_some_and(|workspace| workspace.agent_navigation_visible(window));
         let editor_open = workspace.is_some_and(Workspace::agent_editor_open);
-        let agent_tools = workspace
-            .filter(|state| state.is_agent_mode())
-            .map(|state| {
-                state.render_agent_tool_controls(width == workbench::TitleBarWidth::Wide, cx)
-            });
-
         let mut project_name = None;
         let mut repository = None;
         let mut linked_worktree_name = None;
@@ -412,7 +406,6 @@ impl Render for TitleBar {
                         .children(self.render_layout_controls(width, cx))
                         .when(agent_mode, |row| {
                             row.child(self.agent_editor_button(editor_open))
-                                .children(agent_tools)
                         })
                         .child(self.render_call_controls(window, cx))
                         .children(self.render_connection_status(status, cx))
@@ -1422,6 +1415,8 @@ mod tests {
         assert!(cx.debug_bounds("MENU_ITEM-Focus on Editor").is_none());
         select_layout_mode("MENU_ITEM-Agentic", cx);
         assert!(workspace.read_with(cx, |workspace, _| workspace.is_agent_mode()));
+        assert!(cx.debug_bounds("agent-tool-controls").is_none());
+        assert!(cx.debug_bounds("agent-editor-tools").is_none());
         let navigation = cx
             .debug_bounds("titlebar-agent-navigation")
             .expect("navigation");
@@ -1442,24 +1437,27 @@ mod tests {
             assert!(cx.debug_bounds("titlebar-workspace-modes").is_none());
             let layout = cx.debug_bounds("titlebar-layout-controls").expect("layout");
             let editor = cx.debug_bounds("titlebar-agent-editor").expect("editor");
-            let tools = cx
-                .debug_bounds("agent-tool-controls")
-                .expect("file tree and tools");
+            assert!(cx.debug_bounds("agent-tool-controls").is_none());
+            let tools = cx.debug_bounds("agent-editor-tools").expect("tool windows");
+            let area = cx.debug_bounds("agent-editor-region").expect("editor area");
             let account = cx.debug_bounds("github-button").expect("account");
             assert!(search.right() <= layout.left());
             assert!(layout.right() <= editor.left() && editor.right() <= account.left());
-            assert!(editor.right() <= tools.left() && tools.right() <= account.left());
+            assert!(tools.top() >= editor.bottom());
+            assert!(area.left() <= tools.left() && tools.right() <= area.right());
             assert!(account.right() <= width);
         }
 
         open_layout_menu(cx);
         assert!(cx.debug_bounds("MENU_ITEM-Navigation").is_some());
-        assert!(cx.debug_bounds("MENU_ITEM-Editor").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Hide tool area").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Bottom dock").is_none());
         select_layout_mode("MENU_ITEM-Classic", cx);
         assert!(!workspace.read_with(cx, |workspace, _| workspace.is_agent_mode()));
         assert!(cx.debug_bounds("titlebar-agent-navigation").is_none());
         assert!(cx.debug_bounds("titlebar-agent-editor").is_none());
         assert!(cx.debug_bounds("agent-tool-controls").is_none());
+        assert!(cx.debug_bounds("agent-editor-tools").is_none());
 
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store.update_user_settings(cx, |settings| {

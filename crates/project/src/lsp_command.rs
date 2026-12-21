@@ -242,6 +242,7 @@ pub(crate) struct GetCompletions {
 pub(crate) struct GetCodeActions {
     pub range: Range<Anchor>,
     pub kinds: Option<Vec<lsp::CodeActionKind>>,
+    pub jdt_tags: crate::lsp_store::java_diagnostic::CodeActionTags,
 }
 
 #[derive(Debug)]
@@ -281,8 +282,9 @@ pub(crate) enum SemanticTokensResponse {
 
 impl Default for SemanticTokensResponse {
     fn default() -> Self {
-        Self::Delta {
-            edits: Vec::new(),
+        // A null result clears the document. Only an explicit empty delta retains it.
+        Self::Full {
+            data: Vec::new(),
             result_id: None,
         }
     }
@@ -1182,6 +1184,10 @@ impl LspCommand for PerformRename {
         if let Some(edit) = message {
             let (_, lsp_server) =
                 language_server_for_buffer(&lsp_store, &buffer, server_id, &mut cx)?;
+            anyhow::ensure!(
+                lsp_server.name() != crate::java_runtime::JDTLS,
+                "Java rename requires a local refactoring preview"
+            );
             LocalLspStore::deserialize_workspace_edit(
                 lsp_store,
                 edit,
@@ -1989,12 +1995,19 @@ pub async fn location_links_from_lsp(
 
     let (_, language_server) = language_server_for_buffer(&lsp_store, &buffer, server_id, &mut cx)?;
     let mut definitions = Vec::new();
+    let mut skipped_classes = false;
     for (origin_range, target_uri, target_range) in unresolved_links {
-        let target_buffer_handle = lsp_store
-            .update(&mut cx, |this, cx| {
-                this.open_local_buffer_via_lsp(target_uri, language_server.server_id(), cx)
-            })
-            .await?;
+        let Some(target_buffer_handle) = open_navigation_target(
+            &lsp_store,
+            target_uri,
+            &language_server,
+            &mut skipped_classes,
+            &mut cx,
+        )
+        .await?
+        else {
+            continue;
+        };
 
         cx.update(|cx| {
             let origin_location = origin_range.map(|origin_range| {
@@ -2025,7 +2038,42 @@ pub async fn location_links_from_lsp(
             })
         });
     }
+    if skipped_classes {
+        notify_missing_class(&lsp_store, &mut cx);
+    }
     Ok(definitions)
+}
+
+async fn open_navigation_target(
+    store: &Entity<LspStore>,
+    uri: lsp::Uri,
+    server: &LanguageServer,
+    skipped_classes: &mut bool,
+    cx: &mut AsyncApp,
+) -> Result<Option<Entity<Buffer>>> {
+    let class = server.name() == crate::java_runtime::JDTLS && uri.scheme() == "jdt";
+    match store
+        .update(cx, |store, cx| {
+            store.open_local_buffer_via_lsp(uri, server.server_id(), cx)
+        })
+        .await
+    {
+        // Missing sources for one library must not discard references in project files.
+        Err(error) if class => {
+            log::warn!("JDT class navigation failed: {error}");
+            *skipped_classes = true;
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
+fn notify_missing_class(store: &Entity<LspStore>, cx: &mut AsyncApp) {
+    store.update(cx, |_, cx| {
+        cx.emit(crate::LspStoreEvent::Notification(
+            i18n::t("Could not open this class. Check its source attachment.").into(),
+        ));
+    });
 }
 
 fn definition_locations_from_lsp(
@@ -2314,17 +2362,20 @@ impl LspCommand for GetReferences {
         let (_, language_server) =
             language_server_for_buffer(&lsp_store, &buffer, server_id, &mut cx)?;
 
+        let mut skipped_classes = false;
         if let Some(locations) = locations {
             for lsp_location in locations {
-                let target_buffer_handle = lsp_store
-                    .update(&mut cx, |lsp_store, cx| {
-                        lsp_store.open_local_buffer_via_lsp(
-                            lsp_location.uri,
-                            language_server.server_id(),
-                            cx,
-                        )
-                    })
-                    .await?;
+                let Some(target_buffer_handle) = open_navigation_target(
+                    &lsp_store,
+                    lsp_location.uri,
+                    &language_server,
+                    &mut skipped_classes,
+                    &mut cx,
+                )
+                .await?
+                else {
+                    continue;
+                };
 
                 target_buffer_handle
                     .clone()
@@ -2341,6 +2392,9 @@ impl LspCommand for GetReferences {
             }
         }
 
+        if skipped_classes {
+            notify_missing_class(&lsp_store, &mut cx);
+        }
         Ok(references)
     }
 
@@ -3726,15 +3780,47 @@ impl LspCommand for GetCodeActions {
         let snapshot = buffer.snapshot();
         let mut relevant_diagnostics = Vec::new();
         let target_server_id = language_server.server_id();
+        let is_jdt = language_server.name() == crate::java_runtime::JDTLS;
+        let java_document = is_jdt
+            || path
+                .extension()
+                .is_some_and(|extension| extension == "java");
+        let tags = self
+            .jdt_tags
+            .iter()
+            .find(|(id, _)| *id == target_server_id)
+            .map(|(_, tags)| tags.as_ref());
         for (source_server_id, entry) in
             snapshot.diagnostic_entries_in_range_with_server_id(self.range.clone(), false)
         {
+            if source_server_id != target_server_id
+                && (java_document
+                    || entry.diagnostic.source_kind == language::DiagnosticSourceKind::Other)
+            {
+                continue;
+            }
+            // Related locations already travel on their primary. The extra
+            // display entries do not identify additional JDT problems.
+            if is_jdt
+                && (!entry.diagnostic.is_primary
+                    || tags.is_none_or(|groups| !groups.contains_key(&entry.diagnostic.group_id)))
+            {
+                continue;
+            }
             let downgrade_markup =
                 source_server_id != target_server_id && entry.diagnostic.message.has_lsp_markup();
             let entry = entry.clone().map_coordinates(|range| {
                 range.start.to_point_utf16(&snapshot)..range.end.to_point_utf16(&snapshot)
             });
-            let mut diagnostic = entry.to_lsp_diagnostic_stub(&text_document.uri)?;
+            let mut diagnostic = if is_jdt {
+                crate::lsp_store::java_diagnostic::code_action_diagnostic(
+                    &entry,
+                    &text_document.uri,
+                    tags,
+                )?
+            } else {
+                entry.to_lsp_diagnostic_stub(&text_document.uri)?
+            };
             if downgrade_markup {
                 diagnostic.message =
                     lsp::DiagnosticMessage::from(entry.diagnostic.message.as_str());
@@ -3786,7 +3872,14 @@ impl LspCommand for GetCodeActions {
             .filter_map(|entry| {
                 let (lsp_action, resolved) = match entry {
                     lsp::CodeActionOrCommand::CodeAction(lsp_action) => {
+                        // JDT's refactoring prompts are client commands. The editor
+                        // re-requests their original payload for the preview.
+                        let prompt = language_server.name() == crate::java_runtime::JDTLS
+                            && lsp_action.kind.as_ref().is_some_and(|kind| {
+                                crate::java_refactoring::handles(kind.as_str(), &lsp_action.title)
+                            });
                         if let Some(command) = lsp_action.command.as_ref()
+                            && !prompt
                             && !available_commands.contains(&command.command)
                         {
                             return None;
@@ -3832,7 +3925,7 @@ impl LspCommand for GetCodeActions {
 
     async fn from_proto(
         message: proto::GetCodeActions,
-        _: Entity<LspStore>,
+        lsp_store: Entity<LspStore>,
         buffer: Entity<Buffer>,
         mut cx: AsyncApp,
     ) -> Result<Self> {
@@ -3853,6 +3946,8 @@ impl LspCommand for GetCodeActions {
         Ok(Self {
             range: start..end,
             kinds: None,
+            jdt_tags: lsp_store
+                .read_with(&cx, |store, cx| store.jdt_code_action_tags(buffer.read(cx))),
         })
     }
 
@@ -5187,7 +5282,7 @@ impl LspCommand for GetCodeLens {
 
     fn response_to_proto(
         response: Vec<CodeAction>,
-        _: &mut LspStore,
+        store: &mut LspStore,
         _: PeerId,
         buffer_version: &clock::Global,
         _: &mut App,
@@ -5195,6 +5290,7 @@ impl LspCommand for GetCodeLens {
         proto::GetCodeLensResponse {
             lens_actions: response
                 .iter()
+                .filter(|action| store.can_share_code_action(action))
                 .map(LspStore::serialize_code_action)
                 .collect(),
             version: serialize_version(buffer_version),

@@ -12,6 +12,9 @@ workspace = true
 path = "src/database_ui.rs"
 doctest = false
 
+[features]
+test-support = ["project/test-support"]
+
 [dependencies]
 agent.workspace = true
 agent_ui.workspace = true

@@ -485,7 +485,7 @@ pub async fn run_until_first_tool_call(
     let (mut tx, mut rx) = mpsc::channel::<usize>(1);
 
     let subscription = cx.update(|cx| {
-        cx.subscribe(thread, move |thread, _, cx| {
+        cx.subscribe(thread, move |thread, _: &acp_thread::AcpThreadEvent, cx| {
             for (ix, entry) in thread.read(cx).entries().iter().enumerate() {
                 if wait_until(entry) {
                     return tx.try_send(ix).unwrap();

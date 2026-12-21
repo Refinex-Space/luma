@@ -35,6 +35,7 @@ mod indent_guides;
 mod inlays;
 mod inline_input;
 pub mod items;
+pub mod java_refactoring;
 mod jsx_tag_auto_close;
 mod linked_editing_ranges;
 mod lsp_ext;
@@ -1614,6 +1615,7 @@ pub struct RenameTarget {
 pub struct RenameState {
     pub range: Range<Anchor>,
     pub old_name: Arc<str>,
+    source_version: clock::Global,
     pub editor: Entity<Editor>,
     language_server_id: Option<LanguageServerId>,
     block_id: CustomBlockId,
@@ -1889,13 +1891,40 @@ impl Editor {
         )
     }
 
+    fn contains_java_class(&self, cx: &App) -> bool {
+        self.project.as_ref().is_some_and(|project| {
+            let store = project.read(cx).lsp_store();
+            self.buffer
+                .read(cx)
+                .all_buffers_iter()
+                .any(|buffer| store.read(cx).is_java_class(&buffer))
+        })
+    }
+
     pub fn for_buffer(
         buffer: Entity<Buffer>,
         project: Option<Entity<Project>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+        let title = if buffer.read(cx).file().is_none() && buffer.read(cx).read_only() {
+            project.as_ref().and_then(|project| {
+                project
+                    .read(cx)
+                    .lsp_store()
+                    .read(cx)
+                    .java_class_title(&buffer)
+            })
+        } else {
+            None
+        };
+        let buffer = cx.new(|cx| {
+            let buffer = MultiBuffer::singleton(buffer, cx);
+            match title {
+                Some(title) => buffer.with_title(title),
+                None => buffer,
+            }
+        });
         Self::new(EditorMode::full(), buffer, project, window, cx)
     }
 
@@ -8222,6 +8251,7 @@ impl Editor {
         let cursor_buffer_offset = cursor_buffer_position.to_offset(&snapshot);
         let head_buffer_offset = head_buffer_position.to_offset(&snapshot);
         let cursor_buffer_offset_end = cursor_buffer_position_end.to_offset(&snapshot);
+        let source_version = cursor_buffer.read(cx).version();
         let prepare_rename = provider.range_for_rename(&cursor_buffer, cursor_buffer_position, cx);
         drop(snapshot);
 
@@ -8380,6 +8410,7 @@ impl Editor {
                         cx,
                     )[0];
                     this.pending_rename = Some(RenameState {
+                        source_version,
                         range,
                         old_name,
                         editor: rename_editor,
@@ -8391,6 +8422,66 @@ impl Editor {
 
             Ok(())
         }))
+    }
+
+    fn java_refactor(
+        &mut self,
+        _: &actions::Refactor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(project), Some(workspace)) = (self.project.clone(), self.workspace()) else {
+            cx.propagate();
+            return;
+        };
+        let selection = self.selections.newest_anchor();
+        let multi = self.buffer.read(cx);
+        let (Some((buffer, start)), Some((end_buffer, end))) = (
+            multi.text_anchor_for_position(selection.start, cx),
+            multi.text_anchor_for_position(selection.end, cx),
+        ) else {
+            cx.propagate();
+            return;
+        };
+        if !buffer
+            .read(cx)
+            .language()
+            .is_some_and(|language| language.name() == "Java")
+        {
+            cx.propagate();
+            return;
+        }
+        let request = if buffer != end_buffer || self.read_only(cx) || self.selections.count() != 1
+        {
+            Task::ready(Err(anyhow::anyhow!(ui::t(
+                "Select one editable Java source range"
+            ))))
+        } else {
+            project.update(cx, |project, cx| {
+                project.java_refactor(
+                    buffer,
+                    start..end,
+                    None,
+                    project::java_refactoring::Invocation::Menu,
+                    cx,
+                )
+            })
+        };
+        java_refactoring::show(workspace, project, request, window, cx);
+    }
+
+    fn undo_java_refactoring(
+        &mut self,
+        _: &actions::UndoRefactoring,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(project), Some(workspace)) = (self.project.clone(), self.workspace()) else {
+            cx.propagate();
+            return;
+        };
+        let request = project.update(cx, |project, cx| project.java_undo_preview(cx));
+        java_refactoring::show(workspace, project, request, window, cx);
     }
 
     pub fn confirm_rename(
@@ -8422,6 +8513,30 @@ impl Editor {
         }
 
         let old_name = rename.old_name;
+        if buffer
+            .read(cx)
+            .language()
+            .is_some_and(|language| language.name() == "Java")
+        {
+            let project = self.project.clone()?;
+            let request = if buffer.read(cx).version() != rename.source_version {
+                Task::ready(Err(anyhow::anyhow!(ui::t(
+                    "The Java file or its diagnostics changed. Refresh the preview"
+                ))))
+            } else {
+                project.update(cx, |project, cx| {
+                    project.java_refactor(
+                        buffer,
+                        start..start,
+                        rename.language_server_id,
+                        project::java_refactoring::Invocation::Rename(new_name),
+                        cx,
+                    )
+                })
+            };
+            java_refactoring::show(workspace.upgrade()?, project, request, window, cx);
+            return Some(Task::ready(Ok(())));
+        }
 
         let rename = self.semantics_provider.as_ref()?.perform_rename(
             &buffer,

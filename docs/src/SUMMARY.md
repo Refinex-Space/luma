@@ -52,6 +52,7 @@
 - [AI by Company](./ai/by-company.md)
 - [Agents](./ai/agents.md)
   - [Luma Agent](./ai/zed-agent.md)
+  - [Native Agent Runtimes](./ai/native-runtimes.md)
   - [External Agents](./ai/external-agents.md)
   - [Terminal Threads](./ai/terminal-threads.md)
 - [Agent Panel](./ai/agent-panel.md)
@@ -229,6 +230,7 @@
 # Developing Luma
 
 - [Developing Luma](./development.md)
+  - [Agent runtime internals](./development/agent-runtimes.md)
   - [Browser internals](./development/browser.md)
   - [Database internals](./development/database.md)
   - [Code Quality internals](./development/code-quality.md)

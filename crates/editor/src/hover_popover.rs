@@ -18,7 +18,9 @@ use language::{CharKind, DiagnosticEntry, Language, LanguageRegistry};
 use lsp::DiagnosticSeverity;
 use markdown::{CopyButtonVisibility, Markdown, MarkdownElement, MarkdownStyle};
 use multi_buffer::{MultiBufferOffset, MultiBufferSnapshot, ToOffset, ToPoint};
-use project::{HoverBlock, HoverBlockKind, InlayHintLabelPart};
+use project::{
+    HoverBlock, HoverBlockKind, InlayHintLabelPart, lsp_store::java_diagnostic::ImplicitUsage,
+};
 use settings::Settings;
 use std::{
     borrow::Cow,
@@ -257,7 +259,7 @@ fn show_hover(
     let language_registry = editor
         .project()
         .map(|project| project.read(cx).languages().clone());
-    let debugger_project = editor.project().map(|project| project.downgrade());
+    let project = editor.project().map(|project| project.downgrade());
     let provider = editor.semantics_provider.clone()?;
 
     editor.hover_state.hiding_delay_task = None;
@@ -337,7 +339,7 @@ fn show_hover(
                         .end
                         .to_point(&snapshot.buffer_snapshot());
                 let markdown = cx.update(|_, cx| {
-                    renderer
+                    let markdown = renderer
                         .as_ref()
                         .and_then(|renderer| {
                             renderer.render_hover(
@@ -348,7 +350,25 @@ fn show_hover(
                                 cx,
                             )
                         })
-                        .context("no rendered diagnostic")
+                        .context("no rendered diagnostic")?;
+                    if let Some(project) = project.as_ref().and_then(|project| project.upgrade())
+                        && let Some(buffer) = snapshot.buffer_snapshot().buffer_for_id(buffer_id)
+                        && let Some(usage) = project
+                            .read(cx)
+                            .lsp_store()
+                            .read(cx)
+                            .java_implicit_usage_at(
+                                buffer,
+                                buffer_position,
+                                local_diagnostic.diagnostic,
+                            )
+                    {
+                        let hint = java_implicit_usage_hint(usage);
+                        markdown.update(cx, |markdown, cx| {
+                            markdown.append(&format!("\n\n{hint}"), cx)
+                        });
+                    }
+                    anyhow::Ok(markdown)
                 })??;
 
                 let (background_color, border_color) = cx.update(|_, cx| {
@@ -514,11 +534,8 @@ fn show_hover(
                     .buffer_snapshot()
                     .buffer_anchor_range_to_anchor_range(debugger_response.range)
                     .unwrap_or_else(|| anchor..anchor);
-                let debugger_hover = build_debugger_hover_view(
-                    Some(debugger_response.data),
-                    debugger_project.clone(),
-                    cx,
-                );
+                let debugger_hover =
+                    build_debugger_hover_view(Some(debugger_response.data), project.clone(), cx);
                 if let Some(view) = debugger_hover {
                     debugger_view = Some(view.entity_id());
                     hover_highlights.push(range.clone());
@@ -763,6 +780,20 @@ fn same_info_hover(editor: &mut Editor, snapshot: &EditorSnapshot, anchor: Ancho
                 .unwrap_or(false)
         },
     )
+}
+
+fn java_implicit_usage_hint(usage: ImplicitUsage) -> &'static str {
+    match usage {
+        ImplicitUsage::Field => ui::t(
+            "The JDT compiler's static analysis may miss field access through dependency injection or reflection.",
+        ),
+        ImplicitUsage::Method => ui::t(
+            "The JDT compiler's static analysis may miss reflective calls, callbacks or test entry points.",
+        ),
+        ImplicitUsage::Parameter => ui::t(
+            "The JDT compiler checks usage in the method body. Overrides and callbacks may require this parameter.",
+        ),
+    }
 }
 
 fn same_diagnostic_hover(editor: &Editor, snapshot: &EditorSnapshot, anchor: Anchor) -> bool {
@@ -1875,6 +1906,132 @@ mod tests {
 
     fn get_hover_popover_delay(cx: &gpui::TestAppContext) -> u64 {
         cx.read(|cx: &App| -> u64 { EditorSettings::get_global(cx).hover_popover_delay.0 })
+    }
+
+    #[gpui::test]
+    async fn java_unused_diagnostic_preserves_quick_fix_and_explains_implicit_usage(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_with_adapter(
+            Language::new(
+                language::LanguageConfig {
+                    name: "Java".into(),
+                    matcher: language::LanguageMatcher {
+                        path_suffixes: vec!["java".into()],
+                        ..Default::default()
+                    }
+                    .into(),
+                    ..Default::default()
+                },
+                None,
+            ),
+            FakeLspAdapter {
+                name: "jdtls",
+                capabilities: lsp::ServerCapabilities {
+                    code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.update(|_, cx| crate::set_diagnostic_renderer(TestDiagnosticRenderer, cx));
+        cx.set_state("class Demo { private Object seˇrvice; }");
+        let diagnostic = lsp::Diagnostic {
+            range: cx.lsp_range("class Demo { private Object «service»; }"),
+            severity: Some(DiagnosticSeverity::WARNING),
+            source: Some("Java".into()),
+            code: Some(lsp::NumberOrString::String("570425421".into())),
+            tags: Some(vec![lsp::DiagnosticTag::UNNECESSARY]),
+            message: lsp::DiagnosticMessage::from(
+                "The value of the field Demo.service is not used",
+            ),
+            data: Some(serde_json::json!({"opaque": 17})),
+            ..Default::default()
+        };
+        cx.lsp
+            .notify::<lsp::notification::PublishDiagnostics>(lsp::PublishDiagnosticsParams {
+                uri: cx.buffer_lsp_url.clone(),
+                diagnostics: vec![diagnostic.clone()],
+                version: None,
+            });
+        cx.run_until_parked();
+        cx.dispatch_action(Hover);
+        cx.run_until_parked();
+        let markdown = cx.update_editor(|editor, _, _| {
+            let popover = editor
+                .hover_state
+                .diagnostic_popover
+                .as_ref()
+                .expect("diagnostic hover");
+            assert!(!popover.local_diagnostic.diagnostic.is_unnecessary);
+            assert!(popover.local_diagnostic.diagnostic.underline);
+            assert_eq!(
+                popover.local_diagnostic.diagnostic.message.to_lsp_message(),
+                diagnostic.message
+            );
+            popover.markdown.clone()
+        });
+        let text = MarkdownElement::rendered_text(markdown, &mut cx, diagnostics_markdown_style)
+            .replace('’', "'");
+        let hint = ui::t(
+            "The JDT compiler's static analysis may miss field access through dependency injection or reflection.",
+        );
+        assert!(
+            text.split_whitespace()
+                .collect::<String>()
+                .contains(&hint.split_whitespace().collect::<String>())
+        );
+
+        let mut requests =
+            cx.set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |_, params, _| {
+                let context = params
+                    .context
+                    .diagnostics
+                    .first()
+                    .expect("quick fix diagnostic");
+                assert_eq!(context.range, diagnostic.range);
+                assert_eq!(context.code, diagnostic.code);
+                assert_eq!(context.source, diagnostic.source);
+                assert_eq!(context.message, diagnostic.message);
+                assert_eq!(context.severity, diagnostic.severity);
+                assert_eq!(context.data, diagnostic.data);
+                async {
+                    Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+                        lsp::CodeAction {
+                            title: "Suppress warning".into(),
+                            kind: Some(lsp::CodeActionKind::QUICKFIX),
+                            ..Default::default()
+                        },
+                    )]))
+                }
+            });
+        let actions = cx.update_editor(|editor, _, cx| {
+            let buffer = editor
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .expect("Java buffer");
+            editor
+                .project()
+                .expect("Java project")
+                .update(cx, |project, cx| {
+                    project.code_actions(
+                        &buffer,
+                        0..buffer.read(cx).len(),
+                        Some(vec![lsp::CodeActionKind::QUICKFIX]),
+                        cx,
+                    )
+                })
+        });
+        let actions = actions
+            .await
+            .expect("code action request")
+            .expect("available actions");
+        assert_eq!(actions.len(), 1);
+        assert!(requests.next().await.is_some());
     }
 
     #[gpui::test]

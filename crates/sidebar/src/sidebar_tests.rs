@@ -1618,6 +1618,568 @@ async fn test_import_threads_action_cancels_open_thread_switcher(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn agent_sidebar_menu_suppresses_pending_tooltip_until_dismissal(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_n_test_threads(1, &project, cx).await;
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Dev Server", true, window, cx)
+        })
+        .expect("terminal");
+    let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx)
+    });
+    cx.run_until_parked();
+
+    let rows = sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.compact_rows);
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                if matches!(entry, ListEntry::Thread(thread) if thread.draft.is_some()) {
+                    return None;
+                }
+                let bounds = sidebar
+                    .list_state
+                    .bounds_for_item(index)
+                    .expect("sidebar row");
+                Some((
+                    point(bounds.left() + px(60.), bounds.center().y),
+                    matches!(entry, ListEntry::ProjectHeader { .. }),
+                ))
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(rows.len(), 3);
+
+    for (position, project_header) in rows {
+        let probe = position + point(px(24.), px(20.));
+        let surfaces_at_pointer = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let probe = probe.scale(window.scale_factor());
+                let surface = cx.theme().colors().elevated_surface_background;
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| {
+                        quad.background.as_solid() == Some(surface) && quad.bounds.contains(&probe)
+                    })
+                    .count()
+            })
+        };
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        cx.simulate_mouse_down(position, gpui::MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(position, gpui::MouseButton::Right, Modifiers::none());
+        simulate_frames(cx);
+        let selector = if project_header {
+            "MENU_ICON-SquareMinus"
+        } else {
+            "MENU_ICON-Pencil"
+        };
+        assert!(cx.debug_bounds(selector).is_some());
+        let before = surfaces_at_pointer(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        assert_eq!(
+            surfaces_at_pointer(cx),
+            before,
+            "a pending tooltip covered the open menu at {position:?}"
+        );
+
+        cx.dispatch_action(Cancel);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(selector).is_none());
+        cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+        let without_menu = surfaces_at_pointer(cx);
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        assert!(
+            surfaces_at_pointer(cx) > without_menu,
+            "the tooltip should return after dismissal at {position:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_project_menu_shortcut_moves_only_the_target_group(cx: &mut TestAppContext) {
+    let (fs, project) = init_multi_project_test(&["/first", "/second"], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    add_test_project("/second", &fs, &multi_workspace, cx).await;
+    let target = multi_workspace.read_with(cx, |multi, _| {
+        multi
+            .project_group_keys()
+            .first()
+            .expect("first group")
+            .clone()
+    });
+    let handle = project_menu_handle(&sidebar, &target, cx);
+    cx.update(|window, cx| handle.show(window, cx));
+    simulate_frames(cx);
+    let up = cx.debug_bounds("MENU_ICON-ArrowUp").expect("move up");
+    let down = cx.debug_bounds("MENU_ICON-ArrowDown").expect("move down");
+    let remove = cx.debug_bounds("MENU_ICON-SquareMinus").expect("remove");
+    assert_eq!(up.left(), down.left());
+    assert_eq!(up.left(), remove.left());
+    assert!(remove.top() - down.bottom() > down.top() - up.bottom());
+
+    cx.dispatch_action(MoveProjectUp);
+    cx.run_until_parked();
+    assert!(handle.is_deployed());
+    multi_workspace.read_with(cx, |multi, _| {
+        assert_eq!(multi.project_group_keys().first(), Some(&target));
+    });
+
+    cx.dispatch_action(MoveProjectDown);
+    cx.run_until_parked();
+    assert!(!handle.is_deployed());
+    multi_workspace.read_with(cx, |multi, _| {
+        assert_eq!(multi.project_group_keys().last(), Some(&target));
+        assert_eq!(multi.workspaces().count(), 2);
+    });
+}
+
+#[gpui::test]
+async fn thread_menu_pins_and_marks_only_the_right_clicked_thread(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_n_test_threads(2, &project, cx).await;
+    let target = sidebar.update(cx, |sidebar, _| {
+        sidebar.selection = Some(1);
+        let Some(ListEntry::Thread(thread)) = sidebar.contents.entries.get(2) else {
+            panic!("older thread");
+        };
+        thread.metadata.thread_id
+    });
+    let open_menu = |index, cx: &mut VisualTestContext| {
+        let row = sidebar.read_with(cx, |sidebar, _| {
+            let Some(ListEntry::Thread(thread)) = sidebar.contents.entries.get(index) else {
+                panic!("thread row");
+            };
+            assert_eq!(thread.metadata.thread_id, target);
+            sidebar
+                .list_state
+                .bounds_for_item(index)
+                .expect("thread row")
+        });
+        cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+        cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+        simulate_frames(cx);
+    };
+    open_menu(2, cx);
+    cx.dispatch_action(SelectFirst);
+    for _ in 0..3 {
+        cx.dispatch_action(SelectNext);
+    }
+    cx.dispatch_action(SelectChild);
+    simulate_frames(cx);
+    let copy_title = cx
+        .debug_bounds("MENU_ICON-Copy")
+        .expect("copy thread title");
+    assert!(cx.debug_bounds("MENU_ICON-Folder").is_some());
+    cx.simulate_click(copy_title.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .as_deref(),
+        Some("Thread 1")
+    );
+    open_menu(2, cx);
+    let pin = cx.debug_bounds("MENU_ICON-Pin").expect("pin");
+    assert!(cx.debug_bounds("MENU_ICON-GitBranch").is_none());
+    cx.simulate_click(pin.center(), Modifiers::none());
+    simulate_frames(cx);
+    open_menu(1, cx);
+    assert!(cx.debug_bounds("MENU_ICON-Unpin").is_some());
+    let unread = cx.debug_bounds("MENU_ICON-EyeOff").expect("mark unread");
+    cx.simulate_click(unread.center(), Modifiers::none());
+    simulate_frames(cx);
+    let state = sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(sidebar.contents.notified_threads, HashSet::from([target]));
+        sidebar.serialized_state(cx).expect("sidebar state")
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.restore_serialized_state("{}", window, cx);
+        assert!(sidebar.pinned_threads.is_empty());
+        assert!(sidebar.manually_unread_threads.is_empty());
+        sidebar.restore_serialized_state(&state, window, cx);
+        assert!(sidebar.pinned_threads.contains(&target));
+        assert!(sidebar.manually_unread_threads.contains(&target));
+    });
+    simulate_frames(cx);
+    open_menu(1, cx);
+    let read = cx.debug_bounds("MENU_ICON-Eye").expect("mark read");
+    cx.simulate_click(read.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert!(sidebar.read_with(cx, |sidebar, _| {
+        sidebar.contents.notified_threads.is_empty()
+    }));
+    open_menu(1, cx);
+    let unpin = cx.debug_bounds("MENU_ICON-Unpin").expect("unpin");
+    cx.simulate_click(unpin.center(), Modifiers::none());
+    simulate_frames(cx);
+    open_menu(2, cx);
+    cx.dispatch_action(Cancel);
+}
+
+#[gpui::test]
+async fn thread_menu_copies_and_opens_the_source_project(cx: &mut TestAppContext) {
+    let source = init_test_project_with_agent_panel("/studio", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/web", serde_json::json!({"src": {}}))
+        .await;
+    let second = project::Project::test(fs, ["/web".as_ref()], cx).await;
+    let (multi, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(source, window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    let fixture = SidebarClickFixture::new(&multi, cx);
+    let studio = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let connection = StubAgentConnection::new().with_supports_load_session(true);
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Studio reply".into()),
+    )]);
+    open_thread_with_connection(&fixture.panel, connection.clone(), cx);
+    send_message(&fixture.panel, cx);
+    let session = active_session_id(&fixture.panel, cx);
+    let web = multi.update_in(cx, |multi, window, cx| {
+        multi.test_add_workspace(second, window, cx)
+    });
+    let second_panel = add_agent_panel(&web, cx);
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Web reply".into()),
+    )]);
+    open_thread_with_connection(&second_panel, connection, cx);
+    send_message(&second_panel, cx);
+    simulate_frames(cx);
+    let open_menu = |cx: &mut VisualTestContext| {
+        let index = fixture.thread_index(&session, cx);
+        let row = fixture.sidebar.read_with(cx, |sidebar, _| {
+            sidebar
+                .list_state
+                .bounds_for_item(index)
+                .expect("source row")
+        });
+        cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+        cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+        simulate_frames(cx);
+    };
+    for (steps, value) in [(1, "Studio reply"), (2, util::path!("/studio"))] {
+        open_menu(cx);
+        assert!(cx.debug_bounds("MENU_ICON-Close").is_some());
+        assert!(cx.debug_bounds("MENU_ICON-RefreshTitle").is_none());
+        cx.dispatch_action(SelectFirst);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(SelectChild);
+        simulate_frames(cx);
+        assert!(cx.debug_bounds("MENU_ICON-Folder").is_some());
+        cx.dispatch_action(SelectFirst);
+        for _ in 0..steps {
+            cx.dispatch_action(SelectNext);
+        }
+        cx.dispatch_action(Confirm);
+        simulate_frames(cx);
+        let text = cx
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .expect("copied text");
+        assert!(text.contains(value), "{text}");
+        assert!(!text.contains("Web reply"));
+        assert_eq!(
+            multi.read_with(cx, |multi, _| multi.workspace().clone()),
+            web
+        );
+    }
+    open_menu(cx);
+    let open = cx.debug_bounds("MENU_ICON-Thread").expect("open thread");
+    cx.simulate_click(open.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert_eq!(
+        multi.read_with(cx, |multi, _| multi.workspace().clone()),
+        studio
+    );
+    assert_eq!(active_session_id(&fixture.panel, cx), session);
+}
+
+#[gpui::test]
+async fn thread_menu_opens_stored_markdown_in_the_closed_source_project(cx: &mut TestAppContext) {
+    let current = init_test_project_with_agent_panel("/current", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/closed", serde_json::json!({"src": {}}))
+        .await;
+    let source = project::Project::test(fs, ["/closed".as_ref()], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(current, window, cx));
+    let sidebar = setup_sidebar(&multi, cx);
+    let source_key = source.read_with(cx, |project, cx| project.project_group_key(cx));
+    let original = multi.update(cx, |multi, cx| {
+        multi.test_add_project_group(workspace::ProjectGroup {
+            key: source_key.clone(),
+            workspaces: Vec::new(),
+            expanded: true,
+        });
+        let workspace = multi.workspace().clone();
+        workspace
+            .read(cx)
+            .app_state()
+            .languages
+            .add(Arc::new(language::Language::new(
+                language::LanguageConfig {
+                    name: "Markdown".into(),
+                    ..Default::default()
+                },
+                None,
+            )));
+        workspace
+    });
+    let session = acp::SessionId::new("stored/native");
+    save_named_thread_metadata("stored/native", "Saved title", &source, cx).await;
+    let saved = serde_json::from_value(serde_json::json!({
+        "title": "Saved title",
+        "messages": [{"Compaction": {"Summary": "Stored content"}}],
+        "updated_at": Utc::now()
+    }))
+    .expect("stored conversation");
+    cx.read(ThreadStore::global)
+        .update(cx, |store, cx| {
+            store.save_thread(session.clone(), saved, source_key.path_list().clone(), cx)
+        })
+        .await
+        .expect("persist conversation");
+    simulate_frames(cx);
+    let row = sidebar.read_with(cx, |sidebar, _| {
+        let index = sidebar
+            .contents
+            .entries
+            .iter()
+            .position(|entry| entry.session_id() == Some(&session))
+            .expect("saved thread");
+        sidebar
+            .list_state
+            .bounds_for_item(index)
+            .expect("saved thread row")
+    });
+    cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    simulate_frames(cx);
+    let open = cx
+        .debug_bounds("MENU_ICON-FileMarkdown")
+        .expect("open stored Markdown");
+    cx.simulate_click(open.center(), Modifiers::none());
+    simulate_frames(cx);
+    multi.read_with(cx, |multi, cx| {
+        assert_ne!(multi.workspace(), &original);
+        let workspace = multi.workspace().read(cx);
+        assert_eq!(workspace.project_group_key(cx), source_key);
+        let editor = workspace
+            .active_item(cx)
+            .and_then(|item| item.downcast::<Editor>())
+            .expect("Markdown editor");
+        assert!(editor.read(cx).text(cx).contains("Stored content"));
+        assert!(original.read(cx).active_item(cx).is_none());
+    });
+}
+
+#[gpui::test]
+async fn thread_menu_archive_rechecks_unsent_input(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/studio", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi, cx);
+    let connection = StubAgentConnection::new().with_supports_load_session(true);
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Done".into()),
+    )]);
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let session = active_session_id(&panel, cx);
+    let thread_id = active_thread_id(&panel, cx);
+    agent_ui::test_support::type_draft_prompt(&panel, "Keep this next message", cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.request_thread_archive(thread_id, &session, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(active_thread_id(&panel, cx), thread_id);
+    assert_eq!(
+        panel
+            .read_with(cx, |panel, cx| panel.editor_text(thread_id, cx))
+            .as_deref(),
+        Some("Keep this next message")
+    );
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(has_thread_entry(sidebar, &session));
+    });
+}
+
+#[gpui::test]
+async fn thread_title_menu_operates_on_the_displayed_conversation(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/studio", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi, cx);
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("thread-title-menu").is_none());
+    let connection = StubAgentConnection::new().with_supports_load_session(true);
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let thread_id = active_thread_id(&panel, cx);
+    let session = active_session_id(&panel, cx);
+    connection.end_turn(session.clone(), acp_v1::StopReason::EndTurn);
+    save_test_thread_metadata(&session, &project, cx).await;
+    simulate_frames(cx);
+    let open_menu = |cx: &mut VisualTestContext| {
+        let trigger = cx.debug_bounds("thread-title-menu").expect("thread menu");
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        simulate_frames(cx);
+    };
+    open_menu(cx);
+    for icon in [
+        "MENU_ICON-Pin",
+        "MENU_ICON-Pencil",
+        "MENU_ICON-FileMarkdown",
+        "MENU_ICON-Archive",
+    ] {
+        assert!(cx.debug_bounds(icon).is_some(), "{icon}");
+    }
+    let unread = cx.debug_bounds("MENU_ICON-EyeOff").expect("mark unread");
+    cx.simulate_click(unread.center(), Modifiers::none());
+    simulate_frames(cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.update_entries(cx);
+        assert!(sidebar.contents.is_thread_notified(&thread_id));
+    });
+    open_menu(cx);
+    let rename = cx.debug_bounds("MENU_ICON-Pencil").expect("rename");
+    cx.simulate_click(rename.center(), Modifiers::none());
+    simulate_frames(cx);
+    cx.simulate_input("Updated title");
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(panel.active_thread_id(cx), Some(thread_id));
+        let title = panel
+            .active_conversation_view()
+            .expect("thread")
+            .read(cx)
+            .title(cx);
+        assert_eq!(title.as_ref(), "Updated title");
+    });
+}
+
+#[gpui::test]
+async fn thread_menu_aligns_icons_and_renames_the_right_clicked_thread(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_n_test_threads(2, &project, cx).await;
+    let (row, target) = sidebar.update(cx, |sidebar, _| {
+        sidebar.selection = Some(2);
+        (
+            sidebar.list_state.bounds_for_item(1).expect("thread row"),
+            sidebar
+                .contents
+                .entries
+                .get(1)
+                .and_then(RenameTarget::from_entry)
+                .expect("renamable thread")
+                .0,
+        )
+    });
+    focus_sidebar(&sidebar, cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "shift-r",
+            RenameSelectedThread,
+            Some("ThreadsSidebar && not_searching"),
+        )]);
+    });
+    cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    simulate_frames(cx);
+
+    let rename = cx.debug_bounds("MENU_ICON-Pencil").expect("rename");
+    let regenerate = cx
+        .debug_bounds("MENU_ICON-RefreshTitle")
+        .expect("regenerate");
+    let markdown = cx.debug_bounds("MENU_ICON-FileMarkdown").expect("Markdown");
+    let archive = cx.debug_bounds("MENU_ICON-Archive").expect("archive");
+    for icon in [regenerate, markdown, archive] {
+        assert_eq!(icon.left(), rename.left());
+        assert_eq!(icon.size, rename.size);
+    }
+    assert!(regenerate.top() > rename.bottom());
+    assert!(markdown.top() > regenerate.bottom());
+    assert!(archive.top() - markdown.bottom() > regenerate.top() - rename.bottom());
+
+    cx.simulate_keystrokes("shift-r");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ICON-Pencil").is_none());
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.rename_target, Some(target))
+    });
+}
+
+#[gpui::test]
+async fn terminal_menu_has_rename_and_close_and_can_be_dismissed(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Dev Server", true, window, cx)
+        })
+        .expect("terminal");
+    cx.run_until_parked();
+    let row = sidebar.read_with(cx, |sidebar, _| {
+        sidebar.list_state.bounds_for_item(1).expect("terminal row")
+    });
+    cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    simulate_frames(cx);
+    let rename = cx.debug_bounds("MENU_ICON-Pencil").expect("rename");
+    let close = cx.debug_bounds("MENU_ICON-Close").expect("close");
+    assert_eq!(close.left(), rename.left());
+    assert!(close.top() > rename.bottom());
+    cx.dispatch_action(SelectLast);
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ICON-Close").is_none());
+    assert_eq!(
+        panel.read_with(cx, |panel, cx| panel.terminals(cx).len()),
+        1
+    );
+}
+
+#[gpui::test]
 async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
@@ -2128,6 +2690,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         width: Some(400.0),
         width_set_by_user: true,
         active_view: SerializedSidebarView::History,
+        ..Default::default()
     })
     .expect("serialization should succeed");
 
@@ -3469,11 +4032,11 @@ async fn agent_workspace_refreshes_groups_restored_after_sidebar_mount(cx: &mut 
         assert!(sidebar.is_group_collapsed(&key, cx));
         assert!(matches!(sidebar.contents.entries.first(), Some(ListEntry::ProjectHeader { key: first, .. }) if first == &key));
     });
-    let plus = cx
+    let compose = cx
         .debug_bounds("project-new-thread-atlas")
-        .expect("closed project plus");
-    cx.simulate_mouse_move(plus.center(), None, Modifiers::none());
-    cx.simulate_click(plus.center(), Modifiers::none());
+        .expect("closed project compose button");
+    cx.simulate_mouse_move(compose.center(), None, Modifiers::none());
+    cx.simulate_click(compose.center(), Modifiers::none());
     simulate_frames(cx);
     assert!(
         cx.debug_bounds(if ui::is_chinese() {
@@ -3592,12 +4155,12 @@ async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
     let web_panel = add_agent_panel(&web, cx);
     cx.run_until_parked();
     let web_thread = web_panel.read_with(cx, |panel, cx| panel.active_thread_id(cx));
-    let plus = cx
+    let compose = cx
         .debug_bounds("project-new-thread-studio")
-        .expect("studio plus button");
+        .expect("studio compose button");
     let editor_visible = web.read_with(cx, |workspace, _| workspace.agent_editor_open());
-    cx.simulate_mouse_move(plus.center(), None, Modifiers::none());
-    cx.simulate_click(plus.center(), Modifiers::none());
+    cx.simulate_mouse_move(compose.center(), None, Modifiers::none());
+    cx.simulate_click(compose.center(), Modifiers::none());
     simulate_frames(cx);
     assert_eq!(
         web.read_with(cx, |workspace, _| workspace.agent_editor_open()),
@@ -3622,6 +4185,32 @@ async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
     );
     assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), web);
     assert!(studio_panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    let project = compose.center() - point(px(60.), px(0.));
+    cx.simulate_mouse_move(project, None, Modifiers::none());
+    cx.simulate_mouse_down(project, gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(project, gpui::MouseButton::Right, Modifiers::none());
+    simulate_frames(cx);
+    let new_thread = cx
+        .debug_bounds("MENU_ICON-Compose")
+        .expect("project new thread");
+    cx.simulate_click(new_thread.center(), Modifiers::none());
+    simulate_frames(cx);
+    for label in [
+        "MENU_ITEM-Luma Agent",
+        "MENU_ITEM-Codex · ChatGPT",
+        "MENU_ITEM-Claude Code · SDK",
+        "MENU_ITEM-OpenCode · Server",
+        if ui::is_chinese() {
+            "MENU_ITEM-添加更多智能体"
+        } else {
+            "MENU_ITEM-Add More Agents"
+        },
+    ] {
+        assert!(cx.debug_bounds(label).is_some(), "{label}");
+    }
+    assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), web);
     cx.dispatch_action(SelectFirst);
     cx.dispatch_action(Confirm);
     cx.run_until_parked();
@@ -3634,7 +4223,61 @@ async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
 }
 
 #[gpui::test]
-async fn agent_workspace_project_picker_is_visible_above_threads(cx: &mut TestAppContext) {
+async fn agent_workspace_project_compose_and_saved_runtime_icons(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/studio", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |mw, _| mw.workspace().clone());
+    add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    for id in [
+        "luma.native.codex",
+        "luma.native.claude",
+        "luma.native.opencode",
+    ] {
+        seed_thread_metadata(
+            ThreadMetadata {
+                thread_id: ThreadId::new(),
+                session_id: Some(acp::SessionId::new(format!("{id}:1:test"))),
+                agent_id: AgentId::new(id),
+                title: Some(id.into()),
+                title_override: None,
+                updated_at: Utc::now(),
+                created_at: None,
+                interacted_at: None,
+                worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
+                archived: false,
+                remote_connection: None,
+            },
+            cx,
+        );
+    }
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        let mut runtime_count = 0;
+        for entry in &sidebar.contents.entries {
+            if let ListEntry::Thread(thread) = entry
+                && let agent @ Agent::NativeRuntime(_) =
+                    Agent::from(thread.metadata.agent_id.clone())
+            {
+                assert_eq!(Some(thread.icon), agent.icon());
+                assert!(thread.icon_from_external_svg.is_none());
+                runtime_count += 1;
+            }
+        }
+        assert_eq!(runtime_count, 3);
+    });
+    let button = cx
+        .debug_bounds("project-new-thread-studio")
+        .expect("studio button");
+    cx.simulate_mouse_move(button.center(), None, Modifiers::none());
+    simulate_frames(cx);
+    assert!(button.contains(&cx.debug_bounds("ICON-Compose").expect("compose").center()));
+}
+
+#[gpui::test]
+async fn agent_workspace_project_actions_share_one_row_above_threads(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/studio", cx).await;
     let (multi, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
@@ -3645,12 +4288,24 @@ async fn agent_workspace_project_picker_is_visible_above_threads(cx: &mut TestAp
     cx.run_until_parked();
     let add = cx
         .debug_bounds("agent-add-project")
-        .expect("labelled add project button");
+        .expect("add project button");
     let new_thread = cx
         .debug_bounds("sidebar-agent-new-thread")
         .expect("new thread");
     assert!(add.top() >= new_thread.bottom());
-    assert!(add.size.width > px(60.));
+    assert!(add.size.width < px(36.), "icon-only add button: {add:?}");
+    let search = cx
+        .debug_bounds("agent-search-threads")
+        .expect("search button");
+    let history = cx
+        .debug_bounds("agent-thread-history")
+        .expect("history button");
+    assert_eq!(add.center().y, search.center().y);
+    assert_eq!(search.center().y, history.center().y);
+    assert!(add.right() <= search.left());
+    assert!(search.right() <= history.left());
+    assert!(history.right() <= new_thread.right());
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
     let first = sidebar.read_with(cx, |sidebar, _| {
         sidebar
             .list_state
@@ -3668,11 +4323,223 @@ async fn agent_workspace_project_picker_is_visible_above_threads(cx: &mut TestAp
     assert!(!sidebar.read_with(cx, |sidebar, _| {
         sidebar.recent_projects_popover_handle.is_deployed()
     }));
+    cx.simulate_click(add.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert!(sidebar.read_with(cx, |sidebar, _| {
+        sidebar.recent_projects_popover_handle.is_deployed()
+    }));
+    cx.simulate_click(point(px(1.), px(1.)), Modifiers::none());
+    cx.run_until_parked();
+    assert!(!sidebar.read_with(cx, |sidebar, _| {
+        sidebar.recent_projects_popover_handle.is_deployed()
+    }));
     workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(false, window, cx));
     multi.update(cx, |mw, cx| mw.open_sidebar(cx));
     cx.run_until_parked();
     assert!(cx.debug_bounds("agent-add-project").is_none());
     assert!(cx.debug_bounds("sidebar-header").is_some());
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+}
+
+#[gpui::test]
+async fn agent_workspace_compose_and_project_columns_align_at_all_densities(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/studio", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    for (width, density) in [
+        (1440., UiDensity::Default),
+        (604., UiDensity::Compact),
+        (604., UiDensity::Comfortable),
+    ] {
+        cx.simulate_resize(gpui::size(px(width), px(768.)));
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.theme.ui_density = Some(density);
+            });
+        });
+        for query in ["", "studio"] {
+            type_in_search(&sidebar, query, cx);
+            let compose = cx.debug_bounds("agent-compose-icon").expect("compose");
+            let title = cx
+                .debug_bounds("agent-compose-label")
+                .expect("new thread label");
+            let folder = cx.debug_bounds("agent-project-icon-0").expect("folder");
+            let name = cx
+                .debug_bounds("agent-project-label-0")
+                .expect("project name");
+            assert_eq!(compose.center().x, folder.center().x);
+            assert_eq!(title.left(), name.left());
+            assert!((compose.center().y - title.center().y).abs() <= px(0.5));
+            assert!((folder.center().y - name.center().y).abs() <= px(0.5));
+            if query.is_empty() {
+                let fold = cx.debug_bounds("ICON-FolderOpen").expect("fold button");
+                assert!((fold.center().x - compose.center().x).abs() <= px(0.5));
+            }
+            let history = cx.debug_bounds("agent-thread-history").expect("history");
+            let nav = cx
+                .debug_bounds("agent-conversation-navigation")
+                .expect("sidebar");
+            assert!(history.right() <= nav.right());
+        }
+    }
+}
+
+#[gpui::test]
+async fn agent_workspace_search_is_explicit_and_never_hides_active_filters(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/studio", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    focus_sidebar(&sidebar, cx);
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "ctrl-f",
+            FocusSidebarFilter,
+            Some("ThreadsSidebar"),
+        )]);
+    });
+    cx.simulate_keystrokes("ctrl-f");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert!(sidebar.filter_editor.read(cx).is_focused(window));
+    });
+    focus_sidebar(&sidebar, cx);
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+
+    let search = cx
+        .debug_bounds("agent-search-threads")
+        .expect("search button");
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+    cx.simulate_click(
+        point(search.left() - px(80.), search.center().y),
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    cx.dispatch_action(FocusSidebarFilter);
+    cx.run_until_parked();
+    cx.simulate_input("no-match");
+    cx.run_until_parked();
+    focus_sidebar(&sidebar, cx);
+    assert!(visible_entries_as_strings(&sidebar, cx).is_empty());
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
+    let clear = cx
+        .debug_bounds("sidebar-clear-search")
+        .expect("clear button");
+    cx.simulate_click(clear.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    assert!(!visible_entries_as_strings(&sidebar, cx).is_empty());
+    let history = cx
+        .debug_bounds("agent-thread-history")
+        .expect("history button");
+    cx.simulate_click(history.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("threads-archive-header-search").is_some());
+    cx.dispatch_action(ToggleThreadHistory);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    sidebar.update_in(cx, |sidebar, window, _| {
+        assert!(sidebar.focus_handle.is_focused(window));
+    });
+}
+
+#[gpui::test]
+async fn agent_workspace_without_projects_keeps_history_and_add_project(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let project = project::Project::test(fs, [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |ws, window, cx| ws.set_agent_mode(true, window, cx));
+    focus_sidebar(&sidebar, cx);
+    assert!(cx.debug_bounds("sidebar-agent-new-thread").is_none());
+    let add = cx.debug_bounds("agent-add-project").expect("add project");
+    let search = cx.debug_bounds("agent-search-threads").expect("search");
+    let history = cx.debug_bounds("agent-thread-history").expect("history");
+    assert_eq!(add.center().y, history.center().y);
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.dispatch_action(FocusSidebarFilter);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert!(!sidebar.filter_editor.read(cx).is_focused(window));
+    });
+}
+
+#[gpui::test]
+async fn agent_workspace_thread_menus_close_hint_opens_to_the_right(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/cedar", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let panel = add_agent_panel(&workspace, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx);
+    });
+    let connection = StubAgentConnection::new().with_supports_load_session(true);
+    connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+        acp_v1::ContentChunk::new("Done".into()),
+    )]);
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let row = sidebar.read_with(cx, |sidebar, _| {
+        sidebar.list_state.bounds_for_item(1).expect("thread")
+    });
+    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    simulate_frames(cx);
+    let close = cx
+        .debug_bounds(if ui::is_chinese() {
+            "MENU_ITEM-关闭会话"
+        } else {
+            "MENU_ITEM-Close Thread"
+        })
+        .expect("close thread");
+    let hint_present = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let right =
+                point(close.right() + px(35.), close.center().y).scale(window.scale_factor());
+            let surface = cx.theme().colors().elevated_surface_background;
+            window.painted_quads().iter().any(|quad| {
+                quad.background.as_solid() == Some(surface) && quad.bounds.contains(&right)
+            })
+        })
+    };
+    assert!(!hint_present(cx));
+    cx.simulate_mouse_move(close.center(), None, Modifiers::none());
+    simulate_frames(cx);
+    assert!(hint_present(cx));
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert!(!hint_present(cx));
 }
 
 #[gpui::test]
@@ -3806,8 +4673,27 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     let new_thread = cx
         .debug_bounds("sidebar-agent-new-thread")
         .expect("new thread");
-    let search = cx.debug_bounds("sidebar-header-search").expect("search");
-    assert!(search.top() > new_thread.bottom());
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    let search = cx.debug_bounds("agent-search-threads").expect("search");
+    assert!(search.top() >= new_thread.bottom());
+    cx.simulate_click(search.center(), Modifiers::none());
+    cx.run_until_parked();
+    let field = cx
+        .debug_bounds("sidebar-header-search")
+        .expect("search field");
+    assert!(field.top() > search.bottom());
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert!(sidebar.filter_editor.focus_handle(cx).is_focused(window));
+    });
+    cx.simulate_input("Dev");
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(sidebar.filter_editor.read(cx).text(cx), "Dev");
+    });
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header-search").is_none());
+    assert!(!sidebar.read_with(cx, |sidebar, cx| sidebar.has_filter_query(cx)));
     assert!(new_thread.size.width < px(348.));
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
 
@@ -3830,6 +4716,12 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     cx.run_until_parked();
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_none()));
 
+    cx.simulate_click(picker.center(), Modifiers::none());
+    simulate_frames(cx);
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_some());
+    cx.simulate_click(point(px(1.), px(1.)), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_none());
     cx.simulate_click(new_thread.center(), Modifiers::none());
     cx.run_until_parked();
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_some()));
@@ -3842,8 +4734,10 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     cx.dispatch_action(ToggleThreadHistory);
     cx.run_until_parked();
     assert!(cx.debug_bounds("threads-archive-header-search").is_some());
-    cx.dispatch_action(ToggleThreadHistory);
+    cx.dispatch_action(Cancel);
     cx.run_until_parked();
+    assert!(cx.debug_bounds("threads-archive-header-search").is_none());
+    assert!(cx.debug_bounds("sidebar-header-search").is_some());
 
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.set_agent_mode(false, window, cx);
@@ -6284,6 +7178,126 @@ async fn test_closing_active_agent_panel_terminal_activates_neighbor(cx: &mut Te
 }
 
 #[gpui::test]
+async fn finalizing_activity_keeps_stop_and_notifies_only_on_completion(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/activity", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi, cx);
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let session = active_session_id(&panel, cx);
+    let first = active_thread_id(&panel, cx);
+    save_test_thread_metadata(&session, &project, cx).await;
+    let thread = panel.read_with(cx, |panel, cx| {
+        panel.active_agent_thread(cx).expect("active turn")
+    });
+    for (progress, status, caption) in [
+        (
+            TurnProgress::Reconnecting,
+            AgentThreadStatus::Running,
+            ui::t("Running"),
+        ),
+        (
+            TurnProgress::Finalizing,
+            AgentThreadStatus::Finalizing,
+            ui::t("Finalizing"),
+        ),
+        (
+            TurnProgress::RunningHook,
+            AgentThreadStatus::Finalizing,
+            ui::t("Finalizing"),
+        ),
+    ] {
+        thread.update(cx, |thread, cx| {
+            thread.update_turn_progress(Some(progress), cx)
+        });
+        cx.run_until_parked();
+        sidebar.read_with(cx, |sidebar, cx| {
+            assert_eq!(thread.read(cx).status(), ThreadStatus::Generating);
+            assert_eq!(
+                sidebar.live_thread_statuses.get(&session),
+                Some(&(status, first))
+            );
+            assert_eq!(
+                sidebar.contents.activity.caption(first).as_deref(),
+                Some(caption)
+            );
+            assert!(!sidebar.contents.is_thread_notified(&first));
+        });
+    }
+
+    focus_sidebar(&sidebar, cx);
+    let row = sidebar.update_in(cx, |sidebar, window, cx| {
+        // An archive action opened before the final answer must recheck the live phase.
+        sidebar.archive_thread(&session, window, cx);
+        sidebar.selection = Some(1);
+        sidebar.list_state.bounds_for_item(1).expect("thread row")
+    });
+    cx.dispatch_action(ArchiveSelectedThread);
+    cx.run_until_parked();
+    cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    simulate_frames(cx);
+    assert!(cx.debug_bounds("ICON-Stop").is_some());
+    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    simulate_frames(cx);
+    let archive = cx.debug_bounds("MENU_ICON-Archive").expect("archive entry");
+    cx.simulate_click(archive.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(sidebar.read_with(cx, |sidebar, _| has_thread_entry(sidebar, &session)));
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let second = active_thread_id(&panel, cx);
+    let second_session = active_session_id(&panel, cx);
+    save_test_thread_metadata(&second_session, &project, cx).await;
+    let second_thread = panel.read_with(cx, |panel, cx| {
+        panel.active_agent_thread(cx).expect("second turn")
+    });
+    second_thread.update(cx, |thread, cx| {
+        thread.update_turn_progress(Some(TurnProgress::Finalizing), cx)
+    });
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, cx| {
+        for id in [first, second] {
+            let caption = sidebar
+                .contents
+                .activity
+                .caption(id)
+                .expect("activity label");
+            assert!(
+                caption.contains(ui::t("Shared working directory")),
+                "{caption}"
+            );
+            assert!(caption.contains(ui::t("Finalizing")), "{caption}");
+            assert!(!sidebar.contents.is_thread_notified(&id));
+        }
+        sidebar.stop_thread(&second, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        second_thread.read_with(cx, |thread, _| thread.status()),
+        ThreadStatus::Idle
+    );
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(
+            sidebar.contents.activity.caption(first).as_deref(),
+            Some(ui::t("Finalizing"))
+        );
+        assert!(!sidebar.contents.is_thread_notified(&first));
+    });
+    connection.end_turn(session, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.activity.caption(first).is_none());
+        assert!(sidebar.contents.is_thread_notified(&first));
+    });
+}
+
+#[gpui::test]
 async fn test_task_activity_tracks_shared_workspace_and_stops(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/activity", cx).await;
     let (multi_workspace, cx) =
@@ -6456,6 +7470,103 @@ async fn test_subagent_permission_request_marks_parent_sidebar_thread_waiting(
     });
 
     assert_eq!(parent_status, AgentThreadStatus::WaitingForConfirmation);
+}
+
+#[gpui::test]
+async fn native_form_status_distinguishes_questions_and_prioritizes_approval(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi, cx);
+    let connection = StubAgentConnection::new().with_agent_id(AgentId::new("luma.native.codex"));
+    open_thread_with_connection(&panel, connection, cx);
+    send_message(&panel, cx);
+    let session_id = active_session_id(&panel, cx);
+    let thread_id = active_thread_id(&panel, cx);
+    save_test_thread_metadata(&session_id, &project, cx).await;
+    let thread = panel.read_with(cx, |panel, cx| {
+        panel.active_agent_thread(cx).expect("active thread")
+    });
+    let (id, response) = thread.update(cx, |thread, cx| {
+        thread.update_turn_progress(Some(TurnProgress::RunningHook), cx);
+        thread
+            .request_elicitation_with_id(
+                acp_v2::CreateElicitationRequest::new(
+                    acp_v2::ElicitationFormMode::new(
+                        acp_v2::ElicitationSessionScope::new(session_id.clone()),
+                        acp_v2::ElicitationSchema::new()
+                            .string("answer", true)
+                            .meta(acp_v2::Meta::from_iter([(
+                                "luma.native".into(),
+                                true.into(),
+                            )])),
+                    ),
+                    "Choose a test",
+                ),
+                cx,
+            )
+            .expect("question")
+    });
+    cx.run_until_parked();
+    let assert_waiting = |cx: &mut VisualTestContext, label: &str| {
+        sidebar.read_with(cx, |sidebar, _| {
+            assert_eq!(
+                sidebar.contents.activity.caption(thread_id).as_deref(),
+                Some(label)
+            );
+            assert!(sidebar.contents.entries.iter().any(|entry| matches!(
+                entry,
+                ListEntry::ProjectHeader {
+                    waiting_thread_count: 1,
+                    ..
+                }
+            )));
+        });
+    };
+    assert_waiting(cx, "Needs input");
+    let (permission_id, permission) = thread.update(cx, |thread, cx| {
+        thread
+            .request_permission(
+                acp_v2::RequestPermissionRequest::new(
+                    session_id.clone(),
+                    "Check files",
+                    vec![acp_v2::PermissionOption::new(
+                        "deny",
+                        "Deny",
+                        acp_v2::PermissionOptionKind::RejectOnce,
+                    )],
+                ),
+                cx,
+            )
+            .expect("approval")
+    });
+    cx.run_until_parked();
+    assert_waiting(cx, ui::t("Needs approval"));
+    thread.update(cx, |thread, cx| {
+        thread.cancel_permission_request(permission_id, cx)
+    });
+    permission.await;
+    cx.run_until_parked();
+    assert_waiting(cx, "Needs input");
+    thread.update(cx, |thread, cx| thread.cancel_elicitation(&id, cx));
+    response.await;
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(
+            sidebar.contents.activity.caption(thread_id).as_deref(),
+            Some(ui::t("Finalizing"))
+        );
+    });
+    thread.update(cx, |thread, cx| thread.update_turn_progress(None, cx));
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(
+            sidebar.contents.activity.caption(thread_id).as_deref(),
+            Some(ui::t("Running"))
+        );
+    });
 }
 
 #[gpui::test]

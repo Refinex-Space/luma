@@ -53,7 +53,7 @@ impl LspStdoutHandler {
     pub fn new<Input>(
         stdout: Input,
         response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
-        io_handlers: Arc<Mutex<HashMap<i32, IoHandler>>>,
+        io_handlers: Option<Arc<Mutex<HashMap<i32, IoHandler>>>>,
         cx: BackgroundExecutor,
     ) -> Self
     where
@@ -71,7 +71,7 @@ impl LspStdoutHandler {
         stdout: Input,
         mut notifications_sender: Sender<NotificationOrRequest>,
         response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
-        io_handlers: Arc<Mutex<HashMap<i32, IoHandler>>>,
+        io_handlers: Option<Arc<Mutex<HashMap<i32, IoHandler>>>>,
     ) -> anyhow::Result<()>
     where
         Input: AsyncRead + Unpin + Send + 'static,
@@ -90,14 +90,17 @@ impl LspStdoutHandler {
             let message_len = headers
                 .split('\n')
                 .find_map(|line| line.strip_prefix(CONTENT_LEN_HEADER))
-                .with_context(|| format!("invalid LSP message header {headers:?}"))?
+                .with_context(|| format!("invalid LSP message header ({} bytes)", headers.len()))?
                 .trim_end()
                 .parse()?;
 
             buffer.resize(message_len, 0);
             stdout.read_exact(&mut buffer).await?;
 
-            if let Ok(message) = str::from_utf8(&buffer) {
+            if let Some(io_handlers) = &io_handlers
+                && let Ok(message) = str::from_utf8(&buffer)
+                && !contains_debug_credential(message)
+            {
                 log::trace!("incoming message: {message}");
                 for handler in io_handlers.lock().values_mut() {
                     handler(IoKind::StdOut, message);
@@ -126,13 +129,19 @@ impl LspStdoutHandler {
                     }
                 }
             } else {
-                warn!(
-                    "failed to deserialize LSP message:\n{}",
-                    std::str::from_utf8(&buffer)?
-                );
+                warn!("failed to deserialize LSP message ({} bytes)", buffer.len());
             }
         }
     }
+}
+
+// A JDT debug session returns an ephemeral connection secret as a JSON-RPC
+// result. Observers and trace output run before request-specific deserialization.
+fn contains_debug_credential(message: &str) -> bool {
+    message.contains("authToken")
+        || (message.contains("\\u")
+            && serde_json::from_str::<serde_json::Value>(message)
+                .is_ok_and(|response| response.pointer("/result/authToken").is_some()))
 }
 
 #[cfg(test)]
@@ -148,7 +157,7 @@ mod tests {
         let mut handler = LspStdoutHandler::new(
             reader,
             Arc::new(Mutex::new(Some(HashMap::default()))),
-            Arc::new(Mutex::new(HashMap::default())),
+            Some(Arc::new(Mutex::new(HashMap::default()))),
             cx.background_executor.clone(),
         );
 
@@ -208,5 +217,21 @@ mod tests {
             buf,
             b"Content-Length: 1235\r\nContent-Type: application/vscode-jsonrpc\r\n\r\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod java_debug_tests {
+    #[test]
+    fn suppresses_debug_authentication_from_io_observers() {
+        assert!(super::contains_debug_credential(
+            r#"{"result":{"authToken":"marker"}}"#
+        ));
+        assert!(super::contains_debug_credential(
+            r#"{"result":{"auth\u0054oken":"marker"}}"#
+        ));
+        assert!(!super::contains_debug_credential(
+            r#"{"result":{"port":5005}}"#
+        ));
     }
 }

@@ -1,29 +1,33 @@
 use super::*;
 use crate::shell::ShellTab;
-use std::{cell::Cell, rc::Rc};
 
-struct TerminalRequest {
+pub(crate) struct ConnectionRequest {
     host: Host,
     revision: String,
-    tab: WeakEntity<ShellTab>,
-    generation: Uuid,
+    terminal: Option<(WeakEntity<ShellTab>, Uuid)>,
     thread: EntityId,
-    invalidated: Rc<Cell<bool>>,
+    invalidated: async_channel::Receiver<()>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
-impl TerminalRequest {
-    fn current(&self, panel: &ServerPanel, cx: &App) -> bool {
-        !self.invalidated.get()
+impl ConnectionRequest {
+    pub(crate) async fn cancelled(&self) {
+        self.invalidated.recv().await.ok();
+    }
+
+    pub(crate) fn current(&self, panel: &ServerPanel, cx: &App) -> bool {
+        !self.invalidated.is_closed()
             && panel.current_thread(cx) == Some(self.thread)
             && panel
                 .host(self.host.id, cx)
                 .is_some_and(|host| host.session_id() == self.revision)
-            && self.tab.upgrade().is_some_and(|tab| {
-                let tab = tab.read(cx);
-                tab.generation == self.generation
-                    && tab.key == self.revision
-                    && tab.ready_for_agent(cx)
+            && self.terminal.as_ref().is_none_or(|(tab, generation)| {
+                tab.upgrade().is_some_and(|tab| {
+                    let tab = tab.read(cx);
+                    tab.generation == *generation
+                        && tab.key == self.revision
+                        && tab.ready_for_agent(cx)
+                })
             })
     }
 
@@ -37,9 +41,10 @@ impl TerminalRequest {
         {
             return;
         }
-        let Some(tab) = self.tab.upgrade() else {
+        let Some((source, generation)) = self.terminal.clone() else {
             return;
         };
+        let Some(tab) = source.upgrade() else { return };
         let channel = || -> Result<Command> {
             let session = tab.read(cx).session.as_ref().context(EXPIRED)?;
             let mut command = Command::new(ssh_program()?);
@@ -59,7 +64,7 @@ impl TerminalRequest {
         };
         let mut bound = self.host.clone();
         if bound.auth == Auth::Alias {
-            bound.revision = self.generation
+            bound.revision = generation
         }
         let key = bound.session_id();
         let revision = self.revision.clone();
@@ -101,8 +106,7 @@ impl TerminalRequest {
                         ));
                         return;
                     };
-                    let Some(session) = self
-                        .tab
+                    let Some(session) = source
                         .upgrade()
                         .and_then(|tab| tab.update(cx, |tab, _| tab.session.take()))
                     else {
@@ -118,7 +122,7 @@ impl TerminalRequest {
                             host: bound,
                             endpoint: endpoint.clone(),
                             session,
-                            generation: self.generation,
+                            generation,
                         },
                     );
                     panel
@@ -157,49 +161,14 @@ impl TerminalRequest {
                 return;
             }
             let id = self.host.id;
-            let wait = panel.update_in(cx, |panel, window, cx| {
-                if !self.current(panel, cx)
-                    || panel.links.contains_key(&id)
-                    || panel.pending.contains_key(&id)
-                {
-                    return None;
-                }
-                let (sender, receiver) = futures::channel::oneshot::channel();
-                let mut sender = Some(sender);
-                let observation = cx.observe_self(move |panel, _| {
-                    if !panel.pending.contains_key(&id)
-                        && let Some(sender) = sender.take()
-                    {
-                        sender
-                            .send(panel.links.get(&id).map(|link| link.generation))
-                            .ok();
-                    }
-                });
-                panel.connect(self.host.clone(), false, window, cx);
-                Some((receiver, observation))
-            });
-            let Ok(Some((receipt, _observer))) = wait else {
-                return;
-            };
-            let generation = futures::select! {
-                ready=receipt.fuse()=>ready.ok().flatten(),
-                _=cx.background_executor().timer(Duration::from_secs(220)).fuse()=>None,
-            };
-            let Some(generation) = generation else { return };
             panel
                 .update_in(cx, |panel, window, cx| {
-                    if !self.current(panel, cx) {
-                        return;
+                    if self.current(panel, cx)
+                        && !panel.links.contains_key(&id)
+                        && !panel.pending.contains_key(&id)
+                    {
+                        panel.start_connection(self.host.clone(), false, Some(self), window, cx);
                     }
-                    let Some(link) = panel.links.get(&id).filter(|link| {
-                        link.generation == generation
-                            && link.configuration == self.revision
-                            && link.endpoint.active()
-                    }) else {
-                        return;
-                    };
-                    let directory = link.endpoint.home().to_owned();
-                    panel.grant_agent(&self.revision, directory, window, cx);
                 })
                 .log_err();
         })
@@ -217,15 +186,22 @@ impl ServerPanel {
             .find(|tab| tab.read(cx).key == key && tab.read(cx).ready_for_agent(cx))
     }
 
-    pub(super) fn add_terminal_server(
+    pub(super) fn connect_and_add(
         &mut self,
         server: &MenuServer,
         thread: EntityId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.live_terminal(server.host, &server.session, cx) else {
-            return;
+        let terminal = match server.connection {
+            MenuConnection::Terminal(generation) => {
+                let Some(tab) = self.live_terminal(server.host, &server.session, cx) else {
+                    return;
+                };
+                Some((tab.downgrade(), generation))
+            }
+            MenuConnection::Saved => None,
+            _ => return,
         };
         let Some(host) = self.host(server.host, cx) else {
             return;
@@ -233,13 +209,13 @@ impl ServerPanel {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let invalidated = Rc::new(Cell::new(false));
+        let (invalidate, invalidated) = async_channel::bounded(1);
         let mut subscriptions = Vec::new();
         if let Some(agent) = workspace.read(cx).panel::<agent_ui::AgentPanel>(cx) {
-            let invalidated = invalidated.clone();
+            let invalidate = invalidate.clone();
             subscriptions.push(cx.observe(&agent, move |panel, _, cx| {
                 if panel.current_thread(cx) != Some(thread) {
-                    invalidated.set(true)
+                    invalidate.close();
                 }
             }));
         }
@@ -248,22 +224,24 @@ impl ServerPanel {
             .multi_workspace()
             .and_then(WeakEntity::upgrade)
         {
-            let invalidated = invalidated.clone();
             subscriptions.push(cx.observe(&multi, move |panel, _, cx| {
                 if panel.current_thread(cx) != Some(thread) {
-                    invalidated.set(true)
+                    invalidate.close();
                 }
             }));
         }
-        let request = TerminalRequest {
+        let request = ConnectionRequest {
             host,
             revision: server.session.clone(),
-            tab: tab.downgrade(),
-            generation: server.generation,
+            terminal,
             thread,
             invalidated,
             _subscriptions: subscriptions,
         };
-        request.start(self, window, cx);
+        if request.terminal.is_some() {
+            request.start(self, window, cx);
+        } else {
+            self.start_connection(request.host.clone(), false, Some(request), window, cx);
+        }
     }
 }

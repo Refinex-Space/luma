@@ -1,0 +1,308 @@
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.Configuration
+import org.gradle.api.artifacts.FileCollectionDependency
+import org.gradle.api.artifacts.VersionCatalogsExtension
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ModuleComponentSelector
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentSelector
+import org.gradle.api.artifacts.result.ComponentSelectionCause
+import org.gradle.api.artifacts.result.ResolvedDependencyResult
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.plugins.JavaPluginExtension
+import org.gradle.api.plugins.jvm.JvmTestSuite
+import org.gradle.api.tasks.SourceSetOutput
+import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.testing.base.TestingExtension
+
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermissions
+
+import static java.nio.charset.StandardCharsets.UTF_8
+
+class LumaGradleModel {
+    private static final int REPORT_LIMIT = 16 * 1024 * 1024
+    private static final List<String> REASONS = [
+        'FORCED', 'SELECTED_BY_RULE', 'CONFLICT_RESOLUTION', 'CONSTRAINT', 'COMPOSITE_BUILD',
+        'BY_ANCESTOR', 'REJECTION', 'REQUESTED', 'ROOT'
+    ]
+    private long remaining = REPORT_LIMIT
+
+    // Isolate unsupported plugins, missing toolchains and broken configurations. Exception
+    // messages, repository URLs, descriptions and arbitrary compiler arguments are private.
+    private void read(Map model, Closure operation) {
+        try {
+            operation.call()
+        } catch (Exception failure) {
+            if (remaining < 0) throw failure
+            model.incomplete = true
+        }
+    }
+
+    private static String token(String value) {
+        if (value == null) return null
+        if (value.length() > 1024 || value.getBytes(UTF_8).length > 1024 ||
+            !(value ==~ /[\p{L}\p{N}\p{M}_.:+,()\[\] -]+/)) {
+            throw new IllegalArgumentException('Invalid Gradle identifier')
+        }
+        value
+    }
+
+    private static String path(File file) {
+        if (file == null) return null
+        String value = file.toPath().toAbsolutePath().normalize().toString()
+        if (value.length() > 4096 || value.getBytes(UTF_8).length > 4096 || value ==~ /(?s).*[\p{Cntrl}?#].*/ ||
+            value ==~ /(?i).*(https?|s?ftp|file):[\\\/].*/) {
+            throw new IllegalArgumentException('Invalid Gradle path')
+        }
+        value
+    }
+
+    private void reserve(value) {
+        remaining -= JsonOutput.toJson(value).getBytes(UTF_8).length + 1
+        if (remaining < 0) throw new GradleException('Gradle model exceeds 16 MiB')
+    }
+
+    private void append(List rows, value) {
+        reserve(value)
+        rows.add(value)
+    }
+
+    private static List paths(files) {
+        def result = []
+        for (def file : files) {
+            if (result.size() >= 1024) throw new IllegalArgumentException('Too many Gradle roots')
+            result.add(path(file instanceof File ? file : file.asFile))
+        }
+        result
+    }
+
+    private static String constraint(version) {
+        token(version.strictVersion ?: version.requiredVersion ?: version.preferredVersion ?: null)
+    }
+
+    private void catalogs(Project module, Map model) {
+        def catalogs = module.extensions.findByType(VersionCatalogsExtension)
+        if (catalogs == null) return
+        for (def catalog : catalogs) {
+            for (String kind : ['version', 'library', 'plugin', 'bundle']) {
+                for (String alias : catalog."${kind}Aliases") {
+                    read(model) {
+                        def entry = [catalog: token(catalog.name), kind: kind, alias: token(alias),
+                                     value: null, version: null, members: []]
+                        if (kind == 'version') {
+                            entry.version = constraint(catalog.findVersion(alias).get())
+                        } else if (kind == 'library') {
+                            def library = catalog.findLibrary(alias).get().get()
+                            entry.value = token("${library.group}:${library.name}")
+                            entry.version = constraint(library.versionConstraint)
+                        } else if (kind == 'plugin') {
+                            def plugin = catalog.findPlugin(alias).get().get()
+                            entry.value = token(plugin.pluginId)
+                            entry.version = constraint(plugin.version)
+                        } else {
+                            for (def member : catalog.findBundle(alias).get().get()) {
+                                if (entry.members.size() >= 1024) throw new IllegalArgumentException()
+                                entry.members.add(token("${member.group}:${member.name}"))
+                            }
+                        }
+                        append(model.catalogs, entry)
+                    }
+                }
+            }
+        }
+    }
+
+    private static String component(identifier) {
+        if (identifier instanceof ModuleComponentIdentifier || identifier instanceof ModuleComponentSelector) {
+            return token("${identifier.group}:${identifier.module}:${identifier.version}")
+        }
+        if (identifier instanceof ProjectComponentIdentifier) {
+            // A project path is unique only inside its own build.
+            def build = identifier.build
+            if (build.hasProperty('buildPath') ? build.buildPath != ':' : !build.currentBuild) return null
+            return token(identifier.projectPath)
+        }
+        if (identifier instanceof ProjectComponentSelector) return token(identifier.projectPath)
+        null
+    }
+
+    private static String reason(selection) {
+        // Prefer a specific cause over REQUESTED. Descriptions may contain private because(...) text.
+        def causes = selection.descriptions.collect { descriptor ->
+            ComponentSelectionCause cause = descriptor.cause
+            cause.name()
+        } as Set
+        REASONS.find { causes.contains(it) }
+    }
+
+    private void dependencies(Map model, Map source, String scope, Configuration configuration) {
+        if (configuration == null || !configuration.canBeResolved) {
+            model.incomplete = true
+            return
+        }
+        // File dependencies aren't components. Do not materialize files or execute transforms
+        // to fill gaps in the graph returned by Gradle.
+        if (!configuration.allDependencies.withType(FileCollectionDependency).isEmpty()) model.incomplete = true
+        def graph = configuration.incoming.resolutionResult
+        def root = graph.root.id
+        String name = token(configuration.name)
+        for (def edge : graph.allDependencies) {
+            if (edge.constraint) continue
+            read(model) {
+                def resolved = edge instanceof ResolvedDependencyResult
+                def target = resolved ? edge.selected.id : null
+                def requested = component(edge.requested)
+                def selected = component(target)
+                def from = component(edge.from.id)
+                if (!requested || !selected || !from) model.incomplete = true
+                if (!requested || (resolved && !selected)) return
+                append(model.dependencies, [
+                    sourceSet: source.name, configuration: name, scope: scope,
+                    test: source.test, direct: edge.from.id == root, from: from, requested: requested,
+                    selected: selected, project: target instanceof ProjectComponentIdentifier ? selected : null,
+                    unresolved: !resolved, reason: resolved ? reason(edge.selected.selectionReason) : null
+                ])
+            }
+        }
+    }
+
+    private void classpath(Map model, Map source, String scope, files, Configuration fallback) {
+        // A JavaCompile task can replace its source set's classpath. Preserve explicit overrides
+        // without resolving binary files. Gradle normally combines outputs and a configuration.
+        if (files instanceof Configuration) {
+            dependencies(model, source, scope, files)
+        } else if (files instanceof ConfigurableFileCollection) {
+            for (def item : files.from) {
+                if (item instanceof Configuration) dependencies(model, source, scope, item)
+                else if (!(item instanceof SourceSetOutput)) model.incomplete = true
+            }
+        } else {
+            dependencies(model, source, scope, fallback)
+        }
+    }
+
+    private static void compiler(Map model, Map source, compile) {
+        if (!(compile instanceof JavaCompile)) {
+            model.incomplete = true
+            return
+        }
+        source.release = compile.options.release.orNull
+        def output = path(compile.destinationDirectory.orNull?.asFile)
+        if (output && !source.classes.contains(output)) source.classes.add(output)
+        def metadata = compile.javaCompiler.get().metadata
+        source.compilerHome = path(metadata.installationPath.asFile)
+        source.compilerVersion = metadata.languageVersion.asInt()
+    }
+
+    private void configurations(Project module, Map model) {
+        def java = module.extensions.findByType(JavaPluginExtension)
+        if (java == null || java.sourceSets.isEmpty()) {
+            for (def configuration : module.configurations) {
+                read(model) {
+                    if (configuration.canBeResolved && !configuration.allDependencies.isEmpty()) {
+                        dependencies(model, [name: '', test: false], 'configuration', configuration)
+                    }
+                }
+            }
+            return
+        }
+        def suites = module.extensions.findByType(TestingExtension)?.suites
+        def tests = suites?.withType(JvmTestSuite)?.collect { it.sources.name } ?: []
+        for (def set : java.sourceSets) {
+            def source = [name: token(set.name), test: set.name == 'test' || tests.contains(set.name),
+                          java: [], resources: [], classes: [], compilerHome: null, compilerVersion: null, release: null]
+            read(model) { source.java = paths(set.java.srcDirs) }
+            read(model) { source.resources = paths(set.resources.srcDirs) }
+            read(model) { source.classes = paths(set.output.classesDirs) }
+            def compile = null
+            read(model) {
+                compile = module.tasks.findByName(set.compileJavaTaskName)
+                compiler(model, source, compile)
+            }
+            append(model.sourceSets, source)
+            read(model) {
+                def files = compile instanceof JavaCompile ? compile.classpath : set.compileClasspath
+                classpath(model, source, 'compile', files,
+                    module.configurations.findByName(set.compileClasspathConfigurationName))
+            }
+            read(model) {
+                classpath(model, source, 'runtime', set.runtimeClasspath,
+                    module.configurations.findByName(set.runtimeClasspathConfigurationName))
+            }
+        }
+    }
+
+    private Map project(Project module) {
+        def model = [path: token(module.path), name: token(module.name), directory: path(module.projectDir),
+                     parent: token(module.parent?.path), buildFile: module.buildFile.isFile() ? path(module.buildFile) : null,
+                     incomplete: false, sourceSets: [], catalogs: [], dependencies: [], tasks: []]
+        reserve(model)
+        for (String name : module.tasks.names) {
+            read(model) {
+                def task = token(module.absoluteProjectPath(name))
+                if (task != ':lumaGradleModel') append(model.tasks, task)
+            }
+        }
+        read(model) { catalogs(module, model) }
+        read(model) { configurations(module, model) }
+        model
+    }
+
+    void write(String destination, Project root) {
+        def file = new File(destination).toPath()
+        if (!file.isAbsolute() || file.parent == null || file != file.normalize() ||
+            !Files.isDirectory(file.parent, LinkOption.NOFOLLOW_LINKS) ||
+            !Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) {
+            throw new GradleException('Expected a new absolute file in an existing private directory')
+        }
+        def report = [schema: 1, gradleVersion: token(root.gradle.gradleVersion),
+                      jvmHome: path(new File(System.getProperty('java.home'))),
+                      jvmVersion: JavaVersion.current().majorVersion.toInteger(),
+                      incomplete: false, modules: []]
+        reserve(report)
+        for (def module : root.allprojects) {
+            if (report.modules.size() >= 4096) throw new GradleException('Too many Gradle projects')
+            def model = project(module)
+            report.incomplete |= model.incomplete
+            report.modules.add(model)
+        }
+        byte[] bytes = JsonOutput.toJson(report).getBytes(UTF_8)
+        if (bytes.length > REPORT_LIMIT) throw new GradleException('Gradle model exceeds 16 MiB')
+        def options = [StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE] as Set
+        def permissions = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString('rw-------'))
+        try {
+            def channel = file.fileSystem.supportedFileAttributeViews().contains('posix') ?
+                Files.newByteChannel(file, options, permissions) : Files.newByteChannel(file, options)
+            channel.withCloseable {
+                def buffer = ByteBuffer.wrap(bytes)
+                while (buffer.hasRemaining()) it.write(buffer)
+            }
+        } catch (IOException ignored) {
+            throw new GradleException('Could not create a new Gradle project report')
+        }
+    }
+}
+
+if (gradle.parent == null) {
+    def model = new LumaGradleModel()
+    gradle.taskGraph.whenReady { graph ->
+        if (graph.allTasks.any { it.path != ':lumaGradleModel' }) {
+            throw new GradleException('Refusing additional tasks during model import')
+        }
+    }
+    gradle.projectsEvaluated { build ->
+        def root = build.rootProject
+        root.tasks.register('lumaGradleModel') {
+            notCompatibleWithConfigurationCache('Reads configured projects during explicit offline import')
+            doLast {
+                def output = build.startParameter.projectProperties['lumaGradleReport']
+                if (!build.startParameter.offline || !output) throw new GradleException('Expected offline model import')
+                model.write(output, root)
+            }
+        }
+    }
+}

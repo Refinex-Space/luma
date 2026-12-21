@@ -626,15 +626,14 @@ impl ThreadsArchiveView {
                 let timestamp =
                     format_history_entry_timestamp(thread.created_at.unwrap_or(thread.updated_at));
 
-                let icon_from_external_svg = self
-                    .agent_server_store
-                    .upgrade()
-                    .and_then(|store| store.read(cx).agent_icon(&thread.agent_id));
-
-                let icon = if thread.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
-                    IconName::LumaAgent
+                let agent = Agent::from(thread.agent_id.clone());
+                let icon = agent.icon().unwrap_or(IconName::LumaAgent);
+                let icon_from_external_svg = if matches!(agent, Agent::Custom { .. }) {
+                    self.agent_server_store
+                        .upgrade()
+                        .and_then(|store| store.read(cx).agent_icon(&thread.agent_id))
                 } else {
-                    IconName::Sparkle
+                    None
                 };
 
                 let is_restoring = self.restoring.contains(&thread.thread_id);

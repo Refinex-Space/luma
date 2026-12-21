@@ -1,0 +1,938 @@
+use super::{JavaProjectKind, JavaProjectSnapshot, jdt};
+use crate::{
+    Project, ProjectPath,
+    java_runtime::JDTLS,
+    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
+};
+use gpui::{App, AppContext as _, Context, Task};
+use lsp::{LanguageServer, LanguageServerId};
+use serde_json::Value;
+use settings::WorktreeId;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use util::rel_path::RelPath;
+use worktree::{PathChange, UpdatedEntriesSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JavaImportStatus {
+    Loading,
+    Ready,
+    AwaitingBuildSync,
+    Failed(String),
+    Restricted,
+}
+
+pub struct JavaProjectState {
+    tree: WorktreeId,
+    status: JavaImportStatus,
+    snapshot: Option<Arc<JavaProjectSnapshot>>,
+    // Retain JDT's inputs separately. A clean build or a new profile must
+    // be able to remove roots previously contributed by the build adapter.
+    imported: Option<Arc<JavaProjectSnapshot>>,
+    jdt: Option<Arc<JavaProjectSnapshot>>,
+    gradle: Option<Arc<[u8]>>,
+    generated_revision: u64,
+    generated_watch: Option<Task<()>>,
+    generated_cache: super::generated::Cache,
+    held_roots: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    root: Arc<Path>,
+    server: Weak<LanguageServer>,
+    _notifications: [lsp::Subscription; 2],
+    task: Option<Task<()>>,
+    generation: u64,
+    pending: Option<BTreeSet<PathBuf>>,
+    awaiting_sync: BTreeSet<PathBuf>,
+    deleted: BTreeSet<PathBuf>,
+    default_sdk: Option<PathBuf>,
+}
+
+impl JavaProjectState {
+    pub fn generated_revision(&self) -> u64 {
+        self.generated_revision
+    }
+
+    pub fn status(&self) -> &JavaImportStatus {
+        &self.status
+    }
+
+    /// The last successful import can still be inspected after a failed refresh.
+    pub fn snapshot(&self) -> Option<&Arc<JavaProjectSnapshot>> {
+        self.snapshot.as_ref()
+    }
+
+    pub fn awaiting_build_sync(&self) -> &BTreeSet<PathBuf> {
+        &self.awaiting_sync
+    }
+
+    fn restrict(&mut self) {
+        self.generation += 1;
+        self.task = None;
+        self.snapshot = None;
+        self.imported = None;
+        self.jdt = None;
+        self.gradle = None;
+        self.generated_watch = None;
+        self.generated_cache.clear();
+        self.held_roots.clear();
+        self.generated_revision += 1;
+        self.pending = None;
+        self.awaiting_sync.clear();
+        self.deleted.clear();
+        self.status = JavaImportStatus::Restricted;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct JavaProjects {
+    servers: BTreeMap<LanguageServerId, JavaProjectState>,
+    protected: BTreeMap<WorktreeId, BTreeSet<PathBuf>>,
+}
+
+impl JavaProjects {
+    pub(crate) fn remove_worktree(&mut self, id: WorktreeId) {
+        self.servers.retain(|_, state| state.tree != id);
+    }
+
+    pub(crate) fn remove_server(&mut self, server_id: LanguageServerId) {
+        self.servers.remove(&server_id);
+    }
+}
+
+pub(super) enum ProjectEvent {}
+impl lsp::notification::Notification for ProjectEvent {
+    type Params = Value;
+    const METHOD: &'static str = "language/eventNotification";
+}
+
+pub(super) enum ServerStatus {}
+impl lsp::notification::Notification for ServerStatus {
+    type Params = Value;
+    const METHOD: &'static str = "language/status";
+}
+
+enum Refresh {
+    Read,
+    BuildChanged {
+        paths: BTreeSet<PathBuf>,
+        full: bool,
+    },
+    Classpath(PathBuf),
+    Started,
+    Imported(BTreeSet<PathBuf>),
+    Deleted(BTreeSet<PathBuf>),
+}
+
+impl Project {
+    fn processing_models(&self, tree: WorktreeId, cx: &App) -> Vec<Arc<crate::maven::MavenModel>> {
+        self.maven
+            .as_ref()
+            .map(|store| store.read(cx).processing_models(tree))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn suspend_generated_java(&mut self) {
+        for state in self.java_projects.servers.values_mut() {
+            state.generated_watch = None;
+            state.generated_revision += 1;
+            let Some(model) = state.snapshot.as_ref() else {
+                continue;
+            };
+            for module in model
+                .modules()
+                .filter(|module| module.kind == JavaProjectKind::Maven)
+            {
+                let roots = module
+                    .roots
+                    .iter()
+                    .filter(|r| {
+                        r.generated == Some(super::JavaOrigin::Build)
+                            && model.valid_generated_root(module, r)
+                    })
+                    .map(|r| r.path.clone())
+                    .collect::<BTreeSet<_>>();
+                if !roots.is_empty() {
+                    state.held_roots.insert(module.directory.clone(), roots);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn java_processing_changed(&mut self, tree: WorktreeId, cx: &mut Context<Self>) {
+        let models = self.processing_models(tree, cx);
+        let mut changed = false;
+        for state in self
+            .java_projects
+            .servers
+            .values_mut()
+            .filter(|s| s.tree == tree && s.status == JavaImportStatus::Ready)
+        {
+            state.generated_revision += 1;
+            for module in models.iter().flat_map(|m| &m.modules) {
+                if let Some(directory) = module.directory() {
+                    changed |= state.held_roots.remove(directory).is_some();
+                }
+            }
+            let Some(imported) = state.imported.as_ref() else {
+                continue;
+            };
+            let mut updated = match imported.with_maven_processing(&models) {
+                Ok(model) => model,
+                Err(error) => {
+                    state.status = JavaImportStatus::Failed(error.to_string());
+                    continue;
+                }
+            };
+            if state
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.processing == updated.processing)
+            {
+                continue;
+            }
+            state.generation += 1;
+            updated.revision = state.generation;
+            state.snapshot = Some(Arc::new(updated));
+            changed = true;
+        }
+        if changed {
+            self.sync_generated_java(cx);
+            self.sync_spring_projects(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn is_generated_java(&self, path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|extension| extension == "java")
+            && self
+                .java_projects
+                .protected
+                .values()
+                .any(|roots| path.ancestors().any(|ancestor| roots.contains(ancestor)))
+    }
+
+    pub(crate) fn sync_generated_java(&mut self, cx: &mut Context<Self>) {
+        let mut next = BTreeMap::<WorktreeId, BTreeSet<PathBuf>>::new();
+        let mut watches = Vec::new();
+        for (id, state) in &self.java_projects.servers {
+            let Some(model) = state.snapshot() else {
+                continue;
+            };
+            let mut roots = model.generated_roots();
+            for (module, held) in &state.held_roots {
+                for path in held {
+                    let [owner] = model.owners(path) else {
+                        continue;
+                    };
+                    let was_conventional = owner.kind
+                        == super::JavaPathKind::Root(super::JavaRootKind::Source)
+                        && model.module(module).is_some_and(|m| {
+                            m.roots
+                                .iter()
+                                .filter(|r| r.path == *path)
+                                .all(|r| r.generated == Some(super::JavaOrigin::Convention))
+                        });
+                    if &owner.module == module
+                        && (was_conventional || owner.kind == super::JavaPathKind::Content)
+                        && !model
+                            .paths
+                            .range(path.clone()..)
+                            .take_while(|(other, _)| other.starts_with(path))
+                            .any(|(other, _)| other != path)
+                    {
+                        roots.insert(path.clone());
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                next.entry(state.tree)
+                    .or_default()
+                    .extend(roots.iter().cloned());
+            }
+            if state.generated_watch.is_none()
+                || self.java_projects.protected.get(&state.tree) != Some(&roots)
+            {
+                watches.push((*id, state.tree, roots, state.generated_cache.clone()));
+            }
+        }
+        for (id, tree, roots, cache) in watches {
+            let watch = super::generated::watch(self, tree, id, roots, cache, cx);
+            if let Some(state) = self.java_projects.servers.get_mut(&id) {
+                state.generated_watch = watch;
+            }
+        }
+        if next == self.java_projects.protected {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.java_projects.protected, next);
+        let mut trees = previous
+            .keys()
+            .chain(self.java_projects.protected.keys())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        trees.retain(|tree| previous.get(tree) != self.java_projects.protected.get(tree));
+        self.lsp_store.update(cx, |store, cx| {
+            for tree in trees {
+                store.set_generated_java_roots(
+                    tree,
+                    self.java_projects
+                        .protected
+                        .get(&tree)
+                        .cloned()
+                        .unwrap_or_default(),
+                    cx,
+                );
+            }
+        });
+    }
+
+    pub(super) fn publish_generated_delta(
+        &mut self,
+        tree: WorktreeId,
+        server: LanguageServerId,
+        cache: super::generated::Cache,
+        delta: Vec<lsp::FileEvent>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_shared() || !self.is_local() {
+            return false;
+        }
+        let Ok(jdt) = self
+            .lsp_store
+            .update(cx, |store, cx| store.trusted_jdt(server, tree, cx))
+        else {
+            return false;
+        };
+        let Some(state) = self.java_projects.servers.get_mut(&server) else {
+            return false;
+        };
+        state.generated_cache = cache;
+        if delta.is_empty() {
+            return true;
+        }
+        state.generated_revision += 1;
+        cx.notify();
+        for batch in delta.chunks(512) {
+            let params = lsp::DidChangeWatchedFilesParams {
+                changes: batch.to_vec(),
+            };
+            if let Err(error) = jdt.notify::<lsp::notification::DidChangeWatchedFiles>(params) {
+                log::warn!("Could not refresh JDT generated sources: {error}");
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn spring_imports(
+        &self,
+    ) -> Vec<(
+        WorktreeId,
+        LanguageServerId,
+        JavaImportStatus,
+        Option<Arc<JavaProjectSnapshot>>,
+    )> {
+        self.java_projects
+            .servers
+            .iter()
+            .map(|(id, state)| {
+                (
+                    state.tree,
+                    *id,
+                    state.status.clone(),
+                    state.snapshot.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Returns the unambiguous import. Different JDT toolchains may share a worktree.
+    pub fn java_project(&self, worktree: WorktreeId) -> Option<&JavaProjectState> {
+        let mut states = self.java_projects_for_worktree(worktree);
+        let (_, first) = states.next()?;
+        states.next().is_none().then_some(first)
+    }
+
+    pub fn java_projects_for_worktree(
+        &self,
+        worktree: WorktreeId,
+    ) -> impl Iterator<Item = (LanguageServerId, &JavaProjectState)> {
+        self.java_projects
+            .servers
+            .iter()
+            .filter(move |(_, state)| state.tree == worktree)
+            .map(|(&id, state)| (id, state))
+    }
+
+    pub(crate) fn java_runtime_changed(
+        &mut self,
+        id: LanguageServerId,
+        sdk: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.java_projects.servers.get_mut(&id)
+            && state.default_sdk != sdk
+        {
+            state.default_sdk = sdk;
+            self.schedule_java_import(id, Refresh::Read, cx);
+        }
+    }
+
+    /// Checks only ancestors in the existing Worktree index. Hints never establish module facts.
+    pub fn java_project_hint(&self, path: &ProjectPath, cx: &App) -> Option<JavaProjectKind> {
+        let tree = self.worktree_for_id(path.worktree_id, cx)?;
+        let tree = tree.read(cx);
+        for ancestor in path.path.ancestors() {
+            let present = |name: &str| {
+                RelPath::from_unix_str(name).ok().is_some_and(|file| {
+                    tree.entry_for_path(&ancestor.join(file))
+                        .is_some_and(|entry| {
+                            entry.is_file() && !entry.is_external && !entry.is_ignored
+                        })
+                })
+            };
+            if present("pom.xml") {
+                return Some(JavaProjectKind::Maven);
+            }
+            if [
+                "settings.gradle",
+                "settings.gradle.kts",
+                "build.gradle",
+                "build.gradle.kts",
+            ]
+            .into_iter()
+            .any(present)
+            {
+                return Some(JavaProjectKind::Gradle);
+            }
+            if present(".classpath") {
+                return Some(JavaProjectKind::Eclipse);
+            }
+        }
+        (path.path.extension() == Some("java")).then_some(JavaProjectKind::Plain)
+    }
+
+    /// Re-reads the server's imported state. Does not request execution of build scripts.
+    pub fn refresh_java_project(&mut self, tree: WorktreeId, cx: &mut Context<Self>) {
+        let ids: Vec<_> = self
+            .java_projects_for_worktree(tree)
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            self.schedule_java_import(id, Refresh::Read, cx);
+        }
+    }
+
+    pub(crate) fn observe_java_trust(cx: &mut Context<Self>) {
+        if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+            cx.subscribe(&trust, |this, _, event, cx| {
+                let (store, paths, restricted) = match event {
+                    TrustedWorktreesEvent::Restricted(store, paths) => (store, paths, true),
+                    TrustedWorktreesEvent::Trusted(store, paths) => (store, paths, false),
+                };
+                if *store != this.worktree_store.downgrade() {
+                    return;
+                }
+                // A Gradle build can have no Java language server at all.
+                if restricted {
+                    if paths.is_empty() {
+                        this.gradle.clear();
+                    } else {
+                        for path in paths {
+                            if let PathTrust::Worktree(tree) = path {
+                                this.gradle.remove(*tree);
+                                if let Some(handle) = this.worktree_for_id(*tree, cx) {
+                                    this.gradle.restrict_nested(&handle.read(cx).abs_path());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut resume = Vec::new();
+                for (&id, state) in &mut this.java_projects.servers {
+                    if !paths.contains(&PathTrust::Worktree(state.tree))
+                        && !(restricted && paths.is_empty())
+                    {
+                        continue;
+                    }
+                    if restricted {
+                        this.orm.remove(state.tree);
+                        state.restrict();
+                    } else if state.status == JavaImportStatus::Restricted {
+                        state.status = JavaImportStatus::Loading;
+                        resume.push(id);
+                    }
+                }
+                for id in resume {
+                    this.schedule_java_import(id, Refresh::Read, cx);
+                }
+                this.sync_generated_java(cx);
+                this.sync_spring_projects(cx);
+                cx.notify();
+            })
+            .detach();
+        }
+    }
+
+    pub(crate) fn attach_java_project(
+        &mut self,
+        tree: WorktreeId,
+        server: Arc<LanguageServer>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = server.server_id();
+        if !self.is_local()
+            || server.name() != JDTLS
+            || self.java_projects.servers.contains_key(&id)
+        {
+            return;
+        }
+        let Some(worktree) = self.worktree_for_id(tree, cx) else {
+            return;
+        };
+        let root = worktree.read(cx).abs_path();
+        if !worktree.read(cx).is_local() || worktree.read(cx).is_single_file() {
+            return;
+        }
+        let trusted = TrustedWorktrees::try_get_global(cx).is_none_or(|trusted| {
+            trusted.update(cx, |trusted, cx| {
+                trusted.can_trust(&self.worktree_store, tree, cx)
+            })
+        });
+        let project = cx.weak_entity();
+        self.lsp_store
+            .update(cx, |store, _| store.bind_java_project(project.clone()));
+        let status = server.on_notification::<ServerStatus, _>(move |params, cx| {
+            if params.get("type").and_then(Value::as_str) == Some("Started")
+                && let Some(project) = project.upgrade()
+            {
+                project.update(cx, |project, cx| {
+                    project.schedule_java_import(id, Refresh::Started, cx);
+                });
+            }
+        });
+        let project = cx.weak_entity();
+        let event = server.on_notification::<ProjectEvent, _>(move |params, cx| {
+            if let Some(project) = project.upgrade() {
+                project.update(cx, |project, cx| {
+                    let Some(state) = project.java_projects.servers.get(&id) else {
+                        return;
+                    };
+                    let affected = || {
+                        params
+                            .get("data")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .filter_map(|uri| jdt::local_path(uri, &state.root))
+                            .collect()
+                    };
+                    let change = match params.get("eventType").and_then(Value::as_u64) {
+                        Some(100) => {
+                            let Some(path) = params
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .and_then(|uri| jdt::local_path(uri, &state.root))
+                            else {
+                                return;
+                            };
+                            Refresh::Classpath(path)
+                        }
+                        Some(200) => Refresh::Imported(affected()),
+                        Some(210) => Refresh::Deleted(affected()),
+                        _ => return,
+                    };
+                    project.schedule_java_import(id, change, cx);
+                });
+            }
+        });
+        self.java_projects.servers.insert(
+            id,
+            JavaProjectState {
+                tree,
+                status: if trusted {
+                    JavaImportStatus::Loading
+                } else {
+                    JavaImportStatus::Restricted
+                },
+                snapshot: None,
+                imported: None,
+                jdt: None,
+                gradle: None,
+                generated_revision: 0,
+                generated_watch: None,
+                generated_cache: Default::default(),
+                held_roots: Default::default(),
+                root,
+                server: Arc::downgrade(&server),
+                _notifications: [status, event],
+                task: None,
+                generation: 0,
+                pending: None,
+                awaiting_sync: Default::default(),
+                deleted: Default::default(),
+                default_sdk: jdt::default_sdk(server.configuration()),
+            },
+        );
+        self.schedule_java_import(id, Refresh::Read, cx);
+    }
+
+    pub(crate) fn java_entries_changed(
+        &mut self,
+        tree: WorktreeId,
+        changes: &UpdatedEntriesSet,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, state)) = self.java_projects_for_worktree(tree).next() else {
+            return;
+        };
+        let mut changed = BTreeSet::new();
+        let mut full = false;
+        for (path, _, change) in changes.iter() {
+            if *change == PathChange::Loaded {
+                continue;
+            }
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            // JDT also writes this metadata as a result of an import. Reading it
+            // back must not require another approval to reload the build.
+            if matches!(
+                name,
+                ".classpath" | ".project" | "org.eclipse.jdt.core.prefs" | "module-info.java"
+            ) {
+                full = true;
+                continue;
+            }
+            if matches!(
+                name,
+                "pom.xml"
+                    | "gradle.properties"
+                    | "libs.versions.toml"
+                    | "gradle-wrapper.properties"
+                    | "maven.config"
+                    | "toolchains.xml"
+            ) || name.ends_with(".gradle")
+                || name.ends_with(".gradle.kts")
+            {
+                let directory = path.parent().unwrap_or(RelPath::empty());
+                let path = state.root.join(directory.as_std_path());
+                let descriptor = matches!(name, "pom.xml" | "build.gradle" | "build.gradle.kts");
+                let local =
+                    descriptor && *change == PathChange::Updated && path != state.root.as_ref();
+                full |= !local;
+                changed.insert(if descriptor {
+                    path
+                } else {
+                    state.root.to_path_buf()
+                });
+            }
+        }
+        if full || !changed.is_empty() {
+            let ids: Vec<_> = self
+                .java_projects_for_worktree(tree)
+                .map(|(id, _)| id)
+                .collect();
+            for id in ids {
+                self.schedule_java_import(
+                    id,
+                    Refresh::BuildChanged {
+                        paths: changed.clone(),
+                        full,
+                    },
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn schedule_java_import(
+        &mut self,
+        id: LanguageServerId,
+        change: Refresh,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.java_projects.servers.get_mut(&id) else {
+            return;
+        };
+        if state.status == JavaImportStatus::Restricted {
+            return;
+        }
+        if matches!(
+            &change,
+            Refresh::Imported(_) | Refresh::Deleted(_) | Refresh::Classpath(_)
+        ) {
+            self.lsp_store
+                .update(cx, |store, _| store.invalidate_java_classes());
+        }
+        // A filesystem event invalidates the snapshot, but only JDT can confirm a reload.
+        match change {
+            Refresh::BuildChanged { paths, full } => {
+                if !paths.is_empty() {
+                    state.gradle = None;
+                }
+                if full
+                    || state.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot
+                            .parents
+                            .values()
+                            .any(|(parent, _)| paths.contains(parent))
+                    })
+                {
+                    state.pending = None;
+                }
+                if let Some(pending) = &mut state.pending {
+                    pending.extend(paths.iter().cloned());
+                }
+                state.awaiting_sync.extend(paths);
+            }
+            Refresh::Classpath(path) => {
+                state.awaiting_sync.remove(&path);
+                if state.awaiting_sync.contains(state.root.as_ref()) {
+                    state.pending = None;
+                }
+                if let Some(pending) = &mut state.pending {
+                    pending.insert(path);
+                }
+            }
+            Refresh::Started => {
+                state.pending = None;
+                state.awaiting_sync.clear();
+            }
+            Refresh::Imported(paths) => {
+                state.pending = None;
+                for path in paths {
+                    state.awaiting_sync.remove(&path);
+                    state.deleted.remove(&path);
+                }
+            }
+            Refresh::Deleted(paths) => {
+                state.pending = None;
+                state
+                    .awaiting_sync
+                    .retain(|path| !path.ancestors().any(|ancestor| paths.contains(ancestor)));
+                state.deleted.extend(paths);
+            }
+            Refresh::Read => state.pending = None,
+        }
+        state.generation += 1;
+        let generation = state.generation;
+        let status = if state.awaiting_sync.is_empty() {
+            JavaImportStatus::Loading
+        } else {
+            JavaImportStatus::AwaitingBuildSync
+        };
+        if state.status != status {
+            state.status = status;
+            cx.notify();
+        }
+        state.task = Some(cx.spawn(async move |project, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            // Copy the final batch once, after the debounce window. Imports often report
+            // one classpath notification per module in a single burst.
+            let Ok(Some(request)) = project.read_with(cx, |project, _| {
+                let state = project.java_projects.servers.get(&id)?;
+                if state.generation != generation {
+                    return None;
+                }
+                Some((
+                    jdt::Import {
+                        server: state.server.upgrade()?,
+                        root: state.root.clone(),
+                        revision: generation,
+                        previous: state.jdt.clone(),
+                        changed: state.pending.clone(),
+                        deleted: state.deleted.clone(),
+                        default_sdk: state.default_sdk.clone(),
+                    },
+                    state.gradle.clone(),
+                ))
+            }) else {
+                return;
+            };
+            let (request, gradle) = request;
+            let result = cx
+                .background_spawn(async move {
+                    let jdt = Arc::new(request.run().await?);
+                    let imported = match gradle {
+                        Some(json) => Arc::new(jdt.with_gradle_source_sets(&json)?),
+                        None => jdt.clone(),
+                    };
+                    anyhow::Ok((jdt, imported))
+                })
+                .await;
+            if let Some(project) = project.upgrade() {
+                project.update(cx, |project, cx| {
+                    let Some(tree) = project
+                        .java_projects
+                        .servers
+                        .get(&id)
+                        .map(|state| state.tree)
+                    else {
+                        return;
+                    };
+                    let models = project.processing_models(tree, cx);
+                    let Some(state) = project.java_projects.servers.get_mut(&id) else {
+                        return;
+                    };
+                    if state.generation != generation {
+                        return;
+                    }
+                    state.deleted.clear();
+                    match result.and_then(|(jdt, imported)| {
+                        let snapshot = if models.is_empty() {
+                            imported.clone()
+                        } else {
+                            Arc::new(imported.with_maven_processing(&models)?)
+                        };
+                        anyhow::Ok((jdt, imported, snapshot))
+                    }) {
+                        Ok((jdt, imported, snapshot)) => {
+                            state.jdt = Some(jdt);
+                            state.imported = Some(imported);
+                            state.snapshot = Some(snapshot);
+                            state.pending = Some(BTreeSet::new());
+                            state.status = if state.awaiting_sync.is_empty() {
+                                JavaImportStatus::Ready
+                            } else {
+                                JavaImportStatus::AwaitingBuildSync
+                            };
+                        }
+                        Err(error) => state.status = JavaImportStatus::Failed(error.to_string()),
+                    }
+                    project.sync_generated_java(cx);
+                    project.sync_spring_projects(cx);
+                    cx.notify();
+                });
+            }
+        }));
+        if !self.spring.slots.is_empty() {
+            self.sync_spring_projects(cx);
+        }
+    }
+
+    /// Publishes a build adapter's result only if the import it started with is still current.
+    pub fn apply_java_gradle_source_sets(
+        &mut self,
+        tree: WorktreeId,
+        base: Arc<JavaProjectSnapshot>,
+        data: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        cx.spawn(async move |project, cx| {
+            let input = project
+                .read_with(cx, |p, _| p.java_project(tree).and_then(|s| s.jdt.clone()))?
+                .ok_or_else(|| anyhow::anyhow!("Missing Java import"))?;
+            let data = Arc::<[u8]>::from(data);
+            let json = data.clone();
+            let updated = cx
+                .background_spawn(async move { input.with_gradle_source_sets(&json) })
+                .await?;
+            project.update(cx, |project, cx| {
+                project.publish_java_update(tree, &base, updated, data, cx)
+            })?
+        })
+    }
+
+    /// Resolves a JDT navigation target without probing the user's dependency cache.
+    pub fn resolve_java_class(
+        &mut self,
+        tree: WorktreeId,
+        module: PathBuf,
+        class_uri: String,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<super::JavaLibrary>> {
+        let mut candidates = self.java_projects_for_worktree(tree).filter(|(_, state)| {
+            state
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.module(&module).is_some())
+        });
+        let Some((id, generation, base, server)) = candidates.next().and_then(|(id, state)| {
+            (state.status == JavaImportStatus::Ready).then_some((
+                id,
+                state.generation,
+                state.snapshot.clone()?,
+                state.server.upgrade()?,
+            ))
+        }) else {
+            return Task::ready(Err(anyhow::anyhow!("Java project is not ready")));
+        };
+        if candidates.next().is_some() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Multiple JDT instances own this Java module"
+            )));
+        }
+        cx.spawn(async move |project, cx| {
+            let library = jdt::class_origin(&server, &base, &module, &class_uri).await?;
+            drop(base);
+            project.update(cx, |project, cx| {
+                let snapshot = project
+                    .java_projects
+                    .servers
+                    .get_mut(&id)
+                    .filter(|state| {
+                        state.tree == tree
+                            && state.generation == generation
+                            && state.status == JavaImportStatus::Ready
+                    })
+                    .and_then(|state| state.snapshot.as_mut())
+                    .ok_or_else(|| anyhow::anyhow!("Java project changed during class lookup"))?;
+                // An attachment enriches an existing import. Other class lookups for that
+                // same import can still finish without invalidating each other.
+                if JavaProjectSnapshot::cache_attachment(snapshot, &module, &library)? {
+                    cx.notify();
+                }
+                Ok(library)
+            })?
+        })
+    }
+
+    fn publish_java_update(
+        &mut self,
+        tree: WorktreeId,
+        base: &Arc<JavaProjectSnapshot>,
+        mut updated: JavaProjectSnapshot,
+        data: Arc<[u8]>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let models = self.processing_models(tree, cx);
+        let state = self
+            .java_projects
+            .servers
+            .values_mut()
+            .find(|state| {
+                state.tree == tree
+                    && state
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| Arc::ptr_eq(snapshot, base))
+            })
+            .ok_or_else(|| anyhow::anyhow!("Java project was closed"))?;
+        anyhow::ensure!(
+            state.status == JavaImportStatus::Ready,
+            "Java project changed during the request"
+        );
+        state.generation += 1;
+        updated.revision = state.generation;
+        let updated = Arc::new(updated);
+        state.snapshot = Some(if models.is_empty() {
+            updated.clone()
+        } else {
+            Arc::new(updated.with_maven_processing(&models)?)
+        });
+        state.imported = Some(updated);
+        state.gradle = Some(data);
+        self.sync_generated_java(cx);
+        self.sync_spring_projects(cx);
+        cx.notify();
+        Ok(())
+    }
+}

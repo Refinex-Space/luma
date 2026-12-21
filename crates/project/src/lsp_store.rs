@@ -17,7 +17,10 @@ mod document_symbols;
 mod dynamic_registration;
 pub mod emmet_ext;
 mod folding_ranges;
+pub(crate) mod generated_java;
 mod inlay_hints;
+pub(crate) mod java;
+pub mod java_diagnostic;
 pub mod json_language_server_ext;
 pub mod log_store;
 pub mod lsp_ext_command;
@@ -31,6 +34,7 @@ use self::document_links::DocumentLinksData;
 use self::document_symbols::DocumentSymbolsData;
 use self::dynamic_registration::DynamicRegistrations;
 use self::inlay_hints::BufferInlayHints;
+use crate::java_runtime::{self, JDTLS, JavaHomes};
 use crate::{
     CodeAction, Completion, CompletionDisplayOptions, CompletionResponse, CompletionSource,
     CoreCompletion, Hover, InlayHint, InlayId, LocationLink, LspAction, LspPullDiagnostics,
@@ -298,6 +302,7 @@ pub struct DocumentDiagnosticsUpdate<'a, D> {
 
 pub struct DocumentDiagnostics {
     diagnostics: Vec<DiagnosticEntry<Unclipped<PointUtf16>>>,
+    jdt_tags: java_diagnostic::DiagnosticTags,
     document_abs_path: PathBuf,
     version: Option<i32>,
 }
@@ -346,6 +351,8 @@ fn path_with_slashes(path: &str, path_style: PathStyle) -> String {
 }
 
 pub struct LocalLspStore {
+    java: java::JavaDocuments,
+    java_reopen_versions: HashMap<LanguageServerId, i32>,
     weak: WeakEntity<LspStore>,
     pub worktree_store: Entity<WorktreeStore>,
     toolchain_store: Entity<LocalToolchainStore>,
@@ -402,6 +409,16 @@ pub struct LocalLspStore {
     _background_diagnostics_worker: Shared<Task<()>>,
 }
 
+async fn wait_for_worktree_trust(mut receiver: watch::Receiver<bool>) -> Result<()> {
+    while !*receiver.borrow() {
+        receiver
+            .recv()
+            .await
+            .context("Worktree removed before it was trusted")?;
+    }
+    Ok(())
+}
+
 fn workspace_folder_uri(worktree: &Worktree, path: &RelPath) -> Option<Uri> {
     if !worktree.entry_for_path(path)?.is_dir() {
         return None;
@@ -437,6 +454,7 @@ impl LocalLspStore {
         delegate: Arc<LocalLspAdapterDelegate>,
         disposition: &Arc<LaunchDisposition>,
         language_name: &LanguageName,
+        trigger_file: &Path,
         start_mode: LanguageServerStartMode,
         cx: &mut App,
     ) -> Option<LanguageServerId> {
@@ -475,6 +493,7 @@ impl LocalLspStore {
                 disposition.settings.clone(),
                 key.clone(),
                 language_name.clone(),
+                trigger_file,
                 cx,
             );
             if let Some(state) = self.language_server_ids.get_mut(&key) {
@@ -505,6 +524,7 @@ impl LocalLspStore {
         settings: Arc<LspSettings>,
         key: LanguageServerSeed,
         language_name: LanguageName,
+        trigger_file: &Path,
         cx: &mut App,
     ) -> LanguageServerId {
         let worktree = worktree_handle.read(cx);
@@ -512,7 +532,10 @@ impl LocalLspStore {
         let worktree_id = worktree.id();
         let worktree_abs_path = worktree.abs_path();
         let toolchain = key.toolchain.clone();
-        let override_options = settings.initialization_options.clone();
+        let mut override_options = settings.initialization_options.clone();
+        if adapter.name == JDTLS && trigger_file.starts_with(&worktree_abs_path) {
+            crate::java_project::set_trigger_file(&mut override_options, trigger_file);
+        }
 
         let stderr_capture = Arc::new(Mutex::new(Some(String::new())));
 
@@ -637,6 +660,7 @@ impl LocalLspStore {
                     let language_server = pending_server.await?;
 
                     let workspace_config = Self::workspace_configuration_for_adapter(
+                        &lsp_store,
                         adapter.adapter.clone(),
                         &delegate,
                         toolchain,
@@ -652,12 +676,90 @@ impl LocalLspStore {
                     )
                     .await?;
 
+                    let mut override_options = override_options;
+                    if adapter.name == JDTLS
+                        && let Some(overrides) =
+                            override_options.as_mut().and_then(Value::as_object_mut)
+                    {
+                        // Project settings cannot supply executable bundles to JDT.
+                        overrides.remove("bundles");
+                    }
                     match (&mut initialization_options, override_options) {
                         (Some(initialization_options), Some(override_options)) => {
                             merge_json_value_into(override_options, initialization_options);
                         }
                         (None, override_options) => initialization_options = override_options,
                         _ => {}
+                    }
+
+                    let mut verified_tools = false;
+                    if adapter.name == JDTLS {
+                        java::initialize(&mut initialization_options, &workspace_config);
+                        let script = lsp_store.read_with(cx, |store, _| {
+                            store.as_local().and_then(|local| {
+                                local
+                                    .java
+                                    .gradle_sources
+                                    .get()?
+                                    .path()
+                                    .to_str()
+                                    .map(str::to_owned)
+                            })
+                        })?;
+                        if let Some(script) = script
+                            && let Some(settings) = initialization_options
+                                .as_mut()
+                                .and_then(|o| o.get_mut("settings"))
+                        {
+                            // The explicit initialization settings replace arrays,
+                            // including the arguments extended in workspace config.
+                            java::include_gradle_sources(settings, &script);
+                        }
+                        let roots = lsp_store.read_with(cx, |store, cx| {
+                            java_runtime::local_roots(&store.worktree_store, cx)
+                        })?;
+                        let launcher = language_server.binary().path.clone();
+                        let arguments = language_server.binary().arguments.clone();
+                        let bundles = cx
+                            .background_spawn(async move {
+                                use crate::debugger::java::tools;
+                                let mut bundles = tools::bundles(&roots)?;
+                                if !bundles.is_empty()
+                                    && let Some(plugins) = tools::jdt_plugins(&launcher, &arguments)
+                                {
+                                    tools::omit_provided_asm(&mut bundles, &plugins, &roots);
+                                }
+                                anyhow::Ok(bundles)
+                            })
+                            .await;
+                        match bundles {
+                            Ok(bundles) if !bundles.is_empty() => {
+                                verified_tools = true;
+                                crate::debugger::java::tools::merge(
+                                    &mut initialization_options,
+                                    bundles,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => log::warn!("Java debugger bundles rejected: {error}"),
+                        }
+                    }
+                    if adapter.name == JDTLS
+                        && let Some(options) = initialization_options
+                            .get_or_insert_with(|| serde_json::json!({}))
+                            .as_object_mut()
+                        && let Some(runtimes) =
+                            workspace_config.pointer("/java/configuration/runtimes")
+                    {
+                        let bindings = cx.update(|cx| java_runtime::jdk_settings(cx));
+                        java_runtime::initialize_runtimes(
+                            &bindings,
+                            delegate.worktree_root_path(),
+                            options
+                                .entry("settings")
+                                .or_insert_with(|| serde_json::json!({})),
+                            runtimes,
+                        );
                     }
 
                     let initialization_params = cx.update(|cx| {
@@ -703,6 +805,10 @@ impl LocalLspStore {
                             }
                         })?;
 
+                    if verified_tools {
+                        lsp_store
+                            .update(cx, |store, _| store.java_debug_tools_initialized(server_id))?;
+                    }
                     language_server.notify::<lsp::notification::DidChangeConfiguration>(
                         did_change_configuration_params,
                     )?;
@@ -779,39 +885,29 @@ impl LocalLspStore {
         adapter: Arc<CachedLspAdapter>,
         settings: Arc<LspSettings>,
         toolchain: Option<Toolchain>,
-        delegate: Arc<dyn LspAdapterDelegate>,
+        delegate: Arc<LocalLspAdapterDelegate>,
         allow_binary_download: bool,
         wait_until_worktree_trust: Option<watch::Receiver<bool>>,
         cx: &mut App,
     ) -> Task<Result<LanguageServerBinary>> {
+        // Re-read the binding after the trust prompt. The user can change
+        // the selected VM or open another root while that prompt is pending.
+        let trees = self.worktree_store.clone();
+        let java_homes = move |name: &LanguageServerName, path: &Path, cx: &App| {
+            JavaHomes::for_server(name, path, || java_runtime::local_roots(&trees, cx), cx)
+        };
         if let Some(settings) = &settings.binary
             && let Some(path) = settings.path.as_ref().map(PathBuf::from)
         {
             let settings = settings.clone();
-            return cx.background_spawn(async move {
-                if let Some(mut wait_until_worktree_trust) = wait_until_worktree_trust {
-                    let already_trusted =  *wait_until_worktree_trust.borrow();
-                    if !already_trusted {
-                        log::info!(
-                            "Waiting for worktree {worktree_abs_path:?} to be trusted, before starting language server {}",
-                            adapter.name(),
-                        );
-                        while let Some(worktree_trusted) = wait_until_worktree_trust.recv().await {
-                            if worktree_trusted {
-                                break;
-                            }
-                        }
-                        log::info!(
-                            "Worktree {worktree_abs_path:?} is trusted, starting language server {}",
-                            adapter.name(),
-                        );
-                    }
+            return cx.spawn(async move |cx| {
+                if let Some(receiver) = wait_until_worktree_trust {
+                    wait_for_worktree_trust(receiver).await?;
                     delegate.update_status(adapter.name(), BinaryStatus::Starting);
                 }
                 let mut env = delegate.shell_env().await;
                 env.extend(settings.env.unwrap_or_default());
-
-                Ok(LanguageServerBinary {
+                let mut binary = LanguageServerBinary {
                     path: delegate.resolve_relative_path(path),
                     env: Some(env),
                     arguments: settings
@@ -820,7 +916,19 @@ impl LocalLspStore {
                         .iter()
                         .map(Into::into)
                         .collect(),
-                })
+                };
+                if let Some(homes) =
+                    cx.update(|cx| java_homes(&adapter.name, &worktree_abs_path, cx))
+                {
+                    let installations = cx
+                        .background_spawn(async move { homes.discover(&worktree_abs_path) })
+                        .await;
+                    installations.configure_binary(&mut binary)?;
+                    if adapter.name == JDTLS {
+                        java_runtime::isolate_jdt_metadata(&mut binary);
+                    }
+                }
+                Ok(binary)
             });
         }
 
@@ -828,27 +936,10 @@ impl LocalLspStore {
         if !adapter.adapter.is_extension() && self.languages.has_fake_lsp_server(&adapter.name) {
             let language_server_name = adapter.name.clone();
             return cx.spawn(async move |_| {
-                if let Some(mut wait_until_worktree_trust) = wait_until_worktree_trust {
-                    let already_trusted = *wait_until_worktree_trust.borrow();
-                    if !already_trusted {
-                        log::info!(
-                            "Waiting for worktree {worktree_abs_path:?} to be trusted, before starting language server {language_server_name}",
-                        );
-                        while let Some(worktree_trusted) = wait_until_worktree_trust.recv().await {
-                            if worktree_trusted {
-                                break;
-                            }
-                        }
-                        log::info!(
-                            "Worktree {worktree_abs_path:?} is trusted, starting language server {language_server_name}",
-                        );
-                    }
-                    delegate.update_status(
-                        language_server_name.clone(),
-                        BinaryStatus::Starting,
-                    );
+                if let Some(receiver) = wait_until_worktree_trust {
+                    wait_for_worktree_trust(receiver).await?;
+                    delegate.update_status(language_server_name.clone(), BinaryStatus::Starting);
                 }
-
                 Ok(LanguageServerBinary {
                     path: PathBuf::from(format!("/fake/lsp/{language_server_name}")),
                     arguments: Vec::new(),
@@ -879,25 +970,22 @@ impl LocalLspStore {
         };
 
         cx.spawn(async move |cx| {
-            if let Some(mut wait_until_worktree_trust) = wait_until_worktree_trust {
-                let already_trusted = *wait_until_worktree_trust.borrow();
-                if !already_trusted {
-                    log::info!(
-                        "Waiting for worktree {worktree_abs_path:?} to be trusted, \
-                        before starting language server {}",
-                        adapter.name(),
-                    );
-                    while let Some(worktree_trusted) = wait_until_worktree_trust.recv().await {
-                        if worktree_trusted {
-                            break;
-                        }
-                    }
-                    log::info!(
-                        "Worktree {worktree_abs_path:?} is trusted, starting language server {}",
-                        adapter.name(),
-                    );
-                }
+            if let Some(receiver) = wait_until_worktree_trust {
+                wait_for_worktree_trust(receiver).await?;
+                delegate.update_status(adapter.name(), BinaryStatus::Starting);
             }
+            let mut delegate = delegate;
+            let installations = if let Some(homes) =
+                cx.update(|cx| java_homes(&adapter.name, &worktree_abs_path, cx))
+            {
+                let installations = cx
+                    .background_spawn(async move { homes.discover(&worktree_abs_path) })
+                    .await;
+                delegate = delegate.for_java_runtime(installations.launcher()?).await?;
+                Some(installations)
+            } else {
+                None
+            };
 
             let (existing_binary, maybe_download_binary) = adapter
                 .clone()
@@ -943,6 +1031,12 @@ impl LocalLspStore {
             }
 
             binary.env = Some(shell_env);
+            if let Some(installations) = installations {
+                installations.configure_binary(&mut binary)?;
+                if adapter.name == JDTLS {
+                    java_runtime::isolate_jdt_metadata(&mut binary);
+                }
+            }
             Ok(binary)
         })
     }
@@ -963,6 +1057,14 @@ impl LocalLspStore {
                     let adapter = adapter.clone();
                     if let Some(this) = this.upgrade() {
                         this.update(cx, |this, cx| {
+                            if adapter.name == JDTLS
+                                && !this.as_local().is_some_and(|local| {
+                                    local.language_servers.contains_key(&server_id)
+                                })
+                            {
+                                // The old transport can still deliver queued notifications during shutdown.
+                                return;
+                            }
                             adapter.process_diagnostics(&mut params, server_id);
 
                             this.merge_lsp_diagnostics(
@@ -1021,6 +1123,7 @@ impl LocalLspStore {
                                 continue;
                             };
                             let workspace_config = Self::workspace_configuration_for_adapter(
+                                &this,
                                 adapter.clone(),
                                 &delegate,
                                 toolchain_for_id.clone(),
@@ -1535,6 +1638,11 @@ impl LocalLspStore {
         push_to_history: bool,
         cx: &mut AsyncApp,
     ) -> anyhow::Result<ProjectTransaction> {
+        lsp_store.read_with(cx, |store, cx| {
+            buffers
+                .iter()
+                .try_for_each(|buffer| store.check_generated_java_buffer(buffer, cx))
+        })??;
         // Do not allow multiple concurrent code actions requests for the
         // same buffer.
         lsp_store.update(cx, |this, cx| {
@@ -1604,6 +1712,9 @@ impl LocalLspStore {
         logger: zlog::Logger,
         cx: &mut AsyncApp,
     ) -> anyhow::Result<ProjectTransaction> {
+        for buffer in &buffers {
+            buffer.check_generated_java(cx)?;
+        }
         // Do not allow multiple concurrent formatting requests for the
         // same buffer.
         lsp_store.update(cx, |this, cx| {
@@ -1634,6 +1745,7 @@ impl LocalLspStore {
         let mut format_error = None;
 
         for buffer in &buffers {
+            buffer.check_generated_java(cx)?;
             zlog::debug!(
                 logger =>
                 "formatting buffer '{:?}'",
@@ -1786,6 +1898,7 @@ impl LocalLspStore {
             LineEndingSetting::EnforceCrlf => Some((LineEnding::Windows, false)),
         };
         if let Some((desired_line_ending, preserve_existing)) = line_ending_policy {
+            buffer.check_generated_java(cx)?;
             buffer.handle.update(cx, |buffer, cx| {
                 if buffer.line_ending() == desired_line_ending {
                     return;
@@ -1849,6 +1962,7 @@ impl LocalLspStore {
         // (e.g. prettier) does not warn on every save.
         let mut format_error = None;
         for formatter in formatters {
+            buffer.check_generated_java(cx)?;
             let is_auto = formatter == &Formatter::Auto;
             let formatter = if is_auto {
                 if settings.prettier.allowed {
@@ -2227,6 +2341,10 @@ impl LocalLspStore {
 
                 'actions: for (mut action, server_index) in actions_and_servers {
                     let server = &adapters_and_servers[server_index].1;
+                    anyhow::ensure!(
+                        !crate::java_refactoring::requires_preview(server, &action),
+                        "Java refactoring requires a local preview"
+                    );
 
                     let describe_code_action = |action: &CodeAction| {
                         format!(
@@ -2273,6 +2391,9 @@ impl LocalLspStore {
                         continue;
                     }
 
+                    buffer.handle.read_with(cx, |buffer, cx| {
+                        crate::java_refactoring::validate_direct_action(server, &action, buffer, cx)
+                    })?;
                     if let Some(edit) = action.lsp_action.edit().cloned() {
                         // NOTE: code below duplicated from `Self::deserialize_workspace_edit`
                         // but filters out and logs warnings for code actions that require unreasonably
@@ -3279,6 +3400,7 @@ impl LocalLspStore {
                             delegate.clone(),
                             disposition,
                             &language_name,
+                            &abs_path,
                             start_mode,
                             cx,
                         )?;
@@ -3317,9 +3439,15 @@ impl LocalLspStore {
                 );
             });
 
+            let version = self
+                .java_reopen_versions
+                .get(&server.server_id())
+                .copied()
+                .unwrap_or_default();
             let snapshot = LspBufferSnapshot {
-                version: 0,
+                version,
                 snapshot: initial_snapshot.clone(),
+                jdt_tags: None,
             };
 
             let mut registered = false;
@@ -3332,7 +3460,7 @@ impl LocalLspStore {
                     server.register_buffer(
                         uri.clone(),
                         adapter.language_id(&language.name()),
-                        0,
+                        version,
                         initial_snapshot.text_with_line_endings(),
                     );
 
@@ -3450,6 +3578,18 @@ impl LocalLspStore {
         buffer.update(cx, |buffer, cx| {
             let buffer_id = buffer.remote_id();
             let mut snapshots = self.buffer_snapshots.remove(&buffer_id);
+            // A delayed versioned publish can otherwise match the next didOpen
+            // for this URI. Keep a single high-water mark per JDT process.
+            if let Some(servers) = &snapshots {
+                for (&server_id, versions) in servers {
+                    if self.is_running_jdt(server_id)
+                        && let Some(latest) = versions.last()
+                    {
+                        let version = self.java_reopen_versions.entry(server_id).or_default();
+                        *version = (*version).max(latest.version.saturating_add(1));
+                    }
+                }
+            }
 
             let mut detached_servers = Vec::new();
             for (_, language_server) in self.language_servers_for_buffer(buffer, cx) {
@@ -3534,6 +3674,7 @@ impl LocalLspStore {
                 let request = GetCodeActions {
                     range: text::Anchor::min_max_range_for_buffer(buffer.read(cx).remote_id()),
                     kinds: Some(code_action_kinds),
+                    jdt_tags: this.jdt_code_action_tags(buffer.read(cx)),
                 };
                 let server = LanguageServerToQuery::Other(language_server_id);
                 this.request_lsp(buffer.clone(), server, request, cx)
@@ -3570,6 +3711,10 @@ impl LocalLspStore {
         })?;
 
         for mut action in actions {
+            anyhow::ensure!(
+                !crate::java_refactoring::requires_preview(language_server, &action),
+                "Java refactoring requires a local preview"
+            );
             Self::try_resolve_code_action(
                 language_server,
                 &mut action,
@@ -3578,6 +3723,14 @@ impl LocalLspStore {
             )
             .await
             .context("resolving a formatting code action")?;
+            buffer.read_with(cx, |buffer, cx| {
+                crate::java_refactoring::validate_direct_action(
+                    language_server,
+                    &action,
+                    buffer,
+                    cx,
+                )
+            })?;
 
             if let Some(edit) = action.lsp_action.edit() {
                 if edit.changes.is_none() && edit.document_changes.is_none() {
@@ -3674,6 +3827,9 @@ impl LocalLspStore {
         });
         let edits = edits.await?;
 
+        this.read_with(cx, |store, cx| {
+            store.check_generated_java_buffer(&buffer_to_edit, cx)
+        })?;
         let transaction = buffer_to_edit.update(cx, |buffer, cx| {
             if preserved_line_cursor.is_some() && buffer.version() != version {
                 return None;
@@ -3833,8 +3989,13 @@ impl LocalLspStore {
             }));
         }
 
+        let guard =
+            LspStore::check_generated_java_workspace_edit(&this, &operations, fs.as_ref(), cx)
+                .await?;
         let mut project_transaction = ProjectTransaction::default();
         for operation in operations {
+            // An earlier resource operation may have changed a link since preflight.
+            guard.check_operation(fs.as_ref(), &operation, cx).await?;
             match operation {
                 lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(op)) => {
                     let abs_path = op
@@ -3844,6 +4005,7 @@ impl LocalLspStore {
 
                     if let Some(parent_path) = abs_path.parent() {
                         fs.create_dir(parent_path).await?;
+                        guard.check_path(fs.as_ref(), &abs_path, false, cx).await?;
                     }
                     if abs_path.ends_with("/") {
                         fs.create_dir(&abs_path).await?;
@@ -3888,6 +4050,12 @@ impl LocalLspStore {
                                 .update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
                         })
                         .await?;
+                        let directory = guard
+                            .check_path(fs.as_ref(), &source_abs_path, false, cx)
+                            .await?;
+                        guard
+                            .check_path(fs.as_ref(), &target_abs_path, directory, cx)
+                            .await?;
                     }
 
                     let options = fs::RenameOptions {
@@ -3967,6 +4135,10 @@ impl LocalLspStore {
                         })
                         .await?;
 
+                    guard.check(cx)?;
+                    this.read_with(cx, |store, cx| {
+                        store.check_generated_java_buffer(&buffer_to_edit, cx)
+                    })?;
                     let edits = this
                         .update(cx, |this, cx| {
                             let path = buffer_to_edit.read(cx).project_path(cx);
@@ -4053,6 +4225,10 @@ impl LocalLspStore {
                         })
                         .await?;
 
+                    guard.check(cx)?;
+                    this.read_with(cx, |store, cx| {
+                        store.check_generated_java_buffer(&buffer_to_edit, cx)
+                    })?;
                     let transaction = buffer_to_edit.update(cx, |buffer, cx| {
                         buffer.finalize_last_transaction();
                         buffer.start_transaction();
@@ -4423,7 +4599,14 @@ impl LocalLspStore {
         let language_server = this
             .read_with(cx, |this, _| this.language_server_for_id(server_id))
             .context("language server not found")?;
-        let transaction = Self::deserialize_workspace_edit(
+        if language_server.name() == JDTLS {
+            return Ok(lsp::ApplyWorkspaceEditResponse {
+                applied: false,
+                failed_change: None,
+                failure_reason: Some("Java edits require a local preview".into()),
+            });
+        }
+        let transaction = match Self::deserialize_workspace_edit(
             this.clone(),
             params.edit,
             true,
@@ -4431,16 +4614,23 @@ impl LocalLspStore {
             cx,
         )
         .await
-        .log_err();
-        this.update(cx, |this, cx| {
-            if let Some(transaction) = transaction {
-                cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction.clone()));
-
-                this.as_local_mut()
-                    .unwrap()
-                    .last_workspace_edits_by_language_server
-                    .insert(server_id, transaction);
+        {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                log::error!("Failed to apply workspace edit: {error:#}");
+                return Ok(lsp::ApplyWorkspaceEditResponse {
+                    applied: false,
+                    failed_change: None,
+                    failure_reason: Some(error.to_string()),
+                });
             }
+        };
+        this.update(cx, |this, cx| {
+            cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction.clone()));
+            this.as_local_mut()
+                .unwrap()
+                .last_workspace_edits_by_language_server
+                .insert(server_id, transaction);
         });
         Ok(lsp::ApplyWorkspaceEditResponse {
             applied: true,
@@ -4778,6 +4968,7 @@ impl LocalLspStore {
     }
 
     async fn workspace_configuration_for_adapter(
+        store: &WeakEntity<LspStore>,
         adapter: Arc<dyn LspAdapter>,
         delegate: &Arc<dyn LspAdapterDelegate>,
         toolchain: Option<Toolchain>,
@@ -4811,6 +5002,61 @@ impl LocalLspStore {
             }
         }
 
+        if adapter.name() == JDTLS {
+            let root = delegate.worktree_root_path().to_path_buf();
+            let (file, gradle_sources, initial) = store.read_with(cx, |store, cx| {
+                let initial = language_server_settings(delegate.as_ref(), &JDTLS, cx)
+                    .and_then(|settings| settings.initialization_options.as_ref())
+                    .and_then(|options| options.pointer("/settings/java"))
+                    .cloned();
+                (
+                    store.as_local().map(|local| local.java.preferences.clone()),
+                    store
+                        .as_local()
+                        .map(|local| local.java.gradle_sources.clone()),
+                    initial,
+                )
+            })?;
+            if let Some(initial) = initial {
+                let mut defaults = serde_json::json!({"java":initial});
+                if workspace_config.is_object() {
+                    merge_json_value_into(workspace_config, &mut defaults);
+                }
+                workspace_config = defaults;
+            }
+            let preferences = if workspace_config.pointer("/java/settings/url").is_none()
+                && let Some(file) = file
+            {
+                cx.background_spawn(async move { java::preferences_url(&file) })
+                    .await
+                    .log_err()
+            } else {
+                None
+            };
+            java::configure(&mut workspace_config, preferences.as_deref());
+            if let Some(file) = gradle_sources
+                && let Some(script) = cx
+                    .background_spawn(async move { java::gradle_init(&file) })
+                    .await
+                    .log_err()
+            {
+                java::include_gradle_sources(&mut workspace_config, &script);
+            }
+            let homes = store
+                .read_with(cx, |store, cx| {
+                    JavaHomes::for_server(
+                        &JDTLS,
+                        &root,
+                        || java_runtime::local_roots(&store.worktree_store, cx),
+                        cx,
+                    )
+                })?
+                .context("Missing Java runtime configuration")?;
+            let installations = cx
+                .background_spawn(async move { homes.discover(&root) })
+                .await;
+            installations.merge_runtimes(&mut workspace_config);
+        }
         Ok(workspace_config)
     }
 
@@ -4942,6 +5188,7 @@ struct SyncedServerCapabilities {
 #[derive(Debug)]
 pub struct FormattableBuffer {
     handle: Entity<Buffer>,
+    buffer_store: Entity<BufferStore>,
     abs_path: Option<PathBuf>,
     env: Option<HashMap<String, String>>,
     ranges: Option<Vec<Range<Anchor>>>,
@@ -5069,6 +5316,7 @@ impl BufferLspData {
 #[derive(Debug)]
 pub enum LspStoreEvent {
     LanguageServerAdded(LanguageServerId, LanguageServerName, Option<WorktreeId>),
+    JavaRuntimeChanged(LanguageServerId, Option<PathBuf>),
     SupplementaryLanguageServerAdded(LanguageServerId, LanguageServerName),
     LanguageServerRemoved(LanguageServerId),
     SupplementaryLanguageServerRemoved(LanguageServerId),
@@ -5158,6 +5406,10 @@ struct CoreSymbol {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SymbolLocation {
     InProject(ProjectPath),
+    JavaClass {
+        uri: lsp::Uri,
+        title: String,
+    },
     OutsideProject {
         abs_path: Arc<Path>,
         signature: [u8; 32],
@@ -5168,6 +5420,7 @@ impl SymbolLocation {
     fn file_name(&self) -> Option<&str> {
         match self {
             Self::InProject(path) => path.path.file_name(),
+            Self::JavaClass { uri, .. } => uri.path_segments()?.next_back(),
             Self::OutsideProject { abs_path, .. } => abs_path.file_name()?.to_str(),
         }
     }
@@ -5309,6 +5562,7 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Self {
         let yarn = YarnPathStore::new(fs.clone(), cx);
+        Self::observe_java_trust(cx);
         cx.subscribe(&buffer_store, Self::on_buffer_store_event)
             .detach();
         cx.subscribe(&worktree_store, Self::on_worktree_store_event)
@@ -5328,6 +5582,8 @@ impl LspStore {
 
         Self {
             mode: LspStoreMode::Local(LocalLspStore {
+                java: Default::default(),
+                java_reopen_versions: Default::default(),
                 weak: cx.weak_entity(),
                 worktree_store: worktree_store.clone(),
 
@@ -5522,6 +5778,7 @@ impl LspStore {
                         this.update_local_worktree_language_servers(&worktree, changes, cx);
                     }
                     worktree::Event::UpdatedRootAbsPath { old } => {
+                        this.set_generated_java_roots(worktree.read(cx).id(), BTreeSet::new(), cx);
                         this.reopen_buffers_after_root_move(&worktree, old, cx);
                     }
                     worktree::Event::UpdatedGitRepositories(_)
@@ -6958,6 +7215,7 @@ impl LspStore {
                                 lsp_delegate.clone(),
                                 disposition,
                                 &language.name(),
+                                &abs_path,
                                 LanguageServerStartMode::Automatic,
                                 cx,
                             )?;
@@ -7034,6 +7292,9 @@ impl LspStore {
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
+        if let Err(error) = self.check_generated_java_buffer(&buffer_handle, cx) {
+            return Task::ready(Err(error));
+        }
         if let Some((upstream_client, project_id)) = self.upstream_client() {
             let request = proto::ApplyCodeAction {
                 project_id,
@@ -7067,6 +7328,7 @@ impl LspStore {
             };
 
             cx.spawn(async move |this, cx| {
+                anyhow::ensure!(!crate::java_refactoring::requires_preview(&lang_server,&action),"Java refactoring requires a local preview");
                 LocalLspStore::try_resolve_code_action(
                     &lang_server,
                     &mut action,
@@ -7075,6 +7337,8 @@ impl LspStore {
                 )
                 .await
                 .context("resolving a code action")?;
+                buffer_handle.read_with(cx,|buffer,cx|crate::java_refactoring::validate_direct_action(&lang_server,&action,buffer,cx))?;
+                anyhow::ensure!(!crate::java_refactoring::requires_preview(&lang_server,&action),"Resolved Java refactoring requires a local preview");
                 if let Some(edit) = action.lsp_action.edit()
                     && (edit.changes.is_some() || edit.document_changes.is_some())
                 {
@@ -7261,6 +7525,11 @@ impl LspStore {
         }
     }
 
+    pub(crate) fn can_share_code_action(&self, action: &CodeAction) -> bool {
+        self.language_server_for_id(action.server_id)
+            .is_some_and(|server| server.name() != JDTLS)
+    }
+
     pub(super) async fn handle_resolve_code_action(
         lsp_store: Entity<Self>,
         envelope: TypedEnvelope<proto::ResolveCodeAction>,
@@ -7269,6 +7538,10 @@ impl LspStore {
         let action =
             Self::deserialize_code_action(envelope.payload.action.context("invalid action")?)?;
         let buffer = lsp_store.update(&mut cx, |lsp_store, cx| {
+            anyhow::ensure!(
+                lsp_store.can_share_code_action(&action),
+                "Code lens is local only"
+            );
             let buffer_id = BufferId::new(envelope.payload.buffer_id)?;
             lsp_store.buffer_store.read(cx).get_existing(buffer_id)
         })?;
@@ -7467,6 +7740,9 @@ impl LspStore {
         trigger: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Transaction>>> {
+        if self.check_generated_java_buffer(&buffer, cx).is_err() {
+            return Task::ready(Ok(None));
+        }
         if let Some((client, project_id)) = self.upstream_client() {
             if !self.check_if_any_relevant_text_document_server_matches(
                 &buffer,
@@ -7540,6 +7816,9 @@ impl LspStore {
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Option<Transaction>>>> {
+        if self.check_generated_java_buffer(&buffer, cx).is_err() {
+            return None;
+        }
         if !self.check_if_any_relevant_text_document_server_matches(
             &buffer,
             "textDocument/onTypeFormatting",
@@ -8245,8 +8524,9 @@ impl LspStore {
     ) -> Task<Result<Option<Vec<CodeAction>>>> {
         if let Some((upstream_client, project_id)) = self.upstream_client() {
             let request = GetCodeActions {
-                range: range.clone(),
-                kinds: kinds.clone(),
+                range,
+                kinds,
+                jdt_tags: Vec::new(),
             };
             if !self.is_capable_for_proto_request(buffer, &request, cx) {
                 return Task::ready(Ok(None));
@@ -8270,11 +8550,7 @@ impl LspStore {
                     return Ok(None);
                 };
                 let actions = join_all(responses.payload.into_iter().map(|response| {
-                    GetCodeActions {
-                        range: range.clone(),
-                        kinds: kinds.clone(),
-                    }
-                    .response_from_proto(
+                    request.clone().response_from_proto(
                         response.response,
                         lsp_store.clone(),
                         buffer.clone(),
@@ -8296,7 +8572,11 @@ impl LspStore {
             let all_actions_task = self.request_multiple_lsp_locally(
                 buffer,
                 Some(range.start),
-                GetCodeActions { range, kinds },
+                GetCodeActions {
+                    range,
+                    kinds,
+                    jdt_tags: self.jdt_code_action_tags(buffer.read(cx)),
+                },
                 cx,
             );
             cx.background_spawn(async move {
@@ -9045,6 +9325,9 @@ impl LspStore {
                         })?
                         .await?;
 
+                    this.read_with(cx, |store, cx| {
+                        store.check_generated_java_buffer(&buffer_handle, cx)
+                    })??;
                     buffer_handle.update(cx, |buffer, cx| {
                         buffer.finalize_last_transaction();
                         buffer.start_transaction();
@@ -9969,27 +10252,40 @@ impl LspStore {
                 let mut symbols = Vec::new();
                 for result in responses {
                     let core_symbols = this.update(cx, |this, cx| {
+                        let can_open_classes = result.lsp_adapter.name == JDTLS
+                            && result.worktree.upgrade().is_some_and(|tree| {
+                                let id = tree.read(cx).id();
+                                this.trusted_jdt(result.server_id, id, cx).is_ok()
+                            });
                         result
                             .lsp_symbols
                             .into_iter()
                             .filter_map(
                                 |(symbol_name, symbol_kind, symbol_location, container_name)| {
-                                    let abs_path = symbol_location.uri.to_file_path().ok()?;
                                     let source_worktree = result.worktree.upgrade()?;
                                     let source_worktree_id = source_worktree.read(cx).id();
-
-                                    let path = if let Some((tree, rel_path)) =
-                                        this.worktree_store.read(cx).find_worktree(&abs_path, cx)
-                                    {
-                                        let worktree_id = tree.read(cx).id();
-                                        SymbolLocation::InProject(ProjectPath {
-                                            worktree_id,
-                                            path: rel_path,
-                                        })
+                                    let uri = symbol_location.uri;
+                                    let path = if can_open_classes && uri.scheme() == "jdt" {
+                                        SymbolLocation::JavaClass {
+                                            title: java::class_title(&uri).ok()?,
+                                            uri,
+                                        }
                                     } else {
-                                        SymbolLocation::OutsideProject {
-                                            signature: this.symbol_signature(&abs_path),
-                                            abs_path: abs_path.into(),
+                                        let abs_path = uri.to_file_path().ok()?;
+                                        if let Some((tree, rel_path)) = this
+                                            .worktree_store
+                                            .read(cx)
+                                            .find_worktree(&abs_path, cx)
+                                        {
+                                            SymbolLocation::InProject(ProjectPath {
+                                                worktree_id: tree.read(cx).id(),
+                                                path: rel_path,
+                                            })
+                                        } else {
+                                            SymbolLocation::OutsideProject {
+                                                signature: this.symbol_signature(&abs_path),
+                                                abs_path: abs_path.into(),
+                                            }
                                         }
                                     };
 
@@ -10136,7 +10432,8 @@ impl LspStore {
                 .buffer_snapshots
                 .get_mut(&buffer.remote_id())
                 .and_then(|m| m.get_mut(&language_server.server_id()))?;
-            let previous_snapshot = buffer_snapshots.last()?;
+            let previous_snapshot = buffer_snapshots.last_mut()?;
+            previous_snapshot.jdt_tags = None;
 
             // If the line ending differs from what this server was last sent, the LF-normalized
             // rope is byte-identical so `edits_since` yields no diffs. We must resync the whole
@@ -10202,6 +10499,7 @@ impl LspStore {
             buffer_snapshots.push(LspBufferSnapshot {
                 version: next_version,
                 snapshot: next_snapshot.clone(),
+                jdt_tags: None,
             });
 
             language_server
@@ -10313,9 +10611,10 @@ impl LspStore {
                                     let server = server.clone();
                                     refreshed_servers.insert(server.name());
                                     let toolchain = seed.toolchain.clone();
-                                    Some(cx.spawn(async move |_, cx| {
+                                    Some(cx.spawn(async move |store, cx| {
                                         let settings =
                                             LocalLspStore::workspace_configuration_for_adapter(
+                                                &store,
                                                 adapter.adapter.clone(),
                                                 &delegate,
                                                 toolchain,
@@ -10324,11 +10623,22 @@ impl LspStore {
                                             )
                                             .await
                                             .ok()?;
+                                        let java_sdk = (adapter.name == JDTLS)
+                                            .then(|| crate::java_project::default_sdk(&settings));
                                         server
                                             .notify::<lsp::notification::DidChangeConfiguration>(
                                                 lsp::DidChangeConfigurationParams { settings },
                                             )
                                             .ok()?;
+                                        if let Some(sdk) = java_sdk
+                                            && let Some(store) = store.upgrade()
+                                        {
+                                            store.update(cx, |_, cx| {
+                                                cx.emit(LspStoreEvent::JavaRuntimeChanged(
+                                                    server_id, sdk,
+                                                ));
+                                            });
+                                        }
                                         Some(())
                                     }))
                                 }
@@ -10420,13 +10730,22 @@ impl LspStore {
         server_id: LanguageServerId,
         version: i32,
     ) -> bool {
+        self.current_document_version(buffer, server_id) == Some(version)
+    }
+
+    /// Returns the version sent to this server only while it represents the current text.
+    pub fn current_document_version(
+        &self,
+        buffer: &Buffer,
+        server_id: LanguageServerId,
+    ) -> Option<i32> {
         self.as_local()
+            .filter(|local| local.language_servers.contains_key(&server_id))
             .and_then(|local| local.buffer_snapshots.get(&buffer.remote_id()))
             .and_then(|servers| servers.get(&server_id))
             .and_then(|snapshots| snapshots.last())
-            .is_some_and(|latest| {
-                latest.version == version && latest.snapshot.version() == &buffer.version()
-            })
+            .filter(|latest| latest.snapshot.version() == &buffer.version())
+            .map(|latest| latest.version)
     }
 
     pub fn language_server_ids_for_opened_buffer(
@@ -10464,6 +10783,7 @@ impl LspStore {
     }
 
     fn remove_worktree(&mut self, id_to_remove: WorktreeId, cx: &mut Context<Self>) {
+        self.set_generated_java_roots(id_to_remove, BTreeSet::new(), cx);
         self.diagnostic_summaries.remove(&id_to_remove);
         if let Some(local) = self.as_local_mut() {
             let to_remove = local.remove_worktree(id_to_remove, cx);
@@ -10696,6 +11016,7 @@ impl LspStore {
             vec![DocumentDiagnosticsUpdate {
                 diagnostics: DocumentDiagnostics {
                     diagnostics,
+                    jdt_tags: Default::default(),
                     document_abs_path: abs_path,
                     version,
                 },
@@ -10728,6 +11049,7 @@ impl LspStore {
             .map(|server_id| DocumentDiagnosticsUpdate {
                 diagnostics: DocumentDiagnostics {
                     document_abs_path: abs_path.clone(),
+                    jdt_tags: Default::default(),
                     version: None,
                     diagnostics: Vec::new(),
                 },
@@ -10783,19 +11105,26 @@ impl LspStore {
                     })
                     .collect::<Vec<_>>();
 
-                self.as_local_mut()
-                    .context("cannot merge diagnostics on a remote LspStore")?
-                    .update_buffer_diagnostics(
-                        &buffer_handle,
-                        server_id,
-                        Some(update.registration_id),
-                        update.result_id,
-                        update.diagnostics.version,
-                        update.diagnostics.diagnostics.clone(),
-                        reused_diagnostics.clone(),
-                        cx,
-                    )?;
+                let local = self
+                    .as_local_mut()
+                    .context("cannot merge diagnostics on a remote LspStore")?;
+                local.update_buffer_diagnostics(
+                    &buffer_handle,
+                    server_id,
+                    Some(update.registration_id),
+                    update.result_id,
+                    update.diagnostics.version,
+                    update.diagnostics.diagnostics.clone(),
+                    reused_diagnostics.clone(),
+                    cx,
+                )?;
 
+                local.record_jdt_groups(
+                    buffer_handle.read(cx),
+                    server_id,
+                    &mut update.diagnostics,
+                    &reused_diagnostics,
+                );
                 update.diagnostics.diagnostics.extend(reused_diagnostics);
             } else if let Some(local) = self.as_local() {
                 let reused_diagnostics = local
@@ -10939,6 +11268,10 @@ impl LspStore {
             } else {
                 Ok(ControlFlow::Continue(None))
             }
+        } else if path_in_worktree.extension() == Some("java") && local.is_running_jdt(server_id) {
+            // Inspections listen for fresh JDT reports even if the only entries
+            // are hints. The shared error/warning summary remains unchanged.
+            Ok(ControlFlow::Continue(None))
         } else {
             Ok(ControlFlow::Break(()))
         }
@@ -10950,9 +11283,12 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
         if let Some((client, project_id)) = self.upstream_client() {
+            let Some(symbol) = Self::serialize_symbol(symbol) else {
+                return Task::ready(Err(anyhow!("Java classes are local only")));
+            };
             let request = client.request(proto::OpenBufferForSymbol {
                 project_id,
-                symbol: Some(Self::serialize_symbol(symbol)),
+                symbol: Some(symbol),
             });
             cx.spawn(async move |this, cx| {
                 let response = request.await?;
@@ -10973,6 +11309,9 @@ impl LspStore {
             };
 
             let symbol_abs_path = match &symbol.path {
+                SymbolLocation::JavaClass { uri, .. } => {
+                    return self.open_java_class(uri.clone(), symbol.source_language_server_id, cx);
+                }
                 SymbolLocation::InProject(project_path) => self
                     .worktree_store
                     .read(cx)
@@ -11005,6 +11344,9 @@ impl LspStore {
         language_server_id: LanguageServerId,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
+        if abs_path.scheme() == "jdt" {
+            return self.open_java_class(abs_path, language_server_id, cx);
+        }
         let path_style = self.worktree_store.read(cx).path_style();
         cx.spawn(async move |lsp_store, cx| {
             // Escape percent-encoded string.
@@ -11748,6 +12090,10 @@ impl LspStore {
         let action =
             Self::deserialize_code_action(envelope.payload.action.context("invalid action")?)?;
         let apply_code_action = this.update(&mut cx, |this, cx| {
+            anyhow::ensure!(
+                this.can_share_code_action(&action),
+                "Code lens is local only"
+            );
             let buffer_id = BufferId::new(envelope.payload.buffer_id)?;
             let buffer = this.buffer_store.read(cx).get_existing(buffer_id)?;
             anyhow::Ok(this.apply_code_action(buffer, action, false, cx))
@@ -12156,6 +12502,12 @@ impl LspStore {
         mut cx: AsyncApp,
     ) -> Result<proto::ExecuteLspCommandResponse> {
         let server_id = LanguageServerId::from_proto(envelope.payload.language_server_id);
+        anyhow::ensure!(
+            lsp_store.read_with(&cx, |store, _| store
+                .language_server_for_id(server_id)
+                .is_some_and(|server| server.name() != JDTLS)),
+            "JDT LS commands are local only"
+        );
         let arguments = envelope
             .payload
             .arguments
@@ -12427,7 +12779,10 @@ impl LspStore {
                         continue;
                     };
 
-                    if !filter.should_send_will_rename(&old_uri, is_dir) {
+                    // The file-tree rename cannot preview or undo a JDT semantic rename.
+                    if language_server.name() == JDTLS
+                        || !filter.should_send_will_rename(&old_uri, is_dir)
+                    {
                         continue;
                     }
                     let request_timeout = ProjectSettings::get_global(cx)
@@ -12967,7 +13322,7 @@ impl LspStore {
             .await?;
 
         Ok(proto::GetProjectSymbolsResponse {
-            symbols: symbols.iter().map(Self::serialize_symbol).collect(),
+            symbols: symbols.iter().filter_map(Self::serialize_symbol).collect(),
         })
     }
 
@@ -13183,6 +13538,14 @@ impl LspStore {
         if self.as_local().is_some() {
             zlog::trace!(logger => "Formatting locally");
             let logger = zlog::scoped!(logger => "local");
+            for buffer in &buffers {
+                if let Err(error) = self.check_generated_java_buffer(buffer, cx) {
+                    let result = Err(error);
+                    self.update_last_formatting_failure(&result);
+                    return Task::ready(result);
+                }
+            }
+            let buffer_store = self.buffer_store();
             let buffers = buffers
                 .into_iter()
                 .map(|buffer_handle| {
@@ -13213,6 +13576,7 @@ impl LspStore {
 
                     formattable_buffers.push(FormattableBuffer {
                         handle,
+                        buffer_store: buffer_store.clone(),
                         abs_path,
                         env,
                         ranges,
@@ -13894,6 +14258,15 @@ impl LspStore {
             .into_iter()
             .filter_map(|update| {
                 let abs_path = update.diagnostics.uri.to_file_path().ok()?;
+                if source_kind == DiagnosticSourceKind::Pushed
+                    && let Some(version) = update.diagnostics.version
+                    && self
+                        .as_local()
+                        .is_some_and(|local| local.is_running_jdt(update.server_id))
+                    && !self.jdt_publish_is_current(&abs_path, update.server_id, version, cx)
+                {
+                    return None;
+                }
                 Some(DocumentDiagnosticsUpdate {
                     diagnostics: self.lsp_to_document_diagnostics(
                         abs_path,
@@ -13929,6 +14302,10 @@ impl LspStore {
         let mut supporting_diagnostics = HashMap::default();
 
         let adapter = self.language_server_adapter_for_id(server_id);
+        let is_jdt = adapter
+            .as_ref()
+            .is_some_and(|adapter| adapter.name == JDTLS);
+        let mut jdt_tags = HashMap::default();
 
         // Ensure that primary diagnostics are always the most severe
         lsp_diagnostics
@@ -13938,26 +14315,37 @@ impl LspStore {
         for diagnostic in &lsp_diagnostics.diagnostics {
             let source = diagnostic.source.as_ref();
             let range = range_from_lsp(diagnostic.range);
-            let is_supporting = diagnostic
-                .related_information
-                .as_ref()
-                .is_some_and(|infos| {
-                    infos.iter().any(|info| {
-                        primary_diagnostic_group_ids.contains_key(&(
-                            source,
-                            diagnostic.code.clone(),
-                            range_from_lsp(info.location.range),
-                        ))
-                    })
-                });
+            // JDT may report independent errors with a related location in
+            // common. Its top-level entries each carry their own fix data.
+            let is_supporting = !is_jdt
+                && diagnostic
+                    .related_information
+                    .as_ref()
+                    .is_some_and(|infos| {
+                        infos.iter().any(|info| {
+                            primary_diagnostic_group_ids.contains_key(&(
+                                source,
+                                diagnostic.code.clone(),
+                                range_from_lsp(info.location.range),
+                            ))
+                        })
+                    });
 
+            // The compiler may miss implicit uses, so keep its diagnostic without
+            // fading the declaration as if it were safe to remove.
             let is_unnecessary = diagnostic
                 .tags
                 .as_ref()
-                .is_some_and(|tags| tags.contains(&DiagnosticTag::UNNECESSARY));
+                .is_some_and(|tags| tags.contains(&DiagnosticTag::UNNECESSARY))
+                && java_diagnostic::implicit_usage(
+                    adapter.as_ref().map(|adapter| &adapter.name),
+                    diagnostic.source.as_deref(),
+                    diagnostic.code.as_ref(),
+                )
+                .is_none();
 
-            let underline = self
-                .language_server_adapter_for_id(server_id)
+            let underline = adapter
+                .as_ref()
                 .is_none_or(|adapter| adapter.underline_diagnostic(diagnostic));
 
             if is_supporting {
@@ -13971,6 +14359,9 @@ impl LspStore {
                 );
             } else {
                 let group_id = post_inc(&mut self.as_local_mut().unwrap().next_diagnostic_group_id);
+                if is_jdt && source_kind != DiagnosticSourceKind::Other {
+                    jdt_tags.insert(group_id, diagnostic.tags.clone());
+                }
                 let is_disk_based =
                     source.is_some_and(|source| disk_based_sources.contains(source));
 
@@ -13981,7 +14372,11 @@ impl LspStore {
                 let message = match &diagnostic.message {
                     lsp::DiagnosticMessage::String(message) => {
                         DiagnosticMessage::plain_with_adapter_markdown(
-                            message.trim(),
+                            if is_jdt {
+                                message.as_str()
+                            } else {
+                                message.trim()
+                            },
                             adapter
                                 .as_ref()
                                 .and_then(|adapter| adapter.diagnostic_message_to_markdown(message))
@@ -14079,6 +14474,7 @@ impl LspStore {
 
         DocumentDiagnostics {
             diagnostics,
+            jdt_tags,
             document_abs_path,
             version: lsp_diagnostics.version,
         }
@@ -14280,6 +14676,7 @@ impl LspStore {
                             vec![LspBufferSnapshot {
                                 version: 0,
                                 snapshot: buffer.text_snapshot(),
+                                jdt_tags: None,
                             }]
                         });
 
@@ -14426,7 +14823,7 @@ impl LspStore {
         }
     }
 
-    fn register_supplementary_language_server(
+    pub(crate) fn register_supplementary_language_server(
         &mut self,
         id: LanguageServerId,
         name: LanguageServerName,
@@ -14455,7 +14852,7 @@ impl LspStore {
         self.register_supplementary_language_server(id, name, server, cx);
     }
 
-    fn unregister_supplementary_language_server(
+    pub(crate) fn unregister_supplementary_language_server(
         &mut self,
         id: LanguageServerId,
         cx: &mut Context<Self>,
@@ -14578,7 +14975,7 @@ impl LspStore {
         })
     }
 
-    fn serialize_symbol(symbol: &Symbol) -> proto::Symbol {
+    fn serialize_symbol(symbol: &Symbol) -> Option<proto::Symbol> {
         let mut result = proto::Symbol {
             language_server_name: symbol.language_server_name.0.to_string(),
             source_worktree_id: symbol.source_worktree_id.to_proto(),
@@ -14599,6 +14996,7 @@ impl LspStore {
             container_name: symbol.container_name.clone(),
         };
         match &symbol.path {
+            SymbolLocation::JavaClass { .. } => return None,
             SymbolLocation::InProject(path) => {
                 result.worktree_id = path.worktree_id.to_proto();
                 result.path = path.path.as_unix_str().to_owned();
@@ -14611,7 +15009,7 @@ impl LspStore {
                 result.signature = signature.to_vec();
             }
         }
-        result
+        Some(result)
     }
 
     fn deserialize_symbol(serialized_symbol: proto::Symbol) -> Result<CoreSymbol> {
@@ -14832,6 +15230,15 @@ impl LspStore {
     }
 
     fn cleanup_lsp_data(&mut self, for_server: LanguageServerId) {
+        if let Some(local) = self.as_local_mut() {
+            local.java.debug_tools.remove(&for_server);
+        }
+        if self
+            .as_local()
+            .is_some_and(|local| local.java.has_classes_for(for_server))
+        {
+            self.invalidate_java_classes();
+        }
         self.lsp_server_capabilities.remove(&for_server);
         self.lsp_server_initial_capabilities.remove(&for_server);
         self.lsp_server_text_document_registrations
@@ -14841,6 +15248,15 @@ impl LspStore {
             lsp_data.remove_server_data(for_server);
         }
         if let Some(local) = self.as_local_mut() {
+            local.java_reopen_versions.remove(&for_server);
+            for servers in local.buffer_snapshots.values_mut() {
+                if let Some(latest) = servers
+                    .get_mut(&for_server)
+                    .and_then(|versions| versions.last_mut())
+                {
+                    latest.jdt_tags = None;
+                }
+            }
             local.buffer_pull_diagnostics_result_ids.remove(&for_server);
             local
                 .workspace_pull_diagnostics_result_ids
@@ -15218,6 +15634,7 @@ impl LspStore {
                 .map(|abs_path| DocumentDiagnosticsUpdate {
                     diagnostics: DocumentDiagnostics {
                         diagnostics: Vec::new(),
+                        jdt_tags: Default::default(),
                         document_abs_path: abs_path,
                         version: None,
                     },
@@ -17050,6 +17467,9 @@ impl LanguageServerWatchedPaths {
 struct LspBufferSnapshot {
     version: i32,
     snapshot: TextBufferSnapshot,
+    // Fix data belongs to this exact didOpen/didChange snapshot. Worktree
+    // diagnostics may outlive it and remain useful for display only.
+    jdt_tags: Option<Arc<java_diagnostic::DiagnosticTags>>,
 }
 
 /// A prompt requested by LSP server.
@@ -17433,6 +17853,7 @@ pub fn language_server_settings_for<'a>(
     ProjectSettings::get(Some(location), cx).lsp.get(language)
 }
 
+#[derive(Clone)]
 pub struct LocalLspAdapterDelegate {
     lsp_store: WeakEntity<LspStore>,
     worktree: worktree::Snapshot,
@@ -17444,6 +17865,14 @@ pub struct LocalLspAdapterDelegate {
 }
 
 impl LocalLspAdapterDelegate {
+    async fn for_java_runtime(mut self: Arc<Self>, home: &Path) -> Result<Arc<Self>> {
+        let mut environment = self.shell_env().await;
+        java_runtime::configure_environment(&mut environment, home)?;
+        // A delegate can be shared. Only this adapter should see its launch VM.
+        Arc::make_mut(&mut self).load_shell_env_task = Task::ready(Some(environment)).shared();
+        Ok(self)
+    }
+
     pub fn new(
         language_registry: Arc<LanguageRegistry>,
         environment: &Entity<ProjectEnvironment>,
@@ -17958,6 +18387,7 @@ fn extend_formatting_transaction(
     cx: &mut AsyncApp,
     operation: impl FnOnce(&mut Buffer, &mut Context<Buffer>),
 ) -> anyhow::Result<()> {
+    buffer.check_generated_java(cx)?;
     buffer.handle.update(cx, |buffer, cx| {
         let last_transaction_id = buffer.peek_undo_stack().map(|t| t.transaction_id());
         if last_transaction_id != Some(formatting_transaction_id) {
@@ -17981,6 +18411,79 @@ mod tests {
     use gpui::TestAppContext;
     use settings::SettingsStore;
     use text::Point;
+
+    #[test]
+    fn java_runtime_closed_trust_channel_does_not_start_server() {
+        let (sender, receiver) = postage::watch::channel::<bool>();
+        drop(sender);
+        assert!(smol::block_on(super::wait_for_worktree_trust(receiver)).is_err());
+    }
+
+    #[gpui::test]
+    async fn java_runtime_isolated_extension_lookup(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().expect("temporary JDK directory");
+        let launcher =
+            java_runtime::tests::jdk(&directory.path().join("jdk 25"), "25.0.5").expect("JDK 25");
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("real workspace for discovery");
+        let old = java_runtime::tests::jdk(&directory.path().join("jdk 8"), "1.8.0_514")
+            .expect("project JDK");
+        cx.update(|cx| {
+            let mut store = SettingsStore::test(cx);
+            let user = serde_json::json!({"lsp":{"jdtls":{
+                "settings": {"java_home": launcher},
+                "initialization_options": {"settings":{"java":{"configuration":{"runtimes":[
+                    {"name":"JavaSE-1.8","path":old}
+                ]}}}}
+            }}});
+            store
+                .set_user_settings(&user.to_string(), cx)
+                .result()
+                .expect("user settings");
+            cx.set_global(store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(&workspace, serde_json::json!({"pom.xml": "<project/>"}))
+            .await;
+        let project = Project::test(fs, [workspace.as_path()], cx).await;
+        let (tree, store) = project.read_with(cx, |project, cx| {
+            (
+                project.worktrees(cx).next().expect("worktree"),
+                project.lsp_store(),
+            )
+        });
+        let mut delegate = store.update(cx, |store, cx| {
+            LocalLspAdapterDelegate::from_local_lsp(store.as_local().expect("local"), &tree, cx)
+        });
+        let original = HashMap::from_iter([
+            ("JAVA_HOME".to_owned(), old.display().to_string()),
+            ("PATH".to_owned(), old.join("bin").display().to_string()),
+        ]);
+        Arc::make_mut(&mut delegate).load_shell_env_task =
+            Task::ready(Some(original.clone())).shared();
+        let homes = cx.update(|cx| JavaHomes::for_user(cx)).discover(&workspace);
+        let scoped = delegate
+            .clone()
+            .for_java_runtime(homes.launcher().expect("launcher"))
+            .await
+            .expect("server delegate");
+        let java = format!("java{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(
+            scoped.which(java.as_ref()).await,
+            Some(launcher.join("bin").join(&java))
+        );
+        assert_eq!(
+            delegate.which(java.as_ref()).await,
+            Some(old.join("bin").join(&java))
+        );
+        assert_eq!(delegate.shell_env().await, original);
+        let mut options = serde_json::json!({});
+        homes.merge_runtimes(&mut options);
+        assert_eq!(
+            options.pointer("/java/configuration/runtimes/0/path"),
+            Some(&serde_json::json!(old))
+        );
+    }
 
     #[gpui::test]
     fn test_inlay_hint_server_removal_retires_ids_and_resolves(cx: &mut TestAppContext) {

@@ -245,6 +245,7 @@ pub struct AgentSettings {
     pub subagent_model: Option<LanguageModelSelection>,
     pub prompt_enhancer_model: Option<LanguageModelSelection>,
     pub prompt_enhancer_context: bool,
+    pub prompt_predictions: settings::PromptPredictionSettings,
     pub commit_message_model: Option<LanguageModelSelection>,
     pub commit_message_include_project_rules: bool,
     pub commit_message_instructions: Option<String>,
@@ -269,6 +270,7 @@ pub struct AgentSettings {
     pub use_modifier_to_send: bool,
     pub message_editor_min_lines: usize,
     pub show_turn_stats: bool,
+    pub auto_load_images: bool,
     pub show_merge_conflict_indicator: bool,
     pub auto_generate_thread_titles: bool,
     pub tool_permissions: ToolPermissions,
@@ -314,7 +316,8 @@ impl AgentSettings {
     }
 
     pub fn set_message_editor_max_lines(&self) -> usize {
-        self.message_editor_min_lines * 2
+        // A compact empty draft should still have room for a multi-line paste.
+        self.message_editor_min_lines.saturating_mul(2).max(8)
     }
 
     pub fn favorite_model_ids(&self) -> HashSet<SharedString> {
@@ -814,6 +817,7 @@ impl Settings for AgentSettings {
             default_model: Some(agent.default_model.unwrap()),
             subagent_model: agent.subagent_model,
             prompt_enhancer_model: agent.prompt_enhancer_model,
+            prompt_predictions: agent.prompt_predictions.unwrap_or_default(),
             prompt_enhancer_context: agent.prompt_enhancer_context.unwrap_or(true),
             commit_message_include_project_rules: agent
                 .commit_message_include_project_rules
@@ -857,6 +861,7 @@ impl Settings for AgentSettings {
             use_modifier_to_send: agent.use_modifier_to_send.unwrap(),
             message_editor_min_lines: agent.message_editor_min_lines.unwrap(),
             show_turn_stats: agent.show_turn_stats.unwrap(),
+            auto_load_images: agent.auto_load_images.unwrap_or(true),
             show_merge_conflict_indicator: agent.show_merge_conflict_indicator.unwrap(),
             auto_generate_thread_titles: agent.auto_generate_thread_titles.unwrap(),
             tool_permissions: compile_tool_permissions(agent.tool_permissions),

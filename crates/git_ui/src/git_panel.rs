@@ -8069,7 +8069,8 @@ impl GitPanel {
                             .px_2()
                             .py_1p5()
                             .gap_1()
-                            .bg(cx.theme().colors().panel_background)
+                            .bg(Workspace::agent_surface_background(&self.workspace, cx)
+                                .unwrap_or(cx.theme().colors().panel_background))
                             .border_t_1()
                             .border_color(cx.theme().colors().border_variant)
                             .when(editor_is_long, |el| {
@@ -9423,7 +9424,8 @@ impl GitPanel {
                             .tracked_scroll_handle(&self.scroll_handle)
                             .with_track_along(
                                 ScrollAxes::Horizontal,
-                                cx.theme().colors().panel_background,
+                                Workspace::agent_surface_background(&self.workspace, cx)
+                                    .unwrap_or(cx.theme().colors().panel_background),
                             ),
                         window,
                         cx,
@@ -10786,7 +10788,8 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::activate_history_tab))
             .size_full()
             .overflow_hidden()
-            .bg(cx.theme().colors().panel_background)
+            .bg(Workspace::agent_surface_background(&self.workspace, cx)
+                .unwrap_or(cx.theme().colors().panel_background))
             .child(
                 v_flex()
                     .size_full()

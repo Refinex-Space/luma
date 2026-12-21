@@ -22,9 +22,9 @@ use ui::{ContextMenu, ContextMenuEntry};
 pub(super) use review::share_selection;
 #[cfg(test)]
 pub(crate) use review::{answer_review, review_text};
+pub(super) use terminal_access::ConnectionRequest;
 
-const EXPIRED: &str =
-    "SSH access expired. Ask the user to share the connected server in this conversation.";
+const EXPIRED: &str = "SSH access expired. Ask the user to choose the server in Add context → SSH Servers for this conversation.";
 const INTERRUPTED: &str = "SSH operation interrupted. Check remote state before retrying.";
 const UPLOAD_INTERRUPTED: &str =
     "Upload interrupted. Check the destination for temporary files before retrying.";
@@ -123,57 +123,68 @@ impl GrantIntent {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuConnection {
+    Connected(Uuid),
+    Terminal(Uuid),
+    Connecting,
+    Saved,
+}
+
 #[derive(PartialEq, Eq)]
 struct MenuServer {
     host: Uuid,
-    generation: Uuid,
+    connection: MenuConnection,
     session: String,
     target: String,
     title: String,
     production: bool,
     grant: Option<Uuid>,
-    terminal: bool,
 }
 
 impl MenuServer {
     fn current(panel: &ServerPanel, host: Uuid, thread: EntityId, cx: &App) -> Option<Self> {
-        let Some(link) = panel.links.get(&host) else {
-            if panel.pending.contains_key(&host) {
+        let profile = panel.host(host, cx)?;
+        Self::for_profile(panel, &profile, thread, cx)
+    }
+
+    fn for_profile(
+        panel: &ServerPanel,
+        profile: &Host,
+        thread: EntityId,
+        cx: &App,
+    ) -> Option<Self> {
+        let host = profile.id;
+        let mut session = profile.session_id();
+        let mut grant = None;
+        let connection =
+            if let Some(link) = panel.links.get(&host).filter(|link| link.endpoint.active()) {
+                if link.host.session_id() != link.endpoint.id() || session != link.configuration {
+                    return None;
+                }
+                session = link.endpoint.id().to_owned();
+                grant = panel
+                    .grants
+                    .get(&host)
+                    .filter(|grant| grant.matches(thread, grant.id, link.generation))
+                    .map(|grant| grant.id);
+                MenuConnection::Connected(link.generation)
+            } else if panel.pending.contains_key(&host) || panel.terminal_pending(host) {
+                MenuConnection::Connecting
+            } else if let Some(tab) = panel.live_terminal(host, &session, cx) {
+                MenuConnection::Terminal(tab.read(cx).generation)
+            } else if panel.temporary.iter().any(|item| item.id == host) {
                 return None;
-            }
-            let host = panel.host(host, cx)?;
-            let session = host.session_id();
-            let tab = panel.live_terminal(host.id, &session, cx)?;
-            return Some(Self {
-                host: host.id,
-                generation: tab.read(cx).generation,
-                session,
-                target: host.target(),
-                title: host.name,
-                production: host.production,
-                grant: None,
-                terminal: true,
-            });
-        };
-        if !link.endpoint.active()
-            || link.host.session_id() != link.endpoint.id()
-            || panel.host(host, cx)?.session_id() != link.configuration
-        {
-            return None;
-        }
-        let grant = panel
-            .grants
-            .get(&host)
-            .filter(|grant| grant.matches(thread, grant.id, link.generation))
-            .map(|grant| grant.id);
+            } else {
+                MenuConnection::Saved
+            };
         Some(Self {
             host,
-            generation: link.generation,
-            session: link.endpoint.id().to_owned(),
-            target: link.host.target(),
-            title: link.host.name.clone(),
-            production: link.host.production,
-            terminal: false,
+            connection,
+            session,
+            target: profile.target(),
+            title: profile.name.clone(),
+            production: profile.production,
             grant,
         })
     }
@@ -186,8 +197,13 @@ impl MenuServer {
         if self.production {
             label.push_str(&format!(" · {}", t("Production")));
         }
-        if self.terminal {
-            label = format!("{} · {label}", t("SSH terminal · Open SFTP"));
+        match self.connection {
+            MenuConnection::Connected(_) => {}
+            MenuConnection::Terminal(_) => {
+                label = format!("{} · {label}", t("SSH terminal · Open SFTP"))
+            }
+            MenuConnection::Connecting => label = format!("{} · {label}", t("Connecting…")),
+            MenuConnection::Saved => label = format!("{} · {label}", t("Connect and add")),
         }
         if self.grant.is_some() {
             label.push_str(&format!(" · {}", t("Revoke access")));
@@ -216,10 +232,23 @@ impl MenuServer {
         }
         if self.grant.is_some() {
             panel.revoke_agent(self.host, cx);
-        } else if self.terminal {
-            panel.add_terminal_server(self, thread, window, cx);
-        } else if let Some(link) = panel.links.get(&self.host) {
-            panel.grant_agent(&self.session, link.endpoint.home().to_owned(), window, cx);
+        } else {
+            match self.connection {
+                MenuConnection::Connected(_) => {
+                    if let Some(link) = panel.links.get(&self.host) {
+                        panel.grant_agent(
+                            &self.session,
+                            link.endpoint.home().to_owned(),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                MenuConnection::Saved | MenuConnection::Terminal(_) => {
+                    panel.connect_and_add(self, thread, window, cx)
+                }
+                MenuConnection::Connecting => {}
+            }
         }
     }
 }
@@ -239,26 +268,43 @@ fn server_menu(
             "The SSH connection or conversation changed. Reopen the menu.",
         ));
     }
-    let mut servers: Vec<_> = state
-        .links
-        .keys()
-        .chain(state.terminals.iter().map(|(host, _)| host))
-        .filter_map(|host| MenuServer::current(state, *host, thread, cx))
+    let registry = state.registry.read(cx);
+    let mut servers: Vec<_> = registry
+        .catalog
+        .hosts
+        .iter()
+        .map(|host| registry.catalog.resolved(host))
+        .chain(state.temporary.iter().cloned())
+        .filter_map(|profile| MenuServer::for_profile(state, &profile, thread, cx))
         .collect();
     servers.sort_by(|left, right| {
-        left.target
-            .cmp(&right.target)
-            .then(left.host.cmp(&right.host))
+        (
+            left.connection == MenuConnection::Saved,
+            &left.target,
+            left.host,
+        )
+            .cmp(&(
+                right.connection == MenuConnection::Saved,
+                &right.target,
+                right.host,
+            ))
     });
-    servers.dedup_by_key(|server| server.host);
-    if servers.is_empty() {
-        menu = menu.label(t("No SSH servers connected"));
-    } else {
+    if !registry.loaded {
+        menu = menu.label(if registry.error.is_some() {
+            t("Could not load servers. Saved data was left intact.")
+        } else {
+            t("Loading servers…")
+        });
+    } else if servers.is_empty() {
+        menu = menu.label(t("No saved or connected servers"));
+    }
+    if !servers.is_empty() {
         for server in servers {
             let panel = panel.downgrade();
             let active = server.grant.is_some();
             menu = menu.item(
                 ContextMenuEntry::new(server.label())
+                    .disabled(server.connection == MenuConnection::Connecting)
                     .icon(if active {
                         IconName::Check
                     } else {
@@ -403,7 +449,15 @@ impl ServerPanel {
                 && agent_ui::append_ssh_server(&workspace, &target, grant_id, window, cx).is_ok();
             panel.update(cx, |panel, cx| {
                 if !added || !current(panel, cx) {
-                    panel.failed("Open an editable built-in Agent draft to add a server.", cx);
+                    let message = t("Open an editable built-in Agent draft to add a server.");
+                    panel.failed(message, cx);
+                    drop(window.prompt(
+                        PromptLevel::Warning,
+                        message,
+                        Some(&target),
+                        &[t("OK")],
+                        cx,
+                    ));
                     return;
                 }
                 let (lifetime, revoked) = async_channel::bounded(1);
@@ -795,6 +849,42 @@ impl Access {
         if let Some(upload) = &upload {
             upload.recheck(self, cx).await?;
         }
+        // Each Windows SSH process needs its own AskPass lifetime and one automatic attempt.
+        // Recheck the grant and policy below after the asynchronous setup.
+        #[cfg(windows)]
+        let command_session = if shell.is_some()
+            && operation
+                .as_ref()
+                .is_none_or(|(kind, _)| *kind == PathOperation::Metadata)
+        {
+            let (host, owner, mut window) = self
+                .window
+                .update(cx, |_, window, cx| {
+                    let workspace = self.valid(cx)?;
+                    let panel = self.panel.upgrade().context(EXPIRED)?;
+                    let link = panel
+                        .read(cx)
+                        .authorized_link(self.audit.host, self.audit.thread, self.grant)
+                        .context(EXPIRED)?;
+                    ensure!(
+                        link.host.auth != Auth::Alias,
+                        "Use a managed SSH host for Agent commands on Windows"
+                    );
+                    anyhow::Ok((
+                        link.host.clone(),
+                        workspace.downgrade(),
+                        window.to_async(cx),
+                    ))
+                })
+                .map_err(|_| anyhow!(EXPIRED))??;
+            Some(
+                transport::Session::prepare(&host, owner, transport::Login::ReuseOnly, &mut window)
+                    .await
+                    .map_err(|_| anyhow!("SSH command unavailable on this connection."))?,
+            )
+        } else {
+            None
+        };
         let worker = cx.update(|cx| {
             ensure!(!self.policy(&inputs, command, cx)? || approved, DENIED);
             let panel = self.panel.upgrade().context(EXPIRED)?;
@@ -806,7 +896,11 @@ impl Access {
                     run_path(&endpoint,kind,Path::new(&target)).await.context("SFTP operation failed. Verify the path before retrying.")
                 })
             } else if let Some(shell) = shell {
-                let process = link.command(&shell).context("SSH command unavailable on this connection.")?;
+                let process = link.command(
+                    &shell,
+                    #[cfg(windows)]
+                    command_session.as_ref().context(EXPIRED)?,
+                ).context("SSH command unavailable on this connection.")?;
                 Tokio::spawn_result(cx, execute(process))
             } else if let Some(upload) = upload {
                 self.upload_started.set(true);

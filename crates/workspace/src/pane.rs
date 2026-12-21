@@ -2,6 +2,7 @@ use crate::{
     CloseWindow, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal, OpenOptions,
     OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols, ToggleZoom,
     Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
+    agent_workspace::AgentToolTab,
     focus_follows_mouse::FocusFollowsMouse as _,
     invalid_item_view::InvalidItemView,
     item::{
@@ -983,8 +984,13 @@ impl Pane {
             return None;
         }
 
-        let split = self.workspace.upgrade()?.read(cx).panes().len() > 1;
-        if !split && project.read(cx).visible_worktrees(cx).next().is_none() {
+        let workspace = self.workspace.upgrade()?;
+        let workspace = workspace.read(cx);
+        let split = workspace.panes().len() > 1;
+        let tools = workspace
+            .is_agent_mode()
+            .then(|| workspace.agent_editor_tools(window, cx));
+        if tools.is_none() && !split && project.read(cx).visible_worktrees(cx).next().is_none() {
             let welcome = self.welcome_page.get_or_insert_with(|| {
                 cx.new(|cx| {
                     crate::welcome::WelcomePage::new(self.workspace.clone(), true, window, cx)
@@ -1004,7 +1010,7 @@ impl Pane {
                 .any(|entry| history.paths_by_item.contains_key(&entry.item.id()))
         };
         Some(
-            crate::welcome::idle_actions(self.focus_handle.clone(), split, can_reopen, cx)
+            crate::welcome::idle_actions(self.focus_handle.clone(), split, can_reopen, tools, cx)
                 .into_any_element(),
         )
     }
@@ -1268,7 +1274,7 @@ impl Pane {
 
         let mut replaces_existing_item_in_pane = false;
 
-        if !item_already_exists {
+        if !item_already_exists && item.downcast::<AgentToolTab>().is_none() {
             self.close_items_on_item_open(window, cx);
         }
 
@@ -1894,6 +1900,11 @@ impl Pane {
         let active_ix = self.active_item_index();
 
         for (index, item) in self.items.iter().enumerate() {
+            // Tool tabs borrow dock panels and do not consume the document tab budget.
+            if item.downcast::<AgentToolTab>().is_some() {
+                items_len -= 1;
+                continue;
+            }
             indexes.insert(item.item_id(), index);
         }
 
@@ -2638,6 +2649,21 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A panel is a singleton. A normal split moves its tab, or leaves
+        // an empty target for adding another tool when this is the only tab.
+        let mode = if mode == SplitMode::ClonePane
+            && self
+                .active_item()
+                .is_some_and(|item| item.downcast::<AgentToolTab>().is_some())
+        {
+            if self.items.len() > 1 {
+                SplitMode::MovePane
+            } else {
+                SplitMode::EmptyPane
+            }
+        } else {
+            mode
+        };
         if self.items.len() <= 1 && mode == SplitMode::MovePane {
             // MovePane with only one pane present behaves like a SplitEmpty in the opposite direction
             let active_item = self.active_item();
@@ -2897,11 +2923,14 @@ impl Pane {
             return Some(icon.into_any_element());
         };
 
-        let knockout_item_color = if is_active {
-            cx.theme().colors().tab_active_background
-        } else {
-            cx.theme().colors().tab_bar_background
-        };
+        let knockout_item_color =
+            if let Some(background) = Workspace::agent_surface_background(&self.workspace, cx) {
+                background
+            } else if is_active {
+                cx.theme().colors().tab_active_background
+            } else {
+                cx.theme().colors().tab_bar_background
+            };
 
         let (icon_decoration, icon_color) = if matches!(diagnostic, &DiagnosticSeverity::ERROR) {
             (IconDecorationKind::X, Color::Error)
@@ -3002,6 +3031,7 @@ impl Pane {
         let capability = item.capability(cx);
         let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
         let tab = Tab::new(ix)
+            .background(Workspace::agent_surface_background(&self.workspace, cx))
             .position(if is_first_item {
                 TabPosition::First
             } else if is_last_item {
@@ -3664,6 +3694,15 @@ impl Pane {
         }
     }
 
+    pub fn tab_bar_background(&self, cx: &App) -> gpui::Hsla {
+        Workspace::agent_surface_background(&self.workspace, cx)
+            .unwrap_or(cx.theme().colors().tab_bar_background)
+    }
+
+    pub(super) fn shows_agent_tabs(&self, cx: &App) -> bool {
+        TabBarSettings::get_global(cx).show || self.items_of_type::<AgentToolTab>().next().is_some()
+    }
+
     fn configure_tab_bar_start(
         &mut self,
         tab_bar: TabBar,
@@ -3672,6 +3711,53 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> TabBar {
+        if let Some(owner) = self.workspace.upgrade()
+            && let workspace = owner.read(cx)
+            && workspace.agent_editor_open()
+            && workspace.panes().contains(&cx.entity())
+            && !self.zoomed
+        {
+            // Splitting can shrink a pane without activating a different tab.
+            // Respect manual scrolling until the user selects a tab again.
+            if !self.suppress_scroll {
+                self.update_active_tab(self.active_item_index);
+            }
+            if workspace.panes().len() == 1 {
+                let split = render_split_menu(self, cx).into_any_element();
+                return tab_bar.end_child(workspace.render_agent_controls(window, Some(split)));
+            }
+            if workspace.active_pane() != &cx.entity() || !self.show_tab_bar_buttons {
+                return tab_bar;
+            }
+            let maximized = workspace.is_pane_maximized();
+            let label = if maximized {
+                ui::t("Restore Pane")
+            } else {
+                ui::t("Maximize Pane")
+            };
+            let workspace = self.workspace.clone();
+            return tab_bar.end_child(render_split_menu(self, cx)).end_child(
+                IconButton::new(
+                    "maximize-tool-pane",
+                    if maximized {
+                        IconName::Minimize
+                    } else {
+                        IconName::Maximize
+                    },
+                )
+                .aria_label(label)
+                .tab_index(0isize)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text(label))
+                .on_click(move |_, window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.toggle_editor_zoom(&crate::ToggleEditorZoom, window, cx);
+                        })
+                        .log_err();
+                }),
+            );
+        }
         tab_bar
             .when(
                 self.display_nav_history_buttons.unwrap_or_default(),
@@ -3706,7 +3792,7 @@ impl Pane {
     ) -> AnyElement {
         let tab_bar = self
             .configure_tab_bar_start(
-                TabBar::new("tab_bar"),
+                TabBar::new("tab_bar").background(Some(self.tab_bar_background(cx))),
                 navigate_backward,
                 navigate_forward,
                 window,
@@ -3744,7 +3830,7 @@ impl Pane {
     ) -> AnyElement {
         let pinned_tab_bar = self
             .configure_tab_bar_start(
-                TabBar::new("pinned_tab_bar"),
+                TabBar::new("pinned_tab_bar").background(Some(self.tab_bar_background(cx))),
                 navigate_backward,
                 navigate_forward,
                 window,
@@ -3764,11 +3850,9 @@ impl Pane {
             .flex_none()
             .child(pinned_tab_bar)
             .child(
-                TabBar::new("unpinned_tab_bar").child(self.render_unpinned_tabs_container(
-                    unpinned_tabs,
-                    tab_count,
-                    cx,
-                )),
+                TabBar::new("unpinned_tab_bar")
+                    .background(Some(self.tab_bar_background(cx)))
+                    .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, cx)),
             )
             .into_any_element()
     }
@@ -3955,6 +4039,18 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Panels can host their own panes (notably the terminal). A tool tab
+        // dropped into one of those would contain its own view recursively.
+        let is_tool = dragged_tab.item.downcast::<AgentToolTab>().is_some();
+        if is_tool
+            && !self
+                .workspace
+                .upgrade()
+                .is_some_and(|owner| owner.read(cx).panes().contains(&cx.entity()))
+        {
+            cx.propagate();
+            return;
+        }
         if is_pane_target
             && ix == self.active_item_index
             && let Some(active_item) = self.active_item()
@@ -3972,11 +4068,23 @@ impl Pane {
             || cfg!(not(target_os = "macos")) && window.modifiers().control;
 
         let from_pane = dragged_tab.pane.clone();
+        let single_tool = is_tool && from_pane == to_pane && self.items.len() == 1;
 
         self.workspace
             .update(cx, |_, cx| {
                 cx.defer_in(window, move |workspace, window, cx| {
+                    if is_tool
+                        && (!workspace.is_agent_mode()
+                            || !workspace.panes().contains(&from_pane)
+                            || !workspace.panes().contains(&to_pane))
+                    {
+                        return;
+                    }
                     if let Some(split_direction) = split_direction {
+                        if single_tool {
+                            workspace.split_pane(to_pane, split_direction.opposite(), window, cx);
+                            return;
+                        }
                         to_pane = workspace.split_pane(to_pane, split_direction, window, cx);
                     }
                     let database_id = workspace.database_id();
@@ -4399,6 +4507,37 @@ impl Pane {
     }
 }
 
+fn render_split_menu(pane: &Pane, cx: &App) -> PopoverMenu<ContextMenu> {
+    let mode = match pane.active_item() {
+        Some(item) if item.can_split(cx) => Some(SplitMode::ClonePane),
+        Some(_) if pane.items_len() > 1 => Some(SplitMode::MovePane),
+        Some(item) if item.downcast::<AgentToolTab>().is_some() => Some(SplitMode::EmptyPane),
+        _ => None,
+    };
+    let target = pane.focus_handle.clone();
+    PopoverMenu::new("pane-tab-bar-split")
+        .trigger_with_tooltip(
+            IconButton::new("split", IconName::Split)
+                .aria_label(ui::t("Split Pane"))
+                .tab_index(0isize)
+                .icon_size(IconSize::Small)
+                .disabled(mode.is_none()),
+            Tooltip::text(ui::t("Split Pane")),
+        )
+        .anchor(Anchor::TopRight)
+        .with_handle(pane.split_item_context_menu_handle.clone())
+        .menu(move |window, cx| {
+            let mode = mode?;
+            Some(ContextMenu::build(window, cx, |menu, _, _| {
+                menu.context(target.clone())
+                    .action(ui::t("Split Right"), SplitRight { mode }.boxed_clone())
+                    .action(ui::t("Split Left"), SplitLeft { mode }.boxed_clone())
+                    .action(ui::t("Split Up"), SplitUp { mode }.boxed_clone())
+                    .action(ui::t("Split Down"), SplitDown { mode }.boxed_clone())
+            }))
+        })
+}
+
 fn default_render_tab_bar_buttons(
     pane: &mut Pane,
     window: &mut Window,
@@ -4407,11 +4546,6 @@ fn default_render_tab_bar_buttons(
     if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
         return (None, None);
     }
-    let (can_clone, can_split_move) = match pane.active_item() {
-        Some(active_item) if active_item.can_split(cx) => (true, false),
-        Some(_) => (false, pane.items_len() > 1),
-        None => (false, false),
-    };
     // Ideally we would return a vec of elements here to pass directly to the [TabBar]'s
     // `end_slot`, but due to needing a view here that isn't possible.
     let right_children = h_flex()
@@ -4448,34 +4582,7 @@ fn default_render_tab_bar_buttons(
                     }))
                 }),
         )
-        .child(
-            PopoverMenu::new("pane-tab-bar-split")
-                .trigger_with_tooltip(
-                    IconButton::new("split", IconName::Split)
-                        .icon_size(IconSize::Small)
-                        .disabled(!can_clone && !can_split_move),
-                    Tooltip::text(ui::t("Split Pane")),
-                )
-                .anchor(Anchor::TopRight)
-                .with_handle(pane.split_item_context_menu_handle.clone())
-                .menu(move |window, cx| {
-                    ContextMenu::build(window, cx, |menu, _, _| {
-                        let mode = SplitMode::MovePane;
-                        if can_split_move {
-                            menu.action(ui::t("Split Right"), SplitRight { mode }.boxed_clone())
-                                .action(ui::t("Split Left"), SplitLeft { mode }.boxed_clone())
-                                .action(ui::t("Split Up"), SplitUp { mode }.boxed_clone())
-                                .action(ui::t("Split Down"), SplitDown { mode }.boxed_clone())
-                        } else {
-                            menu.action(ui::t("Split Right"), SplitRight::default().boxed_clone())
-                                .action(ui::t("Split Left"), SplitLeft::default().boxed_clone())
-                                .action(ui::t("Split Up"), SplitUp::default().boxed_clone())
-                                .action(ui::t("Split Down"), SplitDown::default().boxed_clone())
-                        }
-                    })
-                    .into()
-                }),
-        )
+        .child(render_split_menu(pane, cx))
         .child({
             let zoomed = pane.is_zoomed();
             IconButton::new("toggle_zoom", IconName::Maximize)
@@ -4521,7 +4628,8 @@ impl Render for Pane {
             .contribute_context(&mut key_context, cx);
 
         let should_display_tab_bar = self.should_display_tab_bar.clone();
-        let display_tab_bar = should_display_tab_bar(window, cx);
+        let display_tab_bar = should_display_tab_bar(window, cx)
+            || self.items_of_type::<AgentToolTab>().next().is_some();
         let Some(project) = self.project.upgrade() else {
             return div().track_focus(&self.focus_handle(cx));
         };
@@ -8877,6 +8985,49 @@ mod tests {
             assert!(!b.read(cx).is_dirty);
             assert!(!c.read(cx).is_dirty);
         });
+    }
+
+    #[gpui::test]
+    async fn agent_workspace_retains_the_active_tab_when_tools_narrow(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(1920.), px(900.)));
+        let pane = workspace.update_in(cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| crate::dock::test::TestAgentPanel(cx.focus_handle()));
+            workspace.add_panel(agent, window, cx);
+            workspace.set_agent_mode(true, window, cx);
+            workspace.show_agent_editor(window, cx);
+            workspace.active_pane().clone()
+        });
+        for name in [
+            "first.txt",
+            "second.txt",
+            "third.txt",
+            "fourth.txt",
+            "fifth.txt",
+        ] {
+            add_labeled_item(&pane, name, false, cx);
+        }
+        pane.update_in(cx, |pane, window, cx| {
+            pane.activate_item(4, true, true, window, cx)
+        });
+        cx.run_until_parked();
+        let wide = pane.read_with(cx, |pane, _| pane.tab_bar_scroll_handle.bounds());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_pane(pane.clone(), crate::SplitDirection::Right, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(size(px(1280.), px(750.)));
+        cx.run_until_parked();
+        let active = cx.debug_bounds("TAB-4").expect("last document");
+        let visible = pane.read_with(cx, |pane, _| pane.tab_bar_scroll_handle.bounds());
+        assert!(wide.size.width > visible.size.width);
+        assert!(
+            active.left() >= visible.left() && active.right() <= visible.right(),
+            "{active:?} outside {visible:?}"
+        );
     }
 
     #[gpui::test]

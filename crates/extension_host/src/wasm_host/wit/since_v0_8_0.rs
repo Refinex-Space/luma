@@ -1257,7 +1257,8 @@ impl ExtensionImports for WasmState {
                     })?)
                 }
                 "lsp" => {
-                    let settings = key
+                    let is_jdtls = key.as_deref() == Some("jdtls");
+                    let mut settings = key
                         .and_then(|key| {
                             ProjectSettings::get(location, cx)
                                 .lsp
@@ -1265,6 +1266,9 @@ impl ExtensionImports for WasmState {
                         })
                         .cloned()
                         .unwrap_or_default();
+                    if is_jdtls {
+                        project::java_runtime::java_extension_settings(&mut settings.settings, cx);
+                    }
                     Ok(serde_json::to_string(&settings::LspSettings {
                         binary: settings.binary.map(|binary| settings::CommandSettings {
                             path: binary.path,

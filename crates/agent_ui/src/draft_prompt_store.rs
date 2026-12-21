@@ -173,6 +173,8 @@ pub fn empty_draft_placeholder_label(
 ) -> SharedString {
     let agent_name = if agent_id.as_ref() == ZED_AGENT_ID.as_ref() {
         SharedString::from(agent::NATIVE_AGENT_NAME)
+    } else if let Some(provider) = agent_servers::NativeProvider::from_id(agent_id) {
+        provider.label().into()
     } else {
         workspace
             .map(|ws| ws.read(cx).project().read(cx).agent_server_store().clone())

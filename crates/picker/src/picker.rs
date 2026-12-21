@@ -107,7 +107,7 @@ enum Presentation {
     /// resizing only makes sense for modals.
     Modal { resizable: bool },
     /// A popover attached to a menu/trigger: draws its own elevated background
-    /// and dismisses when it loses focus, but is never resizable.
+    /// and dismisses on blur or outside mouse down, but is never resizable.
     Popover,
     /// Embedded inside a larger container (e.g. another modal) that provides its
     /// own chrome and handles dismissal.
@@ -1166,6 +1166,10 @@ impl<D: PickerDelegate> Picker<D> {
         }
     }
 
+    fn has_open_menu(&self, window: &Window, cx: &App) -> bool {
+        self.actions_menu_handle.is_deployed() || self.delegate.has_another_open_menu(window, cx)
+    }
+
     fn on_input_editor_event(
         &mut self,
         event: &ErasedEditorEvent,
@@ -1183,10 +1187,10 @@ impl<D: PickerDelegate> Picker<D> {
             ErasedEditorEvent::Blurred => {
                 // Opening a footer/search-bar menu blurs the editor; don't
                 // dismiss the picker while such a menu is open/focused.
-                let menu_focused = self.actions_menu_handle.is_focused(window, cx)
-                    || self.actions_menu_handle.is_deployed()
-                    || self.delegate.has_another_open_menu(window, cx);
-                if self.draws_own_container() && window.is_window_active() && !menu_focused {
+                if self.draws_own_container()
+                    && window.is_window_active()
+                    && !self.has_open_menu(window, cx)
+                {
                     self.cancel(&menu::Cancel, window, cx);
                 }
             }

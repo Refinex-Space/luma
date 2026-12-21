@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use acp_thread::{AgentModelIcon, AgentModelInfo, AgentModelSelector};
 use gpui::{Entity, FocusHandle};
+use language_model_selector::selector_trigger;
 use picker::popover_menu::PickerPopoverMenu;
 use ui::{PopoverMenuHandle, Tooltip, prelude::*};
 
@@ -58,19 +59,24 @@ impl Render for ModelSelectorPopover {
             .map(|model| model.name.clone())
             .unwrap_or_else(|| SharedString::from(ui::t("Select a Model")));
 
-        let model_icon = model.as_ref().and_then(|model| model.icon.clone());
-
-        let (color, icon) = if self.menu_handle.is_deployed() {
-            (Color::Accent, IconName::ChevronUp)
+        let expanded = self.menu_handle.is_deployed();
+        let icon = match model.and_then(|model| model.icon.clone()) {
+            Some(AgentModelIcon::Path(path)) => Icon::from_external_svg(path),
+            Some(AgentModelIcon::Named(name)) => Icon::new(name),
+            None => Icon::new(IconName::AgentModel),
+        }
+        .color(if expanded {
+            Color::Accent
         } else {
-            (Color::Muted, IconName::ChevronDown)
-        };
-
+            Color::Muted
+        });
+        let current = model.map(|model| model.name.clone());
         let show_cycle_row = selector.delegate.favorites_count() > 1;
 
         let tooltip = Tooltip::element({
             move |_, _cx| {
                 ModelSelectorTooltip::new()
+                    .when_some(current.clone(), |this, model| this.current_model(model))
                     .show_cycle_row(show_cycle_row)
                     .into_any_element()
             }
@@ -78,20 +84,8 @@ impl Render for ModelSelectorPopover {
 
         PickerPopoverMenu::new(
             self.selector.clone(),
-            Button::new("active-model", model_name)
-                .label_size(LabelSize::Small)
-                .color(color)
-                .when_some(model_icon, |this, icon| {
-                    this.start_icon(
-                        match icon {
-                            AgentModelIcon::Path(path) => Icon::from_external_svg(path),
-                            AgentModelIcon::Named(icon_name) => Icon::new(icon_name),
-                        }
-                        .color(color)
-                        .size(IconSize::XSmall),
-                    )
-                })
-                .end_icon(Icon::new(icon).color(Color::Muted).size(IconSize::XSmall)),
+            selector_trigger("active-model", model_name, icon, expanded, px(154.), cx)
+                .aria_description(ui::t("Change Model")),
             tooltip,
             gpui::Anchor::BottomRight,
             cx,

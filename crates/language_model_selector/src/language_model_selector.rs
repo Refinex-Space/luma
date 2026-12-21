@@ -14,7 +14,7 @@ use language_model::{
 use ordered_float::OrderedFloat;
 use picker::popover_menu::PickerPopoverMenu;
 use picker::{Picker, PickerDelegate};
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use ui::{PopoverMenuHandle, Tooltip, prelude::*};
 use zed_actions::agent::OpenSettings;
 
@@ -24,6 +24,7 @@ mod model_selector_components;
 pub use favorite_models::toggle_in_settings;
 pub use model_selector_components::{
     ModelSelectorFooter, ModelSelectorHeader, ModelSelectorListItem, ModelSelectorTooltip,
+    selector_trigger,
 };
 
 type OnModelChanged = Arc<dyn Fn(LanguageModel, &mut App) + 'static>;
@@ -54,7 +55,7 @@ pub fn language_model_picker(
     if popover_styles {
         Picker::list(delegate, window, cx)
             .show_scrollbar(true)
-            .initial_width(rems(20.))
+            .initial_width(rems(23.))
             .popover()
     } else {
         Picker::list(delegate, window, cx)
@@ -151,6 +152,17 @@ impl LanguageModelPickerDelegate {
         let on_model_changed = Arc::new(on_model_changed);
         let models = all_models(cx);
         let entries = models.entries();
+        let mut favorites = AgentSettings::get_global(cx).favorite_model_ids();
+        let favorite_subscription =
+            cx.observe_global_in::<SettingsStore>(window, move |picker, window, cx| {
+                // Saving a favorite is asynchronous and does not change the provider state.
+                let saved = AgentSettings::get_global(cx).favorite_model_ids();
+                if favorites != saved {
+                    favorites = saved;
+                    picker.delegate.all_models = Arc::new(all_models(cx));
+                    picker.refresh(window, cx);
+                }
+            });
 
         Self {
             on_model_changed,
@@ -159,24 +171,27 @@ impl LanguageModelPickerDelegate {
             filtered_entries: entries,
             get_active_model: Arc::new(get_active_model),
             on_toggle_favorite: Arc::new(on_toggle_favorite),
-            _subscriptions: vec![cx.subscribe_in(
-                &LanguageModelRegistry::global(cx),
-                window,
-                |picker, _, event, window, cx| {
-                    match event {
-                        language_model::Event::ProviderStateChanged(_)
-                        | language_model::Event::AddedProvider(_)
-                        | language_model::Event::RemovedProvider(_) => {
-                            let query = picker.query(cx);
-                            picker.delegate.all_models = Arc::new(all_models(cx));
-                            // Update matches will automatically drop the previous task
-                            // if we get a provider event again
-                            picker.update_matches(query, window, cx)
+            _subscriptions: vec![
+                favorite_subscription,
+                cx.subscribe_in(
+                    &LanguageModelRegistry::global(cx),
+                    window,
+                    |picker, _, event, window, cx| {
+                        match event {
+                            language_model::Event::ProviderStateChanged(_)
+                            | language_model::Event::AddedProvider(_)
+                            | language_model::Event::RemovedProvider(_) => {
+                                let query = picker.query(cx);
+                                picker.delegate.all_models = Arc::new(all_models(cx));
+                                // Update matches will automatically drop the previous task
+                                // if we get a provider event again
+                                picker.update_matches(query, window, cx)
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                },
-            )],
+                    },
+                ),
+            ],
             popover_styles,
             focus_handle,
         }
@@ -189,7 +204,7 @@ impl LanguageModelPickerDelegate {
         entries
             .iter()
             .position(|entry| {
-                if let LanguageModelPickerEntry::Model(model) = entry {
+                if let LanguageModelPickerEntry::Model(model, _) = entry {
                     active_model
                         .as_ref()
                         .map(|active_model| active_model.is_same_as(&model.model))
@@ -206,37 +221,33 @@ impl LanguageModelPickerDelegate {
     }
 
     pub fn favorites_count(&self) -> usize {
-        self.all_models.favorites.len()
+        self.all_models
+            .favorites
+            .iter()
+            .filter(|info| info.model.disabled_reason.is_none())
+            .count()
     }
 
     pub fn cycle_favorite_models(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if self.all_models.favorites.is_empty() {
-            return;
-        }
-
-        let active_model = (self.get_active_model)(cx);
-        let active_provider_id = active_model.as_ref().map(|m| m.provider_id());
-        let active_model_id = active_model.as_ref().map(|m| m.id());
-
-        let current_index = self
-            .all_models
-            .favorites
-            .iter()
-            .position(|info| {
-                Some(info.model.provider_id()) == active_provider_id
-                    && Some(info.model.id()) == active_model_id
+        let favorites = &self.all_models.favorites;
+        let start = self
+            .active_model(cx)
+            .and_then(|active| {
+                favorites
+                    .iter()
+                    .position(|info| active.is_same_as(&info.model))
             })
-            .unwrap_or(usize::MAX);
-
-        let next_index = if current_index == usize::MAX {
-            0
-        } else {
-            (current_index + 1) % self.all_models.favorites.len()
+            .map_or(0, |index| index + 1);
+        let Some(next) = favorites
+            .iter()
+            .cycle()
+            .skip(start)
+            .take(favorites.len())
+            .find(|info| info.model.disabled_reason.is_none())
+        else {
+            return;
         };
-
-        let next_model = self.all_models.favorites[next_index].model.clone();
-
-        (self.on_model_changed)(next_model, cx);
+        (self.on_model_changed)(next.model.clone(), cx);
 
         // Align the picker selection with the newly-active model
         let new_index =
@@ -278,30 +289,25 @@ impl GroupedModels {
 
     fn entries(&self) -> Vec<LanguageModelPickerEntry> {
         let mut entries = Vec::new();
-
-        if !self.favorites.is_empty() {
-            entries.push(LanguageModelPickerEntry::Separator("Favorite".into()));
-            for info in &self.favorites {
-                entries.push(LanguageModelPickerEntry::Model(info.clone()));
-            }
-        }
-
-        if !self.recommended.is_empty() {
-            entries.push(LanguageModelPickerEntry::Separator("Recommended".into()));
-            for info in &self.recommended {
-                entries.push(LanguageModelPickerEntry::Model(info.clone()));
-            }
-        }
-
+        let mut append_group = |title: SharedString, models: &[ModelInfo]| {
+            let Some(first) = models.first() else {
+                return;
+            };
+            let provider = first.model.provider_id();
+            let mixed = models
+                .iter()
+                .any(|info| info.model.provider_id() != provider);
+            entries.push(LanguageModelPickerEntry::Separator(title));
+            entries.extend(models.iter().map(|info| {
+                let source = mixed.then(|| info.model.provider_name().0);
+                LanguageModelPickerEntry::Model(info.clone(), source)
+            }));
+        };
+        append_group(ui::t("Favorite").into(), &self.favorites);
+        append_group(ui::t("Recommended").into(), &self.recommended);
         for models in self.all.values() {
-            if models.is_empty() {
-                continue;
-            }
-            entries.push(LanguageModelPickerEntry::Separator(
-                models[0].model.provider_name().0,
-            ));
-            for info in models {
-                entries.push(LanguageModelPickerEntry::Model(info.clone()));
+            if let Some(first) = models.first() {
+                append_group(first.model.provider_name().0, models);
             }
         }
 
@@ -310,7 +316,7 @@ impl GroupedModels {
 }
 
 enum LanguageModelPickerEntry {
-    Model(ModelInfo),
+    Model(ModelInfo, Option<SharedString>),
     Separator(SharedString),
 }
 
@@ -411,7 +417,7 @@ impl PickerDelegate for LanguageModelPickerDelegate {
 
     fn can_select(&self, ix: usize, _window: &mut Window, _cx: &mut Context<Picker<Self>>) -> bool {
         match self.filtered_entries.get(ix) {
-            Some(LanguageModelPickerEntry::Model(_)) => true,
+            Some(LanguageModelPickerEntry::Model(..)) => true,
             Some(LanguageModelPickerEntry::Separator(_)) | None => false,
         }
     }
@@ -484,8 +490,9 @@ impl PickerDelegate for LanguageModelPickerDelegate {
     }
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if let Some(LanguageModelPickerEntry::Model(model_info)) =
+        if let Some(LanguageModelPickerEntry::Model(model_info, _)) =
             self.filtered_entries.get(self.selected_index)
+            && model_info.model.disabled_reason.is_none()
         {
             let model = model_info.model.clone();
             (self.on_model_changed)(model, cx);
@@ -512,14 +519,10 @@ impl PickerDelegate for LanguageModelPickerDelegate {
             LanguageModelPickerEntry::Separator(title) => {
                 Some(ModelSelectorHeader::new(title, ix > 1).into_any_element())
             }
-            LanguageModelPickerEntry::Model(model_info) => {
-                let active_model = (self.get_active_model)(cx);
-                let active_provider_id = active_model.as_ref().map(|m| m.provider_id());
-                let active_model_id = active_model.map(|m| m.id());
-
-                let is_selected = Some(model_info.model.provider_id()) == active_provider_id
-                    && Some(model_info.model.id()) == active_model_id;
-
+            LanguageModelPickerEntry::Model(model_info, source) => {
+                let is_selected = self
+                    .active_model(cx)
+                    .is_some_and(|active| active.is_same_as(&model_info.model));
                 let model_cost = model_info
                     .model
                     .cost_info
@@ -530,10 +533,9 @@ impl PickerDelegate for LanguageModelPickerDelegate {
                 let handle_action_click = {
                     let model = model_info.model.clone();
                     let on_toggle_favorite = self.on_toggle_favorite.clone();
-                    cx.listener(move |picker, _, window, cx| {
+                    move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
                         on_toggle_favorite(model.clone(), !is_favorite, cx);
-                        picker.refresh(window, cx);
-                    })
+                    }
                 };
 
                 Some(
@@ -542,6 +544,8 @@ impl PickerDelegate for LanguageModelPickerDelegate {
                             IconOrSvg::Icon(icon_name) => this.icon(*icon_name),
                             IconOrSvg::Svg(icon_path) => this.icon_path(icon_path.clone()),
                         })
+                        .when_some(source.clone(), |this, source| this.description(source))
+                        .disabled(model_info.model.is_disabled())
                         .is_selected(is_selected)
                         .is_focused(selected)
                         .is_latest(model_info.model.is_latest())
@@ -565,7 +569,35 @@ impl PickerDelegate for LanguageModelPickerDelegate {
             return None;
         }
 
-        Some(ModelSelectorFooter::new(OpenSettings.boxed_clone(), focus_handle).into_any_element())
+        let candidate = self
+            .filtered_entries
+            .get(self.selected_index)
+            .and_then(|entry| {
+                let LanguageModelPickerEntry::Model(info, _) = entry else {
+                    return None;
+                };
+                let model = &info.model;
+                if let Some(reason) = &model.disabled_reason {
+                    Some(reason.0.clone())
+                } else if model.max_token_count() > 0 {
+                    Some(
+                        format!(
+                            "{} · {}",
+                            ui::t("Context Window"),
+                            ui::utils::format_number_with_commas(model.max_token_count().into())
+                        )
+                        .into(),
+                    )
+                } else {
+                    Some(model.id().0)
+                }
+            });
+
+        Some(
+            ModelSelectorFooter::new(OpenSettings.boxed_clone(), focus_handle)
+                .when_some(candidate, |footer, detail| footer.detail(detail))
+                .into_any_element(),
+        )
     }
 }
 
@@ -614,7 +646,7 @@ impl Render for LanguageModelSelector {
         let model_name = model
             .as_ref()
             .map(|model| model.name().0)
-            .unwrap_or_else(|| SharedString::from("Select a Model"));
+            .unwrap_or_else(|| SharedString::from(ui::t("Select a Model")));
 
         let provider_icon = model.as_ref().and_then(|model| {
             LanguageModelRegistry::read_global(cx)
@@ -622,17 +654,25 @@ impl Render for LanguageModelSelector {
                 .map(|provider| provider.icon())
         });
 
-        let color = if self.menu_handle.is_deployed() {
+        let expanded = self.menu_handle.is_deployed();
+        let icon = match provider_icon {
+            Some(IconOrSvg::Svg(path)) => Icon::from_external_svg(path),
+            Some(IconOrSvg::Icon(name)) => Icon::new(name),
+            None => Icon::new(IconName::AgentModel),
+        }
+        .color(if expanded {
             Color::Accent
         } else {
             Color::Muted
-        };
-
+        });
+        let current =
+            model.map(|model| format!("{} · {}", model.provider_name().0, model.name().0));
         let show_cycle_row = self.cycle_favorite_models_enabled
             && self.picker.read(cx).delegate.favorites_count() > 1;
         let tooltip = Tooltip::element({
             move |_window, _cx| {
                 ModelSelectorTooltip::new()
+                    .when_some(current.clone(), |this, model| this.current_model(model))
                     .show_cycle_row(show_cycle_row)
                     .into_any_element()
             }
@@ -640,24 +680,8 @@ impl Render for LanguageModelSelector {
 
         PickerPopoverMenu::new(
             self.picker.clone(),
-            Button::new("active-model", model_name)
-                .label_size(LabelSize::Small)
-                .color(color)
-                .when_some(provider_icon, |button, icon| {
-                    let icon = match icon {
-                        IconOrSvg::Svg(path) => Icon::from_external_svg(path),
-                        IconOrSvg::Icon(name) => Icon::new(name),
-                    }
-                    .color(color)
-                    .size(IconSize::XSmall);
-
-                    button.start_icon(icon)
-                })
-                .end_icon(
-                    Icon::new(IconName::ChevronDown)
-                        .color(color)
-                        .size(IconSize::XSmall),
-                ),
+            selector_trigger("active-model", model_name, icon, expanded, px(154.), cx)
+                .aria_description(ui::t("Change Model")),
             tooltip,
             Anchor::TopRight,
             cx,
@@ -729,6 +753,42 @@ mod tests {
                 i
             );
         }
+    }
+
+    #[gpui::test]
+    fn disabled_favorites_cannot_be_applied_to_a_picker(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cx = cx.add_empty_window();
+        let selected = Arc::new(AtomicBool::new(false));
+        let mut models = create_models_with_favorites(
+            vec![("provider", "disabled")],
+            vec![("provider", "disabled")],
+        );
+        models.first_mut().expect("favorite").model.disabled_reason =
+            Some(language_model::DisabledReason::new("Unavailable"));
+        let models = GroupedModels::new(models, Vec::new());
+        let picker = cx.new_window_entity(|window, cx| {
+            language_model::init(cx);
+            let selected = selected.clone();
+            let delegate = LanguageModelPickerDelegate {
+                on_model_changed: Arc::new(move |_, _| selected.store(true, Ordering::Relaxed)),
+                get_active_model: Arc::new(|_| None),
+                on_toggle_favorite: Arc::new(|_, _, _| {}),
+                filtered_entries: models.entries(),
+                all_models: Arc::new(models),
+                selected_index: 1,
+                _subscriptions: Vec::new(),
+                popover_styles: true,
+                focus_handle: cx.focus_handle(),
+            };
+            Picker::nonsearchable_list(delegate, window, cx)
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.confirm(false, window, cx);
+            picker.delegate.cycle_favorite_models(window, cx);
+            assert!(!selected.load(Ordering::Relaxed));
+        });
     }
 
     #[gpui::test]
@@ -884,6 +944,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn provider_subtitles_only_appear_in_mixed_sections(_cx: &mut TestAppContext) {
+        let models = vec![("ChatGPT Subscription", "Sol"), ("OpenAI", "Sol")];
+        let all = create_models_with_favorites(models.clone(), models.clone());
+        let grouped = GroupedModels::new(all, create_models(vec![("OpenAI", "Sol")]));
+        let entries = grouped.entries();
+        let subtitles = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                LanguageModelPickerEntry::Model(_, source) => Some(source.as_deref()),
+                LanguageModelPickerEntry::Separator(_) => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            subtitles,
+            [
+                Some("ChatGPT Subscription"),
+                Some("OpenAI"),
+                None,
+                None,
+                None
+            ]
+        );
+    }
+
+    #[gpui::test]
     fn test_models_have_correct_actions(_cx: &mut TestAppContext) {
         let recommended_models =
             create_models_with_favorites(vec![("zed", "claude")], vec![("zed", "claude")]);
@@ -896,7 +981,7 @@ mod tests {
         let entries = grouped_models.entries();
 
         for entry in &entries {
-            if let LanguageModelPickerEntry::Model(info) = entry {
+            if let LanguageModelPickerEntry::Model(info, _) = entry {
                 if info.model.telemetry_id() == "zed/claude" {
                     assert!(info.is_favorite, "zed/claude should be a favorite");
                 } else {

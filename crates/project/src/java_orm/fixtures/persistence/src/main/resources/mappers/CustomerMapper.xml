@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.example.crm.CustomerMapper">
+    <resultMap id="customer" type="com.example.crm.Customer">
+        <id column="customer_id" property="id"/>
+        <result column="login_name" property="login"/>
+    </resultMap>
+    <sql id="columns">customer_id, login_name</sql>
+    <select id="findOne" resultMap="customer" parameterType="long">
+        SELECT <include refid="columns"/>
+        FROM customers
+        WHERE customer_id = #{customerId}
+    </select>
+</mapper>

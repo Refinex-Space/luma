@@ -76,6 +76,7 @@ pub fn init(cx: &mut App) {
 pub struct TerminalPanel {
     pub(crate) active_pane: Entity<Pane>,
     pub(crate) center: PaneGroup,
+    project: WeakEntity<Project>,
     focus_handle: FocusHandle,
     fs: Arc<dyn Fs>,
     workspace: WeakEntity<Workspace>,
@@ -93,6 +94,7 @@ impl TerminalPanel {
         let pane = new_terminal_pane(workspace.weak_handle(), project.clone(), false, window, cx);
         let center = PaneGroup::new(pane.clone());
         let terminal_panel = Self {
+            project: project.downgrade(),
             center,
             active_pane: pane,
             focus_handle: cx.focus_handle(),
@@ -293,13 +295,7 @@ impl TerminalPanel {
                 .update(cx, |workspace, cx| default_working_directory(workspace, cx))
                 .ok()
                 .flatten();
-            Some(self.add_terminal_shell(
-                false,
-                working_directory,
-                RevealStrategy::Always,
-                window,
-                cx,
-            ))
+            Some(self.spawn_shell(false, working_directory, None, window, cx))
         } else {
             None
         }
@@ -671,7 +667,11 @@ impl TerminalPanel {
             task.shell.clone()
         };
 
-        let task = prepare_task_for_spawn(task, &shell, is_windows);
+        let task = if project.manages_java_task(task, cx) {
+            task.clone()
+        } else {
+            prepare_task_for_spawn(task, &shell, is_windows)
+        };
 
         if task.allow_concurrent_runs && task.use_new_terminal {
             return self.spawn_in_new_terminal(task, window, cx);
@@ -949,6 +949,17 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
+        self.spawn_shell(force_local, cwd, Some(reveal_strategy), window, cx)
+    }
+
+    fn spawn_shell(
+        &mut self,
+        force_local: bool,
+        cwd: Option<PathBuf>,
+        requested_reveal: Option<RevealStrategy>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
         let workspace = self.workspace.clone();
         self.spawn_pending_terminal(window, cx, async move |terminal_panel, cx| {
             if workspace.update(cx, |workspace, cx| !is_enabled_in_workspace(workspace, cx))? {
@@ -980,7 +991,17 @@ impl TerminalPanel {
                         )
                     }));
 
-                    let take_focus = reveal_strategy == RevealStrategy::Always
+                    // A shell started by activating an empty tool must not reveal it
+                    // again if the user moved to a different tab while it started.
+                    let auto_focus = requested_reveal.is_none()
+                        && terminal_panel
+                            .upgrade()
+                            .is_some_and(|panel| panel.read(cx).active)
+                        && (!workspace.is_agent_mode()
+                            || workspace.agent_panel_tab_active(Self::persistent_name(), cx))
+                        && pane.read(cx).has_focus(window, cx);
+                    let reveal_strategy = requested_reveal.unwrap_or(RevealStrategy::Never);
+                    let take_focus = (auto_focus || reveal_strategy == RevealStrategy::Always)
                         && !workspace.has_active_modal(window, cx);
                     match reveal_strategy {
                         RevealStrategy::Always if take_focus => {
@@ -1243,9 +1264,10 @@ impl TerminalPanel {
     }
 
     fn is_enabled(&self, cx: &App) -> bool {
-        self.workspace
+        // Tool tabs resolve their icon during a Workspace update.
+        self.project
             .upgrade()
-            .is_some_and(|workspace| is_enabled_in_workspace(workspace.read(cx), cx))
+            .is_some_and(|project| project.read(cx).supports_terminal(cx))
     }
 
     fn activate_pane_in_direction(
@@ -1760,6 +1782,9 @@ impl Panel for TerminalPanel {
             return;
         }
         cx.defer_in(window, |this, window, cx| {
+            if !this.active || this.restoring || !this.has_no_terminals(cx) {
+                return;
+            }
             let Ok(kind) = this
                 .workspace
                 .update(cx, |workspace, cx| default_working_directory(workspace, cx))
@@ -1767,7 +1792,7 @@ impl Panel for TerminalPanel {
                 return;
             };
 
-            this.add_terminal_shell(false, kind, RevealStrategy::Always, window, cx)
+            this.spawn_shell(false, kind, None, window, cx)
                 .detach_and_log_err(cx)
         })
     }
@@ -2851,6 +2876,42 @@ mod tests {
             .expect("Failed to initialize workspace with terminal panel");
 
         (window_handle, terminal_panel)
+    }
+
+    #[gpui::test]
+    async fn automatic_shell_does_not_reopen_a_closed_agent_tool(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let (window, terminal) = init_workspace_with_panel(cx).await;
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .expect("workspace");
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| workspace::dock::test::TestAgentPanel(cx.focus_handle()));
+            workspace.add_panel(agent, window, cx);
+            workspace.set_agent_mode(true, window, cx);
+            terminal.update(cx, |panel, _| panel.restoring = true);
+            workspace.focus_panel::<TerminalPanel>(window, cx);
+            assert!(workspace.agent_panel_tab_active(TerminalPanel::persistent_name(), cx));
+        });
+        let shell = terminal
+            .update_in(cx, |panel, window, cx| {
+                panel.finish_restoration(false, window, cx)
+            })
+            .expect("empty visible terminal starts a shell");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<TerminalPanel>(window, cx)
+        });
+        shell.await.expect("shell completed in background");
+        cx.run_until_parked();
+        assert!(!workspace.read_with(cx, |workspace, cx| {
+            workspace.agent_panel_tab_active(TerminalPanel::persistent_name(), cx)
+        }));
+        assert_eq!(
+            terminal.read_with(cx, |panel, cx| panel.active_pane.read(cx).items_len()),
+            1
+        );
     }
 
     #[gpui::test]

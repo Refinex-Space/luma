@@ -2,19 +2,31 @@ pub mod agent_registry_store;
 pub mod agent_server_store;
 pub mod bookmark_store;
 pub mod buffer_store;
+mod build_process;
 pub mod color_extractor;
 pub mod context_server_store;
 pub mod debounced_delay;
 pub mod debugger;
 pub mod git_store;
+pub mod gradle;
 pub mod image_store;
+pub mod java_annotation_processing;
+pub mod java_context;
+pub mod java_orm;
+pub mod java_project;
+pub mod java_quality;
+pub mod java_refactoring;
+pub mod java_runtime;
+pub mod jvm;
 pub mod lsp_command;
 pub mod lsp_store;
 pub mod manifest_tree;
+pub mod maven;
 pub mod prettier_store;
 pub mod project_search;
 pub mod project_settings;
 pub mod search;
+pub mod spring;
 pub mod task_inventory;
 pub mod task_store;
 pub mod telemetry_snapshot;
@@ -237,6 +249,14 @@ pub struct Project {
     buffer_store: Entity<BufferStore>,
     context_server_store: Entity<ContextServerStore>,
     image_store: Entity<ImageStore>,
+    java_projects: java_project::JavaProjects,
+    orm: java_orm::State,
+    gradle: gradle::State,
+    java_refactoring: java_refactoring::Session,
+    java_runs: debugger::java::Runs,
+    spring: spring::SpringProjects,
+    spring_dashboard: Option<Entity<spring::dashboard::SpringDashboard>>,
+    maven: Option<Entity<maven::MavenStore>>,
     lsp_store: Entity<LspStore>,
     _subscriptions: Vec<gpui::Subscription>,
     buffers_needing_diff: HashSet<WeakEntity<Buffer>>,
@@ -455,6 +475,7 @@ pub enum Event {
     GlobalSkillsChanged,
     BufferEdited {
         source: BufferEditSource,
+        buffer_id: BufferId,
     },
 }
 
@@ -1318,6 +1339,8 @@ impl Project {
                     None,
                     cx,
                 );
+                Self::observe_java_trust(cx);
+                Self::observe_spring_settings(cx);
             }
             cx.subscribe(&worktree_store, Self::on_worktree_store_event)
                 .detach();
@@ -1369,6 +1392,8 @@ impl Project {
                     cx,
                 )
             });
+            let java_owner = cx.weak_entity();
+            dap_store.update(cx, |store, _| store.bind_java_project(java_owner));
             cx.subscribe(&dap_store, Self::on_dap_store_event).detach();
 
             let image_store = cx.new(|cx| ImageStore::local(worktree_store.clone(), cx));
@@ -1495,6 +1520,14 @@ impl Project {
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
+                java_projects: Default::default(),
+                orm: Default::default(),
+                gradle: Default::default(),
+                java_refactoring: Default::default(),
+                java_runs: Default::default(),
+                spring: Default::default(),
+                spring_dashboard: None,
+                maven: None,
             }
         })
     }
@@ -1737,6 +1770,14 @@ impl Project {
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
+                java_projects: Default::default(),
+                orm: Default::default(),
+                gradle: Default::default(),
+                java_refactoring: Default::default(),
+                java_runs: Default::default(),
+                spring: Default::default(),
+                spring_dashboard: None,
+                maven: None,
             };
 
             // remote server -> local machine handlers
@@ -2031,6 +2072,14 @@ impl Project {
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
+                java_projects: Default::default(),
+                orm: Default::default(),
+                gradle: Default::default(),
+                java_refactoring: Default::default(),
+                java_runs: Default::default(),
+                spring: Default::default(),
+                spring_dashboard: None,
+                maven: None,
             };
             project.set_role(role, cx);
             for worktree in worktrees {
@@ -2900,10 +2949,16 @@ impl Project {
 
     pub fn shared(&mut self, project_id: u64, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(
+            !self.java_refactoring.busy,
+            "Wait for Java refactoring to finish before sharing"
+        );
+        self.java_refactoring.invalidate();
+        anyhow::ensure!(
             matches!(self.client_state, ProjectClientState::Local),
             "project was already shared"
         );
 
+        self.stop_all_spring(cx);
         self.client_subscriptions.extend([
             self.collab_client
                 .subscribe_to_entity(project_id)?
@@ -2960,6 +3015,9 @@ impl Project {
             remote_id: project_id,
         };
 
+        self.orm.clear();
+        self.gradle.clear();
+        self.suspend_generated_java();
         cx.emit(Event::RemoteIdChanged(Some(project_id)));
         Ok(())
     }
@@ -3024,6 +3082,8 @@ impl Project {
     #[inline]
     pub fn unshare(&mut self, cx: &mut Context<Self>) -> Result<()> {
         self.unshare_internal(cx)?;
+        self.sync_generated_java(cx);
+        self.sync_spring_projects(cx);
         cx.emit(Event::RemoteIdChanged(None));
         Ok(())
     }
@@ -3044,6 +3104,9 @@ impl Project {
             self.buffer_store.update(cx, |buffer_store, cx| {
                 buffer_store.forget_shared_buffers();
                 buffer_store.unshared(cx)
+            });
+            self.lsp_store.update(cx, |store, _| {
+                store.disconnected_from_host();
             });
             self.task_store.update(cx, |task_store, cx| {
                 task_store.unshared(cx);
@@ -3121,6 +3184,8 @@ impl Project {
 
     #[inline]
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.gradle.clear();
+        self.stop_all_spring(cx);
         cx.emit(Event::Closed);
     }
 
@@ -3574,6 +3639,7 @@ impl Project {
         }
 
         self.request_buffer_diff_recalculation(buffer, cx);
+        self.spring_buffer_event(buffer, None, cx);
 
         cx.subscribe(buffer, |this, buffer, event, cx| {
             this.on_buffer_event(buffer, event, cx);
@@ -3800,13 +3866,30 @@ impl Project {
                     language_server_id: *server_id,
                 })
             }
-            LspStoreEvent::LanguageServerAdded(server_id, name, worktree_id) => cx.emit(
-                Event::LanguageServerAdded(*server_id, name.clone(), *worktree_id),
-            ),
+            LspStoreEvent::JavaRuntimeChanged(id, sdk) => {
+                self.java_runtime_changed(*id, sdk.clone(), cx);
+            }
+            LspStoreEvent::LanguageServerAdded(server_id, name, worktree_id) => {
+                if *name == java_runtime::JDTLS
+                    && let Some(tree) = worktree_id
+                    && let Some(server) = self.lsp_store.read(cx).language_server_for_id(*server_id)
+                {
+                    self.attach_java_project(*tree, server, cx);
+                }
+                cx.emit(Event::LanguageServerAdded(
+                    *server_id,
+                    name.clone(),
+                    *worktree_id,
+                ));
+            }
             LspStoreEvent::SupplementaryLanguageServerAdded(server_id, name) => cx.emit(
                 Event::SupplementaryLanguageServerAdded(*server_id, name.clone()),
             ),
             LspStoreEvent::LanguageServerRemoved(server_id) => {
+                self.orm.remove_server(*server_id);
+                self.java_projects.remove_server(*server_id);
+                self.sync_generated_java(cx);
+                self.stop_spring(*server_id, cx);
                 if self.is_local()
                     && let Some(project_id) = self.remote_id()
                 {
@@ -4072,20 +4155,67 @@ impl Project {
     ) {
         match event {
             WorktreeStoreEvent::WorktreeAdded(worktree) => {
+                if worktree.read(cx).is_visible() {
+                    self.gradle.restrict_nested(&worktree.read(cx).abs_path());
+                }
                 self.on_worktree_added(worktree, cx);
+                if !self.spring.slots.is_empty() {
+                    self.sync_spring_projects(cx);
+                }
                 cx.emit(Event::WorktreeAdded(worktree.read(cx).id()));
                 self.emit_group_key_changed_if_needed(cx);
             }
             WorktreeStoreEvent::WorktreeRemoved(_, id) => {
+                self.orm.remove(*id);
+                self.gradle.remove(*id);
+                self.java_projects.remove_worktree(*id);
+                self.sync_generated_java(cx);
+                self.stop_spring_tree(*id, cx);
+                if !self.spring.slots.is_empty() {
+                    self.sync_spring_projects(cx);
+                }
                 cx.emit(Event::WorktreeRemoved(*id));
                 self.emit_group_key_changed_if_needed(cx);
             }
             WorktreeStoreEvent::WorktreeReleased(_, id) => {
+                self.orm.remove(*id);
+                self.gradle.remove(*id);
+                self.java_projects.remove_worktree(*id);
+                self.sync_generated_java(cx);
+                self.stop_spring_tree(*id, cx);
+                if !self.spring.slots.is_empty() {
+                    self.sync_spring_projects(cx);
+                }
                 self.on_worktree_released(*id, cx);
             }
             WorktreeStoreEvent::WorktreeOrderChanged => cx.emit(Event::WorktreeOrderChanged),
             WorktreeStoreEvent::WorktreeUpdateSent(_) => {}
             WorktreeStoreEvent::WorktreeUpdatedEntries(worktree_id, changes) => {
+                if self.gradle.changed(*worktree_id, changes) {
+                    cx.notify();
+                }
+                if self.orm.active(*worktree_id)
+                    && changes.iter().any(|(path, _, change)| {
+                        matches!(path.extension(), Some("java" | "xml"))
+                            || (path.extension().is_none()
+                                && matches!(change, PathChange::Removed | PathChange::Added))
+                    })
+                {
+                    self.orm.remove(*worktree_id);
+                    cx.notify();
+                }
+                self.java_entries_changed(*worktree_id, changes, cx);
+                if !self.spring.slots.is_empty()
+                    && changes.iter().any(|(path, _, kind)| {
+                        *kind != PathChange::Loaded
+                            && matches!(
+                                path.extension(),
+                                Some("java" | "properties" | "yaml" | "yml")
+                            )
+                    })
+                {
+                    self.spring_files_changed(*worktree_id, changes, cx);
+                }
                 self.client()
                     .telemetry()
                     .report_discovered_project_type_events(*worktree_id, changes);
@@ -4128,12 +4258,30 @@ impl Project {
         event: &BufferEvent,
         cx: &mut Context<Self>,
     ) -> Option<()> {
+        self.spring_buffer_event(&buffer, Some(event), cx);
+        if matches!(event, BufferEvent::Edited { .. } | BufferEvent::Reloaded)
+            && let Some(file) = File::from_dyn(buffer.read(cx).file())
+            && matches!(file.path.extension(), Some("java" | "xml"))
+            && self.orm.active(file.worktree_id(cx))
+        {
+            self.orm.remove(file.worktree_id(cx));
+            cx.notify();
+        }
         if matches!(event, BufferEvent::Edited { .. } | BufferEvent::Reloaded) {
+            if let Some(file) = File::from_dyn(buffer.read(cx).file())
+                && gradle::is_control(Path::new(file.path.as_unix_str()))
+                && self.gradle.remove(file.worktree_id(cx))
+            {
+                cx.notify();
+            }
             self.request_buffer_diff_recalculation(&buffer, cx);
         }
 
         if let BufferEvent::Edited { source } = event {
-            cx.emit(Event::BufferEdited { source: *source });
+            cx.emit(Event::BufferEdited {
+                source: *source,
+                buffer_id: buffer.read(cx).remote_id(),
+            });
         }
 
         let buffer_id = buffer.read(cx).remote_id();
@@ -4498,10 +4646,22 @@ impl Project {
         let task = self.lsp_store.update(cx, |lsp_store, cx| {
             lsp_store.definitions(buffer, position, cx)
         });
-        cx.background_spawn(async move {
+        let spring = self.spring_definitions(buffer, position, cx);
+        cx.spawn(async move |_, _| {
             let result = task.await;
             drop(guard);
-            result
+            let Some(spring) = spring else { return result };
+            let targets = spring.await;
+            if targets.is_empty() {
+                return result;
+            }
+            let mut links = result?.unwrap_or_default();
+            for target in targets {
+                if !links.iter().any(|link| link.target == target.target) {
+                    links.push(target);
+                }
+            }
+            Ok(Some(links))
         })
     }
 
@@ -4732,8 +4892,17 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Option<Vec<Hover>>> {
         let position = position.to_point_utf16(buffer.read(cx));
-        self.lsp_store
-            .update(cx, |lsp_store, cx| lsp_store.hover(buffer, position, cx))
+        let base = self
+            .lsp_store
+            .update(cx, |lsp_store, cx| lsp_store.hover(buffer, position, cx));
+        let Some(spring) = self.spring_hover(buffer, position, cx) else {
+            return base;
+        };
+        cx.spawn(async move |_, _| {
+            let mut result = base.await.unwrap_or_default();
+            result.extend(spring.await);
+            (!result.is_empty()).then_some(result)
+        })
     }
 
     pub fn debugger_hover<T: ToPointUtf16>(
@@ -4824,8 +4993,18 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<CompletionResponse>>> {
         let position = buffer.read(cx).anchor_after(position);
-        self.lsp_store.update(cx, |lsp_store, cx| {
+        let base = self.lsp_store.update(cx, |lsp_store, cx| {
             lsp_store.completions(buffer, position, context, cx)
+        });
+        let Some(spring) = self.spring_completions(buffer, position, cx) else {
+            return base;
+        };
+        cx.spawn(async move |_, _| {
+            let mut responses = base.await?;
+            if let Some(spring) = spring.await {
+                responses.insert(0, spring);
+            }
+            Ok(responses)
         })
     }
 

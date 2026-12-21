@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from zipfile import ZipFile
 
 
 def save(path, text):
@@ -23,6 +24,7 @@ class Engine:
         work.mkdir()
         suffix = ".exe" if os.name == "nt" else ""
         java = bundle / "jre/bin" / ("java" + suffix)
+        self.java_home = bundle / "jre"
         node = bundle / "node/bin" / ("node" + suffix)
         env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "LANG", "LC_ALL") if key in os.environ}
         env.update({key: str(work) for key in ("HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR")})
@@ -37,13 +39,14 @@ class Engine:
         ], cwd=work, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
         self.serial = 0
 
-    def scan(self, language, name, text, expected=None, *, rules=None, test=False, error=False, unsaved=False):
+    def scan(self, language, name, text, expected=None, *, rules=None, test=False, error=False,
+             unsaved=False, properties=None):
         self.serial += 1
         path = self.project / name
         if not unsaved:
             save(path, text)
         request = dict(id=self.serial, root=str(self.project), path=str(path), language=language,
-                       text=text, test=test, rules=rules or {}, properties={})
+                       text=text, test=test, rules=rules or {}, properties=properties or {})
         start = self.started if self.serial == 1 else time.monotonic()
         print(json.dumps(request), file=self.process.stdin, flush=True)
         result = json.loads(self.process.stdout.readline())
@@ -96,6 +99,21 @@ def check_python(engine):
     engine.scan("py", "bad_rule.py", text, rules={rule: {"enabled": True, "parameters": {"bad": "1"}}}, error=True)
     assert not engine.scan("py", "clean.py", 'print("ok")\n')["issues"]
     engine.scan("py", "../outside.py", "print(42)", unsaved=True, error=True)
+
+
+def check_java_review(engine):
+    fixture = Path(__file__).parent / "fixtures/sonar/ReviewCases.java"
+    source = fixture.read_text(encoding="utf-8")
+    name = "src/main/java/sample/ReviewCases.java"
+    rules = {"java:S2095", "java:S2274", "java:S2245"}
+    enabled = engine.scan("java", name, source, rules={key: {"enabled": True} for key in rules})
+    findings = {issue["rule"]: issue for issue in enabled["issues"]}
+    assert rules <= findings.keys()
+    assert findings["java:S2245"]["kind"] == "SECURITY_HOTSPOT"
+    for key in rules:
+        assert findings[key]["range"]
+    muted = engine.scan("java", name, source, rules={key: {"enabled": False} for key in rules})
+    assert rules.isdisjoint(issue["rule"] for issue in muted["issues"])
 
 
 def check_java(engine):
@@ -170,6 +188,49 @@ error("Never run")
     result = engine.scan("java", "child/Pair.java", java17, rule)
     assert "JDK 17" in result["degraded"]
 
+    cache = root.parent / "gradle-cache"
+    entry = cache / "demo/base/1.0" / ("a" * 40)
+    entry.mkdir(parents=True)
+    with ZipFile(entry / "base-1.0.jar", "w") as jar:
+        jar.write(classes / "demo/Lib.class", "demo/Lib.class")
+    save(root / "external/build.gradle", """sourceCompatibility = '1.8'
+dependencies {
+    testImplementation 'demo:base:1.0'
+}
+throw new Error("Must not execute")
+""")
+    options = {"luma.gradle.cache": str(cache)}
+
+    def from_cache(test):
+        result = engine.scan("java", "external/App.java", app, test=test, properties=options,
+                             rules={deprecated: {"enabled": True}})
+        return deprecated in {issue["rule"] for issue in result["issues"]}
+
+    assert not from_cache(False)
+    assert from_cache(True)
+    extra = entry.parent / ("b" * 40)
+    shutil.copytree(entry, extra)
+    assert not from_cache(True)
+    extra.rename(cache / "removed")
+    if os.name != "nt":
+        outside = cache.parent / "outside"
+        entry.rename(outside)
+        entry.symlink_to(outside, target_is_directory=True)
+        assert not from_cache(True)
+
+    source = "base/src/main/java/demo/Base.java"
+    result = engine.scan("java", source, java8, rule, properties={"luma.jdk.8": str(engine.java_home)})
+    assert "matching JDK 8" in result["degraded"]
+    if jdk := os.environ.get("LUMA_TEST_JDK_8"):
+        result = engine.scan("java", source, java8, rule, properties={"luma.jdk.8": jdk})
+        assert result["degraded"] is None, result["degraded"]
+        # Integer(int) was marked for removal after Java 8. This checks that the
+        # analyzer used the selected API surface, independently of the status text.
+        constructor = java8.replace("int f", "Integer f").replace("x/x", "new Integer(x)")
+        engine.scan("java", source, constructor, "java:S5738")
+        result = engine.scan("java", source, constructor, properties={"luma.jdk.8": jdk})
+        assert not any(issue["rule"] == "java:S5738" for issue in result["issues"])
+
 
 def check_languages(engine, analyzers):
     result = engine.scan("ts", "app.ts", "function test(x: number) { if (x === x) { return x; } }", "typescript:S6679",
@@ -217,6 +278,7 @@ def main():
         engine = Engine(bundle, Path(tmp).resolve(), (options.bridge or bundle / "bridge.jar").resolve())
         try:
             check_python(engine)
+            check_java_review(engine)
             check_java(engine)
             check_languages(engine, bundle / "analyzers")
         finally:

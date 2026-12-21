@@ -7,10 +7,11 @@ use gpui::{
 use project::{Project, Worktree, WorktreeId};
 use std::path::PathBuf;
 
-use ui::{Divider, Tooltip, prelude::*};
+use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
 use util::paths::PathExt as _;
 
+use super::agent_catalog::{self as catalog, CatalogQuery, Filter};
 use crate::pages::SkillCreatorOpenMode;
 use crate::{SettingsUiFile, SettingsWindow};
 
@@ -249,15 +250,72 @@ pub(crate) fn displayed_skills(
     .collect()
 }
 
+fn invocation_filter(skill: &Skill) -> Filter {
+    if skill.disable_model_invocation {
+        Filter::Manual
+    } else {
+        Filter::Model
+    }
+}
+
+fn skill_matches(skill: &Skill, query: &CatalogQuery) -> bool {
+    let invocation = invocation_filter(skill);
+    let matches_filter = query.includes(invocation)
+        || (query.filter == Filter::Warnings && !skill.load_warnings.is_empty());
+    matches_filter
+        && query.matches(&[
+            &skill.name,
+            &skill.description,
+            skill.source.display_label(),
+            invocation.label(),
+        ])
+}
+
+fn skill_columns(width: Pixels, rem_size: Pixels) -> u16 {
+    // Allow for the settings page gutters and the gaps between cards.
+    if width >= rem_size * 53. {
+        3
+    } else if width >= rem_size * 36.5 {
+        2
+    } else {
+        1
+    }
+}
+
+fn skill_icon(name: &str) -> IconName {
+    // SKILL.md has no icon field. A name hint is visual only and must never
+    // determine invocation permissions or whether a skill matches a filter.
+    name.split(['-', '_'])
+        .find_map(|word| match word {
+            "code" | "coding" | "refactor" => Some(IconName::Code),
+            "git" | "commit" | "release" => Some(IconName::GitBranch),
+            "docs" | "notes" | "write" | "writing" => Some(IconName::FileDoc),
+            "search" | "research" => Some(IconName::MagnifyingGlass),
+            "web" | "browser" => Some(IconName::ToolWeb),
+            "database" | "sql" | "data" => Some(IconName::Database),
+            "test" | "testing" | "review" => Some(IconName::AgentTask),
+            "security" | "permissions" => Some(IconName::AgentShield),
+            "design" | "ui" => Some(IconName::Pencil),
+            "project" | "workspace" => Some(IconName::Folder),
+            _ => None,
+        })
+        .unwrap_or(IconName::AgentSkill)
+}
+
 pub(crate) fn render_skills_setup_page(
     settings_window: &SettingsWindow,
     scroll_handle: &ScrollHandle,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let remote_project = remote_global_skills_project(settings_window, cx);
-    let skills: Vec<Skill> = displayed_skills(settings_window, remote_project.as_ref(), cx);
-    // The user tab otherwise looks the same for this machine and a remote one.
+    let skills = displayed_skills(settings_window, remote_project.as_ref(), cx);
+    let query = settings_window.catalog_query(cx);
+    let visible = skills
+        .iter()
+        .enumerate()
+        .filter(|(_, skill)| skill_matches(skill, &query))
+        .collect::<Vec<_>>();
     let remote_host = match (&settings_window.current_file, &remote_project) {
         (SettingsUiFile::User, Some(project)) => project
             .read(cx)
@@ -265,89 +323,82 @@ pub(crate) fn render_skills_setup_page(
             .map(|options| options.display_name()),
         _ => None,
     };
+    let columns = skill_columns(
+        window.viewport_size().width - crate::SIDEBAR_WIDTH,
+        window.rem_size(),
+    );
 
-    v_flex()
+    let page = v_flex()
         .id("skills-page")
         .size_full()
-        .pt_2()
+        .min_w_0()
+        .gap_2p5()
+        .px_8()
         .pb_16()
-        .map(|this| {
-            if skills.is_empty() {
-                let message = match (&settings_window.current_file, &remote_host) {
-                    (SettingsUiFile::User, Some(remote_host)) => {
-                        if ui::is_chinese() {
-                            format!("{remote_host} 上尚未安装全局技能。")
-                        } else {
-                            format!("No global skills installed on {remote_host}.")
-                        }
-                    }
-                    (SettingsUiFile::User, None) => {
-                        ui::t("No global skills installed.").to_string()
-                    }
-                    (SettingsUiFile::Project(_), _) => {
-                        ui::t("No project skills found.").to_string()
-                    }
-                    _ => ui::t("No skills available for this context.").to_string(),
-                };
-
-                this.px_8().items_center().justify_center().child(
-                    v_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Label::new(message).color(Color::Muted))
-                        .child(
-                            Button::new("open-skill-creator-empty", ui::t("Create a Skill"))
-                                .tab_index(0_isize)
-                                .style(ButtonStyle::Outlined)
-                                .start_icon(
-                                    Icon::new(IconName::Plus)
-                                        .size(IconSize::Small)
-                                        .color(Color::Muted),
-                                )
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    this.open_skill_creator_sub_page(
-                                        SkillCreatorOpenMode::Form,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-            } else {
-                this.track_scroll(scroll_handle)
-                    .overflow_y_scroll()
-                    .when_some(remote_host, |this, remote_host| {
-                        this.child(
-                            div().px_8().pb_1().child(
-                                Label::new(if ui::is_chinese() {
-                                    format!("{remote_host} 上的全局技能")
-                                } else {
-                                    format!("Global skills on {remote_host}")
-                                })
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                            ),
-                        )
-                    })
-                    .children(skills.iter().enumerate().flat_map(|(i, skill)| {
-                        let mut elements: Vec<AnyElement> = vec![render_skill_row(
-                            skill,
-                            remote_project.clone(),
-                            settings_window,
-                            cx,
-                        )];
-
-                        if i + 1 < skills.len() {
-                            elements.push(
-                                div()
-                                    .px_8()
-                                    .child(Divider::horizontal().flex_grow_1())
-                                    .into_any_element(),
+        .track_scroll(scroll_handle)
+        .overflow_y_scroll();
+    if skills.is_empty() {
+        let message = match (&settings_window.current_file, &remote_host) {
+            (SettingsUiFile::User, Some(remote_host)) => {
+                if ui::is_chinese() {
+                    format!("{remote_host} 上尚未安装全局技能。")
+                } else {
+                    format!("No global skills installed on {remote_host}.")
+                }
+            }
+            (SettingsUiFile::User, None) => ui::t("No global skills installed.").to_string(),
+            (SettingsUiFile::Project(_), _) => ui::t("No project skills found.").to_string(),
+            _ => ui::t("No skills available for this context.").to_string(),
+        };
+        return page
+            .child(
+                catalog::empty(IconName::AgentSkill, message, cx).child(
+                    Button::new("open-skill-creator-empty", ui::t("Create a Skill"))
+                        .tab_index(0_isize)
+                        .size(ButtonSize::Medium)
+                        .style(ButtonStyle::Outlined)
+                        .start_icon(Icon::new(IconName::Plus).color(Color::Muted))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_skill_creator_sub_page(
+                                SkillCreatorOpenMode::Form,
+                                window,
+                                cx,
                             );
-                        }
+                        })),
+                ),
+            )
+            .into_any_element();
+    }
 
-                        elements
-                    }))
+    let title = match remote_host {
+        Some(host) if ui::is_chinese() => format!("{host} 上的全局技能"),
+        Some(host) => format!("Global skills on {host}"),
+        None => ui::t("Installed").to_string(),
+    };
+    page.child(catalog::heading(title, visible.len()))
+        .map(|page| {
+            if visible.is_empty() {
+                page.child(catalog::no_matches(ui::t("No matching skills"), cx))
+            } else {
+                page.child(
+                    div()
+                        .grid()
+                        .grid_cols(columns)
+                        .w_full()
+                        .min_w_0()
+                        .gap_2p5()
+                        .children(visible.into_iter().map(|(index, skill)| {
+                            let tint =
+                                Color::Custom(cx.theme().accents().color_for_index(index as u32));
+                            render_skill_card(
+                                skill,
+                                tint,
+                                remote_project.clone(),
+                                settings_window,
+                                cx,
+                            )
+                        })),
+                )
             }
         })
         .into_any_element()
@@ -356,8 +407,9 @@ pub(crate) fn render_skills_setup_page(
 /// `remote_project` is the one this row was rendered for. Its actions use it
 /// instead of looking it up again, since the settings window's original
 /// window can switch to another workspace before a delete is confirmed.
-fn render_skill_row(
+fn render_skill_card(
     skill: &Skill,
+    tint: Color,
     remote_project: Option<Entity<Project>>,
     settings_window: &SettingsWindow,
     cx: &mut Context<SettingsWindow>,
@@ -386,166 +438,238 @@ fn render_skill_row(
         (IconName::Link, Color::Muted)
     };
 
-    let group = format!("group-{}", skill.name);
-
-    let title = h_flex()
-        .ml(rems_from_px(-22.0_f32))
-        .gap_1()
-        .child({
-            let share_skill = skill.clone();
-            let remote_project = remote_project.clone();
-            IconButton::new(
-                SharedString::from(format!("share-{}", skill.name)),
-                share_icon,
-            )
+    let only_manual = skill.disable_model_invocation;
+    let icon = skill_icon(&skill.name);
+    let tint = if only_manual { Color::Muted } else { tint };
+    let share_skill = skill.clone();
+    let share = {
+        let remote_project = remote_project.clone();
+        IconButton::new(format!("share-{}", skill.name), share_icon)
+            .aria_label(format!("{} {}", ui::t("Copy Share Link"), skill.name))
             .tab_index(0_isize)
             .shape(ui::IconButtonShape::Square)
-            .icon_size(IconSize::Small)
+            .size(ButtonSize::Medium)
+            .icon_size(IconSize::Medium)
             .icon_color(share_icon_color)
             .tooltip(Tooltip::text(ui::t("Copy Share Link")))
-            .visible_on_hover(&group)
-            .on_click(cx.listener(move |settings_window, _event, _window, cx| {
+            .on_click(cx.listener(move |settings_window, _, _, cx| {
                 copy_skill_share_link(&share_skill, remote_project.clone(), settings_window, cx)
                     .detach();
             }))
-        })
-        .child(Label::new(skill.name.clone()))
-        .when_some(warning_message, |this, warning_message| {
-            this.child(
-                h_flex()
-                    .id(SharedString::from(format!("warning-{}", skill.name)))
-                    .child(
-                        Icon::new(IconName::Warning)
-                            .size(IconSize::XSmall)
-                            .color(Color::Warning),
-                    )
-                    .tooltip(Tooltip::text(warning_message)),
-            )
-        });
+    };
+    let delete = IconButton::new(format!("delete-{}", skill.name), IconName::Trash)
+        .tab_index(0_isize)
+        .aria_label(format!("{} {}", ui::t("Delete Skill"), skill.name))
+        .icon_size(IconSize::Medium)
+        .icon_color(Color::Muted)
+        .hover_color(Color::Error)
+        .size(ButtonSize::Medium)
+        .tooltip(Tooltip::text(ui::t("Delete Skill")))
+        .on_click(cx.listener(
+            move |settings_window, _event, window, cx| {
+                let directory_path = directory_path.clone();
+                if settings_window
+                    .hidden_deleted_skills
+                    .contains(&deleted_skill)
+                {
+                    return;
+                }
 
-    h_flex()
-        .group(group)
-        .w_full()
+                let (prompt_message, prompt_detail) = if ui::is_chinese() {
+                    (
+                        format!("要删除{skill_scope}技能“{skill_name}”吗？"),
+                        format!(
+                            "将把 {} 移到废纸篓。{shared_scope}的其他智能体工具也在共享此技能，删除后它们将无法再使用该技能。",
+                            directory_path.compact().display(),
+                        ),
+                    )
+                } else {
+                    (
+                        format!("Delete the {skill_scope} skill \"{skill_name}\"?"),
+                        format!(
+                            "This will move {} to the trash. This skill is shared with other \
+                             agent tools {shared_scope}, so it will no longer be available to \
+                             them either.",
+                            directory_path.compact().display(),
+                        ),
+                    )
+                };
+                let answer = window.prompt(
+                    PromptLevel::Info,
+                    &prompt_message,
+                    Some(&prompt_detail),
+                    &[
+                        gpui::PromptButton::new(ui::t("Delete")),
+                        gpui::PromptButton::cancel(ui::t("Cancel")),
+                    ],
+                    cx,
+                );
+
+                let delete_skill = delete_skill.clone();
+                let remote_project = remote_project.clone();
+                cx.spawn(async move |settings_window, cx| {
+                    if answer.await != Ok(0) {
+                        return;
+                    }
+                    let Ok(trash_task) =
+                        settings_window.update(cx, |settings_window, cx| {
+                            trash_skill(
+                                &delete_skill,
+                                remote_project,
+                                settings_window,
+                                cx,
+                            )
+                        })
+                    else {
+                        return;
+                    };
+                    trash_task.await;
+                })
+                .detach();
+            },
+        ));
+    let open = Button::new(
+        SharedString::from(format!("open-{}", skill.name)),
+        ui::t("Open"),
+    )
+    .tab_index(0_isize)
+    .aria_label(format!("{} {}", ui::t("Open"), skill.name))
+    .disabled(settings_window.original_window.is_none())
+    .label_size(LabelSize::Small)
+    .style(ButtonStyle::OutlinedGhost)
+    .size(ButtonSize::Medium)
+    .end_icon(
+        Icon::new(IconName::ArrowUpRight)
+            .size(IconSize::Small)
+            .color(Color::Muted),
+    )
+    .on_click(cx.listener(move |settings_window, _event, window, cx| {
+        let skill_file_path = skill_file_path.clone();
+        let Some(original_window) = settings_window.original_window else {
+            return;
+        };
+        original_window
+            .update(cx, |multi_workspace, original_window, cx| {
+                let workspace = multi_workspace.workspace().clone();
+                workspace.update(cx, |workspace, cx| {
+                    workspace
+                        .open_abs_path(skill_file_path, Default::default(), original_window, cx)
+                        .detach_and_log_err(cx);
+                });
+            })
+            .log_err();
+        window.remove_window();
+    }));
+    catalog::panel(cx)
+        .debug_selector(|| format!("skill-{}", skill.name))
+        .gap_2()
+        .p_3()
         .justify_between()
-        .py_3()
-        .px_8()
-        .gap_4()
+        .hover(|style| style.border_color(cx.theme().colors().border))
         .child(
-            v_flex().gap_0p5().min_w_0().flex_1().child(title).child(
-                Label::new(skill.description.clone())
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .line_clamp(5),
-            ),
+            h_flex()
+                .min_w_0()
+                .gap_1()
+                .child(catalog::icon_tile(Icon::new(icon), tint, cx).size_6())
+                .child(
+                    div()
+                        .id(format!("name-{}", skill.name))
+                        .ml_1()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            Label::new(skill.name.clone())
+                                .weight(gpui::FontWeight::MEDIUM)
+                                .truncate(),
+                        )
+                        .tooltip(Tooltip::text(skill.name.clone())),
+                )
+                .when_some(warning_message, |this, warning| {
+                    this.child(
+                        div()
+                            .id(format!("warning-{}", skill.name))
+                            .child(Icon::new(IconName::Warning).color(Color::Warning))
+                            .tooltip(Tooltip::text(warning)),
+                    )
+                })
+                .child(share)
+                .child(delete),
+        )
+        .child(
+            div()
+                .id(format!("description-{}", skill.name))
+                .min_w_0()
+                .min_h(rems(2.5))
+                .child(
+                    Label::new(skill.description.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .line_clamp(2),
+                )
+                .tooltip(Tooltip::text(skill.description.clone())),
         )
         .child(
             h_flex()
-                .gap_2()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap_1()
+                .justify_between()
                 .child(
-                    IconButton::new(
-                        SharedString::from(format!("delete-{}", skill.name)),
-                        IconName::Trash,
-                    )
-                    .tab_index(0_isize)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text(ui::t("Delete Skill")))
-                    .on_click(cx.listener(
-                        move |settings_window, _event, window, cx| {
-                            let directory_path = directory_path.clone();
-                            if settings_window
-                                .hidden_deleted_skills
-                                .contains(&deleted_skill)
-                            {
-                                return;
-                            }
-
-                            let (prompt_message, prompt_detail) = if ui::is_chinese() {
-                                (
-                                    format!("要删除{skill_scope}技能“{skill_name}”吗？"),
-                                    format!(
-                                        "将把 {} 移到废纸篓。{shared_scope}的其他智能体工具也在共享此技能，删除后它们将无法再使用该技能。",
-                                        directory_path.compact().display(),
-                                    ),
-                                )
-                            } else {
-                                (
-                                    format!("Delete the {skill_scope} skill \"{skill_name}\"?"),
-                                    format!(
-                                        "This will move {} to the trash. This skill is shared with other \
-                                         agent tools {shared_scope}, so it will no longer be available to \
-                                         them either.",
-                                        directory_path.compact().display(),
-                                    ),
-                                )
-                            };
-                            let answer = window.prompt(
-                                PromptLevel::Info,
-                                &prompt_message,
-                                Some(&prompt_detail),
-                                &[
-                                    gpui::PromptButton::new(ui::t("Delete")),
-                                    gpui::PromptButton::cancel(ui::t("Cancel")),
-                                ],
-                                cx,
-                            );
-
-                            let delete_skill = delete_skill.clone();
-                            let remote_project = remote_project.clone();
-                            cx.spawn(async move |settings_window, cx| {
-                                if answer.await != Ok(0) {
-                                    return;
-                                }
-                                let Ok(trash_task) =
-                                    settings_window.update(cx, |settings_window, cx| {
-                                        trash_skill(
-                                            &delete_skill,
-                                            remote_project,
-                                            settings_window,
-                                            cx,
-                                        )
-                                    })
-                                else {
-                                    return;
-                                };
-                                trash_task.await;
-                            })
-                            .detach();
-                        },
-                    )),
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .child(catalog::badge(skill_scope, Color::Muted, cx))
+                        .when(only_manual, |this| {
+                            this.child(catalog::badge(Filter::Manual.label(), Color::Muted, cx))
+                        }),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("open-{}", skill.name)), ui::t("Open"))
-                        .tab_index(0_isize)
-                        .style(ButtonStyle::OutlinedGhost)
-                        .size(ButtonSize::Medium)
-                        .end_icon(
-                            Icon::new(IconName::ArrowUpRight)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .on_click(cx.listener(move |settings_window, _event, window, cx| {
-                            let skill_file_path = skill_file_path.clone();
-                            let Some(original_window) = settings_window.original_window else {
-                                return;
-                            };
-                            original_window
-                                .update(cx, |multi_workspace, original_window, cx| {
-                                    let workspace = multi_workspace.workspace().clone();
-                                    workspace.update(cx, |workspace, cx| {
-                                        workspace
-                                            .open_abs_path(
-                                                skill_file_path,
-                                                Default::default(),
-                                                original_window,
-                                                cx,
-                                            )
-                                            .detach_and_log_err(cx);
-                                    });
-                                })
-                                .log_err();
-                            window.remove_window();
-                        })),
-                ),
+                .child(open),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_search_combines_invocation_warnings_and_description() {
+        let mut skill = Skill {
+            name: "release-notes".into(),
+            description: "Summarize 代码 changes".into(),
+            source: SkillSource::Global,
+            directory_path: "release-notes".into(),
+            skill_file_path: "release-notes/SKILL.md".into(),
+            load_warnings: Vec::new(),
+            disable_model_invocation: true,
+            embedded_body: None,
+        };
+        let mut query = CatalogQuery {
+            filter: Filter::Manual,
+            text: "release 代码".into(),
+        };
+        assert!(skill_matches(&skill, &query));
+        query.filter = Filter::Model;
+        assert!(!skill_matches(&skill, &query));
+        query.filter = Filter::Warnings;
+        assert!(!skill_matches(&skill, &query));
+        skill
+            .load_warnings
+            .push(agent_skills::SkillLoadWarning::DescriptionTooLong {
+                actual_len: 12,
+                max_len: 10,
+            });
+        assert!(skill_matches(&skill, &query));
+        query.text = "nonexistent".into();
+        assert!(!skill_matches(&skill, &query));
+    }
+
+    #[test]
+    fn skill_grid_respects_narrow_content_and_large_ui_fonts() {
+        assert_eq!(skill_columns(px(400.), px(16.)), 1);
+        assert_eq!(skill_columns(px(640.), px(16.)), 2);
+        assert_eq!(skill_columns(px(960.), px(16.)), 3);
+        assert_eq!(skill_columns(px(640.), px(20.)), 1);
+    }
 }

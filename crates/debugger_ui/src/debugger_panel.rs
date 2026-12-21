@@ -190,10 +190,125 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if scenario.adapter.as_ref() == dap::JAVA_JDT {
+            let tree = worktree_id
+                .or_else(|| {
+                    active_buffer
+                        .as_ref()?
+                        .read(cx)
+                        .file()
+                        .map(|file| file.worktree_id(cx))
+                })
+                .or_else(|| {
+                    let mut trees = self.project.read(cx).visible_worktrees(cx);
+                    let tree = trees.next()?.read(cx).id();
+                    trees.next().is_none().then_some(tree)
+                });
+            let validated =
+                project::debugger::java::validate_scenario(&scenario).and_then(|port| {
+                    let tree = tree.context("Choose a Java worktree before starting a session")?;
+                    let project = self.project.read(cx);
+                    anyhow::ensure!(
+                        project.is_local()
+                            && !project.is_shared()
+                            && project.worktree_for_id(tree, cx).is_some(),
+                        "Java debugging requires an unshared local worktree"
+                    );
+                    Ok((tree, port))
+                });
+            let (tree, port) = match validated {
+                Ok(value) => value,
+                Err(error) => {
+                    drop(window.prompt(
+                        gpui::PromptLevel::Warning,
+                        &error.to_string(),
+                        None,
+                        &[ui::t("OK")],
+                        cx,
+                    ));
+                    return;
+                }
+            };
+            if let Some(port) = port {
+                let message = format!("{} 127.0.0.1:{port}", ui::t("Attach to this Java process?"));
+                let answer = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    &message,
+                    Some(ui::t(
+                        "The debugger can inspect and change this JVM. Stopping the session will only disconnect.",
+                    )),
+                    &[
+                        gpui::PromptButton::new(ui::t("Attach")),
+                        gpui::PromptButton::cancel(ui::t("Cancel")),
+                    ],
+                    cx,
+                );
+                cx.spawn_in(window, async move |panel, cx| {
+                    if answer.await == Ok(0) {
+                        panel
+                            .update_in(cx, |panel, window, cx| {
+                                panel.start_approved_session(
+                                    scenario,
+                                    task_context,
+                                    active_buffer,
+                                    Some(tree),
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .log_err();
+                    }
+                })
+                .detach();
+            } else {
+                self.start_approved_session(
+                    scenario,
+                    task_context,
+                    active_buffer,
+                    Some(tree),
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        self.start_approved_session(
+            scenario,
+            task_context,
+            active_buffer,
+            worktree_id,
+            window,
+            cx,
+        );
+    }
+
+    fn start_approved_session(
+        &mut self,
+        scenario: DebugScenario,
+        task_context: SharedTaskContext,
+        active_buffer: Option<Entity<Buffer>>,
+        worktree_id: Option<WorktreeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dap_store = self.project.read(cx).dap_store();
         let Some(adapter) = DapRegistry::global(cx).adapter(&scenario.adapter) else {
             return;
         };
+        if scenario.adapter.as_ref() == dap::JAVA_JDT
+            && worktree_id
+                .and_then(|id| self.project.read(cx).worktree_for_id(id, cx))
+                .is_none()
+        {
+            drop(window.prompt(
+                gpui::PromptLevel::Warning,
+                ui::t("Java project changed. Refresh to continue."),
+                None,
+                &[ui::t("OK")],
+                cx,
+            ));
+            return;
+        }
         let quirks = SessionQuirks {
             compact: adapter.compact_child_session(),
             prefer_thread_name: adapter.prefer_thread_name(),
@@ -250,7 +365,9 @@ impl DebugPanel {
                 let definition = debug_session
                     .update_in(cx, |debug_session, window, cx| {
                         debug_session.running_state().update(cx, |running, cx| {
-                            if scenario.build.is_some() {
+                            if scenario.build.is_some()
+                                || scenario.adapter.as_ref() == dap::JAVA_JDT
+                            {
                                 running.scenario = Some(scenario.clone());
                                 running.scenario_context = Some(DebugScenarioContext {
                                     active_buffer: active_buffer
@@ -391,6 +508,30 @@ impl DebugPanel {
         let label = curr_session.read(cx).label();
         let quirks = curr_session.read(cx).quirks();
         let adapter = curr_session.read(cx).adapter();
+        if adapter.as_ref() == dap::JAVA_JDT {
+            let Some(scenario) = curr_session.read(cx).java_scenario().cloned() else {
+                return;
+            };
+            let tree = worktree.read(cx).id();
+            let context = curr_session.read(cx).task_context().clone();
+            let id = curr_session.read(cx).session_id();
+            let stop = dap_store_handle.update(cx, |store, cx| {
+                if store.session_by_id(id).is_some() {
+                    store.shutdown_session(id, cx)
+                } else {
+                    Task::ready(Ok(()))
+                }
+            });
+            cx.spawn_in(window, async move |panel, cx| {
+                stop.await?;
+                panel.update_in(cx, |panel, window, cx| {
+                    panel.start_session(scenario, context, None, Some(tree), window, cx)
+                })?;
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+            return;
+        }
         let binary = curr_session.read(cx).binary().cloned().unwrap();
         let task_context = curr_session.read(cx).task_context().clone();
 
@@ -1176,6 +1317,7 @@ impl DebugPanel {
                     return Task::ready(Err(anyhow!("Couldn't get worktree path")));
                 };
 
+                let java = scenario.adapter.as_ref() == dap::JAVA_JDT;
                 let serialized_scenario = serde_json::to_value(scenario);
 
                 cx.spawn_in(window, async move |workspace, cx| {
@@ -1183,6 +1325,40 @@ impl DebugPanel {
                     let fs =
                         workspace.read_with(cx, |workspace, _| workspace.app_state().fs.clone())?;
 
+                    if java {
+                        let root = path.clone();
+                        for target in [
+                            root.join(paths::local_settings_folder_name()),
+                            root.join(paths::local_debug_file_relative_path().as_std_path()),
+                        ] {
+                            if let Some(info) = fs.metadata(&target).await? {
+                                anyhow::ensure!(
+                                    !info.is_symlink
+                                        && !info.is_fifo
+                                        && info.is_writable
+                                        && fs
+                                            .canonicalize(&target)
+                                            .await?
+                                            .starts_with(fs.canonicalize(&root).await?),
+                                    "Unsafe Java configuration path"
+                                );
+                                #[cfg(unix)]
+                                if !fs.is_fake() && !info.is_dir {
+                                    use std::os::unix::fs::MetadataExt as _;
+                                    let metadata = cx
+                                        .background_spawn(async move { target.symlink_metadata() })
+                                        .await?;
+                                    anyhow::ensure!(
+                                        metadata.is_file() && metadata.nlink() == 1,
+                                        "Linked Java configuration"
+                                    );
+                                }
+                            }
+                        }
+                        project.update(cx, |project, cx| {
+                            project.check_java_run_access(worktree_id, cx)
+                        })?;
+                    }
                     path.push(paths::local_settings_folder_name());
                     if !fs.is_dir(path.as_path()).await {
                         fs.create_dir(path.as_path()).await?;
@@ -1228,6 +1404,17 @@ impl DebugPanel {
                         .map(|l| format!("  {l}"))
                         .join("\n");
 
+                    if java {
+                        project.update(cx, |project, cx| {
+                            project.check_java_run_access(worktree_id, cx)
+                        })?;
+                        anyhow::ensure!(
+                            project.read_with(cx, |project, cx| project
+                                .project_path_for_absolute_path(path, cx)
+                                .is_some_and(|location| location.worktree_id == worktree_id)),
+                            "Java worktree changed"
+                        );
+                    }
                     editor
                         .update_in(cx, |editor, window, cx| {
                             Self::insert_task_into_editor(editor, new_scenario, project, window, cx)

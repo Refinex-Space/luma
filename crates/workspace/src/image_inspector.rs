@@ -1,18 +1,36 @@
-use super::*;
-use gpui::{DismissEvent, ObjectFit, StyledImage as _, img};
-use workspace::ModalView;
+use crate::{ModalView, Workspace};
+use gpui::{
+    App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, ImageSource, ObjectFit,
+    ScrollHandle, StyledImage as _, WeakEntity, img, point,
+};
+use ui::prelude::*;
+use util::ResultExt as _;
 
-pub(super) struct ImageInspector {
+pub struct ImageInspector {
     source: ImageSource,
     title: SharedString,
-    pub(super) zoom: f32,
+    zoom: f32,
     drag: Option<(gpui::Point<Pixels>, gpui::Point<Pixels>)>,
-    pub(super) scroll: ScrollHandle,
+    scroll: ScrollHandle,
     focus: FocusHandle,
 }
 
 impl ImageInspector {
-    pub(super) fn new(source: ImageSource, title: SharedString, cx: &mut Context<Self>) -> Self {
+    pub fn open(
+        workspace: &WeakEntity<Workspace>,
+        source: ImageSource,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |_, cx| Self::new(source, title, cx));
+            })
+            .log_err();
+    }
+
+    fn new(source: ImageSource, title: SharedString, cx: &mut Context<Self>) -> Self {
         Self {
             source,
             title,
@@ -21,6 +39,16 @@ impl ImageInspector {
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scroll_offset(&self) -> gpui::Point<Pixels> {
+        self.scroll.offset()
     }
 
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
@@ -98,6 +126,7 @@ impl Render for ImageInspector {
                     .child(
                         Button::new("reduce-image", "−")
                             .disabled(self.zoom <= 1.)
+                            .aria_label(ui::t("Zoom out"))
                             .tooltip(ui::Tooltip::text(ui::t("Zoom out")))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.set_zoom(this.zoom - 0.5, cx)),
@@ -105,12 +134,14 @@ impl Render for ImageInspector {
                     )
                     .child(
                         Button::new("fit-image", format!("{}%", (self.zoom * 100.) as u32))
+                            .aria_label(ui::t("Fit to window"))
                             .tooltip(ui::Tooltip::text(ui::t("Fit to window")))
                             .on_click(cx.listener(|this, _, _, cx| this.set_zoom(1., cx))),
                     )
                     .child(
                         IconButton::new("enlarge-image", IconName::Plus)
                             .disabled(self.zoom >= 8.)
+                            .aria_label(ui::t("Zoom in"))
                             .tooltip(ui::Tooltip::text(ui::t("Zoom in")))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.set_zoom(this.zoom + 0.5, cx)),
@@ -118,6 +149,7 @@ impl Render for ImageInspector {
                     )
                     .child(
                         IconButton::new("close-image", IconName::Close)
+                            .aria_label(ui::t("Close"))
                             .tooltip(ui::Tooltip::text(ui::t("Close")))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
                     ),
@@ -184,8 +216,22 @@ impl Render for ImageInspector {
                     }))
                     .child(
                         img(self.source.clone())
+                            .id("inspected-image")
+                            .debug_selector(|| "inspector-image".into())
+                            // GPUI otherwise installs the image's own aspect ratio on
+                            // the scrollable child and can crop the initial preview.
+                            .aspect_ratio(width / height.max(px(1.)))
                             .w(width * self.zoom)
                             .h(height * self.zoom)
+                            .with_fallback(|| {
+                                h_flex()
+                                    .size_full()
+                                    .justify_center()
+                                    .child(
+                                        Label::new(ui::t("Image unavailable")).color(Color::Muted),
+                                    )
+                                    .into_any_element()
+                            })
                             .object_fit(ObjectFit::Contain),
                     ),
             )

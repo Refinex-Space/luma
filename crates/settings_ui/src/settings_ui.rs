@@ -1,4 +1,5 @@
 mod components;
+mod jdk_manager;
 mod page_data;
 pub mod pages;
 
@@ -59,8 +60,8 @@ use crate::components::{
     text_field_a11y_state, theme_picker,
 };
 use crate::pages::{
-    CustomAgentForm, LlmProviderForm, McpServerForm, render_input_audio_device_dropdown,
-    render_output_audio_device_dropdown,
+    AgentCatalog, AgentCatalogKind, CustomAgentForm, LlmProviderForm, McpServerForm,
+    render_input_audio_device_dropdown, render_output_audio_device_dropdown,
 };
 
 const NAVBAR_CONTAINER_TAB_INDEX: isize = 0;
@@ -482,6 +483,7 @@ pub fn init(cx: &mut App) {
 
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
         workspace
+            .register_action(jdk_manager::open)
             .register_action(|_, action: &OpenSettingsAt, window, cx| {
                 let window_handle = window.window_handle().downcast::<MultiWorkspace>();
                 open_settings_editor_at_target(
@@ -665,6 +667,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::NotifyWhenAgentWaiting>(render_dropdown)
         .add_basic_renderer::<settings::PlaySoundWhenAgentDone>(render_dropdown)
         .add_basic_renderer::<settings::ThinkingBlockDisplay>(render_dropdown)
+        .add_basic_renderer::<settings::PredictionEffort>(render_dropdown)
         .add_basic_renderer::<settings::ImageFileSizeUnit>(render_dropdown)
         .add_basic_renderer::<settings::StatusStyle>(render_dropdown)
         .add_basic_renderer::<settings::GitPanelClickBehavior>(render_dropdown)
@@ -1122,6 +1125,7 @@ struct SubPage {
     link: SubPageLink,
     section_header: SharedString,
     scroll_handle: ScrollHandle,
+    catalog: Option<AgentCatalog>,
 }
 
 impl SubPage {
@@ -1136,6 +1140,7 @@ impl SubPage {
             link,
             section_header,
             scroll_handle: ScrollHandle::new(),
+            catalog: None,
         }
     }
 }
@@ -1322,7 +1327,14 @@ impl SettingsPageItem {
                                 .relative()
                                 .w_full()
                                 .max_w_1_2()
-                                .child(Label::new(sub_page_link.display_title()))
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .when_some(sub_page_link.agent_icon(), |this, icon| {
+                                            this.child(Icon::new(icon).color(Color::Muted))
+                                        })
+                                        .child(Label::new(sub_page_link.display_title())),
+                                )
                                 .when_some(
                                     sub_page_link.description.as_ref(),
                                     |this, description| {
@@ -1337,11 +1349,11 @@ impl SettingsPageItem {
                         .child(
                             Button::new(
                                 ("sub-page".into(), sub_page_link.title.clone()),
-                                ui::t("Configure"),
+                                sub_page_link.action_label(),
                             )
                             .aria_label(format!(
                                 "{} {}",
-                                ui::t("Configure"),
+                                sub_page_link.action_label(),
                                 sub_page_link.display_title()
                             ))
                             .tab_index(0_isize)
@@ -1778,6 +1790,7 @@ impl PartialEq for SettingItem {
 enum SubPageType {
     Language,
     SkillCreator,
+    AgentCatalog(AgentCatalogKind),
     #[default]
     Other,
 }
@@ -1799,6 +1812,26 @@ struct SubPageLink {
 }
 
 impl SubPageLink {
+    fn action_label(&self) -> &'static str {
+        if self.json_path == Some("native_runtimes") {
+            ui::t("Open")
+        } else {
+            ui::t("Configure")
+        }
+    }
+
+    fn agent_icon(&self) -> Option<IconName> {
+        match self.r#type {
+            SubPageType::AgentCatalog(kind) => Some(kind.icon()),
+            _ => match self.json_path {
+                Some("llm_providers") => Some(IconName::AgentModel),
+                Some("native_runtimes") => Some(IconName::AgentActivity),
+                Some(zed_actions::AGENT_SANDBOX_SETTINGS_PATH) => Some(IconName::Lock),
+                _ => None,
+            },
+        }
+    }
+
     fn display_title(&self) -> SharedString {
         if matches!(self.r#type, SubPageType::Language) {
             self.title.clone()
@@ -1896,6 +1929,15 @@ impl SettingsUiFile {
 }
 
 impl SettingsWindow {
+    #[cfg(feature = "test-support")]
+    pub fn test_with_workspace(
+        original_window: Option<WindowHandle<MultiWorkspace>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new(original_window, window, cx)
+    }
+
     fn new(
         original_window: Option<WindowHandle<MultiWorkspace>>,
         window: &mut Window,
@@ -3384,7 +3426,7 @@ impl SettingsWindow {
                                     .skip(range.start.saturating_sub(1))
                                     .take(range.len())
                                     .map(|(entry_index, entry)| {
-                                        TreeViewItem::new(
+                                        let item = TreeViewItem::new(
                                             ("settings-ui-navbar-entry", entry_index),
                                             ui::t(entry.title),
                                         )
@@ -3433,7 +3475,8 @@ impl SettingsWindow {
                                                     cx,
                                                 );
                                             })
-                                        })
+                                        });
+                                        div().debug_selector(move ||format!("settings-nav-{entry_index}")).child(item)
                                     })
                                     .collect()
                             }),
@@ -3991,11 +4034,13 @@ impl SettingsWindow {
 
         if let Some(current_sub_page) = self.sub_page_stack.last() {
             let is_skills_page =
-                current_sub_page.link.json_path == Some(AGENT_SKILLS_SETTINGS_PATH);
+                current_sub_page.link.r#type == SubPageType::AgentCatalog(AgentCatalogKind::Skills);
             let is_llm_providers_page = current_sub_page.link.json_path == Some("llm_providers")
                 && current_sub_page.link.title.as_ref() == "LLM Providers";
-            let is_external_agents_page = current_sub_page.link.json_path == Some("agent_servers");
-            let is_mcp_servers_page = current_sub_page.link.json_path == Some("context_servers");
+            let is_external_agents_page = current_sub_page.link.r#type
+                == SubPageType::AgentCatalog(AgentCatalogKind::ExternalAgents);
+            let is_mcp_servers_page = current_sub_page.link.r#type
+                == SubPageType::AgentCatalog(AgentCatalogKind::McpServers);
 
             page_header = h_flex()
                 .w_full()
@@ -4046,7 +4091,9 @@ impl SettingsWindow {
                             this.child(
                                 Button::new("open-skill-creator", ui::t("Create Skill"))
                                     .tab_index(0_isize)
-                                    .style(ButtonStyle::OutlinedGhost)
+                                    .size(ButtonSize::Medium)
+                                    .start_icon(Icon::new(IconName::Plus).color(Color::Muted))
+                                    .style(ButtonStyle::Outlined)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_skill_creator_sub_page(
                                             pages::SkillCreatorOpenMode::Form,
@@ -4306,6 +4353,10 @@ impl SettingsWindow {
                     .child(warning_banner)
                     .child(restricted_banner),
             )
+            .when_some(
+                current_sub_page.and_then(|page| page.catalog.as_ref()),
+                |this, catalog| this.child(catalog.toolbar(window, cx)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -4523,8 +4574,17 @@ impl SettingsWindow {
         cx: &mut Context<SettingsWindow>,
     ) {
         self.sandbox_host_validation_error = None;
-        self.sub_page_stack
-            .push(SubPage::new(sub_page_link, section_header));
+        let mut page = SubPage::new(sub_page_link, section_header);
+        if let SubPageType::AgentCatalog(kind) = page.link.r#type {
+            page.catalog = Some(AgentCatalog::new(
+                kind,
+                self,
+                &page.scroll_handle,
+                window,
+                cx,
+            ));
+        }
+        self.sub_page_stack.push(page);
         self.retry_llm_provider_authentication(cx);
         self.content_focus_handle.focus_handle(cx).focus(window, cx);
         cx.notify();
@@ -4798,7 +4858,19 @@ impl Render for SettingsWindow {
                             window.minimize_window();
                         })
                         .on_action(cx.listener(|this, _: &search::FocusSearch, window, cx| {
-                            this.search_bar.focus_handle(cx).focus(window, cx);
+                            let search = this
+                                .sub_page_stack
+                                .last()
+                                .and_then(|page| page.catalog.as_ref())
+                                .filter(|catalog| {
+                                    this.content_focus_handle
+                                        .focus_handle(cx)
+                                        .contains_focused(window, cx)
+                                        && !catalog.search.focus_handle(cx).is_focused(window)
+                                })
+                                .map(|catalog| &catalog.search)
+                                .unwrap_or(&this.search_bar);
+                            search.focus_handle(cx).focus(window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &ToggleFocusNav, window, cx| {
                             if this
@@ -7905,6 +7977,358 @@ pub mod test {
             disable_model_invocation: false,
             embedded_body: None,
         }
+    }
+
+    #[gpui::test]
+    async fn settings_navigation_leaves_space_between_tree_items(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        let second = settings_window.read_with(cx, |settings, _| {
+            settings
+                .visible_navbar_entries()
+                .nth(1)
+                .expect("second page")
+                .0
+        });
+        let row = cx.debug_bounds("settings-nav-0").expect("row");
+        cx.simulate_click(
+            gpui::point(row.center().x, row.bottom() + row.size.height - px(1.)),
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        settings_window.read_with(cx, |settings, _| {
+            assert!(settings.is_navbar_entry_selected(second))
+        });
+        for expanded in [false, true] {
+            settings_window.update(cx, |settings, cx| {
+                let root = settings.navbar_entries.first_mut().expect("first page");
+                root.expanded = expanded;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            settings_window.update_in(cx, |settings, window, _| {
+                let state = settings.navbar_scroll_handle.0.borrow();
+                let height = state
+                    .last_item_size
+                    .expect("navigation layout")
+                    .contents
+                    .height;
+                let rows = settings.visible_navbar_entries().count() + 1;
+                let hit_area = rems_from_px(28_f32).to_pixels(window.rem_size());
+                assert_eq!(height / rows as f32 - hit_area, px(2.));
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn native_runtimes_have_a_separate_refreshable_page(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        settings_window.update_in(cx, |settings, window, cx| {
+            let ai = settings
+                .pages
+                .iter()
+                .find(|page| page.title == "AI")
+                .expect("AI settings");
+            let links = ai
+                .items
+                .iter()
+                .skip(1)
+                .take_while(|item| !matches!(item, SettingsPageItem::SectionHeader(_)))
+                .filter_map(|item| match item {
+                    SettingsPageItem::SubPageLink(link) => link.json_path,
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                links,
+                [
+                    "llm_providers",
+                    "native_runtimes",
+                    "agent_servers",
+                    "context_servers"
+                ]
+            );
+            assert!(settings.navigate_to_sub_page("native_runtimes", window, cx));
+            let page = settings
+                .sub_page_stack
+                .last()
+                .expect("native runtimes page");
+            assert!(!page.link.in_json && page.catalog.is_none());
+            assert_eq!(page.link.files, USER);
+        });
+        cx.run_until_parked();
+        for selector in [
+            "native-runtime-codex",
+            "native-runtime-claude",
+            "native-runtime-opencode",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        click_catalog_control(cx, "refresh-native-runtimes");
+        assert!(cx.debug_bounds("refresh-native-runtimes").is_some());
+    }
+
+    #[gpui::test]
+    async fn agent_catalog_search_is_local_to_the_open_sub_page(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        settings_window.update_in(cx, |settings, window, cx| {
+            for path in [
+                AGENT_SKILLS_SETTINGS_PATH,
+                "context_servers",
+                "agent_servers",
+                "agent.tool_permissions",
+            ] {
+                assert!(settings.navigate_to_sub_page(path, window, cx));
+                let search = settings
+                    .sub_page_stack
+                    .last()
+                    .and_then(|page| page.catalog.as_ref())
+                    .expect("agent list should have its own search field")
+                    .search
+                    .clone();
+                assert!(search.read(cx).is_empty(cx));
+                search.update(cx, |editor, cx| editor.set_text("Review", window, cx));
+                assert!(settings.search_bar.read(cx).is_empty(cx));
+                settings.push_dynamic_sub_page(
+                    "Details",
+                    "Agent",
+                    Some(path),
+                    false,
+                    |_, _, _, _| gpui::Empty.into_any_element(),
+                    window,
+                    cx,
+                );
+                assert!(
+                    settings
+                        .sub_page_stack
+                        .last()
+                        .is_some_and(|page| page.catalog.is_none())
+                );
+                settings.pop_sub_page(window, cx);
+                let catalog = settings
+                    .sub_page_stack
+                    .last()
+                    .and_then(|page| page.catalog.as_ref())
+                    .expect("search should survive going back");
+                assert_eq!(catalog.search.read(cx).text(cx), "Review");
+                settings.pop_sub_page(window, cx);
+            }
+        });
+    }
+
+    fn click_catalog_control(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn skills_search_and_filter_reset_restore_visible_cards(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, _, _, worktree_id) = init_project_skill_test(cx).await;
+        let mut review = project_skill(worktree_id, "code-review");
+        review.source = agent_skills::SkillSource::Global;
+        review.description = "Inspect the latest changes".into();
+        let mut notes = project_skill(worktree_id, "release-notes");
+        notes.source = agent_skills::SkillSource::Global;
+        notes.description = "Summarize a release".into();
+        notes.disable_model_invocation = true;
+        cx.simulate_resize(gpui::size(px(1000.), px(640.)));
+        settings_window.update_in(cx, |settings, window, cx| {
+            cx.set_global(SkillIndex {
+                global_skills: vec![review, notes],
+                ..Default::default()
+            });
+            window.activate_window();
+            assert!(settings.navigate_to_sub_page(AGENT_SKILLS_SETTINGS_PATH, window, cx));
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("skill-code-review").expect("first skill");
+        let second = cx
+            .debug_bounds("skill-release-notes")
+            .expect("second skill");
+        assert!(
+            first.right() < second.left(),
+            "wide layout should use a grid"
+        );
+
+        click_catalog_control(cx, "agent-catalog-search");
+        cx.simulate_input("inspect");
+        assert!(cx.debug_bounds("skill-code-review").is_some());
+        assert!(cx.debug_bounds("skill-release-notes").is_none());
+        click_catalog_control(cx, "catalog-filter-2");
+        assert!(cx.debug_bounds("skill-code-review").is_none());
+        assert!(cx.debug_bounds("skill-release-notes").is_none());
+        click_catalog_control(cx, "clear-catalog-filters");
+        assert!(cx.debug_bounds("skill-code-review").is_some());
+        assert!(cx.debug_bounds("skill-release-notes").is_some());
+        assert!(cx.debug_bounds("clear-catalog-filters").is_none());
+        settings_window.update_in(cx, |settings, window, cx| {
+            let search = &settings
+                .sub_page_stack
+                .last()
+                .and_then(|page| page.catalog.as_ref())
+                .expect("skill search")
+                .search;
+            assert!(search.focus_handle(cx).is_focused(window));
+            assert!(search.read(cx).is_empty(cx));
+        });
+        cx.dispatch_action(search::FocusSearch);
+        settings_window.update_in(cx, |settings, window, cx| {
+            assert!(settings.search_bar.focus_handle(cx).is_focused(window));
+        });
+        cx.simulate_resize(gpui::size(SIDEBAR_WIDTH + CONTENT_MIN_WIDTH, px(700.)));
+        cx.run_until_parked();
+        let first = cx.debug_bounds("skill-code-review").expect("first skill");
+        let second = cx
+            .debug_bounds("skill-release-notes")
+            .expect("second skill");
+        assert!(first.bottom() < second.top(), "narrow cards must stack");
+        click_catalog_control(cx, "catalog-filter-2");
+        assert!(cx.debug_bounds("skill-code-review").is_none());
+        assert!(cx.debug_bounds("skill-release-notes").is_some());
+    }
+
+    #[gpui::test]
+    async fn mcp_filters_switch_between_disabled_and_invalid_servers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        cx.simulate_resize(gpui::size(px(920.), px(680.)));
+        settings_window.update_in(cx, |settings, window, cx| {
+            init_renderers(cx);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(
+                        r#"{"context_servers":{
+                    "docs":{"enabled": false, "command": "docs"},
+                    "invalid":{"enabled": true, "url": "invalid-url"}
+                }}"#,
+                        cx,
+                    )
+                    .expect("test servers");
+            });
+            window.activate_window();
+            assert!(settings.navigate_to_sub_page("context_servers", window, cx));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("server-docs").is_some());
+        assert!(cx.debug_bounds("server-invalid").is_some());
+        click_catalog_control(cx, "catalog-filter-2");
+        assert!(cx.debug_bounds("server-docs").is_some());
+        assert!(cx.debug_bounds("server-invalid").is_none());
+        click_catalog_control(cx, "catalog-filter-3");
+        assert!(cx.debug_bounds("server-docs").is_none());
+        assert!(cx.debug_bounds("server-invalid").is_some());
+        click_catalog_control(cx, "ICON-Trash");
+        assert!(cx.cx.has_pending_prompt());
+        cx.cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("server-invalid").is_some());
+        click_catalog_control(cx, "catalog-filter-1");
+        assert!(cx.debug_bounds("server-docs").is_none());
+        assert!(cx.debug_bounds("server-invalid").is_some());
+        click_catalog_control(cx, "catalog-filter-0");
+        assert!(cx.debug_bounds("server-docs").is_some());
+        assert!(cx.debug_bounds("server-invalid").is_some());
+    }
+
+    #[gpui::test]
+    async fn custom_agent_filter_preserves_configuration_on_cancel(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        cx.simulate_resize(gpui::size(px(780.), px(620.)));
+        settings_window.update_in(cx, |settings, window, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(
+                        r#"{"agent_servers":{"helper":{"type":"custom","command":"helper"}}}"#,
+                        cx,
+                    )
+                    .expect("custom agent");
+            });
+            window.activate_window();
+            assert!(settings.navigate_to_sub_page("agent_servers", window, cx));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("external-agent-helper").is_some());
+        click_catalog_control(cx, "catalog-filter-1");
+        assert!(cx.debug_bounds("clear-catalog-filters").is_some());
+        click_catalog_control(cx, "catalog-filter-2");
+        assert!(cx.debug_bounds("external-agent-helper").is_some());
+        click_catalog_control(cx, "ICON-Trash");
+        assert!(cx.cx.has_pending_prompt());
+        cx.cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        click_catalog_control(cx, "ICON-Settings");
+        settings_window.read_with(cx, |settings, _| {
+            assert!(settings.custom_agent_form.is_some());
+            assert!(settings.sub_page_stack.last().is_some_and(|page| {
+                page.link.title.as_ref() == "Configure External Agent" && page.catalog.is_none()
+            }));
+        });
+    }
+
+    #[gpui::test]
+    async fn permission_filters_preserve_defaults_and_open_matching_tool(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        cx.simulate_resize(gpui::size(px(940.), px(740.)));
+        settings_window.update_in(cx, |settings, window, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.set_user_settings(
+                    r#"{"agent":{"tool_permissions":{"default":"confirm","tools":{"terminal":{"default":"deny"}}}}}"#,
+                    cx,
+                ).expect("tool defaults");
+            });
+            window.activate_window();
+            assert!(settings.navigate_to_sub_page("agent.tool_permissions", window, cx));
+        });
+        cx.run_until_parked();
+        click_catalog_control(cx, "catalog-filter-1");
+        assert!(cx.debug_bounds("configure-terminal").is_none());
+        assert!(cx.debug_bounds("configure-skill").is_some());
+        click_catalog_control(cx, "catalog-filter-3");
+        assert!(cx.debug_bounds("configure-skill").is_none());
+        click_catalog_control(cx, "configure-terminal");
+        settings_window.read_with(cx, |settings, cx| {
+            assert!(settings.sub_page_stack.last().is_some_and(|page| {
+                page.link.title.as_ref() == "Terminal" && page.catalog.is_none()
+            }));
+            assert_eq!(
+                agent_settings::AgentSettings::get_global(cx)
+                    .tool_permissions
+                    .default,
+                settings::ToolPermissionMode::Confirm
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn tab_reveals_permission_rows_in_a_short_window(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, ..) = init_project_skill_test(cx).await;
+        cx.simulate_resize(gpui::size(px(810.), px(460.)));
+        let scroll = settings_window.update_in(cx, |settings, window, cx| {
+            window.activate_window();
+            assert!(settings.navigate_to_sub_page("agent.tool_permissions", window, cx));
+            settings
+                .sub_page_stack
+                .last()
+                .expect("tool permissions")
+                .scroll_handle
+                .clone()
+        });
+        cx.run_until_parked();
+        let last_tool = "configure-search_web";
+        assert!(cx.debug_bounds(last_tool).expect("last tool").bottom() > scroll.bounds().bottom());
+        click_catalog_control(cx, "agent-catalog-search");
+        for _ in 0..20 {
+            cx.dispatch_action(menu::SelectNext);
+            let bounds = cx.debug_bounds(last_tool).expect("last tool");
+            if bounds.bottom() <= scroll.bounds().bottom() {
+                assert!(bounds.top() >= scroll.bounds().top());
+                return;
+            }
+        }
+        panic!("tab navigation did not bring the last tool into view");
     }
 
     #[gpui::test]

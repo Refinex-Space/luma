@@ -290,7 +290,7 @@ impl ConnectionForm {
         } else {
             String::new()
         };
-        if !host.may_store_password() || self.quick {
+        if !host.may_store_password() || self.quick || self.inherited(cx).is_some() {
             host.remember = false
         }
         host.tunnel = if read(&self.listen).is_empty() {
@@ -590,17 +590,30 @@ impl Render for ConnectionForm {
                     ))
                 }
                 if auth == Auth::Password {
+                    let direct = self.via.read(cx).text(cx).trim().is_empty()
+                        && self.inherited(cx).is_none();
+                    let prompt = if !direct && !self.quick {
+                        t("Only direct password authentication can use the keychain")
+                    } else if self.draft.remember && !self.quick {
+                        t("Use saved password when available")
+                    } else {
+                        t("Prompt on connection")
+                    };
                     fields = fields.child(row(
                         t("Password"),
-                        Label::new(t("Prompt on connection")).size(LabelSize::Small),
+                        Label::new(prompt).size(LabelSize::Small),
                     ));
-                    if !self.quick {
+                    if direct && !self.quick {
                         fields = fields.child(row(
                             t("Keychain"),
                             check(
                                 "remember-ssh",
                                 self.draft.remember,
-                                t("Remember after SFTP login"),
+                                if cfg!(unix) {
+                                    t("Remember password after login")
+                                } else {
+                                    t("Remember after SFTP login")
+                                },
                                 cx.listener(|this, _, _, cx| {
                                     this.draft.remember = !this.draft.remember;
                                     cx.notify()
@@ -832,7 +845,7 @@ fn check(
 }
 
 #[cfg(test)]
-async fn test_server_panel(
+pub(super) async fn test_server_panel(
     cx: &mut gpui::TestAppContext,
 ) -> (
     Entity<Workspace>,

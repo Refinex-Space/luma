@@ -556,7 +556,7 @@ fn render_debugger_tab_bar(
         .justify_between()
         .border_b_1()
         .border_color(cx.theme().colors().border)
-        .bg(cx.theme().colors().tab_bar_background)
+        .bg(pane.tab_bar_background(cx))
         .child(
             h_flex()
                 .w_full()
@@ -1086,6 +1086,20 @@ impl RunningState {
         let Some(workspace) = self.workspace.upgrade() else {
             return Task::ready(Err(anyhow!("no workspace")));
         };
+        if scenario.adapter.as_ref() == dap::JAVA_JDT {
+            // Java has no shell, locator or dynamic command expansion. A saved
+            // selection is resolved anew by the current JDT import on every run.
+            return Task::ready(
+                project::debugger::java::validate_scenario(&scenario).map(|_| {
+                    DebugTaskDefinition {
+                        adapter: scenario.adapter.into(),
+                        label: scenario.label,
+                        config: scenario.config,
+                        tcp_connection: None,
+                    }
+                }),
+            );
+        }
         let project = workspace.read(cx).project().clone();
         let dap_store = project.read(cx).dap_store().downgrade();
         let dap_registry = cx.global::<DapRegistry>().clone();
@@ -1933,6 +1947,12 @@ impl RunningState {
     }
 
     pub fn stop_thread(&self, cx: &mut Context<Self>) {
+        if self.session().read(cx).adapter().as_ref() == dap::JAVA_JDT {
+            self.session()
+                .update(cx, |session, cx| session.shutdown(cx))
+                .detach();
+            return;
+        }
         let Some(thread_id) = self.thread_id else {
             return;
         };

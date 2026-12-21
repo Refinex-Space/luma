@@ -1,0 +1,510 @@
+use super::process::execute;
+use super::*;
+use async_channel::Receiver;
+use gpui::BackgroundExecutor;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read as _, Write as _},
+    process::Command,
+};
+use util::paths::SanitizedPath;
+
+pub(super) const REPORT_LIMIT: usize = 16 * 1024 * 1024;
+const SCRIPT: &str = include_str!("../../../../script/gradle-project-model.gradle");
+const SETTINGS: [&str; 2] = ["settings.gradle", "settings.gradle.kts"];
+const BUILD: [&str; 2] = ["build.gradle", "build.gradle.kts"];
+const WRAPPER: &str = if cfg!(windows) {
+    "gradlew.bat"
+} else {
+    "gradlew"
+};
+
+fn canonical(path: &Path) -> bool {
+    path.canonicalize()
+        .is_ok_and(|real| SanitizedPath::new(&real).as_path() == path)
+}
+
+pub(super) fn check_file(path: &Path) -> Result<()> {
+    ensure!(
+        path.symlink_metadata().is_ok_and(|m| m.is_file()) && canonical(path),
+        "{}",
+        i18n::t("Gradle needs regular, unlinked build files.")
+    );
+    Ok(())
+}
+
+fn present(path: &Path, access: &Access) -> Result<bool> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        _ => {
+            ensure!(access.allows(path), "{}", stale());
+            check_file(path)?;
+            Ok(true)
+        }
+    }
+}
+
+fn descriptor(directory: &Path, names: [&str; 2], access: &Access) -> Result<Option<PathBuf>> {
+    let mut descriptor = None;
+    for name in names {
+        let file = directory.join(name);
+        if present(&file, access)? {
+            ensure!(
+                descriptor.is_none(),
+                "{}",
+                i18n::t(
+                    "Multiple Gradle scripts describe the same project. Keep one settings and one build script."
+                )
+            );
+            descriptor = Some(file);
+        }
+    }
+    Ok(descriptor)
+}
+
+pub(super) fn discover(anchor: &Path, scope: &Scope) -> Result<PathBuf> {
+    let missing = i18n::t("Open a file inside a Gradle build or open its root directory.");
+    ensure!(canonical(anchor), "{missing}");
+    let mut standalone = None;
+    let directory = if anchor.is_dir() {
+        anchor
+    } else {
+        anchor.parent().context(missing)?
+    };
+    for dir in directory
+        .ancestors()
+        .take_while(|dir| dir.starts_with(&scope.worktree))
+    {
+        if descriptor(dir, SETTINGS, &scope.access)?.is_some() {
+            return Ok(dir.to_path_buf());
+        }
+        if standalone.is_none() && descriptor(dir, BUILD, &scope.access)?.is_some() {
+            standalone = Some(dir.to_path_buf());
+        }
+    }
+    let root = standalone.context(missing)?;
+    // Without a settings file Gradle itself may walk past the trusted worktree.
+    for parent in scope.worktree.ancestors().skip(1) {
+        for name in SETTINGS {
+            ensure!(
+                parent
+                    .join(name)
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+                "{}",
+                i18n::t("Open the Gradle settings directory as a trusted worktree.")
+            );
+        }
+    }
+    Ok(root)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Origin {
+    pub(super) worktree: PathBuf,
+    pub(super) selection: Selection,
+    inputs: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    executable_digest: [u8; 32],
+}
+
+fn hash(file: &Path, remaining: &mut u64) -> Result<[u8; 32]> {
+    check_file(file)?;
+    let mut input = fs::File::open(file).ok().context(stale())?;
+    let metadata = input.metadata().ok().context(stale())?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= *remaining,
+        "{}",
+        i18n::t("Gradle build files exceed the import limit.")
+    );
+    let mut digest = Sha256::new();
+    let count = std::io::copy(&mut (&mut input).take(metadata.len() + 1), &mut digest)
+        .ok()
+        .context(stale())?;
+    ensure!(count == metadata.len() && canonical(file), "{}", stale());
+    *remaining -= count;
+    Ok(digest.finalize().into())
+}
+
+fn snapshot<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    scope: &Scope,
+) -> Result<BTreeMap<PathBuf, Option<[u8; 32]>>> {
+    let mut remaining = 64 * 1024 * 1024;
+    let mut inputs = BTreeMap::new();
+    for path in paths {
+        let value = if present(path, &scope.access)? {
+            Some(hash(path, &mut remaining)?)
+        } else {
+            None
+        };
+        inputs.insert(path.clone(), value);
+    }
+    Ok(inputs)
+}
+
+fn installation(selection: &Selection, roots: &[PathBuf]) -> Result<PathBuf> {
+    let unavailable =
+        i18n::t("Configure a local Gradle installation, add a Wrapper or check PATH.");
+    let binary = if cfg!(windows) {
+        "gradle.bat"
+    } else {
+        "gradle"
+    };
+    let candidate = if let Some(home) = selection
+        .installation
+        .clone()
+        .or_else(|| std::env::var_os("GRADLE_HOME").map(PathBuf::from))
+    {
+        ensure!(absolute(&home), "{unavailable}");
+        home.join("bin").join(binary)
+    } else {
+        which::which(binary).ok().context(unavailable)?
+    };
+    let path = candidate.canonicalize().ok().context(unavailable)?;
+    let path = SanitizedPath::new(&path).as_path().to_path_buf();
+    ensure!(
+        path.is_file() && !roots.iter().any(|root| path.starts_with(root)),
+        "{unavailable}"
+    );
+    Ok(path)
+}
+
+#[derive(Clone, Debug)]
+pub struct GradleImport {
+    pub(super) tree: WorktreeId,
+    anchor: PathBuf,
+    pub root: PathBuf,
+    settings: Option<PathBuf>,
+    pub wrapper: bool,
+    pub executable: PathBuf,
+    pub(super) origin: Origin,
+}
+
+impl GradleImport {
+    pub(super) fn identify(
+        scope: &Scope,
+        anchor: PathBuf,
+        root: PathBuf,
+        selection: Selection,
+    ) -> Result<Self> {
+        ensure!(discover(&root, scope)? == root, "{}", stale());
+        let settings = descriptor(&root, SETTINGS, &scope.access)?;
+        let wrapper_files = [
+            root.join(WRAPPER),
+            root.join("gradle/wrapper/gradle-wrapper.jar"),
+            root.join("gradle/wrapper/gradle-wrapper.properties"),
+        ];
+        let inputs = snapshot(
+            wrapper_files.iter().chain(
+                SETTINGS
+                    .into_iter()
+                    .chain(BUILD)
+                    .chain([
+                        "gradle.properties",
+                        "gradle/gradle-daemon-jvm.properties",
+                        "gradle/libs.versions.toml",
+                        "gradle/verification-metadata.xml",
+                        "gradle.lockfile",
+                    ])
+                    .map(|name| root.join(name))
+                    .collect::<Vec<_>>()
+                    .iter(),
+            ),
+            scope,
+        )?;
+        let wrapper = inputs.get(&root.join(WRAPPER)).is_some_and(Option::is_some);
+        ensure!(
+            wrapper_files.iter().all(|file| inputs
+                .get(file)
+                .is_some_and(|digest| digest.is_some() == wrapper)),
+            "{}",
+            i18n::t("Incomplete Gradle Wrapper. Restore the script, JAR and properties together.")
+        );
+        let executable = if wrapper {
+            root.join(WRAPPER)
+        } else {
+            installation(&selection, &scope.roots)?
+        };
+        let executable_digest = hash(&executable, &mut (2 * 1024 * 1024))?;
+        Ok(Self {
+            anchor,
+            tree: scope.tree,
+            root,
+            settings,
+            wrapper,
+            executable,
+            origin: Origin {
+                worktree: scope.worktree.clone(),
+                selection,
+                inputs,
+                executable_digest,
+            },
+        })
+    }
+
+    fn finish(
+        mut self,
+        tree: WorktreeId,
+        report: Report,
+        scope: Option<&Scope>,
+    ) -> Result<GradleProject> {
+        let mut catalog_files = Vec::new();
+        if let Some(scope) = scope {
+            self.recheck(scope)?;
+            let mut additional = BTreeSet::new();
+            for module in &report.modules {
+                ensure!(
+                    (module.directory == scope.worktree || scope.access.allows(&module.directory))
+                        && (!module.directory.exists() || canonical(&module.directory)),
+                    "{}",
+                    stale()
+                );
+                let names = BUILD
+                    .into_iter()
+                    .chain(["gradle.properties", "gradle.lockfile"]);
+                additional.extend(names.map(|name| module.directory.join(name)));
+                if let Some(file) = &module.build_file {
+                    // A report must never turn an arbitrary local file into an editor action.
+                    ensure!(
+                        file.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(
+                                |name| name.ends_with(".gradle") || name.ends_with(".gradle.kts")
+                            ),
+                        "{}",
+                        stale()
+                    );
+                    ensure!(present(file, &scope.access)?, "{}", stale());
+                    additional.insert(file.clone());
+                }
+            }
+            additional.retain(|path| !self.origin.inputs.contains_key(path));
+            self.origin
+                .inputs
+                .extend(snapshot(additional.iter(), scope)?);
+            let catalog = self.root.join("gradle/libs.versions.toml");
+            if self
+                .origin
+                .inputs
+                .get(&catalog)
+                .is_some_and(Option::is_some)
+            {
+                catalog_files.push(catalog);
+            }
+        }
+        Ok(GradleProject {
+            root: self.root,
+            tree,
+            settings_file: self.settings,
+            catalog_files,
+            wrapper: self.wrapper,
+            executable: self.executable,
+            gradle_version: report.gradle_version,
+            launcher_jdk: self.origin.selection.launcher.clone(),
+            project_sdk: self.origin.selection.sdk.clone(),
+            jvm_home: report.jvm_home,
+            jvm_version: report.jvm_version,
+            incomplete: report.incomplete,
+            modules: report.modules,
+            origin: self.origin,
+        })
+    }
+
+    pub(super) fn recheck(&self, scope: &Scope) -> Result<()> {
+        ensure!(discover(&self.anchor, scope)? == self.root, "{}", stale());
+        self.origin.recheck(scope, &self.root, &self.executable)
+    }
+}
+
+impl Origin {
+    fn recheck(&self, scope: &Scope, root: &Path, executable: &Path) -> Result<()> {
+        ensure!(
+            scope.worktree == self.worktree
+                && discover(root, scope)? == root
+                && hash(executable, &mut (2 * 1024 * 1024))? == self.executable_digest
+                && snapshot(self.inputs.keys(), scope)? == self.inputs,
+            "{}",
+            stale()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn sample(
+    tree: WorktreeId,
+    root: PathBuf,
+    selection: Selection,
+    report: &[u8],
+) -> Result<GradleProject> {
+    let report = Report::parse(report, &root)?;
+    let mut model = GradleImport {
+        tree,
+        anchor: root.clone(),
+        root: root.clone(),
+        settings: Some(root.join("settings.gradle")),
+        wrapper: true,
+        executable: root.join(WRAPPER),
+        origin: Origin {
+            worktree: root,
+            selection,
+            inputs: BTreeMap::new(),
+            executable_digest: [0; 32],
+        },
+    }
+    .finish(tree, report, None)?;
+    let settings = model.root.join("settings.gradle.kts");
+    if settings.is_file() {
+        model.settings_file = Some(settings);
+    }
+    let catalog = model.root.join("gradle/libs.versions.toml");
+    if catalog.is_file() {
+        model.catalog_files.push(catalog);
+    }
+    Ok(model)
+}
+
+pub(super) fn private_directory() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("luma-gradle-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder.tempdir()?)
+}
+
+fn command(
+    scope: &Scope,
+    root: &Path,
+    executable: &Path,
+    selection: &Selection,
+) -> Result<Command> {
+    let mut command = Command::new(executable);
+    command.current_dir(root).args([
+        "--offline",
+        "--no-daemon",
+        "--no-configuration-cache",
+        "--no-build-cache",
+        "--no-watch-fs",
+        "--console=plain",
+        "-Porg.gradle.java.installations.auto-download=false",
+        "-q",
+    ]);
+    if let Some(home) = &selection.launcher {
+        let invalid = i18n::t("Check the Gradle JVM in the JDK manager.");
+        let jdk = java_runtime::inspect_jdk(home, &scope.roots)
+            .ok()
+            .context(invalid)?;
+        java_runtime::check_compatibility(&jdk, JdkRole::Gradle, None)
+            .ok()
+            .context(invalid)?;
+        let mut argument = std::ffi::OsString::from("-Dorg.gradle.java.home=");
+        argument.push(&jdk.home);
+        command.env("JAVA_HOME", jdk.home).arg(argument);
+    }
+    Ok(command)
+}
+
+pub(super) enum Export {
+    Project,
+    Processors,
+}
+
+pub(super) async fn export(
+    scope: &Scope,
+    build: &GradleImport,
+    kind: Export,
+    cancelled: Receiver<()>,
+    executor: BackgroundExecutor,
+) -> Result<Vec<u8>> {
+    let (source, property, task) = match kind {
+        Export::Project => (SCRIPT, "-PlumaGradleReport=", ":lumaGradleModel"),
+        Export::Processors => (
+            include_str!("../../../../script/java-source-sets.gradle"),
+            "-PlumaProcessingReport=",
+            ":lumaJavaSourceSets",
+        ),
+    };
+    build.recheck(scope)?;
+    let temporary = private_directory()?;
+    let directory = temporary.path().canonicalize()?;
+    let script = directory.join("model.gradle");
+    let output = directory.join("report.json");
+    fs::File::create_new(&script)?.write_all(source.as_bytes())?;
+    let mut command = command(
+        scope,
+        &build.root,
+        &build.executable,
+        &build.origin.selection,
+    )?;
+    let mut property = std::ffi::OsString::from(property);
+    property.push(&output);
+    command.arg("-I").arg(script).arg(property).arg(task);
+    execute(command, true, cancelled, executor).await?;
+    let missing = i18n::t(
+        "Gradle returned no usable project model. Check the distribution version and build plugins.",
+    );
+    check_file(&output).ok().context(missing)?;
+    let file = fs::File::open(&output).ok().context(missing)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= REPORT_LIMIT as u64,
+        "{missing}"
+    );
+    let mut bytes = Vec::new();
+    file.take(REPORT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= REPORT_LIMIT, "{missing}");
+    Ok(bytes)
+}
+
+pub(super) async fn import(
+    scope: Scope,
+    build: GradleImport,
+    cancelled: Receiver<()>,
+    executor: BackgroundExecutor,
+) -> Result<GradleProject> {
+    let bytes = export(&scope, &build, Export::Project, cancelled, executor).await?;
+    let report = Report::parse(&bytes, &build.root)?;
+    build.finish(scope.tree, report, Some(&scope))
+}
+
+pub(super) async fn run(
+    scope: Scope,
+    model: &GradleProject,
+    task: String,
+    cancelled: Receiver<()>,
+    executor: BackgroundExecutor,
+) -> Result<()> {
+    model
+        .origin
+        .recheck(&scope, &model.root, &model.executable)?;
+    // Gradle accepts abbreviated selectors. An exact match at import is not
+    // enough if a plugin registers different tasks on the next invocation.
+    let temporary = private_directory()?;
+    let script = temporary.path().join("selection.gradle");
+    fs::File::create_new(&script)?.write_all(
+        br#"if (gradle.parent == null) {
+    gradle.projectsEvaluated {
+        def requested = gradle.startParameter.taskNames
+        if (requested.size() != 1) throw new GradleException('Expected one Gradle task')
+        def task = requested.first()
+        int separator = task.lastIndexOf(':')
+        def owner = gradle.rootProject.findProject(task.substring(0, separator) ?: ':')
+        if (owner == null || !owner.tasks.names.contains(task.substring(separator + 1))) {
+            throw new GradleException('Task no longer registered')
+        }
+    }
+}"#,
+    )?;
+    let mut command = command(
+        &scope,
+        &model.root,
+        &model.executable,
+        &model.origin.selection,
+    )?;
+    command.arg("-I").arg(script).arg(task);
+    execute(command, false, cancelled, executor).await
+}

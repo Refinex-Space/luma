@@ -1,0 +1,211 @@
+{
+  "plain": {
+    "projects": ["file:/project/","file:/sandbox/workspace/jdt.ls-java-project/"],
+    "all": ["file:/project/","file:/sandbox/workspace/jdt.ls-java-project/"],
+    "sourcePaths": {"data":[{"path":"/project/src/java","projectName":"complete_c28b9dcc"}],"status":true},
+    "entries": {
+      "file:/project/": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [{"kind":3,"path":"/project/src/java","attributes":{}}],
+        "org.eclipse.jdt.core.compiler.codegen.targetPlatform": "25",
+        "org.eclipse.jdt.core.compiler.source": "25",
+        "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature","org.eclipse.jdt.ls.unmanagedFolderNature"],
+        "org.eclipse.jdt.ls.core.outputPath": "/sandbox/workspace/complete_c28b9dcc/bin",
+        "org.eclipse.jdt.ls.core.vm.location": "/sdk/25",
+        "org.eclipse.jdt.core.compiler.compliance": "25"
+      },
+      "file:/sandbox/workspace/jdt.ls-java-project/": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [{"kind":3,"path":"/sandbox/workspace/jdt.ls-java-project/src","attributes":{}}],
+        "org.eclipse.jdt.core.compiler.codegen.targetPlatform": "25",
+        "org.eclipse.jdt.core.compiler.source": "25",
+        "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature"],
+        "org.eclipse.jdt.ls.core.outputPath": "/sandbox/workspace/jdt.ls-java-project/bin",
+        "org.eclipse.jdt.ls.core.vm.location": "/sdk/25",
+        "org.eclipse.jdt.core.compiler.compliance": "25"
+      }
+    }
+  },
+  "eclipse": {
+    "projects": ["file:/project/"],
+    "all": ["file:/project/"],
+    "sourcePaths": {"data":[{"path":"/project/src/java","projectName":"demo-eclipse"}],"status":true},
+    "entries": {
+      "file:/project/": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [{"kind":3,"path":"/project/src/java","attributes":{}},{"kind":1,"path":"/project/classes.jar","attributes":{}}],
+        "org.eclipse.jdt.core.compiler.codegen.targetPlatform": "25",
+        "org.eclipse.jdt.core.compiler.source": "25",
+        "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature"],
+        "org.eclipse.jdt.ls.core.outputPath": "/project/out",
+        "org.eclipse.jdt.ls.core.vm.location": "/sdk/25",
+        "org.eclipse.jdt.core.compiler.compliance": "25"
+      }
+    },
+    "attachment": {"attributes":{"jarPath":"/project/classes.jar","sourceAttachmentPath":"/demo-eclipse/sources.jar","canEditEncoding":true}},
+    "classUri": "jdt://contents/classes.jar/org.apache.commons.collections4/Factory.java?=demo-eclipse/classes.jar%3Corg.apache.commons.collections4%28Factory.class"
+  },
+  "maven": {
+    "projects": ["file:/project/library/","file:/project/application/"],
+    "all": ["file:/project/","file:/project/library/","file:/project/application/"],
+    "sourcePaths": {
+      "data": [
+        {"path":"/project/library/src/main/java","projectName":"library-complete"},
+        {"path":"/project/library/src/main/resources","projectName":"library-complete"},
+        {"path":"/project/library/src/test/java","projectName":"library-complete"},
+        {"path":"/project/library/src/test/resources","projectName":"library-complete"},
+        {"path":"/project/library/target/generated-sources/annotations","projectName":"library-complete"},
+        {"path":"/project/library/target/generated-test-sources/test-annotations","projectName":"library-complete"},
+        {"path":"/project/application/src/main/java","projectName":"multi-module-application-complete"},
+        {"path":"/project/application/src/main/resources","projectName":"multi-module-application-complete"},
+        {"path":"/project/application/src/test/java","projectName":"multi-module-application-complete"},
+        {"path":"/project/application/src/test/resources","projectName":"multi-module-application-complete"},
+        {"path":"/project/application/target/generated-sources/annotations","projectName":"multi-module-application-complete"},
+        {"path":"/project/application/target/generated-test-sources/test-annotations","projectName":"multi-module-application-complete"}
+      ],
+      "status": true
+    },
+    "entries": {
+      "file:/project/library/": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [
+          {"kind":3,"path":"/project/library/src/main/java","output":"/project/library/target/classes","attributes":{"maven.pomderived":"true","optional":"true"}},
+          {"kind":3,"path":"/project/library/src/main/resources","output":"/project/library/target/classes","attributes":{"maven.pomderived":"true","optional":"true"}},
+          {"kind":3,"path":"/project/library/src/test/java","output":"/project/library/target/test-classes","attributes":{"maven.pomderived":"true","test":"true","optional":"true"}},
+          {"kind":3,"path":"/project/library/src/test/resources","output":"/project/library/target/test-classes","attributes":{"maven.pomderived":"true","test":"true","optional":"true"}},
+          {"kind":3,"path":"/project/library/target/generated-sources/annotations","attributes":{"maven.pomderived":"true","ignore_optional_problems":"true","m2e-apt":"true","optional":"true"}},
+          {
+            "kind": 3,
+            "path": "/project/library/target/generated-test-sources/test-annotations",
+            "output": "/project/library/target/test-classes",
+            "attributes": {"maven.pomderived":"true","test":"true","ignore_optional_problems":"true","m2e-apt":"true","optional":"true"}
+          },
+          {
+            "kind": 1,
+            "path": "/sandbox/home/.m2/repository/org/springframework/spring-core/5.3.21/spring-core-5.3.21.jar",
+            "attributes": {"maven.artifactId":"spring-core","maven.pomderived":"true","maven.scope":"compile","maven.version":"5.3.21","maven.groupId":"org.springframework"}
+          }
+        ],
+        "org.eclipse.jdt.core.compiler.codegen.targetPlatform": "1.8",
+        "org.eclipse.jdt.core.compiler.source": "1.8",
+        "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature","org.eclipse.m2e.core.maven2Nature"],
+        "org.eclipse.jdt.ls.core.outputPath": "/project/library/target/classes",
+        "org.eclipse.jdt.ls.core.vm.location": "/sdk/8",
+        "org.eclipse.jdt.core.compiler.compliance": "1.8"
+      },
+      "file:/project/application/": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [
+          {"kind":3,"path":"/project/application/src/main/java","output":"/project/application/target/classes","attributes":{"maven.pomderived":"true","optional":"true"}},
+          {"kind":3,"path":"/project/application/src/main/resources","output":"/project/application/target/classes","attributes":{"maven.pomderived":"true","optional":"true"}},
+          {"kind":3,"path":"/project/application/src/test/java","output":"/project/application/target/test-classes","attributes":{"maven.pomderived":"true","test":"true","optional":"true"}},
+          {"kind":3,"path":"/project/application/src/test/resources","output":"/project/application/target/test-classes","attributes":{"maven.pomderived":"true","test":"true","optional":"true"}},
+          {"kind":3,"path":"/project/application/target/generated-sources/annotations","attributes":{"maven.pomderived":"true","ignore_optional_problems":"true","m2e-apt":"true","optional":"true"}},
+          {
+            "kind": 3,
+            "path": "/project/application/target/generated-test-sources/test-annotations",
+            "output": "/project/application/target/test-classes",
+            "attributes": {"maven.pomderived":"true","test":"true","ignore_optional_problems":"true","m2e-apt":"true","optional":"true"}
+          },
+          {
+            "kind": 2,
+            "path": "/library-complete",
+            "attributes": {"without_test_code":"true","maven.artifactId":"library-complete","maven.pomderived":"true","maven.scope":"compile","maven.version":"0.0.1-SNAPSHOT","maven.groupId":"com.example"}
+          },
+          {
+            "kind": 1,
+            "path": "/sandbox/home/.m2/repository/org/springframework/spring-core/5.3.21/spring-core-5.3.21.jar",
+            "attributes": {"maven.artifactId":"spring-core","maven.pomderived":"true","maven.scope":"compile","maven.version":"5.3.21","maven.groupId":"org.springframework"}
+          }
+        ],
+        "org.eclipse.jdt.core.compiler.codegen.targetPlatform": "1.8",
+        "org.eclipse.jdt.core.compiler.source": "1.8",
+        "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature","org.eclipse.m2e.core.maven2Nature"],
+        "org.eclipse.jdt.ls.core.outputPath": "/project/application/target/classes",
+        "org.eclipse.jdt.ls.core.vm.location": "/sdk/8",
+        "org.eclipse.jdt.core.compiler.compliance": "1.8"
+      }
+    }
+  },
+  "gradle": {
+    "projects": ["file:/project/app/","file:/project/library/"],
+    "all": ["file:/project/app/","file:/project/library/","file:/project/"],
+    "sourcePaths": {
+      "data": [
+        {"path":"/project/app/src/main/java","projectName":"consumer"},
+        {"path":"/project/app/assets/extra","projectName":"consumer"},
+        {"path":"/project/app/build/generated/sources/demo/main","projectName":"consumer"},
+        {"path":"/project/app/src/main/resources","projectName":"consumer"},
+        {"path":"/project/app/src/test/java","projectName":"consumer"},
+        {"path":"/project/app/assets/tests","projectName":"consumer"},
+        {"path":"/project/app/code/tests","projectName":"consumer"},
+        {"path":"/project/app/src/test/resources","projectName":"consumer"},
+        {"path":"/project/app/new/refresh","projectName":"consumer"},
+        {"path":"/project/library/src/main/java","projectName":"core-lib"},
+        {"path":"/project/library/src/main/resources","projectName":"core-lib"},
+        {"path":"/project/library/src/test/java","projectName":"core-lib"},
+        {"path":"/project/library/src/test/resources","projectName":"core-lib"}
+      ],
+      "status": true
+    },
+    "entries": {
+      "file:/project/app/": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [
+          {"kind":3,"path":"/project/app/src/main/java","output":"/project/app/bin/main","attributes":{"gradle_scope":"main","gradle_used_by_scope":"main,test"}},
+          {"kind":3,"path":"/project/app/assets/extra","output":"/project/app/bin/main","attributes":{"gradle_scope":"main","gradle_used_by_scope":"main,test"}},
+          {"kind":3,"path":"/project/app/build/generated/sources/demo/main","output":"/project/app/bin/main","attributes":{"gradle_scope":"main","gradle_used_by_scope":"main,test"}},
+          {"kind":3,"path":"/project/app/src/main/resources","output":"/project/app/bin/main","attributes":{"gradle_scope":"main","gradle_used_by_scope":"main,test"}},
+          {"kind":3,"path":"/project/app/src/test/java","output":"/project/app/bin/test","attributes":{"test":"true","gradle_scope":"test","gradle_used_by_scope":"test"}},
+          {"kind":3,"path":"/project/app/assets/tests","output":"/project/app/bin/test","attributes":{"test":"true","gradle_scope":"test","gradle_used_by_scope":"test"}},
+          {"kind":3,"path":"/project/app/code/tests","output":"/project/app/bin/test","attributes":{"test":"true","gradle_scope":"test","gradle_used_by_scope":"test"}},
+          {"kind":3,"path":"/project/app/src/test/resources","output":"/project/app/bin/test","attributes":{"test":"true","gradle_scope":"test","gradle_used_by_scope":"test"}},
+          {"kind":3,"path":"/project/app/new/refresh","output":"/project/app/bin/main","attributes":{"gradle_scope":"main","gradle_used_by_scope":"main,test"}},
+          {"kind":2,"path":"/core-lib","attributes":{"without_test_code":"true"}}
+        ],
+        "org.eclipse.jdt.core.compiler.codegen.targetPlatform": "25",
+        "org.eclipse.jdt.core.compiler.source": "25",
+        "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature","org.eclipse.buildship.core.gradleprojectnature"],
+        "org.eclipse.jdt.ls.core.outputPath": "/project/app/bin/default",
+        "org.eclipse.jdt.ls.core.vm.location": "/sdk/25",
+        "org.eclipse.jdt.core.compiler.compliance": "25"
+      },
+      "file:/project/library/": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [
+          {"kind":3,"path":"/project/library/src/main/java","output":"/project/library/bin/main","attributes":{"gradle_scope":"main","gradle_used_by_scope":"main,test"}},
+          {"kind":3,"path":"/project/library/src/main/resources","output":"/project/library/bin/main","attributes":{"gradle_scope":"main","gradle_used_by_scope":"main,test"}},
+          {"kind":3,"path":"/project/library/src/test/java","output":"/project/library/bin/test","attributes":{"test":"true","gradle_scope":"test","gradle_used_by_scope":"test"}},
+          {"kind":3,"path":"/project/library/src/test/resources","output":"/project/library/bin/test","attributes":{"test":"true","gradle_scope":"test","gradle_used_by_scope":"test"}}
+        ],
+        "org.eclipse.jdt.core.compiler.codegen.targetPlatform": "17",
+        "org.eclipse.jdt.core.compiler.source": "17",
+        "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature","org.eclipse.buildship.core.gradleprojectnature"],
+        "org.eclipse.jdt.ls.core.outputPath": "/project/library/bin/default",
+        "org.eclipse.jdt.ls.core.vm.location": "/sdk/17",
+        "org.eclipse.jdt.core.compiler.compliance": "17"
+      }
+    },
+    "sourceSets": [
+      {"directory":"/project","parent":null,"roots":[]},
+      {
+        "directory": "/project/app",
+        "parent": "/project",
+        "roots": [
+          {"path":"/project/app/src/main/java","kind":"Source","sourceSet":"main","test":false},
+          {"path":"/project/app/new/refresh","kind":"Source","sourceSet":"main","test":false},
+          {"path":"/project/app/build/generated/sources/demo/main","kind":"Source","sourceSet":"main","test":false},
+          {"path":"/project/app/src/main/resources","kind":"Resource","sourceSet":"main","test":false},
+          {"path":"/project/app/assets/extra","kind":"Resource","sourceSet":"main","test":false},
+          {"path":"/project/app/src/test/java","kind":"Source","sourceSet":"test","test":true},
+          {"path":"/project/app/code/tests","kind":"Source","sourceSet":"test","test":true},
+          {"path":"/project/app/src/test/resources","kind":"Resource","sourceSet":"test","test":true},
+          {"path":"/project/app/assets/tests","kind":"Resource","sourceSet":"test","test":true}
+        ]
+      },
+      {
+        "directory": "/project/library",
+        "parent": "/project",
+        "roots": [
+          {"path":"/project/library/src/main/java","kind":"Source","sourceSet":"main","test":false},
+          {"path":"/project/library/src/main/resources","kind":"Resource","sourceSet":"main","test":false},
+          {"path":"/project/library/src/test/java","kind":"Source","sourceSet":"test","test":true},
+          {"path":"/project/library/src/test/resources","kind":"Resource","sourceSet":"test","test":true}
+        ]
+      }
+    ]
+  }
+}

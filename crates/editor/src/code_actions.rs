@@ -275,6 +275,30 @@ impl Editor {
                     return Some(Task::ready(Ok(())));
                 }
 
+                if provider.id().as_ref() == "project"
+                    && let Some(project) = self.project.clone()
+                    && project.read(cx).is_java_refactoring(&action, cx)
+                {
+                    let invocation = project::java_refactoring::Invocation::Action {
+                        title: action.lsp_action.title().to_owned(),
+                        kind: action
+                            .lsp_action
+                            .action_kind()
+                            .map(|kind| kind.as_str().to_owned())
+                            .unwrap_or_default(),
+                    };
+                    let request = project.update(cx, |project, cx| {
+                        project.java_refactor(
+                            buffer,
+                            action.range,
+                            Some(action.server_id),
+                            invocation,
+                            cx,
+                        )
+                    });
+                    java_refactoring::show(workspace, project, request, window, cx);
+                    return Some(Task::ready(Ok(())));
+                }
                 let apply_code_action =
                     provider.apply_code_action(buffer, action, true, window, cx);
                 let workspace = workspace.downgrade();

@@ -94,8 +94,7 @@ pub struct AcpConnection {
     auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
     agent_capabilities: acp::AgentCapabilities,
-    /// Whether Zed advertised the subagents capability on this connection.
-    accepts_subagent_updates: bool,
+    client_capabilities: acp::ClientCapabilities,
     request_elicitations: Entity<ElicitationStore>,
     defaults: AcpConnectionDefaults,
     _child: Option<transport::OwnedChild>,
@@ -515,6 +514,19 @@ fn client_builder(
         )
         // --- Notification handlers (agent→client) ---
         .on_receive_notification(
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |message: agent_client_protocol::UntypedMessage, connection| {
+                    Ok(super::prompt_suggestions::route(
+                        message,
+                        connection,
+                        &dispatch_sender,
+                    ))
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
             on_notification!(handle_auth_status_update),
             agent_client_protocol::on_receive_notification!(),
         )
@@ -528,7 +540,11 @@ fn client_builder(
         )
 }
 
-fn client_capabilities_for_agent(agent_id: &AgentId, acp_beta: bool) -> acp::ClientCapabilities {
+fn client_capabilities_for_agent(
+    agent_id: &AgentId,
+    acp_beta: bool,
+    prompt_suggestions: bool,
+) -> acp::ClientCapabilities {
     let mut meta = acp::Meta::from_iter([
         ("terminal_output".into(), true.into()),
         ("terminal-auth".into(), true.into()),
@@ -545,6 +561,7 @@ fn client_capabilities_for_agent(agent_id: &AgentId, acp_beta: bool) -> acp::Cli
         )
         .compaction(acp::CompactionCapabilities::new())
         .notices(acp::NoticeCapabilities::new())
+        .prompt_suggestions(prompt_suggestions.then(acp::PromptSuggestionsCapabilities::new))
         .cursors(acp_beta.then(acp::SessionCursorsCapabilities::new));
 
     acp::ClientCapabilities::new()
@@ -621,6 +638,7 @@ impl AcpConnection {
         let client_capabilities = client_capabilities_for_agent(
             &agent_id,
             cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()),
+            cx.update(|cx| acp_thread::acp_prompt_suggestions_enabled(agent_id.as_ref(), cx)),
         );
 
         let accepts_subagent_updates = client_capabilities.subagents.is_some();
@@ -681,7 +699,7 @@ impl AcpConnection {
         let initialize_response = connection
             .send_request(
                 acp::InitializeRequest::new(ProtocolVersion::V1)
-                    .client_capabilities(client_capabilities)
+                    .client_capabilities(client_capabilities.clone())
                     .client_info(
                         acp::Implementation::new("zed", version)
                             .title(release_channel.map(ToOwned::to_owned)),
@@ -785,7 +803,7 @@ impl AcpConnection {
             sessions,
             pending_sessions: RefCell::new(HashMap::default()),
             agent_capabilities: response.agent_capabilities,
-            accepts_subagent_updates,
+            client_capabilities,
             request_elicitations,
             defaults,
             session_list,
@@ -812,7 +830,7 @@ impl AcpConnection {
         connection: ConnectionTo<Agent>,
         sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
         agent_capabilities: acp::AgentCapabilities,
-        accepts_subagent_updates: bool,
+        client_capabilities: acp::ClientCapabilities,
         request_elicitations: Entity<ElicitationStore>,
         agent_server_store: WeakEntity<AgentServerStore>,
         io_task: Task<()>,
@@ -835,7 +853,7 @@ impl AcpConnection {
             auth_status: None,
             agent_server_store,
             agent_capabilities,
-            accepts_subagent_updates,
+            client_capabilities,
             request_elicitations,
             defaults,
             _child: None,
@@ -1421,6 +1439,19 @@ fn meta_terminal_auth_task(
 }
 
 impl AgentConnection for AcpConnection {
+    fn prediction_mode(&self, _id: &acp_v2::SessionId) -> acp_thread::PredictionMode {
+        if self
+            .client_capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.prompt_suggestions.is_some())
+        {
+            acp_thread::PredictionMode::Acp
+        } else {
+            acp_thread::PredictionMode::AcpUnnegotiated
+        }
+    }
+
     fn agent_id(&self) -> AgentId {
         self.id.clone()
     }
@@ -1677,7 +1708,7 @@ impl AgentConnection for AcpConnection {
     }
 
     fn announces_subagents(&self) -> bool {
-        self.accepts_subagent_updates
+        self.client_capabilities.subagents.is_some()
     }
 
     fn supports_resume_session(&self) -> bool {
@@ -1817,7 +1848,7 @@ impl AgentConnection for AcpConnection {
         Some(self.auth_status.as_ref()?.receiver())
     }
 
-    fn quota_status(&self, cx: &App) -> Option<Task<Result<Vec<String>>>> {
+    fn quota_status(&self, cx: &App) -> Option<Task<Result<acp_thread::AgentQuotaStatus>>> {
         self.agent_capabilities.quota.as_ref()?;
         // Both protocol versions use the same quota wire schema. Keep v1 transport
         // and capability negotiation, and share the typed decoder with v2.
@@ -2620,7 +2651,7 @@ pub mod test_support {
                 client_conn,
                 sessions,
                 agent_capabilities,
-                false,
+                acp::ClientCapabilities::new(),
                 request_elicitations,
                 agent_server_store,
                 client_io_task,
@@ -5731,7 +5762,7 @@ mod tests {
 
     #[test]
     fn client_capabilities_include_elicitation() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false, false);
         let elicitation = capabilities
             .elicitation
             .expect("elicitation should always be advertised");
@@ -5745,6 +5776,7 @@ mod tests {
         for agent_id in ["codex-acp", CURSOR_ID] {
             let capabilities = serde_json::to_value(client_capabilities_for_agent(
                 &AgentId::new(agent_id),
+                false,
                 false,
             ))
             .expect("capabilities serialize");
@@ -6057,7 +6089,7 @@ mod tests {
 
     #[test]
     fn cursor_client_capabilities_include_parameterized_model_picker_meta() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new(CURSOR_ID), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new(CURSOR_ID), false, false);
         let meta = capabilities
             .meta
             .expect("expected client capabilities meta");
@@ -6072,7 +6104,7 @@ mod tests {
 
     #[test]
     fn non_cursor_client_capabilities_do_not_include_parameterized_model_picker_meta() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false, false);
         let meta = capabilities
             .meta
             .expect("expected client capabilities meta");
@@ -6082,7 +6114,7 @@ mod tests {
 
     #[test]
     fn client_capabilities_include_boolean_config_options() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false, false);
 
         assert!(
             capabilities
@@ -6095,7 +6127,7 @@ mod tests {
 
     #[test]
     fn client_capabilities_include_compaction_and_notices() {
-        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false);
+        let capabilities = client_capabilities_for_agent(&AgentId::new("codex-acp"), false, false);
         let capabilities =
             serde_json::to_value(capabilities).expect("client capabilities should serialize");
         let session = capabilities
@@ -7540,7 +7572,7 @@ mod tests {
                 client_conn,
                 sessions,
                 acp::AgentCapabilities::default(),
-                false,
+                acp::ClientCapabilities::new(),
                 request_elicitations,
                 WeakEntity::new_invalid(),
                 client_io_task,
@@ -8088,8 +8120,10 @@ exit 7
         Task<anyhow::Result<()>>,
     ) {
         cx.update(|cx| {
-            let store = settings::SettingsStore::test(cx);
-            cx.set_global(store);
+            if !cx.has_global::<settings::SettingsStore>() {
+                let store = settings::SettingsStore::test(cx);
+                cx.set_global(store);
+            }
         });
 
         let fs = fs::FakeFs::new(cx.executor());
@@ -8292,12 +8326,16 @@ exit 7
             .await
             .expect("failed to receive ACP connection handle");
 
+        let client_capabilities = client_capabilities_for_agent(
+            &AgentId::new("test"),
+            false,
+            cx.read(|cx| acp_thread::acp_prompt_suggestions_enabled("test", cx)),
+        )
+        .subagents(accepts_subagent_updates.then(acp::SubagentCapabilities::new));
         let response = client_conn
             .send_request(
-                acp::InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
-                    client_capabilities_for_agent(&AgentId::new("fake-agent"), false)
-                        .subagents(accepts_subagent_updates.then(acp::SubagentCapabilities::new)),
-                ),
+                acp::InitializeRequest::new(ProtocolVersion::V1)
+                    .client_capabilities(client_capabilities.clone()),
             )
             .block_task()
             .await
@@ -8337,7 +8375,7 @@ exit 7
                 client_conn,
                 sessions,
                 agent_capabilities,
-                accepts_subagent_updates,
+                client_capabilities,
                 request_elicitations,
                 agent_server_store,
                 client_io_task,
@@ -8375,6 +8413,95 @@ exit 7
             }
         }
         panic!("SDK dispatch did not drain within bounded ticks");
+    }
+
+    #[gpui::test]
+    async fn v1_prompt_suggestions_replace_and_withdraw_only_for_live_owners(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for advertised in [false, true] {
+            init_settings_test(cx);
+            if advertised {
+                cx.update(|cx| prompt_suggestions::set_enabled(true, cx));
+            }
+            let (agent_sender, agent_receiver) = futures::channel::oneshot::channel();
+            let (connection, project, _, _, _, _, _keep_agent_alive) =
+                connect_fake_agent_with_handle(None, Some(agent_sender), cx).await;
+            let agent = agent_receiver.await.expect("fake agent handle");
+            let capabilities =
+                serde_json::to_value(&connection.client_capabilities).expect("capabilities");
+            assert_eq!(
+                capabilities.pointer("/session/promptSuggestions").cloned(),
+                advertised.then(|| serde_json::json!({}))
+            );
+            cx.update(|cx| prompt_suggestions::set_enabled(true, cx));
+            let thread = cx
+                .update(|cx| {
+                    connection.clone().new_session(
+                        project,
+                        PathList::new(&[std::path::Path::new("/a")]),
+                        cx,
+                    )
+                })
+                .await
+                .expect("new session");
+            let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+            let (_subscription, updates) = prompt_suggestions::observe(&thread, cx);
+            let send = |text: Option<&str>| {
+                let suggestions = text
+                    .into_iter()
+                    .map(|text| acp::PromptSuggestion::new(vec![text.to_owned().into()]))
+                    .collect();
+                agent
+                    .send_notification(acp::SessionNotification::new(
+                        acp::SessionId::new(session_id.0.clone()),
+                        acp::SessionUpdate::PromptSuggestionsUpdate(
+                            acp::PromptSuggestionsUpdate::new(suggestions),
+                        ),
+                    ))
+                    .expect("send suggestions");
+            };
+            send(Some("No local submission"));
+            cx.run_until_parked();
+            assert!(updates.is_empty());
+            let submission = thread.update(cx, |thread, cx| thread.send(vec!["Start".into()], cx));
+            let id = submission.id;
+            submission.await.expect("completed prompt");
+            let history = thread.read_with(cx, |thread, cx| thread.to_markdown(cx));
+
+            let replay = Rc::new(RefCell::new(SessionReplay::default()));
+            connection
+                .sessions
+                .borrow_mut()
+                .get_mut(&session_id)
+                .expect("registered session")
+                .replay = Some(replay.clone());
+            send(Some("Historical"));
+            cx.run_until_parked();
+            assert!(updates.is_empty());
+            replay.borrow_mut().finished = true;
+            send(Some("First"));
+            send(Some("Replacement"));
+            send(None);
+            cx.run_until_parked();
+            if advertised {
+                for expected in [Some("First"), Some("Replacement"), None] {
+                    assert_eq!(
+                        updates.try_recv().expect("live offer"),
+                        (id, expected.map(str::to_owned))
+                    );
+                }
+            }
+            assert!(updates.is_empty());
+            cx.update(|cx| prompt_suggestions::set_enabled(false, cx));
+            send(Some("Disabled"));
+            cx.run_until_parked();
+            assert!(updates.is_empty());
+            assert_eq!(
+                thread.read_with(cx, |thread, cx| thread.to_markdown(cx)),
+                history
+            );
+        }
     }
 
     #[gpui::test]
@@ -9743,6 +9870,66 @@ exit 7
         reloaded_thread.read_with(cx, |thread, _| assert!(thread.notices().is_empty()));
     }
 
+    #[gpui::test]
+    async fn v1_codex_replay_restores_only_legacy_attachment_chunks(cx: &mut gpui::TestAppContext) {
+        let (mut connection, project, _, _, updates, _, _keep_agent_alive) =
+            connect_fake_agent(None, cx).await;
+        let client = Rc::get_mut(&mut connection).expect("unique test connection");
+        client.id = AgentId::new(crate::CODEX_ID);
+        client.agent_version = Some("2.16.0".into());
+
+        let data = acp_thread::create_test_png_base64(3, 2, [20, 40, 80, 255]);
+        let link = format!("[@image](data:image/png;base64,{data})");
+        let prompt = format!(" 这是谁？\n`{link}`\n![image](data:image/png;base64,{data})");
+        *updates.lock().expect("replay updates") = [
+            "Before ".to_string(),
+            link,
+            prompt.clone(),
+            "[@image](data:image/png;base64,AA==)".into(),
+            "[@image](https://example.invalid/image.png)".into(),
+        ]
+        .into_iter()
+        .map(|text| {
+            acp::SessionUpdate::UserMessageChunk(
+                acp::ContentChunk::new(text.into()).message_id("history"),
+            )
+        })
+        .collect();
+        let thread = cx
+            .update(|cx| {
+                connection.load_session(
+                    "saved".into(),
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .expect("load history");
+        thread.read_with(cx, |thread, _| {
+            let [acp_thread::AgentThreadEntry::UserMessage(message)] = thread.entries() else {
+                panic!("one user message");
+            };
+            assert_eq!(
+                message.content.source_blocks(),
+                &[
+                    "Before ".into(),
+                    acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(data, "image/png")),
+                    prompt.into(),
+                    "[@image](data:image/png;base64,AA==)".into(),
+                    "[@image](https://example.invalid/image.png)".into(),
+                ]
+            );
+            assert!(
+                message
+                    .content
+                    .blocks()
+                    .any(|block| block.image().is_some())
+            );
+        });
+    }
+
     // Regression test: per the ACP spec, an agent replays the entire conversation
     // history as `session/update` notifications *before* responding to the
     // `session/load` request. These notifications must be applied to the
@@ -10882,7 +11069,7 @@ fn handle_session_notification(
 ) {
     let session_id = acp_v2::SessionId::new(notification.session_id.0);
     // Extract everything we need from the session while briefly borrowing.
-    let (thread, session_modes, config_opts_data) = {
+    let (thread, session_modes, config_opts_data, replaying) = {
         let sessions = ctx.sessions.borrow();
         let Some(session) = sessions.get(&session_id) else {
             log::warn!(
@@ -10891,8 +11078,9 @@ fn handle_session_notification(
             );
             return;
         };
+        let replaying = session.is_replaying(&session_id);
         if session.subagent_root.is_some()
-            && session.is_replaying(&session_id)
+            && replaying
             && matches!(
                 notification.update,
                 acp::SessionUpdate::ConfigOptionUpdate(_)
@@ -10907,6 +11095,7 @@ fn handle_session_notification(
                 .config_options
                 .as_ref()
                 .map(|opts| (opts.config_options.clone(), opts.tx.clone())),
+            replaying,
         )
     };
     // Borrow is dropped here.
@@ -11010,7 +11199,22 @@ fn handle_session_notification(
     // Forward the update to the acp_thread as usual.
     if let Err(err) = thread
         .update(cx, |thread, cx| {
-            thread.handle_session_update(notification.update.clone(), cx)
+            let mut update = notification.update.clone();
+            if replaying
+                && let acp::SessionUpdate::UserMessageChunk(chunk) = &mut update
+                && chunk.message_id.is_some()
+                && let acp::ContentBlock::Text(text) = &chunk.content
+                && text.annotations.is_none()
+                && text.meta.is_none()
+                && let Some(image) =
+                    super::legacy_codex_replay_image(thread.connection().as_ref(), &text.text)
+            {
+                chunk.content = acp::ContentBlock::Image(acp::ImageContent::new(
+                    image.data,
+                    image.mime_type.0.to_string(),
+                ));
+            }
+            thread.handle_session_update(update, cx)
         })
         .flatten_acp()
     {

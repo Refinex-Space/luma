@@ -1,3 +1,4 @@
+mod java;
 use super::{Issue, QualityService, Recheck, Scope, agent::Intent};
 use editor::{Editor, EditorEvent};
 use gpui::{
@@ -29,15 +30,19 @@ pub(super) fn register(
     workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
         workspace.toggle_panel_focus::<QualityPanel>(window, cx);
     });
+    java::register(workspace);
     let panel = cx.new(|cx: &mut Context<QualityPanel>| {
         cx.observe(&service, |this, _, cx| {
-            if this.active {
+            if this.active && this.java.enabled {
+                this.refresh_java_view(cx);
+            } else if this.active {
                 this.rebuild(cx);
             }
             cx.notify();
         })
         .detach();
         QualityPanel {
+            java: java::View::default(),
             service,
             focus: cx.focus_handle(),
             active: false,
@@ -141,6 +146,7 @@ struct Row {
 }
 
 struct QualityPanel {
+    java: java::View,
     service: Entity<QualityService>,
     focus: FocusHandle,
     active: bool,
@@ -176,6 +182,10 @@ impl QualityPanel {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        if self.java.enabled {
+            self.rebuild_java(cx);
+            return;
+        }
         let service = self.service.read(cx);
         let mut results = Results::default();
         for (path, file) in &service.results {
@@ -284,6 +294,10 @@ impl QualityPanel {
             return;
         }
         let key = event.keystroke.key.as_str();
+        if self.java.enabled {
+            self.java_key(key, window, cx);
+            return;
+        }
         if key == "escape" {
             self.details = false;
             window.focus(&self.focus, cx);
@@ -487,7 +501,7 @@ impl QualityPanel {
     }
 
     fn toolbar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
-        let running = self.service.read(cx).running;
+        let running = self.service.read(cx).running || self.service.read(cx).discovery.is_some();
         h_flex()
             .flex_shrink_0()
             .w_full()
@@ -538,6 +552,18 @@ impl QualityPanel {
                 } else {
                     bar.child(self.filter_bar(false, cx))
                 }
+            })
+            .when(self.has_java(cx), |bar| {
+                bar.child(
+                    Button::new("java-inspections", "Java")
+                        .label_size(LabelSize::Small)
+                        .tab_index(0_isize)
+                        .aria_label(ui::t("Java Inspections"))
+                        .tooltip(Tooltip::text(ui::t("Java Inspections")))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.show_java(true, window, cx)),
+                        ),
+                )
             })
             .when(!running, |bar| bar.child(self.scan_menu()))
             .when(running, |bar| {
@@ -1136,6 +1162,9 @@ impl QualityPanel {
     }
 
     fn content(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        if self.java.enabled {
+            return self.java_content(compact, cx);
+        }
         let service = self.service.read(cx);
         let status = service.status.clone();
         let failed = !service.running && service.last_error.is_some();
@@ -1193,7 +1222,8 @@ impl QualityPanel {
         }
         v_flex()
             .size_full()
-            .bg(cx.theme().colors().panel_background)
+            .bg(Workspace::agent_surface_background(&service.workspace, cx)
+                .unwrap_or(cx.theme().colors().panel_background))
             .child(self.toolbar(compact, cx))
             .when(compact, |this| this.child(self.filter_bar(true, cx)))
             .children(self.fix_status(cx))
@@ -1226,7 +1256,7 @@ impl QualityPanel {
     }
 }
 
-fn disabled_rules(cx: &App) -> impl Iterator<Item = &str> {
+pub(super) fn disabled_rules(cx: &App) -> impl Iterator<Item = &str> {
     cx.global::<SettingsStore>()
         .get_content_for_file(SettingsFile::User)
         .and_then(|settings| settings.project.code_quality.as_ref()?.rules.as_ref())
@@ -1236,7 +1266,7 @@ fn disabled_rules(cx: &App) -> impl Iterator<Item = &str> {
         .map(|(key, _)| key.as_str())
 }
 
-fn update_rule(settings: &mut SettingsContent, rule: String, enabled: bool) {
+pub(super) fn update_rule(settings: &mut SettingsContent, rule: String, enabled: bool) {
     settings
         .project
         .code_quality
@@ -1262,6 +1292,10 @@ impl Render for QualityPanel {
             .overflow_hidden()
             .on_action(cx.listener(
                 |this, _: &zed_actions::agent::AddSelectionToThread, window, cx| {
+                    if this.java.enabled {
+                        cx.propagate();
+                        return;
+                    }
                     if let Some(row) = this
                         .selection
                         .and_then(|index| this.results.rows.get(index))
@@ -1337,6 +1371,7 @@ impl Panel for QualityPanel {
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.active = active;
         if !active {
+            self.java.stop();
             return;
         }
         if self.search.is_none() {
@@ -1706,6 +1741,108 @@ mod tests {
             assert!(!service.agent_available(&path, cx));
             assert_eq!(cx.global::<Drafts>().0.len(), 1);
         });
+    }
+
+    #[gpui::test]
+    #[ignore = "requires an offline LUMA_TEST_QUALITY_BUNDLE and the Spring Guides fixture"]
+    async fn java_inspections_real_debounce_and_sonar_fix(cx: &mut TestAppContext) {
+        use std::path::PathBuf;
+        cx.executor().allow_parking();
+        init_agent(cx);
+        let root =
+            PathBuf::from(std::env::var_os("LUMA_TEST_SPRING_ROOT").expect("Spring fixture"));
+        let relative =
+            "application/src/main/java/com/example/multimodule/application/DemoApplication.java";
+        let path = root.join(relative);
+        let original = std::fs::read_to_string(&path).expect("Spring demo");
+        let offset = original.find("import ").expect("fixture imports");
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(&root, serde_json::json!({".git":{}})).await;
+        fs.insert_tree(path.parent().expect("package"), serde_json::json!({}))
+            .await;
+        fs.insert_file(path.clone(), original.as_bytes().to_vec())
+            .await;
+        let project = Project::test(fs, [root.as_path()], cx).await;
+        let location = project
+            .read_with(cx, |project, cx| project.find_project_path(&path, cx))
+            .expect("path");
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(location, None, true, window, cx)
+            })
+            .await
+            .expect("open")
+            .downcast::<Editor>()
+            .expect("editor");
+        let buffer = editor
+            .read_with(&*cx, |editor, cx| editor.buffer().read(cx).as_singleton())
+            .expect("buffer");
+        cx.run_until_parked();
+        let panel = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.focus_panel::<QualityPanel>(window, cx)
+            })
+            .expect("panel");
+        let service = panel.read_with(&*cx, |panel, _| panel.service.clone());
+        let start = service.read_with(&*cx, |service, _| service.sequence);
+        for part in ["import java.util.HashMap;\n"]
+            .into_iter()
+            .chain(std::iter::repeat_n(" ", 23))
+        {
+            buffer.update(cx, |buffer, cx| {
+                let start = if part == " " { buffer.len() } else { offset };
+                buffer.edit([(start..start, part)], None, cx);
+            });
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            service.read_with(&*cx, |service, _| service.sequence),
+            start
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(731));
+        cx.run_until_parked();
+        cx.condition(&service, |service, _| {
+            !service.running && service.sequence > start
+        })
+        .await;
+        let before = buffer.read_with(&*cx, |buffer, _| buffer.text());
+        service.update_in(cx, |service, window, cx| {
+            assert_eq!(service.last_error, None);
+            assert_eq!(service.sequence, start + 1);
+            assert!(service.discovery.is_none() && service.pending.is_empty());
+            let file = service.results.get(&path).expect("real Sonar report");
+            let index = file
+                .issues
+                .iter()
+                .position(|issue| issue.rule == "java:S1128" && issue.message.contains("HashMap"))
+                .expect("real unused import");
+            assert!(service.java.files.get(&path).is_some_and(|report| {
+                report
+                    .groups
+                    .iter()
+                    .flatten()
+                    .any(|evidence| evidence.rule == "java:S1128")
+            }));
+            eprintln!(
+                "24 changes, 1 native Sonar dispatch, {} reports, S1128 fix",
+                service.results.len()
+            );
+            service.apply_fix(path.clone(), index, 0, window, cx);
+        });
+        assert!(!buffer.read_with(&*cx, |buffer, _| {
+            buffer.text().contains("import java.util.HashMap;")
+        }));
+        buffer.update(cx, |buffer, cx| buffer.undo(cx).expect("undo"));
+        assert_eq!(buffer.read_with(&*cx, |buffer, _| buffer.text()), before);
+        assert_eq!(std::fs::read_to_string(&path).expect("original"), original);
+        cx.run_until_parked();
+        service.update(cx, |service, cx| service.cancel(cx));
     }
 
     #[gpui::test]

@@ -62,12 +62,37 @@ impl Project {
         }
     }
 
+    fn check_java_binding(
+        &self,
+        task: &SpawnInTerminal,
+        binding: &crate::java_runtime::JavaTaskBinding,
+        cx: &mut App,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.java_task_binding(task, cx).as_ref() == Some(binding),
+            "Java task configuration changed before launch. Try again."
+        );
+        let trusted = crate::trusted_worktrees::TrustedWorktrees::try_get_global(cx)
+            .context("Java task requires a trusted local worktree")?;
+        anyhow::ensure!(
+            trusted.update(cx, |trust, cx| trust.can_trust(
+                &self.worktree_store,
+                binding.worktree,
+                cx
+            )),
+            "Trust the project before running Java tasks"
+        );
+
+        Ok(())
+    }
+
     pub fn create_terminal_task(
         &mut self,
-        spawn_task: SpawnInTerminal,
+        mut spawn_task: SpawnInTerminal,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         let is_via_remote = self.remote_client.is_some();
+        let java_binding = self.java_task_binding(&spawn_task, cx);
 
         let path: Option<Arc<Path>> = if let Some(cwd) = &spawn_task.cwd {
             if is_via_remote {
@@ -107,9 +132,11 @@ impl Project {
         let path_style = self.path_style(cx);
         let shell_kind = ShellKind::new(&shell, path_style.is_windows());
 
-        // Prepare a task for resolving the environment
-        let env_task =
-            self.resolve_directory_environment(&shell, path.clone(), remote_client.clone(), cx);
+        // Resolving a directory environment can run a shell. For managed Java
+        // tasks this must follow both the trust and real-directory checks.
+        let env_task = java_binding.is_none().then(|| {
+            self.resolve_directory_environment(&shell, path.clone(), remote_client.clone(), cx)
+        });
 
         // Scope the toolchain lookup to the worktree the terminal is being
         // spawned in. Previously this iterated the active editor's worktree
@@ -128,11 +155,32 @@ impl Project {
             .collect();
         let toolchains = project_path_contexts
             .into_iter()
-            .filter(|_| detect_venv)
+            .filter(|_| detect_venv && java_binding.is_none())
             .map(|p| self.active_toolchain(p, LanguageName::new_static("Python"), cx))
             .collect::<Vec<_>>();
         let lang_registry = self.languages.clone();
         cx.spawn(async move |project, cx| {
+            let env_task = match (env_task, &java_binding) {
+                (Some(task), _) => task,
+                (None, Some(binding)) => {
+                    project.update(cx, |project, cx| {
+                        project.check_java_binding(&spawn_task, binding, cx)
+                    })??;
+                    let to_validate = binding.clone();
+                    cx.background_spawn(async move { to_validate.validated() })
+                        .await?;
+                    project.update(cx, |project, cx| {
+                        project.check_java_binding(&spawn_task, binding, cx)?;
+                        anyhow::Ok(project.resolve_directory_environment(
+                            &shell,
+                            path.clone(),
+                            None,
+                            cx,
+                        ))
+                    })??
+                }
+                (None, None) => anyhow::bail!("Java task lost its configuration"),
+            };
             let mut env = env_task.await.unwrap_or_default();
             env.extend(settings.env);
 
@@ -155,8 +203,23 @@ impl Project {
             .await
             .unwrap_or_default();
 
+            let java = if let Some(binding) = java_binding {
+                Some(
+                    cx.background_spawn(async move {
+                        let jdk = binding.validated()?;
+                        anyhow::Ok((binding, jdk))
+                    })
+                    .await?,
+                )
+            } else {
+                None
+            };
             let builder = project
-                .update(cx, move |_, cx| {
+                .update(cx, move |project, cx| {
+                    if let Some((binding, jdk)) = java {
+                        project.check_java_binding(&spawn_task, &binding, cx)?;
+                        binding.apply(&jdk, &mut spawn_task, &mut env)?;
+                    }
                     let format_to_run = |spawn_task: &SpawnInTerminal| {
                         format_task_for_activation(
                             spawn_task,
@@ -750,6 +813,86 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use pretty_assertions::assert_eq;
+
+    #[gpui::test]
+    async fn java_runtime_tasks_are_scoped_and_recheck_trust(cx: &mut TestAppContext) {
+        use crate::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+        use settings::{JdkSettingsContent, SettingsStore};
+        let root = Path::new(util::path!("/jdk-worktree"));
+        let other = Path::new(util::path!("/jdk-neighbor"));
+        let home = std::env::temp_dir().join("test jdk");
+        let mut config = JdkSettingsContent::default();
+        config
+            .assign(
+                root,
+                Some(&root.join("module")),
+                "module",
+                None,
+                Some(&home),
+            )
+            .expect("local binding");
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(root, serde_json::json!({"module":{}})).await;
+        fs.insert_tree(other, serde_json::json!({"module":{}}))
+            .await;
+        cx.update(|cx| {
+            let mut store = SettingsStore::test(cx);
+            store
+                .set_user_settings(&serde_json::json!({"jdk":config}).to_string(), cx)
+                .result()
+                .expect("JDK settings");
+            cx.set_global(store);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let project = Project::test_with_worktree_trust(fs, [root, other], cx).await;
+        let task = SpawnInTerminal {
+            command: Some("java".to_owned()),
+            cwd: Some(root.join("module")),
+            full_label: "App".to_owned(),
+            ..Default::default()
+        };
+        let binding = project
+            .read_with(cx, |project, cx| project.java_task_binding(&task, cx))
+            .expect("project SDK");
+        assert_eq!(binding.selection.home.as_deref(), Some(home.as_path()));
+        for (command, cwd) in [
+            ("java", other.join("module")),
+            ("java -jar test.jar", root.join("module")),
+            ("echo", root.join("module")),
+        ] {
+            let unrelated = SpawnInTerminal {
+                command: Some(command.to_owned()),
+                cwd: Some(cwd),
+                ..task.clone()
+            };
+            assert!(
+                !project.read_with(cx, |project, cx| project.manages_java_task(&unrelated, cx))
+            );
+        }
+        assert!(
+            project
+                .update(cx, |project, cx| project
+                    .check_java_binding(&task, &binding, cx))
+                .is_err()
+        );
+        let store = project.read_with(cx, |project, _| project.worktree_store());
+        let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust store"));
+        let paths = collections::HashSet::from_iter([PathTrust::Worktree(binding.worktree)]);
+        trust.update(cx, |trust, cx| trust.trust(&store, paths.clone(), cx));
+        assert!(
+            project
+                .update(cx, |project, cx| project
+                    .check_java_binding(&task, &binding, cx))
+                .is_ok()
+        );
+        trust.update(cx, |trust, cx| trust.restrict(store.downgrade(), paths, cx));
+        assert!(
+            project
+                .update(cx, |project, cx| project
+                    .check_java_binding(&task, &binding, cx))
+                .is_err()
+        );
+    }
 
     fn prepared_cmd_task(command_arg: &str) -> SpawnInTerminal {
         SpawnInTerminal {

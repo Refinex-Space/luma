@@ -30,6 +30,44 @@ pub trait LanguageModelImageExt {
     const FORMAT: ImageFormat;
     fn from_image(data: Arc<Image>, cx: &mut App) -> Task<Option<LanguageModelImage>>;
     fn from_base64_image(data: &str, mime_type: &str) -> Result<Option<LanguageModelImage>>;
+
+    /// Validate an incoming prompt attachment on a background worker, retaining
+    /// the original encoded string when it already meets the PNG requirements.
+    fn normalize_prompt_image(data: String, mime_type: &str) -> Result<String> {
+        anyhow::ensure!(
+            data.len() <= DEFAULT_IMAGE_MAX_BYTES.div_ceil(3) * 4,
+            "Encoded attachment exceeds the image limit"
+        );
+        let format = image::ImageFormat::from_mime_type(mime_type)
+            .ok_or_else(|| anyhow!("Unsupported image MIME type"))?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&data)?;
+        anyhow::ensure!(
+            bytes.len() <= DEFAULT_IMAGE_MAX_BYTES,
+            "Image exceeds the attachment limit"
+        );
+        anyhow::ensure!(
+            image::guess_format(&bytes)? == format,
+            "Image MIME type does not match its data"
+        );
+
+        // Compressed data can expand far beyond the attachment budget. Allow
+        // camera images to be resized, but bound the decoder's working set.
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        let mut reader = image::ImageReader::with_format(Cursor::new(&bytes), format);
+        reader.limits(limits);
+        let image = reader.decode()?;
+        if format == image::ImageFormat::Png
+            && image.width().max(image.height()) <= ANTHROPIC_SIZE_LIMIT as u32
+        {
+            return Ok(data);
+        }
+        let normalized = language_model_image_from_dynamic_image(image)?
+            .ok_or_else(|| anyhow!("Converted image exceeds the attachment limit"))?;
+        Ok(normalized.source.to_string())
+    }
 }
 
 impl LanguageModelImageExt for LanguageModelImage {
@@ -230,6 +268,21 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_prompt_image_reuses_bounded_png_data() {
+        let encode = |bytes| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let data = encode(make_noisy_png_bytes(2, 2));
+        let original = data.as_ptr();
+        let result = LanguageModelImage::normalize_prompt_image(data, "image/png")
+            .expect("valid PNG is preserved");
+        assert_eq!(result.as_ptr(), original);
+
+        let too_wide = encode(make_noisy_png_bytes(8193, 1));
+        assert!(LanguageModelImage::normalize_prompt_image(too_wide, "image/png").is_err());
+        let oversized = "A".repeat(DEFAULT_IMAGE_MAX_BYTES.div_ceil(3) * 4 + 4);
+        assert!(LanguageModelImage::normalize_prompt_image(oversized, "image/png").is_err());
+    }
+
+    #[test]
     fn test_from_base64_image_converts_jpeg_to_png() {
         use image::ImageEncoder as _;
 
@@ -243,6 +296,9 @@ mod tests {
             .expect("from_base64_image should not error")
             .expect("from_base64_image should succeed");
         let png_bytes = base64_to_png_bytes(image.source.as_ref());
+        let prepared = LanguageModelImage::normalize_prompt_image(jpeg_data, "image/jpeg")
+            .expect("valid JPEG prompt");
+        assert_eq!(base64_to_png_bytes(&prepared), png_bytes);
 
         assert_eq!(
             image::guess_format(&png_bytes).expect("guess image format"),

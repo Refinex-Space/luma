@@ -1,0 +1,65 @@
+<?xml version='1.0' encoding='utf-8'?>
+<BugCollection sequence="0" release="" version="4.9.3">
+  <Project projectName="quality-sample">
+    <Jar>target/classes</Jar>
+    <SrcDir>src/main/java</SrcDir>
+    <WrkDir>target</WrkDir>
+  </Project>
+  <BugInstance instanceOccurrenceNum="0" instanceHash="612447e07b52a151ccc75c9e0429cba1" cweid="597" rank="14" abbrev="ES" category="BAD_PRACTICE" priority="1" type="ES_COMPARING_PARAMETER_STRING_WITH_EQ" instanceOccurrenceMax="0">
+    <ShortMessage>Comparison of String parameter using == or !=</ShortMessage>
+    <LongMessage>Comparison of String parameter using == or != in sample.QualitySample.isReady(String)</LongMessage>
+    <Class classname="sample.QualitySample" primary="true">
+      <SourceLine classname="sample.QualitySample" start="12" end="22" sourcepath="sample/QualitySample.java" sourcefile="QualitySample.java">
+        <Message>At QualitySample.java:[lines 12-22]</Message>
+      </SourceLine>
+      <Message>In class sample.QualitySample</Message>
+    </Class>
+    <Method isStatic="false" classname="sample.QualitySample" signature="(Ljava/lang/String;)Z" name="isReady" primary="true">
+      <SourceLine endBytecode="6" classname="sample.QualitySample" start="22" end="22" sourcepath="sample/QualitySample.java" sourcefile="QualitySample.java" startBytecode="0" />
+      <Message>In method sample.QualitySample.isReady(String)</Message>
+    </Method>
+    <Type role="TYPE_FOUND" descriptor="Ljava/lang/String;">
+      <SourceLine classname="java.lang.String" start="140" end="4657" sourcepath="java/lang/String.java" sourcefile="String.java">
+        <Message>At String.java:[lines 140-4657]</Message>
+      </SourceLine>
+      <Message>Actual type String</Message>
+    </Type>
+    <String role="STRING_CONSTANT" value="ready">
+      <Message>String constant "ready"</Message>
+    </String>
+    <LocalVariable role="LOCAL_VARIABLE_VALUE_OF" pc="1" name="status" register="1">
+      <Message>Value loaded from status</Message>
+    </LocalVariable>
+    <SourceLine endBytecode="3" classname="sample.QualitySample" start="22" end="22" sourcepath="sample/QualitySample.java" sourcefile="QualitySample.java" startBytecode="3" primary="true">
+      <Message>At QualitySample.java:[line 22]</Message>
+    </SourceLine>
+    <Property name="edu.umd.cs.findbugs.detect.RefComparisonWarningProperty.STATIC_AND_PARAMETER_IN_PUBLIC_METHOD" value="true" />
+  </BugInstance>
+  <BugCategory category="BAD_PRACTICE">
+    <Description>Bad practice</Description>
+  </BugCategory>
+  <BugPattern abbrev="ES" category="BAD_PRACTICE" type="ES_COMPARING_PARAMETER_STRING_WITH_EQ">
+    <ShortDescription>Comparison of String parameter using == or !=</ShortDescription>
+    <Details>
+
+  &lt;p&gt;This code compares a &lt;code&gt;java.lang.String&lt;/code&gt; parameter for reference
+equality using the == or != operators. Requiring callers to
+pass only String constants or interned strings to a method is unnecessarily
+fragile, and rarely leads to measurable performance gains. Consider
+using the &lt;code&gt;equals(Object)&lt;/code&gt; method instead.&lt;/p&gt;
+
+    </Details>
+  </BugPattern>
+  <BugCode cweid="597" abbrev="ES">
+    <Description>Checking String equality using == or !=</Description>
+  </BugCode>
+  <Errors missingClasses="0" errors="0" />
+  <FindBugsSummary num_packages="1" total_classes="1" priority_1="1" total_size="6" total_bugs="1">
+    <FileStats path="sample/QualitySample.java" size="6" bugHash="3b98428817449ddd7fa236de9a29ab75" bugCount="1" />
+    <PackageStats package="sample" priority_1="1" total_bugs="1" total_size="6" total_types="1">
+      <ClassStats bugs="1" size="6" priority_1="1" interface="false" sourceFile="QualitySample.java" class="sample.QualitySample" />
+    </PackageStats>
+  </FindBugsSummary>
+  <ClassFeatures />
+  <History />
+</BugCollection>

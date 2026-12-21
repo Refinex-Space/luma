@@ -19,7 +19,9 @@ use std::sync::Arc;
 use ui::{ConfiguredApiCard, prelude::*};
 
 fn subscription_description() -> &'static str {
-    ui::t("Sign in with your ChatGPT subscription to use OpenAI models in Luma.")
+    ui::t(
+        "Sign in to use ChatGPT models with Luma Agent. For the Codex runtime, choose Codex · ChatGPT in New Thread.",
+    )
 }
 
 fn subscription_error_message(error: SubscriptionError) -> &'static str {
@@ -157,6 +159,27 @@ impl LanguageModelProvider for OpenAiSubscribedProvider {
 
     fn is_authenticated(&self, cx: &App) -> bool {
         self.state.read(cx).is_authenticated()
+    }
+
+    fn quota_generation(&self, cx: &App) -> Option<u64> {
+        Some(self.state.read(cx).quota_generation())
+    }
+
+    fn account_quota(
+        &self,
+        cx: &mut App,
+    ) -> Task<Result<language_model::AccountQuota, language_model::QuotaError>> {
+        use language_model::QuotaError;
+        let request = openai_subscribed::account_quota(&self.state, cx);
+        cx.spawn(async move |_| {
+            request.await.map_err(|error| match error {
+                SubscriptionError::Http(StatusCode::UNAUTHORIZED)
+                | SubscriptionError::NoCredentials
+                | SubscriptionError::SessionExpired => QuotaError::SignInRequired,
+                SubscriptionError::TimedOut => QuotaError::TimedOut,
+                _ => QuotaError::Unavailable,
+            })
+        })
     }
 
     fn authenticate(&self, cx: &mut App) -> Task<Result<(), AuthenticateError>> {
@@ -302,7 +325,7 @@ impl Render for ConfigurationView {
                 .unwrap_or_else(|| ui::t("Signed in").to_string());
             let model_catalog_error = state.model_catalog_error();
             let source = if state.uses_account_models() {
-                ui::t("Models from your ChatGPT account")
+                ui::t("ChatGPT models for Luma Agent")
             } else if model_catalog_error.is_none() {
                 ui::t("Using built-in models while loading your account’s list…")
             } else {

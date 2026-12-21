@@ -182,6 +182,9 @@ impl VsCodeSettings {
     pub fn settings_content(&self) -> SettingsContent {
         SettingsContent {
             database_panel: None,
+            maven: None,
+            gradle_installations: None,
+            jdk: None,
             agent: self.agent_settings_content(),
             agent_servers: None,
             audio: None,

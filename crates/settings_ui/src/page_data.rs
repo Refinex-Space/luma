@@ -14,8 +14,8 @@ use crate::{
     SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
     pages::{
         open_audio_test_window, render_edit_prediction_setup_page, render_external_agents_page,
-        render_llm_providers_page, render_mcp_servers_page, render_sandbox_settings_page,
-        render_skills_setup_page, render_tool_permissions_setup_page,
+        render_llm_providers_page, render_mcp_servers_page, render_native_runtimes_page,
+        render_sandbox_settings_page, render_skills_setup_page, render_tool_permissions_setup_page,
     },
 };
 
@@ -1242,7 +1242,7 @@ fn appearance_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Buffer Font Family",
-                description: "Font family for user messages in the agent panel. Falls back to the regular buffer font family.",
+                description: "Font for messages and code. By default, messages use the Agent UI font and code uses the buffer font.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("agent_buffer_font_family"),
@@ -1251,7 +1251,8 @@ fn appearance_page() -> SettingsPage {
                             .theme
                             .agent_buffer_font_family
                             .as_ref()
-                            .or(settings_content.theme.buffer_font_family.as_ref())
+                            .or(settings_content.theme.agent_ui_font_family.as_ref())
+                            .or(settings_content.theme.ui_font_family.as_ref())
                     },
                     write: |settings_content, value, _| {
                         settings_content.theme.agent_buffer_font_family = value;
@@ -3682,7 +3683,7 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
         ]
     }
 
-    fn code_quality_section() -> [SettingsPageItem; 12] {
+    fn code_quality_section() -> [SettingsPageItem; 14] {
         macro_rules! setting {
             ($field:ident, $files:expr, $title:literal, $description:literal $(, $renderer:ident)?) => {
                 SettingsPageItem::SettingItem(SettingItem {
@@ -3736,6 +3737,19 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
                 "Rule Overrides",
                 "Enable or disable rules and set parameters by rule key.",
                 unimplemented
+            ),
+            setting!(
+                java_reports,
+                USER | PROJECT,
+                "Java Build Reports",
+                "Worktree-relative XML or JSON paths for manual reviews. Use an empty list to skip report discovery.",
+                unimplemented
+            ),
+            setting!(
+                java_sensitive_literals,
+                USER | PROJECT,
+                "Check for Sensitive Literals",
+                "Flag potential hard-coded credentials on manual Java quality scans. Values are withheld."
             ),
             setting!(
                 minimum_severity,
@@ -9507,7 +9521,7 @@ fn collaboration_page() -> SettingsPage {
 }
 
 fn ai_page(cx: &App) -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 9] {
+    fn general_section() -> [SettingsPageItem; 10] {
         [
             SettingsPageItem::SectionHeader("General"),
             SettingsPageItem::ZedAccount,
@@ -9636,8 +9650,30 @@ fn ai_page(cx: &App) -> SettingsPage {
                 render: render_llm_providers_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
-                title: "External Agents".into(),
+                title: "Native Runtimes".into(),
                 r#type: Default::default(),
+                json_path: Some("native_runtimes"),
+                description: Some(
+                    "Check connections and setup for Codex, Claude Code, and OpenCode.".into(),
+                ),
+                search_aliases: &[
+                    "chatgpt",
+                    "claude code",
+                    "codex",
+                    "opencode",
+                    "sdk",
+                    "原生运行时",
+                    "连接状态",
+                ],
+                in_json: false,
+                files: USER,
+                render: render_native_runtimes_page,
+            }),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "External Agents".into(),
+                r#type: crate::SubPageType::AgentCatalog(
+                    crate::pages::AgentCatalogKind::ExternalAgents,
+                ),
                 json_path: Some("agent_servers"),
                 description: Some(
                     "View, add, and remove agents connected through the Agent Client Protocol."
@@ -9658,6 +9694,8 @@ fn ai_page(cx: &App) -> SettingsPage {
                     "grok build",
                     "junie",
                     "opencode",
+                    "Plugins",
+                    "ACP Registry",
                 ],
                 in_json: false,
                 files: USER,
@@ -9665,16 +9703,96 @@ fn ai_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "MCP Servers".into(),
-                r#type: Default::default(),
+                r#type: crate::SubPageType::AgentCatalog(
+                    crate::pages::AgentCatalogKind::McpServers,
+                ),
                 json_path: Some("context_servers"),
                 description: Some(
                     "View, add, configure, and remove Model Context Protocol servers.".into(),
                 ),
-                search_aliases: &["context server", "mcp", "model context protocol"],
+                search_aliases: &[
+                    "context server",
+                    "mcp",
+                    "model context protocol",
+                    "Extensions",
+                    "MCP Plugins",
+                ],
                 in_json: false,
                 files: USER,
                 render: render_mcp_servers_page,
             }),
+        ]
+    }
+
+    fn prediction_section() -> [SettingsPageItem; 7] {
+        macro_rules! prediction {
+            ($key:ident, $title:literal, $description:literal) => {
+                SettingsPageItem::SettingItem(SettingItem {
+                    title: $title,
+                    description: $description,
+                    field: Box::new(SettingField {
+                        organization_override: None,
+                        json_path: Some(concat!("agent.prompt_predictions.", stringify!($key))),
+                        pick: |content| {
+                            content
+                                .agent
+                                .as_ref()?
+                                .prompt_predictions
+                                .as_ref()?
+                                .$key
+                                .as_ref()
+                        },
+                        write: |content, value, _| {
+                            content
+                                .agent
+                                .get_or_insert_default()
+                                .prompt_predictions
+                                .get_or_insert_default()
+                                .$key = value;
+                        },
+                    }),
+                    metadata: (stringify!($key) == "model").then(|| {
+                        Box::new(SettingsFieldMetadata {
+                            allow_unset: true,
+                            ..Default::default()
+                        })
+                    }),
+                    files: USER,
+                })
+            };
+        }
+        [
+            SettingsPageItem::SectionHeader("Composer Predictions"),
+            prediction!(
+                enabled,
+                "Enable Prompt Suggestions",
+                "Show an editable suggestion after replies. Tab or Right accepts without sending. Predictions may use plan allowance or incur API charges."
+            ),
+            prediction!(
+                model,
+                "Prediction Model",
+                "Send recent text to this model for Luma predictions. Leave unset to use the current Luma Agent model and prevent external fallback."
+            ),
+            prediction!(
+                effort,
+                "Prediction Reasoning Effort",
+                "Request this reasoning effort for Luma and Codex predictions when supported."
+            ),
+            prediction!(
+                acp,
+                "ACP Prompt Suggestions",
+                "Allow agents to offer suggestions over experimental ACP. Reconnect to renegotiate support."
+            ),
+            prediction!(
+                fallback,
+                "External Prediction Fallback",
+                "Allow agents without native support to send recent conversation text to the selected prediction model. This may share data with another provider."
+            ),
+            prediction!(
+                reduce_on_ignore,
+                "Suggest Less When Ignored",
+                "Offer fewer suggestions after several are ignored. Accept one to restore the usual frequency."
+            ),
         ]
     }
 
@@ -9684,7 +9802,7 @@ fn ai_page(cx: &App) -> SettingsPage {
         items.extend([
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Skills".into(),
-                r#type: Default::default(),
+                r#type: crate::SubPageType::AgentCatalog(crate::pages::AgentCatalogKind::Skills),
                 json_path: Some(zed_actions::AGENT_SKILLS_SETTINGS_PATH),
                 description: Some("View and manage agent skills installed globally or in project worktrees.".into()),
                 search_aliases: &["agent skill", "agent skills", "custom instructions", "skill", "skills"],
@@ -9715,10 +9833,10 @@ fn ai_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
                 title: "Tool Permissions".into(),
-                r#type: Default::default(),
+                r#type: crate::SubPageType::AgentCatalog(crate::pages::AgentCatalogKind::ToolPermissions),
                 json_path: Some("agent.tool_permissions"),
                 description: Some("Set up regex patterns to auto-allow, auto-deny, or always request confirmation, for specific tool inputs.".into()),
-                search_aliases: &[],
+                search_aliases: &["Always Allow", "Always Confirm", "Always Deny", "Default Permission", "Invalid rules"],
                 in_json: true,
                 files: USER,
                 render: render_tool_permissions_setup_page,
@@ -10080,6 +10198,22 @@ fn ai_page(cx: &App) -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
+                title: "Auto-Load Reply Images",
+                description: "Preview public HTTPS images in new replies in trusted local projects. Image hosts can see your IP address.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.auto_load_images"),
+                    pick: |settings_content| {
+                        settings_content.agent.as_ref()?.auto_load_images.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.agent.get_or_insert_default().auto_load_images = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
                 title: "Show Merge Conflict Indicator",
                 description: "Whether to show the merge conflict indicator in the status bar that offers to resolve conflicts using the agent.",
                 field: Box::new(SettingField {
@@ -10222,6 +10356,7 @@ fn ai_page(cx: &App) -> SettingsPage {
             @vec,
             general_section(),
             agent_configuration_section(cx),
+            prediction_section(),
             edit_prediction_language_settings_section(),
             edit_prediction_display_sub_section(),
         )
@@ -12250,6 +12385,61 @@ mod tests {
             }
             (field.write)(&mut content, None, cx);
             assert_eq!((field.pick)(&content), None);
+        });
+    }
+
+    #[gpui::test]
+    fn prediction_controls_are_independent(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut content = SettingsContent::default();
+            let page = ai_page(cx);
+            let mut fields = 0;
+            for item in page.items.iter() {
+                let SettingsPageItem::SettingItem(item) = item else {
+                    continue;
+                };
+                let Some(key) = item
+                    .field
+                    .json_path()
+                    .and_then(|path| path.strip_prefix("agent.prompt_predictions."))
+                else {
+                    continue;
+                };
+                fields += 1;
+                match key {
+                    "model" => assert!(
+                        item.metadata
+                            .as_ref()
+                            .is_some_and(|metadata| metadata.allow_unset)
+                    ),
+                    "effort" => {
+                        let field = item
+                            .field
+                            .as_any()
+                            .downcast_ref::<SettingField<settings::PredictionEffort>>()
+                            .expect("effort");
+                        (field.write)(&mut content, Some(settings::PredictionEffort::Medium), cx);
+                    }
+                    _ => {
+                        let field = item
+                            .field
+                            .as_any()
+                            .downcast_ref::<SettingField<bool>>()
+                            .expect("switch");
+                        (field.write)(&mut content, Some(key != "fallback"), cx);
+                    }
+                }
+            }
+            assert_eq!(fields, 6);
+            let policy = content
+                .agent
+                .and_then(|agent| agent.prompt_predictions)
+                .expect("prediction settings");
+            assert_eq!(policy.enabled, Some(true));
+            assert_eq!(policy.acp, Some(true));
+            assert_eq!(policy.fallback, Some(false));
+            assert_eq!(policy.reduce_on_ignore, Some(true));
+            assert_eq!(policy.effort, Some(settings::PredictionEffort::Medium));
         });
     }
 

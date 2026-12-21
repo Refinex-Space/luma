@@ -82,10 +82,10 @@
   "agent_ui_font_family": null,
   // The default font size for agent responses in the agent panel. Falls back to the UI font size if unset.
   "agent_ui_font_size": null,
-  // The font family for user messages in the agent panel. Falls back to the buffer font family if unset.
+  // The font family for user messages and code. By default messages use the agent UI font and code uses the buffer font.
   "agent_buffer_font_family": null,
   // The default font size for user messages in the agent panel.
-  "agent_buffer_font_size": 12,
+  "agent_buffer_font_size": 14,
   // The default font size for the commit editor in the git panel and commit modal.
   "git_commit_buffer_font_size": 12,
   // The font family for Mermaid diagrams in the agent panel and markdown preview.
@@ -1355,6 +1355,7 @@
           "fetch": true,
           "find_path": true,
           "find_references": true,
+          "java_context": true,
           "database": true,
           "get_code_actions": true,
           "go_to_definition": true,
@@ -1383,6 +1384,7 @@
           "fetch": true,
           "find_path": true,
           "find_references": true,
+          "java_context": true,
           "database": true,
           "get_code_actions": true,
           "go_to_definition": true,
@@ -1458,12 +1460,24 @@
     "use_modifier_to_send": false,
     // Minimum number of lines to display in the agent message editor.
     //
-    // Default: 4
-    "message_editor_min_lines": 4,
+    // Default: 2
+    "message_editor_min_lines": 2,
     // Whether to show turn statistics (elapsed time during generation, final turn duration).
     //
     // Default: false
     "show_turn_stats": false,
+    // Automatically preview public HTTPS images in new replies in trusted local projects.
+    // The image host can see your IP address.
+    "auto_load_images": true,
+    // Predictions may use plan allowance or incur API charges. An explicit model
+    // and fallback opt-in are required to pass external sessions to another model.
+    "prompt_predictions": {
+      "enabled": false,
+      "effort": "low",
+      "acp": true,
+      "fallback": false,
+      "reduce_on_ignore": true
+    },
     // Whether to show the merge conflict indicator in the status bar
     // that offers to resolve conflicts using the agent.
     //
@@ -1810,6 +1824,9 @@
     // Use lowercase file extensions, e.g. { "js": false }.
     "languages": {},
     "exclude": [],
+    // Manual Java quality scans use conventional build reports unless you set
+    // "java_reports" to worktree-relative paths. Use [] to skip discovery.
+    "java_sensitive_literals": true,
     // Overrides by rule key, e.g. { "python:S139": { "enabled": false } }.
     "rules": {},
     "max_file_kb": 1024,
@@ -2611,6 +2628,8 @@
       "language_servers": ["herb", "!ruby-lsp", "..."],
     },
     "Java": {
+      "semantic_tokens": "combined",
+      "inlay_hints": { "enabled": true },
       "prettier": {
         "allowed": true,
         "plugins": ["prettier-plugin-java"],

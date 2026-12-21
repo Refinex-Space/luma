@@ -11,6 +11,9 @@ mod diagnostics;
 pub mod draft_prompt_store;
 mod entry_view_state;
 mod external_source_prompt;
+pub mod java_context;
+#[cfg(unix)]
+pub mod java_mcp;
 mod mention_set;
 mod message_editor;
 mod mode_selector;
@@ -41,10 +44,7 @@ use command_palette_hooks::CommandPaletteFilter;
 use editor::{Editor, scroll::Autoscroll};
 use feature_flags::FeatureFlagAppExt as _;
 use fs::Fs;
-use gpui::{
-    Action, App, Context, Entity, ImageSource, ReadGlobal as _, Resource, SharedString, SharedUri,
-    TaskExt, Window, actions,
-};
+use gpui::{Action, App, Context, Entity, ReadGlobal as _, SharedString, TaskExt, Window, actions};
 use language::{
     LanguageRegistry,
     language_settings::{AllLanguageSettings, EditPredictionProvider},
@@ -77,8 +77,8 @@ pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;
 pub use conversation_view::{ConversationView, ExternalDatabaseDraft, StateChange};
 pub use conversation_view::{
-    SshContextMenu, append_browser_context, append_ssh_server, browser_thread_id,
-    share_browser_tab, ssh_thread_id,
+    SshContextMenu, append_browser_context, append_browser_image, append_ssh_server,
+    browser_image_target, browser_thread_id, share_browser_tab, ssh_thread_id,
 };
 pub use external_source_prompt::ExternalSourcePrompt;
 pub(crate) use mode_selector::ModeSelector;
@@ -90,33 +90,6 @@ pub use thread_import::{
 };
 pub use zed_actions::agent::CycleFavoriteModels;
 pub use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, SwitchWorktree};
-
-pub(crate) fn resolve_agent_image(
-    dest_url: &str,
-    worktree_roots: &[PathBuf],
-) -> Option<ImageSource> {
-    if dest_url.starts_with("http://") || dest_url.starts_with("https://") {
-        return Some(ImageSource::Resource(Resource::Uri(SharedUri::from(
-            dest_url.to_string(),
-        ))));
-    }
-
-    let path = Path::new(dest_url);
-    if path.is_absolute() && path.exists() {
-        return Some(ImageSource::Resource(Resource::Path(Arc::from(path))));
-    }
-
-    for root in worktree_roots {
-        let absolute_path = root.join(dest_url);
-        if absolute_path.exists() {
-            return Some(ImageSource::Resource(Resource::Path(Arc::from(
-                absolute_path.as_path(),
-            ))));
-        }
-    }
-
-    None
-}
 
 pub(crate) fn project_path_for_file_link(
     project: &Project,
@@ -266,6 +239,7 @@ pub enum AgentThreadSource {
     AgentPanel,
     AgentWorkspace,
     GitPanel,
+    Handoff,
     Sidebar,
 }
 
@@ -275,6 +249,7 @@ impl AgentThreadSource {
             Self::AgentPanel => "agent_panel",
             Self::AgentWorkspace => "agent_workspace",
             Self::GitPanel => "git_panel",
+            Self::Handoff => "handoff",
             Self::Sidebar => "sidebar",
         }
     }
@@ -344,6 +319,8 @@ actions!(
         ResetFastModeWarnings,
         /// Opens the "Add Context" menu in the message editor.
         OpenAddContextMenu,
+        /// Previews Java project evidence for the current Agent draft.
+        ShowJavaContext,
         /// Interrupts the current generation and sends the message immediately.
         SendImmediately,
         /// Sends the next queued message immediately.
@@ -487,13 +464,14 @@ where
         AgentId(AgentId),
     }
 
-    match AgentIdOrLegacyAgent::deserialize(deserializer)? {
-        AgentIdOrLegacyAgent::AgentId(agent_id) => Ok(agent_id),
-        AgentIdOrLegacyAgent::LegacyAgent(Agent::Custom { id }) => Ok(id),
-        AgentIdOrLegacyAgent::LegacyAgent(Agent::NativeAgent) => Ok(Agent::NativeAgent.id()),
-        #[cfg(any(test, feature = "test-support"))]
-        AgentIdOrLegacyAgent::LegacyAgent(Agent::Stub) => Ok(Agent::Stub.id()),
+    let id = match AgentIdOrLegacyAgent::deserialize(deserializer)? {
+        AgentIdOrLegacyAgent::AgentId(id) => id,
+        AgentIdOrLegacyAgent::LegacyAgent(agent) => agent.id(),
+    };
+    if agent_servers::NativeProvider::from_id(&id).is_some() {
+        return Err(serde::de::Error::custom("Reserved native runtime ID"));
     }
+    Ok(id)
 }
 
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
@@ -510,6 +488,7 @@ pub enum Agent {
     #[default]
     #[serde(alias = "NativeAgent", alias = "TextThread")]
     NativeAgent,
+    NativeRuntime(agent_servers::NativeProvider),
     #[serde(alias = "Custom")]
     Custom {
         #[serde(rename = "name")]
@@ -524,6 +503,9 @@ impl From<AgentId> for Agent {
         if id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
             return Self::NativeAgent;
         }
+        if let Some(provider) = agent_servers::NativeProvider::from_id(&id) {
+            return Self::NativeRuntime(provider);
+        }
         #[cfg(any(test, feature = "test-support"))]
         if id.as_ref() == "stub" {
             return Self::Stub;
@@ -536,6 +518,7 @@ impl Agent {
     pub fn id(&self) -> AgentId {
         match self {
             Self::NativeAgent => agent::ZED_AGENT_ID.clone(),
+            Self::NativeRuntime(provider) => provider.id(),
             Self::Custom { id } => id.clone(),
             #[cfg(any(test, feature = "test-support"))]
             Self::Stub => "stub".into(),
@@ -546,10 +529,22 @@ impl Agent {
         matches!(self, Self::NativeAgent)
     }
 
+    pub(crate) fn external_label(name: SharedString) -> SharedString {
+        if agent_servers::NativeProvider::ALL
+            .iter()
+            .any(|provider| provider.label().eq_ignore_ascii_case(name.trim()))
+        {
+            format!("ACP · {name}").into()
+        } else {
+            name
+        }
+    }
+
     pub fn label(&self) -> SharedString {
         match self {
             Self::NativeAgent => agent::NATIVE_AGENT_NAME.into(),
-            Self::Custom { id, .. } => id.0.clone(),
+            Self::NativeRuntime(provider) => provider.label().into(),
+            Self::Custom { id, .. } => Self::external_label(id.0.clone()),
             #[cfg(any(test, feature = "test-support"))]
             Self::Stub => "Stub Agent".into(),
         }
@@ -558,6 +553,7 @@ impl Agent {
     pub fn icon(&self) -> Option<IconName> {
         match self {
             Self::NativeAgent => None,
+            Self::NativeRuntime(provider) => Some(agent_servers::AgentServer::logo(provider)),
             Self::Custom { .. } => Some(IconName::Sparkle),
             #[cfg(any(test, feature = "test-support"))]
             Self::Stub => None,
@@ -571,6 +567,7 @@ impl Agent {
     ) -> Rc<dyn agent_servers::AgentServer> {
         match self {
             Self::NativeAgent => Rc::new(agent::NativeAgentServer::new(fs, thread_store)),
+            Self::NativeRuntime(provider) => Rc::new(*provider),
             Self::Custom { id: name } => {
                 Rc::new(agent_servers::CustomAgentServer::new(name.clone()))
             }
@@ -699,12 +696,15 @@ pub fn init(
         init_language_model_settings(cx);
     }
     agent_panel::init(cx);
+    #[cfg(unix)]
+    java_mcp::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(open_agent_registry);
+        workspace.register_action(java_context::show);
     })
     .detach();
     cx.observe_new(ManageProfilesModal::register).detach();
@@ -1153,6 +1153,7 @@ mod tests {
             subagent_model: None,
             prompt_enhancer_model: None,
             prompt_enhancer_context: true,
+            prompt_predictions: Default::default(),
             commit_message_model: None,
             commit_message_include_project_rules: true,
             commit_message_instructions: None,
@@ -1180,6 +1181,7 @@ mod tests {
             tool_permissions: Default::default(),
             sandbox_permissions: Default::default(),
             show_turn_stats: false,
+            auto_load_images: true,
             show_merge_conflict_indicator: true,
             auto_generate_thread_titles: true,
             max_idle_retained_threads: 5,
@@ -1440,6 +1442,40 @@ mod tests {
                 id: "my-agent".into(),
             },
         );
+    }
+
+    #[test]
+    fn native_runtime_ids_are_distinct_from_custom_agents() {
+        for provider in agent_servers::NativeProvider::ALL {
+            let id = provider.id();
+            let runtime = Agent::from(id.clone());
+            assert_eq!(runtime, Agent::NativeRuntime(provider));
+            assert_eq!(runtime.id(), id);
+            assert_eq!(runtime.label().as_ref(), provider.label());
+            assert_ne!(
+                Agent::external_label(provider.label().into()),
+                runtime.label()
+            );
+            assert!(!runtime.is_native(), "the Luma agent owns a separate loop");
+            let encoded = serde_json::to_string(&runtime).expect("serialize runtime");
+            assert_eq!(
+                serde_json::from_str::<Agent>(&encoded).expect("restore runtime"),
+                runtime
+            );
+            let legacy = serde_json::json!({"custom": {"name": id.as_ref()}});
+            assert_eq!(
+                serde_json::from_value::<Agent>(legacy.clone()).expect("legacy ACP"),
+                Agent::Custom { id: id.clone() }
+            );
+            for value in [legacy, serde_json::json!(id.as_ref())] {
+                assert!(
+                    serde_json::from_value::<NewExternalAgentThread>(
+                        serde_json::json!({"agent": value})
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 
     #[test]

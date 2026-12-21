@@ -9,7 +9,7 @@ Agent Settings live in the **AI** section of the Settings Editor, which configur
 Open it with {#action agent::OpenSettings} (also available from the top-right menu in the [Agent Panel](./agent-panel.md)), which takes you straight to the AI page.
 You can also reach the same page with {#action zed::OpenSettings} and selecting **AI** in the sidebar.
 
-Within the AI page, LLM Providers, External Agents, and MCP Servers each open as their own sub-page under the **General** section.
+Under **AI → General**, open **LLM Providers**, **Native Runtimes**, **External Agents** or **MCP Servers**. Each has a separate page.
 
 | Surface         | Opens with                      | Use it for                                                                  |
 | --------------- | ------------------------------- | --------------------------------------------------------------------------- |
@@ -17,6 +17,12 @@ Within the AI page, LLM Providers, External Agents, and MCP Servers each open as
 | Settings file   | {#action zed::OpenSettingsFile} | Direct JSON edits and settings not exposed in UI                            |
 
 For general settings mechanics, see [Configuring Zed](../configuring-zed.md).
+
+## Native Runtimes {#native-runtimes}
+
+Open **Native Runtimes** to check Codex, Claude Code and OpenCode. The connection counts include all Luma windows. The page refreshes as sessions connect or close. Choose **Refresh** to check local dependencies again without starting an agent or opening a sign-in page.
+
+**Found on PATH** means Luma can locate the executable. Luma checks credentials and runtime compatibility when you connect. Claude Code reports whether the environment variable is set without showing its value. For setup steps, see [Native agent runtimes](./native-runtimes.md).
 
 ## LLM Providers {#llm-providers}
 

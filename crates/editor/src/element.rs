@@ -853,6 +853,8 @@ impl EditorElement {
                     cx.propagate();
                 }
             });
+            register_action(editor, window, Editor::java_refactor);
+            register_action(editor, window, Editor::undo_java_refactoring);
             register_action(editor, window, |editor, action, window, cx| {
                 if let Some(task) = editor.rename(action, window, cx) {
                     editor.detach_and_notify_err(task, window, cx);

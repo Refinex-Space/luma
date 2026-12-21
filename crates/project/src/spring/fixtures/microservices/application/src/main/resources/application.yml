@@ -1,0 +1,17 @@
+spring:
+  application:
+    name: orders
+  cloud:
+    gateway:
+      routes:
+        - id: stock-route
+          uri: lb://inventory
+          predicates:
+            - Path=/stock/**
+            - Method=GET
+        - id: help
+          uri: https://example.invalid
+          predicates:
+            - Path=/help
+inventory:
+  service: inventory

@@ -12,6 +12,9 @@ workspace = true
 path = "src/diagnostics.rs"
 doctest = false
 
+[features]
+test-support = ["project/test-support"]
+
 [dependencies]
 anyhow.workspace = true
 clock.workspace = true

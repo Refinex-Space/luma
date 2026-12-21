@@ -1,6 +1,26 @@
 use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
 use anyhow::{Result, bail};
 
+/// Recovers only bounded raster attachments. A failed check leaves the replayed text intact.
+pub fn image_from_data_url(url: &str) -> Option<acp_v2::ImageContent> {
+    // Match the prompt attachment budget without resizing or re-encoding saved image bytes.
+    const MAX_BYTES: usize = 5 * 1024 * 1024;
+    let (mime_type, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    if data.len() > MAX_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let (image, dimensions) = super::ContentBlock::decode_image_data(data, mime_type)?;
+    let dimensions = dimensions?;
+    if image.bytes().len() > MAX_BYTES
+        || !(1..=8192).contains(&dimensions.width)
+        || !(1..=8192).contains(&dimensions.height)
+        || u64::from(dimensions.width) * u64::from(dimensions.height) * 4 > 128 * 1024 * 1024
+    {
+        return None;
+    }
+    Some(acp_v2::ImageContent::new(data, mime_type))
+}
+
 pub fn validate_prompt_content_for_v1(content: &[acp_v2::ContentBlock]) -> Result<()> {
     if !content.iter().all(can_convert_to_v1) {
         bail!("This prompt contains content not supported by ACP v1");
@@ -265,6 +285,28 @@ mod tests {
     fn rejects(block: acp_v2::ContentBlock) {
         assert!(!can_convert_to_v1(&block));
         assert!(to_v1(block).is_err());
+    }
+
+    #[test]
+    fn codex_replay_images_require_a_bounded_raster_data_url() {
+        let data = crate::create_test_png_base64(3, 2, [0, 20, 100, 255]);
+        assert_eq!(
+            image_from_data_url(&format!("data:image/png;base64,{data}")),
+            Some(acp_v2::ImageContent::new(data.clone(), "image/png"))
+        );
+        let wide = crate::create_test_png_base64(8193, 1, [0, 20, 100, 255]);
+        for invalid in [
+            format!("data:image/jpeg;base64,{data}"),
+            format!("data:image/unknown;base64,{data}"),
+            format!("data:image/svg+xml;base64,{data}"),
+            format!("data:image/png;base64,{wide}"),
+            format!("data:image/png;base64,{}", "A".repeat(7 * 1024 * 1024)),
+            "data:image/png;base64,invalid".to_string(),
+            "data:image/png;base64,AA==".to_string(),
+            "https://example.invalid/screenshot.png".to_string(),
+        ] {
+            assert!(image_from_data_url(&invalid).is_none());
+        }
     }
 
     #[test]

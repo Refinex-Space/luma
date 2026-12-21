@@ -9,6 +9,9 @@ use gpui::{
     Action, AnyElement, AnyView, App, BackgroundExecutor, Context, DismissEvent, Empty, Entity,
     FocusHandle, Focusable, ForegroundExecutor, SharedString, Subscription, Task, Window,
 };
+use language_model_selector::{
+    ModelSelectorFooter, ModelSelectorHeader, ModelSelectorListItem, selector_trigger,
+};
 use picker::{Picker, PickerDelegate, popover_menu::PickerPopoverMenu};
 use settings::{Settings as _, SettingsStore};
 use std::{
@@ -16,8 +19,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 use ui::{
-    DocumentationAside, HighlightedLabel, KeyBinding, LabelSize, ListItem, ListItemSpacing,
-    PopoverMenuHandle, TintColor, Tooltip, prelude::*,
+    DocumentationAside, KeyBinding, LabelSize, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
 };
 use workspace::ToggleWorktreeSecurity;
 
@@ -188,6 +190,24 @@ impl Focusable for ProfileSelector {
     }
 }
 
+pub(crate) fn profile_display_name(id: &AgentProfileId, name: &SharedString) -> SharedString {
+    match (id.as_str(), name.as_ref()) {
+        (builtin_profiles::WRITE, "Write") => ui::t("Write").into(),
+        (builtin_profiles::ASK, "Ask") => ui::t("Ask").into(),
+        (builtin_profiles::MINIMAL, "Minimal") => ui::t("Minimal").into(),
+        _ => name.clone(),
+    }
+}
+
+fn profile_icon(id: &AgentProfileId) -> IconName {
+    match id.as_str() {
+        builtin_profiles::WRITE => IconName::Compose,
+        builtin_profiles::ASK => IconName::Chat,
+        builtin_profiles::MINIMAL => IconName::Lock,
+        _ => IconName::Person,
+    }
+}
+
 impl Render for ProfileSelector {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.provider.model_selected(cx) {
@@ -197,6 +217,8 @@ impl Render for ProfileSelector {
         if !self.provider.profiles_supported(cx) {
             return Button::new("tools-not-supported-button", ui::t("Tools Unsupported"))
                 .disabled(true)
+                .size(ButtonSize::Medium)
+                .start_icon(Icon::new(IconName::Warning).color(Color::Muted))
                 .label_size(LabelSize::Small)
                 .color(Color::Muted)
                 .tooltip(Tooltip::text(ui::t("This model does not support tools.")))
@@ -210,14 +232,8 @@ impl Render for ProfileSelector {
         let profile = settings.profiles.get(&profile_id);
 
         let selected_profile = profile
-            .map(|profile| profile.name.clone())
+            .map(|profile| profile_display_name(&profile_id, &profile.name))
             .unwrap_or_else(|| ui::t("Unknown").into());
-
-        let icon = if self.picker_handle.is_deployed() {
-            IconName::ChevronUp
-        } else {
-            IconName::ChevronDown
-        };
 
         // Warn when the active profile is affected by a restricted workspace:
         // either it was downgraded to `minimal`, or it still enables tools that
@@ -226,23 +242,32 @@ impl Render for ProfileSelector {
             && (self.provider.profile_downgraded(cx)
                 || !ProfilePickerDelegate::restricted_forbidden_tools(&profile_id, cx).is_empty());
 
-        let trigger_button = Button::new("profile-selector", selected_profile)
-            .label_size(LabelSize::Small)
-            .color(Color::Muted)
-            .when(show_warning, |this| {
-                this.start_icon(
-                    Icon::new(IconName::Warning)
-                        .size(IconSize::XSmall)
-                        .color(Color::Warning),
-                )
-            })
-            .end_icon(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted));
+        let icon = if show_warning {
+            Icon::new(IconName::Warning).color(Color::Warning)
+        } else {
+            Icon::new(profile_icon(&profile_id)).color(Color::Muted)
+        };
+        let trigger_button = selector_trigger(
+            "profile-selector",
+            selected_profile.clone(),
+            icon,
+            self.picker_handle.is_deployed(),
+            px(128.),
+            cx,
+        )
+        .aria_description(if show_warning {
+            ui::t("Disabled in Restricted Mode")
+        } else {
+            ui::t("Change Profile")
+        });
 
         let tooltip: Box<dyn Fn(&mut Window, &mut App) -> AnyView> = Box::new(Tooltip::element({
             move |_window, cx| {
                 let container = || h_flex().gap_1().justify_between();
                 v_flex()
                     .gap_1()
+                    .max_w(rems(24.))
+                    .child(Label::new(selected_profile.clone()).line_clamp(3))
                     .child(
                         container()
                             .child(Label::new(ui::t("Change Profile")))
@@ -367,8 +392,8 @@ impl ProfilePickerDelegate {
             .into_iter()
             .map(|(id, name)| ProfileCandidate {
                 is_builtin: builtin_profiles::is_builtin(&id),
+                name: profile_display_name(&id, &name),
                 id,
-                name,
             })
             .collect()
     }
@@ -617,35 +642,20 @@ impl PickerDelegate for ProfilePickerDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         match self.filtered_entries.get(ix)? {
-            ProfilePickerEntry::Header(label) => Some(
-                div()
-                    .px_2p5()
-                    .pb_0p5()
-                    .when(ix > 0, |this| {
-                        this.mt_1p5()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(cx.theme().colors().border_variant)
-                    })
-                    .child(
-                        Label::new(label.clone())
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .into_any_element(),
-            ),
+            ProfilePickerEntry::Header(label) => {
+                Some(ModelSelectorHeader::new(label.clone(), ix > 0).into_any_element())
+            }
             ProfilePickerEntry::Profile(entry) => {
                 let candidate = self.candidates.get(entry.candidate_index)?;
                 let active_id = self.provider.profile_id(cx);
                 let is_active = active_id == candidate.id;
-                let has_documentation = Self::documentation(candidate).is_some();
+                let description = Self::documentation(candidate);
 
                 let has_warning = self.provider.is_restricted(cx)
                     && !Self::restricted_forbidden_tools(&candidate.id, cx).is_empty();
                 // The warning details are merged into the documentation aside,
                 // so hovering either the row or the icon shows a single popup.
-                let track_hover = has_documentation || has_warning;
-                let has_end_slot = is_active || has_warning;
+                let track_hover = description.is_some() || has_warning;
 
                 Some(
                     div()
@@ -661,32 +671,16 @@ impl PickerDelegate for ProfilePickerDelegate {
                             }))
                         })
                         .child(
-                            ListItem::new(candidate.id.0.clone())
-                                .inset(true)
-                                .spacing(ListItemSpacing::Sparse)
-                                .toggle_state(selected)
-                                .child(HighlightedLabel::new(
-                                    candidate.name.clone(),
-                                    entry.positions.clone(),
-                                ))
-                                .when(has_end_slot, |this| {
-                                    this.end_slot(
-                                        h_flex()
-                                            .gap_1()
-                                            .pr_2()
-                                            .when(has_warning, |this| {
-                                                this.child(
-                                                    Icon::new(IconName::Warning)
-                                                        .size(IconSize::Small)
-                                                        .color(Color::Warning),
-                                                )
-                                            })
-                                            .when(is_active, |this| {
-                                                this.child(
-                                                    Icon::new(IconName::Check).color(Color::Accent),
-                                                )
-                                            }),
-                                    )
+                            ModelSelectorListItem::new(ix, candidate.name.clone())
+                                .highlights(entry.positions.clone())
+                                .icon(profile_icon(&candidate.id))
+                                .is_focused(selected)
+                                .is_selected(is_active)
+                                .when_some(description, |this, description| {
+                                    this.description(SharedString::from(description))
+                                })
+                                .when(has_warning, |this| {
+                                    this.warning(ui::t("Disabled in Restricted Mode"))
                                 }),
                         )
                         .into_any_element(),
@@ -782,32 +776,10 @@ impl PickerDelegate for ProfilePickerDelegate {
         Some(
             v_flex()
                 .w_full()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .border_t_1()
-                        .border_color(cx.theme().colors().border_variant)
-                        .p_1p5()
-                        .child(
-                            Button::new("configure", ui::t("Configure"))
-                                .full_width()
-                                .style(ButtonStyle::Outlined)
-                                .key_binding(
-                                    KeyBinding::for_action_in(
-                                        &ManageProfiles::default(),
-                                        &focus_handle,
-                                        cx,
-                                    )
-                                    .map(|kb| kb.size(rems_from_px(12_f32))),
-                                )
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(
-                                        ManageProfiles::default().boxed_clone(),
-                                        cx,
-                                    );
-                                }),
-                        ),
-                )
+                .child(ModelSelectorFooter::new(
+                    ManageProfiles::default().boxed_clone(),
+                    focus_handle,
+                ))
                 .when(is_restricted, |this| {
                     this.child(
                         h_flex()
@@ -846,6 +818,21 @@ impl PickerDelegate for ProfilePickerDelegate {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, UpdateGlobal as _};
+
+    #[test]
+    fn built_in_labels_preserve_custom_names() {
+        let write = AgentProfileId(builtin_profiles::WRITE.into());
+        assert_eq!(
+            profile_display_name(&write, &"Write".into()),
+            ui::t("Write")
+        );
+        assert_eq!(
+            profile_display_name(&write, &"My writer".into()),
+            "My writer"
+        );
+        let custom = AgentProfileId("custom".into());
+        assert_eq!(profile_display_name(&custom, &"Write".into()), "Write");
+    }
 
     #[gpui::test]
     fn entries_include_custom_profiles(_cx: &mut TestAppContext) {

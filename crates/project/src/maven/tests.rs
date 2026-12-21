@@ -1,0 +1,639 @@
+use super::*;
+
+#[test]
+fn maven_goals_never_become_cli_options() {
+    assert!(
+        runner::goals(
+            "clean test org.apache.maven.plugins:maven-help-plugin:3.5.1:active-profiles"
+        )
+        .is_ok()
+    );
+    for value in [
+        "",
+        "-v",
+        "test -DskipTests",
+        "-f sub/pom.xml",
+        "test;exit",
+        "compile && echo",
+        "verify\ninstall",
+        "-Pprofile",
+        "../../mvn",
+        "g:a::goal",
+    ] {
+        assert!(runner::goals(value).is_err(), "{value}");
+    }
+}
+
+use crate::trusted_worktrees;
+use futures::StreamExt as _;
+use gpui::TestAppContext;
+use serde_json::json;
+use settings::SettingsStore;
+
+async fn workspace(
+    root: &Path,
+    config: serde_json::Value,
+    cx: &mut TestAppContext,
+) -> (Entity<Project>, Entity<MavenStore>, Arc<fs::FakeFs>) {
+    cx.update(|cx| {
+        let mut settings = SettingsStore::test(cx);
+        settings
+            .set_user_settings(&json!({"maven":config}).to_string(), cx)
+            .result()
+            .expect("user settings");
+        cx.set_global(settings);
+        trusted_worktrees::init(Default::default(), cx);
+    });
+    let fs = fs::FakeFs::new(cx.executor());
+    fs.insert_tree(root,json!({"pom.xml":"", "library":{"pom.xml":""},"application":{"pom.xml":""},"target":{"pom.xml":""},"Main.java":""})).await;
+    let project = Project::test_with_worktree_trust(fs.clone(), [root], cx).await;
+    let store = project.update(cx, |project, cx| project.maven(cx));
+    advance(cx);
+    (project, store, fs)
+}
+
+fn advance(cx: &mut TestAppContext) {
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+}
+
+fn trust(project: &Entity<Project>, cx: &mut TestAppContext) {
+    let (trust, tree, store) = project.read_with(cx, |project, cx| {
+        (
+            TrustedWorktrees::try_get_global(cx).expect("trust"),
+            project.worktrees(cx).next().expect("tree").read(cx).id(),
+            project.worktree_store(),
+        )
+    });
+    trust.update(cx, |trusted, cx| {
+        trusted.trust(
+            &store,
+            collections::HashSet::from_iter([PathTrust::Worktree(tree)]),
+            cx,
+        )
+    });
+    advance(cx);
+}
+
+#[gpui::test]
+async fn maven_discovery_permission_and_removal(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/example"));
+    let (project, store, fs) =
+        workspace(root, json!({"offline":true,"profiles":["dev","!ci"]}), cx).await;
+    store.read_with(cx, |store, _| {
+        assert_eq!(store.roots().count(), 3);
+        let reactor = store.get(root).expect("root");
+        assert_eq!(reactor.profiles.get("ci"), Some(&false));
+        assert!(reactor.offline);
+        assert_eq!(reactor.status, MavenStatus::Restricted);
+        assert!(store.running().is_none());
+    });
+    store.update(cx, |store, cx| store.sync(root, cx));
+    advance(cx);
+    assert_eq!(
+        store.read_with(cx, |store, _| store
+            .get(root)
+            .expect("reactor")
+            .status
+            .clone()),
+        MavenStatus::Restricted
+    );
+    trust(&project, cx);
+    store.update(cx, |store, cx| store.run(root, None, "verify -f other", cx));
+    assert!(store.read_with(cx, |store, _| matches!(
+        store.get(root).expect("root").status,
+        MavenStatus::Failed(_)
+    )));
+    fs.insert_file(root.join("Main.java"), b" ".to_vec()).await;
+    advance(cx);
+    assert!(!store.read_with(cx, |store, _| store.get(root).expect("root").stale));
+    fs.insert_file(root.join("library/pom.xml"), b"updated".to_vec())
+        .await;
+    advance(cx);
+    assert!(store.read_with(cx, |store, _| store.get(root).expect("root").stale));
+    let tree = project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().expect("tree").read(cx).id()
+    });
+    project.update(cx, |project, cx| project.remove_worktree(tree, cx));
+    advance(cx);
+    assert_eq!(store.read_with(cx, |store, _| store.roots().count()), 0);
+}
+
+async fn wait_for_job(
+    store: &Entity<MavenStore>,
+    directory: &Path,
+    cx: &mut TestAppContext,
+) -> MavenStatus {
+    let mut notifications = cx.notifications(store);
+    while store.read_with(cx, |store, _| store.running().is_some()) {
+        notifications.next().await.expect("Maven store");
+    }
+    store.read_with(cx, |store, _| {
+        store.get(directory).expect("reactor").status.clone()
+    })
+}
+
+fn count_tree(nodes: &[MavenDependency]) -> usize {
+    nodes
+        .iter()
+        .map(|node| 1 + count_tree(&node.children))
+        .sum()
+}
+
+#[gpui::test]
+#[ignore = "requires an explicitly selected isolated Maven reactor and offline repository"]
+async fn maven_real_reactor(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let base = PathBuf::from(
+        std::env::var_os("LUMA_MAVEN_FIXTURE").expect("absolute test fixture directory"),
+    );
+    let root = base.join("reactor");
+    let config = json!({
+        "auto_import":true,
+        "offline":true,
+        "settings":base.join("settings.xml"),
+        "global_settings":base.join("global.xml"),
+        "toolchains":base.join("toolchains.xml"),
+        "global_toolchains":base.join("toolchains.xml"),
+        "local_repository":base.join("repository"),
+        "importer_java_home":std::env::var("LUMA_MAVEN_IMPORTER").expect("importer JDK"),
+        "runner_java_home":std::env::var("LUMA_MAVEN_RUNNER").expect("runner JDK"),
+    });
+    let (project, store, _fs) = workspace(&root, config.clone(), cx).await;
+    trust(&project, cx);
+    let status = wait_for_job(&store, &root, cx).await;
+    store.read_with(cx, |store, _| {
+        let reactor = store.get(&root).expect("reactor");
+        assert_eq!(status, MavenStatus::Ready, "{:?}", reactor.console);
+        assert!(reactor.version.is_some());
+        assert_eq!(
+            reactor.launcher.as_deref(),
+            Some(if cfg!(windows) { "mvnw.cmd" } else { "mvnw" })
+        );
+        let model = reactor.model.as_ref().expect("model");
+        assert_eq!(model.modules.len(), 3);
+        let graph = model.graph.as_ref().expect("verbose reactor");
+        assert_eq!(graph.iter(None).count(), 185);
+        assert!((0..3).all(|module| graph.is_complete(module)));
+        let web = model
+            .modules
+            .iter()
+            .flat_map(|module| &module.dependencies)
+            .find(|entry| {
+                entry.coordinate == "org.springframework.boot:spring-boot-starter-web:2.7.1"
+            })
+            .expect("web");
+        assert_eq!(
+            web.declaration.as_deref(),
+            Some("com.example:multi-module-application-complete:1.0.0")
+        );
+        assert_eq!(
+            web.origin.as_deref(),
+            Some("org.springframework.boot:spring-boot-dependencies:2.7.1")
+        );
+        assert_eq!(
+            (web.declaration_line, web.origin_line),
+            (Some(17), Some(2051))
+        );
+        assert_eq!(store.roots().count(), 1);
+        assert!(
+            reactor
+                .java_version
+                .as_ref()
+                .is_some_and(|version| version.starts_with("17."))
+        );
+        assert!(
+            model
+                .modules
+                .iter()
+                .all(|module| module.managed.len() == 1145)
+        );
+        assert!(model.modules.iter().any(|module| {
+            module
+                .managed
+                .iter()
+                .any(|item| item.origin.as_deref() == Some("org.junit:junit-bom:5.8.2"))
+        }));
+        assert!(
+            model
+                .profiles
+                .iter()
+                .any(|p| p.id == "development" && p.active)
+        );
+        assert!(
+            model
+                .profiles
+                .iter()
+                .any(|p| p.id == "fixture-settings" && p.active)
+        );
+        assert!(model.modules.iter().any(|module| {
+            module
+                .dependencies
+                .iter()
+                .any(|d| d.exclusions.iter().any(|id| id.ends_with(":xmlunit-core")))
+        }));
+        assert_eq!(
+            model
+                .modules
+                .iter()
+                .map(|module| count_tree(&module.tree))
+                .collect::<Vec<_>>(),
+            [0, 46, 61]
+        );
+        println!(
+            "importer {:?}, Maven {:?}, reactor revision {}",
+            reactor.java_version, reactor.version, reactor.revision
+        );
+    });
+    store.update(cx, |store, cx| {
+        store.set_profile(&root, "integration", Some(true), cx)
+    });
+    assert_eq!(wait_for_job(&store, &root, cx).await, MavenStatus::Ready);
+    store.read_with(cx, |store, _| {
+        let reactor = store.get(&root).expect("reactor");
+        let model = reactor.model.as_ref().expect("model");
+        assert_eq!(reactor.revision, 2);
+        assert_eq!(
+            model
+                .modules
+                .iter()
+                .map(|module| count_tree(&module.tree))
+                .collect::<Vec<_>>(),
+            [1, 47, 62]
+        );
+        assert!(
+            model
+                .profiles
+                .iter()
+                .any(|p| p.id == "integration" && p.active)
+        );
+        assert!(
+            !model
+                .profiles
+                .iter()
+                .any(|p| p.id == "development" && p.active)
+        );
+    });
+    store.update(cx, |store, cx| store.analyze_dependencies(&root, cx));
+    let status = wait_for_job(&store, &root, cx).await;
+    store.read_with(cx, |store, _| {
+        let reactor = store.get(&root).expect("reactor");
+        assert_eq!(status, MavenStatus::Succeeded, "{:?}", reactor.console);
+        let usage = reactor.usage.as_ref().expect("usage");
+        assert!(!usage.has_evidence(0));
+        assert_eq!(
+            usage
+                .get(2, "org.apache.commons:commons-lang3:3.12.0")
+                .map(|finding| finding.usage),
+            Some(usage::BytecodeUsage::PossiblyUnused)
+        );
+        assert!(
+            usage
+                .get(2, "org.springframework:spring-web:5.3.21")
+                .is_some_and(|finding| finding
+                    .classes
+                    .iter()
+                    .any(|class| class.ends_with(".GetMapping")))
+        );
+        assert!(
+            reactor
+                .runner_java_version
+                .as_deref()
+                .is_some_and(|version| version.starts_with("21."))
+        );
+    });
+    store.update(cx, |store, cx| {
+        store.run(&root, None, "not-a-lifecycle-phase", cx)
+    });
+    assert!(matches!(
+        wait_for_job(&store, &root, cx).await,
+        MavenStatus::Failed(_)
+    ));
+    let previous = store.read_with(cx, |store, _| {
+        store
+            .get(&root)
+            .expect("root")
+            .model
+            .clone()
+            .expect("import")
+    });
+    store.update(cx, |store, cx| {
+        store.config.settings = Some(base.join("unavailable.xml").display().to_string());
+        store.sync(&root, cx);
+    });
+    assert!(matches!(
+        wait_for_job(&store, &root, cx).await,
+        MavenStatus::Failed(_)
+    ));
+    store.read_with(cx, |store, _| {
+        let reactor = store.get(&root).expect("root");
+        assert!(reactor.stale);
+        assert!(Arc::ptr_eq(
+            &previous,
+            reactor.model.as_ref().expect("last valid model")
+        ));
+    });
+    store.update(cx, |store, cx| {
+        store.config.settings = config["settings"].as_str().map(str::to_owned);
+        store.sync(&root, cx);
+    });
+    assert_eq!(wait_for_job(&store, &root, cx).await, MavenStatus::Ready);
+    let plugin = "org.apache.maven.plugins:maven-dependency-plugin:3.8.1";
+    store.update(cx, |store, cx| store.describe_plugin(&root, plugin, cx));
+    assert_eq!(wait_for_job(&store, &root, cx).await, MavenStatus::Ready);
+    store.read_with(cx, |store, _| {
+        let model = store
+            .get(&root)
+            .expect("reactor")
+            .model
+            .as_ref()
+            .expect("model");
+        let descriptor = model
+            .modules
+            .iter()
+            .flat_map(|module| &module.plugins)
+            .find(|item| item.coordinate == plugin)
+            .expect("Maven Dependency Plugin");
+        assert_eq!(descriptor.goals.len(), 26);
+        assert!(descriptor.goals.iter().any(|goal| goal == "tree"));
+    });
+    store.update(cx, |store, cx| {
+        store.run(
+            &root,
+            Some("com.example:multi-module-application-complete".into()),
+            "test",
+            cx,
+        )
+    });
+    let status = wait_for_job(&store, &root, cx).await;
+    store.read_with(cx, |store, _| {
+        let reactor = store.get(&root).expect("reactor");
+        assert_eq!(status, MavenStatus::Succeeded, "{:?}", reactor.console);
+        assert!(
+            reactor
+                .java_version
+                .as_ref()
+                .is_some_and(|version| version.starts_with("21."))
+        );
+        assert!(
+            reactor
+                .console
+                .iter()
+                .any(|line| line.contains("BUILD SUCCESS"))
+        );
+        assert!(
+            reactor
+                .console
+                .iter()
+                .any(|line| line.contains("Tests run:"))
+        );
+        println!(
+            "runner {:?}, successful test goal, {} console lines",
+            reactor.java_version,
+            reactor.console.len()
+        );
+    });
+    if let Ok(home) = std::env::var("LUMA_MAVEN_HOME") {
+        store.update(cx, |store, cx| {
+            store.config.home = Some(home);
+            store.config.use_wrapper = Some(false);
+            store.sync(&root, cx);
+        });
+        assert_eq!(wait_for_job(&store, &root, cx).await, MavenStatus::Ready);
+        store.read_with(cx, |store, _| {
+            let reactor = store.get(&root).expect("Maven home");
+            assert_eq!(
+                reactor.launcher.as_deref(),
+                Some(if cfg!(windows) { "mvn.cmd" } else { "mvn" })
+            );
+            let model = reactor.model.as_ref().expect("standalone import");
+            assert_eq!(
+                model
+                    .modules
+                    .iter()
+                    .map(|module| count_tree(&module.tree))
+                    .collect::<Vec<_>>(),
+                [1, 47, 62]
+            );
+            println!(
+                "Explicit Maven home {:?}, same reactor and dependency counts",
+                reactor.version
+            );
+        });
+    }
+}
+
+#[gpui::test]
+async fn maven_unshare_requires_a_new_explicit_local_sync(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/shared-worktree"));
+    let (project, store, _fs) = workspace(root, json!({}), cx).await;
+    trust(&project, cx);
+    project.update(cx, |project, cx| {
+        project.client_state = crate::ProjectClientState::Shared { remote_id: 7 };
+        cx.emit(Event::RemoteIdChanged(Some(7)));
+    });
+    advance(cx);
+    assert!(!store.read_with(cx, |store, _| store.enabled()));
+    store.update(cx, |store, _| store.config.auto_import = Some(true));
+    project.update(cx, |project, cx| {
+        project.client_state = crate::ProjectClientState::Local;
+        cx.emit(Event::RemoteIdChanged(None));
+    });
+    advance(cx);
+    store.read_with(cx, |store, _| {
+        assert!(store.enabled());
+        assert_eq!(
+            store.get(root).expect("reactor").status,
+            MavenStatus::Discovered
+        );
+        assert!(store.running().is_none());
+    });
+}
+
+#[gpui::test]
+#[ignore = "requires the isolated loopback Maven mirror and a fresh repository"]
+async fn maven_private_mirror(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let base =
+        PathBuf::from(std::env::var_os("LUMA_MAVEN_FIXTURE").expect("isolated test directory"));
+    let authorized =
+        std::env::var("LUMA_MIRROR_AUTHORIZED").expect("expected authorization") == "1";
+    let root = base.join("reactor");
+    let config = json!({
+        "settings":base.join("settings.xml"),
+        "global_settings":base.join("global.xml"),
+        "toolchains":base.join("toolchains.xml"),
+        "global_toolchains":base.join("toolchains.xml"),
+        "local_repository":base.join("repository"),
+        "importer_java_home":std::env::var("LUMA_MAVEN_IMPORTER").expect("importer JDK"),
+        "runner_java_home":std::env::var("LUMA_MAVEN_RUNNER").expect("runner JDK"),
+    });
+    let (project, store, _fs) = workspace(&root, config, cx).await;
+    trust(&project, cx);
+    store.update(cx, |store, cx| store.sync(&root, cx));
+    let status = wait_for_job(&store, &root, cx).await;
+    store.read_with(cx, |store, _| {
+        let reactor = store.get(&root).expect("project");
+        assert!(reactor.console.iter().all(|line| !line.contains("://")));
+        if authorized {
+            assert_eq!(status, MavenStatus::Ready);
+            let model = reactor.model.as_ref().expect("successful import");
+            assert_eq!(model.modules.len(), 3);
+            assert_eq!(
+                model
+                    .modules
+                    .iter()
+                    .map(|module| count_tree(&module.tree))
+                    .collect::<Vec<_>>(),
+                [0, 46, 61]
+            );
+        } else {
+            assert!(matches!(status, MavenStatus::Failed(_)));
+            assert!(reactor.model.is_none());
+        }
+        println!("Model import {status:?}, revision {}", reactor.revision);
+    });
+    if authorized {
+        store.update(cx, |store, cx| store.run(&root, None, "test", cx));
+        assert_eq!(
+            wait_for_job(&store, &root, cx).await,
+            MavenStatus::Succeeded
+        );
+        assert!(store.read_with(cx, |store, _| {
+            store
+                .get(&root)
+                .expect("reactor")
+                .console
+                .iter()
+                .any(|line| line.contains("Tests run:"))
+        }));
+    }
+}
+
+#[test]
+#[ignore = "requires the Maven CLI controls produced by the T07 offline fixture"]
+fn maven_diamond_reports() -> anyhow::Result<()> {
+    let base = PathBuf::from(std::env::var("LUMA_MAVEN_REPORTS")?);
+    for (order, version, bom) in [
+        ("diamond", "1.0", "first-bom"),
+        ("reversed", "2.0", "second-bom"),
+    ] {
+        let read = |suffix: &str| std::fs::read_to_string(base.join(format!("{order}-{suffix}")));
+        let effective=read("effective.xml")?.replacen("<project>",&format!("<project><groupId>fixture.graph</groupId><artifactId>{order}</artifactId><version>1.0</version>"),1);
+        let model = model::parse_reports(&effective, &read("selected.json")?, "")?;
+        let graph = graph::MavenDependencyGraph::parse(&model.modules, &read("verbose.txt")?)?;
+        assert!(graph.is_complete(0));
+        assert_eq!(graph.iter(None).count(), 19);
+        let module = model.modules.first().expect("reactor");
+        let mut conflicts = 0;
+        for (id, node) in graph.iter(None) {
+            if let graph::MavenResolution::Conflict(selected) = &node.resolution {
+                conflicts += 1;
+                let winner = node.winner.expect("Maven winner");
+                let target = graph.node(winner).expect("winner");
+                assert_eq!(
+                    selected,
+                    if node.coordinate.contains(":equal-depth:") {
+                        version
+                    } else {
+                        "2.0"
+                    }
+                );
+                assert_ne!(graph.path(id), graph.path(winner));
+                assert_eq!(target.resolution, graph::MavenResolution::Selected);
+                assert!(target.coordinate.ends_with(selected));
+            }
+            if node.coordinate.contains(":bom-choice:") {
+                let managed = node
+                    .managed
+                    .and_then(|index| module.managed.get(index))
+                    .expect("management");
+                assert_eq!(managed.origin, Some(format!("fixture.graph:{bom}:1.0")));
+            }
+            assert!(!node.coordinate.contains(":excluded:"));
+        }
+        assert_eq!(conflicts, 2);
+    }
+    Ok(())
+}
+
+#[gpui::test]
+async fn maven_identity_and_cancel_survive_delayed_rediscovery(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/example"));
+    let (project, store, _) = workspace(root, json!({}), cx).await;
+    trust(&project, cx);
+    store.update(cx, |store, cx| {
+        let tree = store.get(root).expect("reactor").worktree;
+        let job = || Job {
+            worktree: tree,
+            directory: root.to_path_buf(),
+            generation: 1,
+            cancel: async_channel::bounded(1).0,
+            cancel_requested: false,
+            import: true,
+            description: false,
+            analyze: false,
+        };
+        store.job = Some(job());
+        store.cancel(cx);
+        store.job = None;
+        store.config.auto_import = Some(true);
+        store.install_candidates(BTreeMap::from([(root.to_owned(), tree)]), cx);
+        assert!(store.running().is_none());
+        assert_eq!(
+            store.get(root).expect("reactor").status,
+            MavenStatus::Cancelled
+        );
+        store.config.auto_import = Some(false);
+        store.job = Some(job());
+        store.install_candidates(
+            BTreeMap::from([(root.to_owned(), WorktreeId::from_proto(900))]),
+            cx,
+        );
+        assert!(store.job.as_ref().is_some_and(|job| job.cancel_requested));
+        assert!(store.get(root).expect("replaced").model.is_none());
+    });
+}
+
+#[gpui::test]
+async fn maven_analyzer_uses_only_a_current_trusted_snapshot(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/example"));
+    let (project, store, fs) = workspace(root, json!({}), cx).await;
+    let model = Arc::new(MavenModel {
+        modules: Vec::new(),
+        profiles: Vec::new(),
+        graph: None,
+    });
+    store.update(cx, |store, cx| {
+        assert!(store.analyzer_repository(root, &model, cx).is_none());
+        store.analyze_dependencies(root, cx);
+        assert!(store.running().is_none());
+    });
+    trust(&project, cx);
+    store.update(cx, |store, cx| {
+        let reactor = store.roots.get_mut(root).expect("root");
+        reactor.model = Some(model.clone());
+        reactor.stale = false;
+        reactor.usage = Some(Arc::default());
+        assert!(store.analyzer_repository(root, &model, cx).is_some());
+        assert!(
+            store
+                .analyzer_repository(root, &Arc::new((*model).clone()), cx)
+                .is_none()
+        );
+    });
+    fs.insert_file(root.join("Main.java"), b" ".to_vec()).await;
+    advance(cx);
+    store.update(cx, |store, cx| {
+        assert!(store.get(root).expect("root").usage.is_none());
+        assert!(store.analyzer_repository(root, &model, cx).is_some());
+        assert!(store.running().is_none());
+    });
+    fs.insert_file(root.join("pom.xml"), b"changed".to_vec())
+        .await;
+    advance(cx);
+    store.update(cx, |store, cx| {
+        assert!(store.analyzer_repository(root, &model, cx).is_none())
+    });
+}

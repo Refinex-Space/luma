@@ -41,7 +41,7 @@ enum Feedback {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Failure {
+pub(super) enum Failure {
     Configure,
     Disabled,
     Draft,
@@ -112,7 +112,7 @@ fn configured_key(selection: &LanguageModelSelection) -> ModelKey {
     )
 }
 
-fn resolve_model(
+pub(super) fn resolve_model(
     target: Option<&LanguageModel>,
     configured: Option<&LanguageModelSelection>,
     cx: &App,
@@ -207,7 +207,7 @@ impl ThreadView {
         });
     }
 
-    fn target_model(&self, cx: &App) -> Option<LanguageModel> {
+    pub(super) fn target_model(&self, cx: &App) -> Option<LanguageModel> {
         self.as_native_thread(cx)
             .and_then(|thread| thread.read(cx).model().cloned())
     }
@@ -493,13 +493,16 @@ impl ThreadView {
                 if pending {
                     IconName::Stop
                 } else {
-                    IconName::Sparkle
+                    IconName::AgentMagic
                 },
             )
-            .icon_size(IconSize::Small)
+            .size(ButtonSize::Medium)
+            .width(rems_from_px(28_f32))
+            .icon_size(IconSize::Medium)
             .icon_color(if pending { Color::Accent } else { Color::Muted })
             .disabled(disabled)
             .aria_label(label)
+            .tab_index(0isize)
             .tooltip(move |window, cx| {
                 let model = view.upgrade().and_then(|view| {
                     let target = view.read(cx).target_model(cx);
