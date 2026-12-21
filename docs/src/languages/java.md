@@ -5,6 +5,8 @@ description: "Configure Java language support in Luma, including language server
 
 # Java
 
+[Java 开发操作手册（中文）](./java-guide.zh-CN.md)按使用场景列出 20 项功能的入口、操作步骤和排查方法。
+
 Luma uses these components for Java.
 
 - Zed Java: [zed-extensions/java](https://github.com/zed-extensions/java)

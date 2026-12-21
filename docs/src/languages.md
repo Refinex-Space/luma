@@ -40,7 +40,7 @@ Some work out-of-the-box and others rely on [3rd party extensions](./extensions/
 - [Haskell](./languages/haskell.md)
 - [Helm](./languages/helm.md)
 - [HTML](./languages/html.md)
-- [Java](./languages/java.md)
+- [Java](./languages/java.md) · [Java 开发操作手册（中文）](./languages/java-guide.zh-CN.md)
 - [JavaScript](./languages/javascript.md) \*
 - [Julia](./languages/julia.md)
 - [JSON](./languages/json.md) \*
