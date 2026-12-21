@@ -1,0 +1,400 @@
+use super::*;
+use fs::Fs;
+use language::{Capability, File as _};
+use postage::prelude::Stream as _;
+
+pub(super) struct History {
+    root: Root,
+    generation: u64,
+    title: String,
+    changes: Vec<Change>,
+    after: Vec<Option<disk::Identity>>,
+    permissions: Vec<Option<std::fs::Permissions>>,
+}
+
+impl History {
+    pub(super) async fn inverse(&self, cx: &mut AsyncApp) -> Result<JavaPreview> {
+        let changes = self
+            .changes
+            .iter()
+            .map(|change| Change {
+                old_path: change.new_path.clone(),
+                new_path: change.old_path.clone(),
+                before: change.after.clone(),
+                after: change.before.clone(),
+                edit_count: change.edit_count,
+                annotations: Vec::new(),
+            })
+            .collect();
+        let mut preview = JavaPreview::new(
+            self.root.clone(),
+            self.title.clone(),
+            changes,
+            self.after.clone(),
+            self.generation,
+            true,
+            cx,
+        )
+        .await?;
+        preview.restore_permissions = self.permissions.clone();
+        let fs = self.root.project.update(cx, |project, cx| {
+            for path in preview
+                .changes
+                .iter()
+                .flat_map(|change| change.old_path.iter())
+            {
+                let relative = self.root.relative(project, path, cx)?;
+                if let Some(buffer) = project.get_open_buffer(
+                    &ProjectPath {
+                        worktree_id: self.root.id,
+                        path: relative,
+                    },
+                    cx,
+                ) {
+                    preview.documents.insert(
+                        path.clone(),
+                        Document::capture(project, buffer, self.root.server_id, cx),
+                    );
+                }
+            }
+            preview.validate(project, cx)?;
+            anyhow::Ok(project.fs().clone())
+        })??;
+        preview.check_disk(fs.as_ref()).await?;
+        Ok(preview)
+    }
+}
+
+impl JavaPreview {
+    async fn check_disk(&self, fs: &dyn Fs) -> Result<()> {
+        for (change, original) in self.changes.iter().zip(&self.before) {
+            if let Some(path) = change.old_path.as_deref() {
+                disk::check(
+                    fs,
+                    &self.root.path,
+                    path,
+                    Some((
+                        &change.before,
+                        original.as_ref().context("Missing original Java file")?,
+                    )),
+                )
+                .await?;
+            }
+            if change.new_path != change.old_path
+                && let Some(target) = change.new_path.as_deref()
+            {
+                disk::check(fs, &self.root.path, target, None).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn paths(&self, project: &Project, cx: &App) -> Result<collections::HashSet<ProjectPath>> {
+        self.changes
+            .iter()
+            .flat_map(|change| change.old_path.iter().chain(&change.new_path))
+            .map(|path| {
+                Ok(ProjectPath {
+                    worktree_id: self.root.id,
+                    path: self.root.relative(project, path, cx)?,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn reserve(&self, project: &mut Project, cx: &mut Context<Project>) -> Result<()> {
+        ensure!(
+            !project.java_refactoring.busy && self.root.project == cx.weak_entity(),
+            "Java refactoring unavailable"
+        );
+        self.validate(project, cx)?;
+        let paths = self.paths(project, cx)?;
+        project
+            .buffer_store()
+            .update(cx, |store, _| store.reserve_java_paths(paths))?;
+        project.java_refactoring.busy = true;
+        for document in self.documents.values() {
+            document.buffer.update(cx, |buffer, cx| {
+                buffer.set_capability(Capability::ReadOnly, cx)
+            });
+        }
+        Ok(())
+    }
+
+    fn recheck(&self, project: &Project, cx: &mut App) -> Result<()> {
+        self.root.check(project, cx)?;
+        self.paths(project, cx)?;
+        for (path, document) in &self.documents {
+            let buffer = document.buffer.read(cx);
+            let location = ProjectPath {
+                worktree_id: self.root.id,
+                path: self.root.relative(project, path, cx)?,
+            };
+            ensure!(
+                project.get_open_buffer(&location, cx).as_ref() == Some(&document.buffer)
+                    && buffer
+                        .file()
+                        .and_then(|file| file.as_local())
+                        .is_some_and(|file| file.abs_path(cx) == *path),
+                "An open document was moved during refactoring"
+            );
+            ensure!(
+                buffer.version() == document.version
+                    && buffer.capability() == Capability::ReadOnly
+                    && !buffer.has_conflict()
+                    && !buffer.is_dirty(),
+                "An open document changed during refactoring"
+            );
+        }
+        Ok(())
+    }
+
+    async fn refresh(&self, cx: &mut AsyncApp) -> Result<()> {
+        let mut refresh = self.root.tree.update(cx, |tree, _| {
+            let paths = self
+                .changes
+                .iter()
+                .flat_map(|change| change.old_path.iter().chain(&change.new_path))
+                .map(|path| {
+                    Ok(Arc::<RelPath>::from(RelPath::new(
+                        path.strip_prefix(&self.root.path)?,
+                        path::PathStyle::local(),
+                    )?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            anyhow::Ok(
+                tree.as_local()
+                    .context("Java worktree is no longer local")?
+                    .refresh_entries_for_paths(paths),
+            )
+        })?;
+        refresh.recv().await;
+        Ok(())
+    }
+
+    async fn publish(
+        &self,
+        project: &Entity<Project>,
+        journal: &mut disk::Journal,
+        fs: &dyn Fs,
+        cx: &mut AsyncApp,
+    ) -> Result<Vec<Option<disk::Identity>>> {
+        let mut after = Vec::new();
+        for (index, (change, original)) in self.changes.iter().zip(&self.before).enumerate() {
+            project.update(cx, |project, cx| self.recheck(project, cx))?;
+            #[cfg(test)]
+            if self.fail_after == Some(index) {
+                anyhow::bail!("Simulated Java write interruption")
+            }
+            let permissions = self
+                .restore_permissions
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| {
+                    original
+                        .as_ref()
+                        .and_then(|identity| identity.permissions.clone())
+                });
+            after.push(
+                journal
+                    .write(index, change, original.as_ref(), permissions)
+                    .await?,
+            );
+        }
+        self.refresh(cx).await?;
+        for (change, identity) in self.changes.iter().zip(&after) {
+            if let Some(path) = change.new_path.as_deref() {
+                disk::check(
+                    fs,
+                    &self.root.path,
+                    path,
+                    Some((
+                        &change.after,
+                        identity.as_ref().context("Missing published file")?,
+                    )),
+                )
+                .await?;
+            }
+            if change.old_path != change.new_path
+                && let Some(old) = change.old_path.as_deref()
+            {
+                disk::check(fs, &self.root.path, old, None).await?;
+            }
+        }
+        // Compute fine-grained changes away from the UI thread so that existing anchors survive.
+        let diffs = self
+            .changes
+            .iter()
+            .filter_map(|change| {
+                let path = change.old_path.as_ref()?;
+                let document = self.documents.get(path)?;
+                change.new_path.as_ref()?;
+                (change.before != change.after).then(|| {
+                    (
+                        path.clone(),
+                        document
+                            .buffer
+                            .read_with(cx, |buffer, cx| buffer.diff(change.after.clone(), cx)),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut edits = BTreeMap::new();
+        for (path, diff) in diffs {
+            edits.insert(path, diff.await);
+        }
+        project.update(cx, |project, cx| {
+            self.recheck(project, cx)?;
+            let mut updated = Vec::new();
+            for (change, identity) in self.changes.iter().zip(&after) {
+                let file = if let Some(path) = &change.new_path {
+                    let relative = self.root.relative(project, path, cx)?;
+                    let entry = self
+                        .root
+                        .tree
+                        .read(cx)
+                        .entry_for_path(&relative)
+                        .context("Worktree missed a refactored file")?
+                        .clone();
+                    ensure!(
+                        identity
+                            .as_ref()
+                            .is_some_and(|identity| entry.inode == identity.inode
+                                && entry.mtime == Some(identity.mtime)),
+                        "Worktree has a different file version"
+                    );
+                    Some(worktree::File::for_entry(entry, self.root.tree.clone()))
+                } else {
+                    None
+                };
+                if let Some(path) = &change.old_path
+                    && let Some(document) = self.documents.get(path)
+                {
+                    let file = match file {
+                        Some(file) => file,
+                        None => {
+                            let mut file =
+                                worktree::File::from_dyn(document.buffer.read(cx).file())
+                                    .context("Missing original Java document")?
+                                    .clone();
+                            file.disk_state = language::DiskState::Deleted;
+                            file.entry_id = None;
+                            Arc::new(file)
+                        }
+                    };
+                    updated.push((document.buffer.clone(), file, edits.remove(path)));
+                }
+            }
+            // No await or fallible step may split the buffer publication. The inverse belongs
+            // to the project, not to an individual tab's undo stack.
+            for (buffer, file, diff) in updated {
+                let mtime = file.disk_state().mtime();
+                buffer.update(cx, |buffer, cx| {
+                    buffer.set_capability(Capability::ReadWrite, cx);
+                    if let Some(diff) = diff {
+                        buffer.finalize_last_transaction();
+                        if let Some(id) = buffer.apply_diff(diff, cx) {
+                            buffer.finalize_last_transaction();
+                            buffer.forget_transaction(id);
+                        }
+                    }
+                });
+                project.buffer_store().update(cx, |store, cx| {
+                    store.finish_java_file(buffer.clone(), file, cx)
+                });
+                if mtime.is_some() {
+                    buffer.update(cx, |buffer, cx| {
+                        buffer.did_save(buffer.version(), mtime, cx)
+                    });
+                }
+            }
+            project.java_refactoring.generation += 1;
+            project.java_refactoring.last = (!self.undo).then(|| {
+                Arc::new(History {
+                    root: self.root.clone(),
+                    title: self.title.clone(),
+                    generation: project.java_refactoring.generation,
+                    changes: self.changes.clone(),
+                    after: after.clone(),
+                    permissions: self
+                        .before
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_ref()
+                                .and_then(|identity| identity.permissions.clone())
+                        })
+                        .collect(),
+                })
+            });
+            anyhow::Ok(())
+        })?;
+        Ok(after)
+    }
+
+    async fn commit(&self, project: &Entity<Project>, cx: &mut AsyncApp) -> Result<()> {
+        project.update(cx, |project, cx| {
+            ensure!(
+                self.root.project == cx.weak_entity() && !project.java_refactoring.busy,
+                "This Java preview no longer belongs to the active project"
+            );
+            self.validate(project, cx)
+        })?;
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        self.check_disk(fs.as_ref()).await?;
+        project.update(cx, |project, cx| self.reserve(project, cx))?;
+        let mut journal = disk::Journal::new(fs.clone(), self.root.path.clone());
+        let outcome = match self.publish(project, &mut journal, fs.as_ref(), cx).await {
+            Ok(_) => journal
+                .finish(&self.changes, &self.before)
+                .await
+                .context("Java changes saved. Backup cleanup failed"),
+            Err(error) => {
+                let recovery = journal.rollback(&self.changes, &self.before).await;
+                let refresh = self.refresh(cx).await;
+                match (recovery, refresh) {
+                    (Err(recovery), _) => Err(anyhow::anyhow!("{error}. {recovery}")),
+                    (Ok(()), Err(refresh)) => Err(anyhow::anyhow!(
+                        "{error}. Restored files but refresh failed: {refresh}"
+                    )),
+                    (Ok(()), Ok(())) => Err(error),
+                }
+            }
+        };
+        project.update(cx, |project, cx| {
+            project.buffer_store().update(cx, |store, cx| {
+                store.release_java_paths(&self.root.tree, cx)
+            });
+            for document in self.documents.values() {
+                document.buffer.update(cx, |buffer, cx| {
+                    if buffer.capability() == Capability::ReadOnly {
+                        buffer.set_capability(Capability::ReadWrite, cx);
+                    }
+                });
+            }
+            project.java_refactoring.busy = false;
+            cx.notify();
+        });
+        outcome
+    }
+}
+
+impl Project {
+    pub fn apply_java_refactoring(
+        &mut self,
+        preview: Arc<JavaPreview>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let owner = cx.entity();
+        let (send, receive) = futures::channel::oneshot::channel();
+        // Once confirmed the project owns the journal, even if the modal or editor is dropped.
+        cx.spawn(async move |_, cx| {
+            let outcome = preview.commit(&owner, cx).await;
+            if let Err(Err(error)) = send.send(outcome) {
+                log::error!("Java refactoring ended after its window closed: {error}");
+            }
+        })
+        .detach();
+        cx.background_spawn(async move { receive.await.context("Java refactoring interrupted")? })
+    }
+}

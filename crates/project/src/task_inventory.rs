@@ -740,7 +740,7 @@ impl Inventory {
         self.scenarios_from_settings.global_scenarios()
     }
 
-    fn worktree_scenarios_from_settings(
+    pub(crate) fn worktree_scenarios_from_settings(
         &self,
         worktree: WorktreeId,
     ) -> impl '_ + Iterator<Item = (TaskSourceKind, DebugScenario)> {

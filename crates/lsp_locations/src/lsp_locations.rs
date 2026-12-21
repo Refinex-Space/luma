@@ -1,3 +1,6 @@
+mod java_usages;
+pub mod spring;
+
 use std::any::TypeId;
 use std::ops::Range;
 use std::sync::Arc;
@@ -30,7 +33,53 @@ use workspace::pane::NavigationEntry;
 use workspace::{ModalView, Toast, Workspace};
 
 pub fn init(cx: &mut App) {
+    spring::init(cx);
+    cx.observe_new(|workspace:&mut Workspace,_,cx|{
+        if !workspace.project().read(cx).is_local() {return;}
+        workspace.register_action(|workspace,_:&editor::actions::RestartSpringLanguageServer,_,cx|{
+            let project=workspace.project().clone();
+            let tree=workspace.active_item(cx).and_then(|item|item.project_path(cx)).map(|path|path.worktree_id)
+                .or_else(||{
+                    let mut trees=project.read(cx).visible_worktrees(cx);
+                    let tree=trees.next()?.read(cx).id();
+                    trees.next().is_none().then_some(tree)
+                });
+            if let Some(tree)=tree{
+                project.update(cx,|project,cx|project.restart_spring_tools(tree,cx));
+            }
+        });
+        workspace.register_action(|workspace,_:&editor::actions::SelectSpringLanguageServer,_,cx|{
+            let project=workspace.project().clone();
+            let fs=project.read(cx).fs().clone();
+            let selection=cx.prompt_for_paths(gpui::PathPromptOptions{
+                files:true,directories:false,multiple:false,
+                prompt:Some(ui::t("Use trusted Spring Tools JAR").into()),
+            });
+            cx.spawn(async move |workspace,cx|{
+                let result=async {
+                    let Some(jar)=selection.await??.and_then(|paths|paths.into_iter().next()) else{return anyhow::Ok(())};
+                    let canonical=fs.canonicalize(&jar).await?;
+                    anyhow::ensure!(canonical.extension().is_some_and(|ext|ext=="jar")
+                        && fs.is_file(&canonical).await
+                        && project.read_with(cx,|project,cx| project.find_worktree(&canonical,cx).is_none()),
+                        "Invalid Spring Tools installation");
+                    let path=canonical.to_str().ok_or_else(||anyhow::anyhow!("Invalid JAR path"))?.to_string();
+                    let saved=cx.update(|cx|settings::update_settings_file_with_completion(fs,cx,move|settings,_|project::spring::set_server_jar(settings,path)));
+                    saved.await??;
+                    Ok(())
+                }.await;
+                let message=match result {
+                    Ok(())=>return,
+                    Err(error)=>{log::warn!("Spring Tools selection failed: {error}");ui::t("Could not select Spring Tools. Choose a trusted JAR outside the workspace.")}
+                };
+                workspace.update(cx,|workspace,cx|{
+                    workspace.show_toast(Toast::new(NotificationId::unique::<editor::actions::SelectSpringLanguageServer>(),message),cx);
+                }).log_err();
+            }).detach();
+        });
+    }).detach();
     cx.observe_new(register).detach();
+    cx.observe_new(java_usages::register).detach();
 }
 
 /// Registers handlers for the navigation actions on each full editor. When the
@@ -41,6 +90,7 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
     if !editor.mode().is_full() {
         return;
     }
+    java_usages::register_editor(editor);
     editor
         .register_action_renderer(|editor, window, _| {
             if editor.lsp_data_enabled() {

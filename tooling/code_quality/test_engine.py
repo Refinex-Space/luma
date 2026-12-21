@@ -101,6 +101,21 @@ def check_python(engine):
     engine.scan("py", "../outside.py", "print(42)", unsaved=True, error=True)
 
 
+def check_java_review(engine):
+    fixture = Path(__file__).parent / "fixtures/sonar/ReviewCases.java"
+    source = fixture.read_text(encoding="utf-8")
+    name = "src/main/java/sample/ReviewCases.java"
+    rules = {"java:S2095", "java:S2274", "java:S2245"}
+    enabled = engine.scan("java", name, source, rules={key: {"enabled": True} for key in rules})
+    findings = {issue["rule"]: issue for issue in enabled["issues"]}
+    assert rules <= findings.keys()
+    assert findings["java:S2245"]["kind"] == "SECURITY_HOTSPOT"
+    for key in rules:
+        assert findings[key]["range"]
+    muted = engine.scan("java", name, source, rules={key: {"enabled": False} for key in rules})
+    assert rules.isdisjoint(issue["rule"] for issue in muted["issues"])
+
+
 def check_java(engine):
     root = engine.project
     save(root / "pom.xml", "<project><modules><module>base</module><module>app</module></modules></project>")
@@ -263,6 +278,7 @@ def main():
         engine = Engine(bundle, Path(tmp).resolve(), (options.bridge or bundle / "bridge.jar").resolve())
         try:
             check_python(engine)
+            check_java_review(engine)
             check_java(engine)
             check_languages(engine, bundle / "analyzers")
         finally:

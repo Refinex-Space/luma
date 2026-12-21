@@ -104,6 +104,14 @@ const TOOLS: &[ToolInfo] = &[
         regex_explanation: "Patterns match commands, subcommands, and paths. Routine diagnostics on shared servers run directly. Risky operations always require one-time approval.",
     },
     ToolInfo {
+        id: "java_context",
+        group: ToolGroup::Files,
+        icon: IconName::Code,
+        name: "Java Project Context",
+        description: "Read Java symbols, dependencies and framework relationships",
+        regex_explanation: "Patterns match the query operation and worktree path together.",
+    },
+    ToolInfo {
         id: "database",
         group: ToolGroup::Network,
         icon: IconName::Database,
@@ -463,6 +471,7 @@ fn get_tool_render_fn(
         "browser" => render_browser_tool_config,
         "ssh" => render_ssh_tool_config,
         "database" => render_database_tool_config,
+        "java_context" => render_java_context_config,
         "search_web" => render_web_search_tool_config,
         "skill" => render_skill_tool_config,
         _ => render_terminal_tool_config, // fallback
@@ -1605,6 +1614,7 @@ tool_config_page_fn!(render_create_directory_tool_config, "create_directory");
 tool_config_page_fn!(render_fetch_tool_config, "fetch");
 tool_config_page_fn!(render_browser_tool_config, "browser");
 tool_config_page_fn!(render_database_tool_config, "database");
+tool_config_page_fn!(render_java_context_config, "java_context");
 tool_config_page_fn!(render_ssh_tool_config, "ssh");
 tool_config_page_fn!(render_web_search_tool_config, "search_web");
 tool_config_page_fn!(render_skill_tool_config, "skill");

@@ -1,0 +1,52 @@
+{
+  "groups": [
+    {
+      "name": "demo.client",
+      "type": "sample.ClientProperties",
+      "sourceType": "sample.ClientProperties"
+    }
+  ],
+  "properties": [
+    {
+      "name": "demo.client.display-name",
+      "type": "java.lang.String",
+      "description": "Display name of the client.",
+      "sourceType": "sample.ClientProperties"
+    },
+    {
+      "name": "demo.client.retry-count",
+      "type": "java.lang.Integer",
+      "description": "Maximum retries after the first request.",
+      "defaultValue": 3,
+      "sourceType": "sample.ClientProperties"
+    },
+    {
+      "name": "demo.client.transport.port",
+      "type": "java.lang.Integer",
+      "description": "Destination port of the client.",
+      "sourceType": "sample.ClientProperties$Transport"
+    },
+    {
+      "name": "demo.client.hosts",
+      "type": "java.util.List<java.lang.String>",
+      "description": "Ordered client nodes.",
+      "sourceType": "sample.ClientProperties"
+    },
+    {
+      "name": "demo.client.banner",
+      "type": "java.lang.String",
+      "description": "Greeting for the client.",
+      "sourceType": "sample.ClientConfiguration"
+    },
+    {
+      "name": "demo.client.legacy-name",
+      "type": "java.lang.String",
+      "description": "Former name of the client.",
+      "deprecation": {
+        "level": "warning",
+        "reason": "Use the client display name.",
+        "replacement": "demo.client.display-name"
+      }
+    }
+  ]
+}

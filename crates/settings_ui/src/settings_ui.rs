@@ -1,4 +1,5 @@
 mod components;
+mod jdk_manager;
 mod page_data;
 pub mod pages;
 
@@ -482,6 +483,7 @@ pub fn init(cx: &mut App) {
 
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
         workspace
+            .register_action(jdk_manager::open)
             .register_action(|_, action: &OpenSettingsAt, window, cx| {
                 let window_handle = window.window_handle().downcast::<MultiWorkspace>();
                 open_settings_editor_at_target(

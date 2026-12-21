@@ -5938,3 +5938,1042 @@ Allow agents without native support to send recent conversation text to the sele
 Suggest Less When Ignored	连续忽略后减少预测
 Offer fewer suggestions after several are ignored. Accept one to restore the usual frequency.	多次忽略建议后降低预测频率，采纳一次即可恢复。
 Prediction tokens this session	本次打开期间的预测词元
+Effective POM	有效 POM
+Lifecycle	生命周期
+Dependencies	依赖
+Maven Console	Maven 控制台
+Optional	可选
+Version source	版本来源
+Exclusion	已排除
+Coordinates	坐标
+Packaging	打包类型
+Parent	父项目
+Source directory	源码目录
+Test source directory	测试源码目录
+Output directory	输出目录
+Aggregated modules	聚合模块
+Dependency tree	依赖树
+Direct dependencies	直接依赖
+Dependency management	依赖管理
+Reset profile override	恢复配置的默认激活方式
+Use goal	填入目标
+Maven is unavailable in this workspace	当前工作区无法使用 Maven
+Trust this project to import or run Maven goals	信任此项目后才能导入或运行 Maven 目标
+Maven failed. Check the console or retry the import.	Maven 执行失败。请查看控制台或重试导入。
+Waiting for Maven…	正在等待 Maven…
+Import the project to view its Maven model	导入项目后可查看 Maven 模型
+No Maven output yet	暂无 Maven 输出
+No Maven profiles found	未找到 Maven 配置
+No Maven plugins found	未找到 Maven 插件
+No Maven model available	暂无 Maven 模型
+Open a local project containing pom.xml	请打开包含 pom.xml 的本地项目
+Import Maven project	导入 Maven 项目
+Sync Maven projects	同步 Maven 项目
+Toggle Maven offline mode and sync	切换 Maven 离线模式并同步
+Open user settings	打开用户设置
+Not imported	尚未导入
+Syncing Maven project…	正在同步 Maven 项目…
+Build succeeded	构建成功
+Outdated model	模型已过期
+Entire reactor	整个 Reactor
+Select entire reactor	选择整个 Reactor
+Maven goals, e.g. clean test	Maven 目标，例如 clean test
+Maven importer JDK	Maven 导入 JDK
+Maven runner JDK	Maven 运行 JDK
+Project SDK	项目 SDK
+Maven toolchains	Maven 工具链
+Copy Maven console	复制 Maven 控制台
+Load plugin goals	加载插件目标
+Cancel the download or wait for it to finish.	请取消下载或等待下载完成。
+Enter a directory relative to the project root.	请输入相对于项目根目录的路径。
+Module directory	模块目录
+Relative path, e.g. services/api	相对路径，例如 services/api
+Java task	Java 任务
+Exact task label	完整任务名称
+Select JDK home	选择 JDK 主目录
+Added manually	手动添加
+Bundled	内置
+Configured	已配置
+Module SDK	模块 SDK
+Module compiler	模块编译器
+Java compiler	Java 编译器
+JDT LS (JDK 25)	JDT LS（JDK 25）
+Spring Tools (JDK 21+)	Spring Tools（JDK 21+）
+Task JDK	任务 JDK
+Default JDK	默认 JDK
+JDK unavailable	JDK 不可用
+Installed JDKs	已安装的 JDK
+Rescan	重新扫描
+Add JDK…	添加 JDK…
+Scanning for JDKs	正在扫描 JDK
+No JDKs found. Add a local JDK or download Temurin.	未找到 JDK。可添加本机 JDK 或下载 Temurin。
+Reassign the JDK before removing it.	请先更改使用此 JDK 的配置。
+Remove from this list and keep the files on disk.	从列表中移除，保留磁盘上的文件。
+Remove JDK	移除 JDK
+Used by	使用项目
+Module language level	模块语言级别
+Language level	语言级别
+Select module	选择模块
+Select task	选择任务
+Imported Java model	已导入的 Java 模型
+Settings differ from the imported model.	设置与已导入的模型不一致。
+Open a local project to configure its JDKs.	打开本地项目后可配置项目 JDK。
+Tools and services	工具和服务
+Run configuration	运行配置
+JDK version	JDK 版本
+Check for updates	检查更新
+New versions install alongside existing JDKs. Your selections stay unchanged.	新版本将与现有 JDK 并存，当前配置保持不变。
+Download and install	下载并安装
+Verifying and installing…	正在校验并安装…
+JDK Manager	JDK 管理器
+The new JDK takes effect when JDT LS restarts.	新的 JDK 将在下次重启 JDT LS 后生效。
+The new JDK takes effect when Spring Tools restarts.	新的 JDK 将在下次重启 Spring Tools 后生效。
+Could not save JDK settings.	无法保存 JDK 设置。
+Could not add this JDK.	无法添加此 JDK。
+Could not check for Temurin updates.	无法查询 Temurin 更新。
+Could not install the JDK.	JDK 安装失败。
+JDK archive SHA-256 mismatch	安装包的 SHA-256 校验值不匹配，请重新下载。
+Incomplete JDK archive	安装包不完整，请重新下载。
+Reassign the JDK before removing it	请先更改使用此 JDK 的配置。
+JDK architecture {arch} does not match this computer ({host}).	JDK 架构 {arch} 与本机架构 {host} 不匹配。
+This JDK is not compatible with {os}.	此 JDK 不支持当前系统 {os}。
+JDT LS requires JDK 25. JDK {major} is selected.	JDT LS 需要 JDK 25，当前选择了 JDK {major}。
+Spring Tools requires JDK 21 or newer. JDK {major} is selected.	Spring Tools 需要 JDK 21 或更高版本，当前选择了 JDK {major}。
+JDK {major} does not support language level {level}.	JDK {major} 不支持语言级别 {level}。
+Find Java Usages	查找 Java 用法
+Show Supertypes	查看父类型
+Show Subtypes	查看子类型
+Search supertypes…	搜索父类型…
+Search subtypes…	搜索子类型…
+Fetching type hierarchy…	正在查询类型层次…
+No type under the cursor	光标处没有类型
+No supertypes found	未找到父类型
+No subtypes found	未找到子类型
+Type hierarchy requires a trusted local Java project and JDT LS	查看类型层次需要受信任的本地 Java 项目和 JDT LS
+Type hierarchy is out of date	类型层次已过期
+Could not load type hierarchy	无法加载类型层次
+Could not open type declaration	无法打开类型声明
+Opening type declaration…	正在打开类型声明…
+This JDT LS server does not support type hierarchy	当前 JDT LS 不支持类型层次
+The JDT compiler's static analysis may miss field access through dependency injection or reflection.	JDT 编译器的静态分析可能遗漏依赖注入或反射对字段的访问。
+The JDT compiler's static analysis may miss reflective calls, callbacks or test entry points.	JDT 编译器的静态分析可能遗漏反射调用、回调或测试入口。
+The JDT compiler checks usage in the method body. Overrides and callbacks may require this parameter.	JDT 编译器检查方法体内的使用情况。重写方法或回调可能需要保留此参数。
+Java Usages	Java 用法
+Java Implementations	Java 实现
+Select a symbol in a trusted local Java project with JDT LS	请在受信任且已启动 JDT LS 的本地 Java 工程中选择符号
+The Java symbol or server changed, or the query failed. Run the search again.	Java 符号或服务已变更，或查询失败。请重新查找。
+Querying JDT LS…	正在查询 JDT LS…
+Could not open this class. Check its source attachment.	无法打开此类，请检查关联的源码包。
+Could not open this Java location	无法打开此 Java 位置
+No static matches in this scope. Dynamic uses may be missing.	此范围内未找到静态匹配项。动态调用可能未被识别。
+Libraries	依赖库
+Open an editable Java source in a trusted local project	请在受信任的本地工程中打开可编辑的 Java 源文件
+The Java file or its diagnostics changed. Refresh the preview	Java 文件或诊断已变更，请刷新预览
+JDT LS is not ready for this Java file	JDT LS 尚未就绪，暂时无法处理此 Java 文件
+Could not load Java code actions from JDT LS	无法从 JDT LS 获取 Java 代码操作
+Could not resolve the Java code action	无法解析 Java 代码操作
+This action requires the editor or affects other files	此操作需要在编辑器中执行或会影响其他文件
+Select one quick fix per file	每个文件只能选择一项快速修复
+Too many Java files or edits. Reduce the selection	Java 文件或改动过多，请缩小选择范围
+JDT LS returned multiple import actions for one file	JDT LS 为同一文件返回了多种导入整理方案
+This action changes more than imports	此操作还会修改导入以外的内容
+No applicable edits	当前没有可应用的修改
+Files updated in memory	已修改但未保存的文件数
+Show muted findings	显示已隐藏的问题
+Inspect	检查
+Open Java files	已打开的 Java 文件
+Java files in workspace	工作区中的 Java 文件
+Preview organize imports in open files	预览已打开文件的导入整理
+Enable rule	启用规则
+Java Inspections	Java 检查
+Frameworks, tests or reflection may use this declaration.	框架、测试或反射可能使用此声明。
+Preview quick fixes	预览快速修复
+Editor actions	编辑器操作
+Unmute in file	恢复本文件中的规则
+Mute in file	在本文件中隐藏规则
+Only in this inspection view for this session	仅在本次会话的检查列表中生效
+Disable rule for user	在用户设置中禁用规则
+Affects the Java inspection list only	仅影响 Java 检查列表
+edits	处修改
+Loading Java edits…	正在获取 Java 修改…
+Review changes before applying	应用前请检查改动
+Apply to open files	应用到已打开的文件
+No Java findings reported. Open a Java file or run an inspection.	尚未报告 Java 问题。请打开 Java 文件或运行检查。
+Other actions require the editor	其他操作请在编辑器中查看
+Search Spring beans and main classes…	搜索 Spring Bean 和主类…
+Search candidate Spring beans…	搜索候选 Spring Bean…
+Search Spring injection points…	搜索 Spring 注入点…
+Open a trusted local Java project with JDT LS	请在受信任的本地 Java 项目中启用 JDT LS
+Waiting for Java build synchronization…	正在等待 Java 构建同步…
+Importing Java project…	正在导入 Java 项目…
+No Spring modules detected	未检测到 Spring 模块
+Set lsp.spring-boot.settings.server_jar or select a JAR	请设置 lsp.spring-boot.settings.server_jar 或选择 JAR
+Select Spring Tools JAR	选择 Spring Tools JAR
+Starting Spring Tools…	正在启动 Spring Tools…
+Indexing Spring beans…	正在索引 Spring Bean…
+Spring Tools failed	Spring Tools 运行失败
+Save your changes to use Spring navigation	请保存更改后再使用 Spring 导航
+Spring results are out of date	Spring 结果已失效
+No Spring beans found	未找到 Spring Bean
+No injection point under the cursor	光标处没有注入点
+No candidate Spring beans found	未找到候选 Spring Bean
+No Spring bean under the cursor	光标处没有 Spring Bean
+No injection points found	未找到注入点
+Static candidates	静态候选
+Partial Spring index	Spring 索引不完整
+Main class	主类
+Test sources	测试源码
+Opening Spring source…	正在打开 Spring 源码…
+Could not open Spring source	无法打开 Spring 源码
+Conditional bean	条件 Bean
+Spring Beans	Spring Bean
+Find Spring Injections	查找 Spring 注入点
+Go to Spring Bean	跳转到 Spring Bean
+Use trusted Spring Tools JAR	使用可信的 Spring Tools JAR
+Could not select Spring Tools. Choose a trusted JAR outside the workspace.	无法设置 Spring Tools。请选择工作区以外可信的 JAR。
+All paths in reactor	全部模块中的路径
+Annotation processor	注解处理器
+Cached	已缓存
+Check the selected tree in Dependencies	在“依赖”中查看已选依赖树
+Check trust, Maven sync and repository settings	请检查信任状态、Maven 同步和仓库设置
+Classes	类
+Compile and analyze	编译并分析
+Compile and analyze to check bytecode usage	选择“编译并分析”检查字节码中的引用
+Compiled bytecode	编译后字节码
+Configured cache	指定的本地仓库
+Configured repositories	已配置仓库
+Conflict	冲突
+Cycle	循环依赖
+Declaration	声明
+Declared in	声明位置
+Default cache only · Maven settings may differ	默认缓存 · Maven 实际设置可能不同
+Dependency Analyzer	依赖分析器
+Direct dependency	直接依赖
+Downstream	下游
+Earlier path at equal depth	同层较早声明的路径
+Exact JAR path found	已匹配 JAR 的完整路径
+Filter archive entries	筛选归档内容
+Filter by coordinate or scope	按坐标或作用域筛选
+Find project references	查找项目引用
+Framework metadata	框架元数据
+Incomplete Maven paths	Maven 路径不完整
+Inspect local artifact	查看本地构件
+Introduced by	引入方
+Introducing POM	引入方 POM
+JAR	JAR
+JAR, sources, classpath and versions	JAR、源码、类路径与版本
+JDT could not verify the class and module classpath	JDT 无法确认该类与模块类路径的对应关系
+JDT module classpath	JDT 模块类路径
+Local install	本地安装
+Managed from scope	管理前的作用域
+Managed from version	管理前的版本
+Maven Central (repository ID)	Maven Central（仓库 ID）
+Maven mediation	Maven 版本仲裁
+Missing, unsupported or unsafe local artifact	本地构件缺失、格式不支持或未通过安全检查
+Nearer path selected	较短路径优先
+No exact path match	未匹配完整路径
+No matching dependencies	没有匹配的依赖
+No matching source entry	没有匹配的源码
+No newer stable release in local evidence	本地未发现更新的稳定版
+No usage evidence	暂无引用证据
+Not cached	未缓存
+Omitted	已省略
+Only used by tests	仅测试使用
+Open source	打开源码
+Packages	包
+Parent POM	父 POM
+Possible implicit use	可能隐式使用
+Possibly unused	疑似未用
+Referenced class	引用的类
+Reflection, services, processors, resources or framework loading may still require this dependency	反射、服务加载、处理器、资源或框架可能仍需要该依赖
+Resources	资源
+Review manually	需人工确认
+Run test-compile and dependency:analyze-only for this reactor using the Maven runner	使用 Maven Runner 为整个工程执行 test-compile 和 dependency:analyze-only
+Runtime loading	运行时加载
+Scope not changed to	未采用的作用域
+Select a dependency to inspect its paths	选择依赖以查看路径
+Selected path	选中路径
+Source JAR	源码 JAR
+Sync Maven to refresh dependency paths	请同步 Maven 以刷新依赖路径
+Transitive dependency	传递依赖
+Unverified path	未验证的路径
+Updated from scope	更新前的作用域
+Upgrade candidate	升级候选
+Upgrade candidate · verify compatibility	升级候选 · 需验证兼容性
+Upstream	上游
+Used but undeclared	已用未声明
+Used in bytecode	字节码已引用
+Verbose Maven paths unavailable	Maven 详细依赖路径不可用
+Version source / BOM	版本来源 / BOM
+Dependency scope	依赖作用域
+Dependency paths	依赖路径
+Occurrences	处记录
+Project references at query time	项目引用快照
+Omitted duplicate	重复依赖已省略
+Java Refactoring	Java 重构
+JDT LS did not offer a refactoring for this selection.	JDT LS 未为当前选区提供重构操作。
+Safe delete and package moves are unavailable without semantic support from JDT LS.	缺少 JDT LS 语义支持时，安全删除和移动包不可用。
+Unreported Spring, XML and configuration references will not be updated.	未报告的 Spring、XML 和配置引用不会自动更新。
+All affected files will be saved. Use java::UndoRefactoring to undo the entire change.	将保存全部受影响文件，可使用 java::UndoRefactoring 整体撤销。
+This will undo the entire refactoring and save all affected files.	将整体撤销重构并保存全部受影响文件。
+Apply and save	应用并保存
+Undo and save	撤销并保存
+Space to select	按空格键选择
+Check Spring component scanning, constructor injection and configuration binding after this change.	变更后请复核 Spring 组件扫描、构造器注入和配置绑定。
+Select one editable Java source range	请选择一处可编辑的 Java 源码
+Return type	返回类型
+Parameters in order · #1 Type name, Type newName = value	参数顺序 · #1 类型 参数名, 类型 新参数名 = 默认值
+Interface name	接口名
+Target class (fully qualified)	目标类（全限定名）
+Unsupported Java refactoring command	暂不支持此 Java 重构命令
+JDT LS returned an incomplete refactoring	JDT LS 未返回完整的重构结果
+Check the Java refactoring inputs	请检查 Java 重构参数
+Select at least one constructor	请至少选择一个构造函数
+No eligible Java members or destinations	没有符合条件的 Java 成员或目标
+File operations	文件操作
+Java Debug & Tests	Java 调试与测试
+Tests	测试
+Main classes	主类
+Choose a worktree	选择工作树
+Open a trusted, unshared local worktree	请打开受信任且未共享的本地工作树
+Java project changed. Refresh to continue.	Java 项目已变更，请刷新后继续。
+No Java tests found	未发现 Java 测试
+No main classes found	未发现主类
+No test results yet	暂无测试结果
+No test methods found	未发现测试方法
+Default package	默认包
+Save to debug.json	保存到 debug.json
+Rerun failed tests	重跑失败测试
+Running tests…	正在运行测试…
+JDWP port	JDWP 端口
+Enter a local JDWP port from 1 to 65535	请输入 1 至 65535 之间的本机 JDWP 端口
+Install Java debug and test tools	安装 Java 调试和测试工具
+Download and install Java debug and test tools?	要下载并安装 Java 调试和测试工具吗？
+Luma will download pinned VSIX packages and verify their checksums before loading the plugins in JDT LS.	Luma 将下载指定版本的 VSIX 包，校验通过后才会在 JDT LS 中加载插件。
+Installing Java debug and test tools…	正在安装 Java 调试和测试工具…
+Restart JDT LS to load the installed tools.	请重启 JDT LS 以加载已安装的工具。
+Java source is unavailable or outside this worktree	Java 源码不可用或位于当前工作树之外
+Java debugger is unavailable	Java 调试器不可用
+Start a local Java debug session first	请先启动本地 Java 调试会话
+No classes were replaced	没有替换任何类
+Replaced classes	已替换的类
+Attach to this Java process?	要附加到此 Java 进程吗？
+The debugger can inspect and change this JVM. Stopping the session will only disconnect.	调试器可以检查并更改此 JVM。停止调试只会断开连接。
+Install Java debug and test tools, then restart JDT LS	请先安装 Java 调试和测试工具，然后重启 JDT LS
+Sync the Maven reactor before running tests	运行测试前请先同步 Maven 工程
+No tests match the selected module, scope and runner	没有匹配所选模块、范围和运行器的测试
+Wait for Java project synchronization	请等待 Java 工程同步
+Open a Java file and wait for JDT LS to import the project	请打开 Java 文件并等待 JDT LS 导入工程
+Save changes before running Java tests	请先保存修改，再运行 Java 测试
+Java debugging and tests require an unshared local workspace	Java 调试和测试需要未共享的本地工作区
+This test runner requires a Maven module	当前测试运行器需要 Maven 模块
+A configuration with this name already exists.	已存在同名配置。
+Access denied	访问被拒绝
+Active profiles	激活的 Spring Profile
+Applications	应用
+Change the name to save a copy	修改名称以另存副本
+Check health	检查健康状态
+Check once	检查一次
+Check this local Actuator endpoint once?	仅检查一次此本地 Actuator 端点？
+Choose a listening port at runtime	运行时选择监听端口
+Configuration	运行配置
+Configuration name	配置名称
+Configuration saved	配置已保存
+Current launch	本次启动
+Default or 0 for a random port	留空使用默认端口，0 为随机端口
+Delete configuration	删除配置
+Delete this launch configuration?	删除这份启动配置？
+Discard this configuration and restore the application defaults?	放弃这份配置并恢复应用默认设置？
+Enter a JSON array of strings.	请输入 JSON 字符串数组。
+Enter a configuration name.	请输入配置名称。
+Enter one environment variable per line as KEY or KEY=value.	每行一个环境变量，格式为 KEY 或 KEY=value。
+Environment variable names must be unique.	环境变量名称不能重复。
+Environment variables	环境变量
+Exit code	退出码
+Health check failed	健康检查失败
+Health endpoint	健康端点
+Health endpoint unavailable	健康端点不可用
+Inherit project JDK	继承项目 JDK
+JVM arguments	JVM 参数
+JVM Intelligence	JVM 分析工作台
+Java Annotation Processing	Java 注解处理
+Go to Persistence Mapping	跳转到持久化映射
+Java Persistence	Java 持久化映射
+Local health checks require confirmation.	本地健康检查需要确认。
+Logs	日志
+Management port	管理端口
+Management port must be between 1 and 65535.	管理端口应为 1 到 65535。
+Management port not detected	未检测到管理端口
+No Spring Boot applications found	未发现 Spring Boot 应用
+No output yet	暂无输出
+Not checked	尚未检查
+One variable per line. KEY inherits its value. KEY=value lasts for this session only.	每行一个变量。KEY 继承环境值，KEY=value 仅本次会话有效。
+Open the launch configuration first.	请先打开启动配置。
+Program arguments	程序参数
+Reset configuration	重置配置
+Runtime	运行时
+Save as	另存为
+Scroll to bottom	滚动到底部
+Server port	服务端口
+Server port must be between 0 and 65535.	服务端口应为 0 到 65535。
+Spring Boot Dashboard	Spring Boot 工作台
+Stop the application to edit this configuration.	请先停止应用再编辑配置。
+Stopping…	正在停止…
+The application state changed. Try again.	应用状态已变化，请重试。
+Use ${NAME} for sensitive arguments and list NAME above.	敏感参数请使用 ${NAME}，并在上方列出 NAME。
+Waiting for a listening port…	等待监听端口…
+Waiting for Spring Tools…	正在等待 Spring Tools…
+Waiting for the application JVM	正在等待应用 JVM
+Spring Boot discovery is incomplete	Spring Boot 入口发现不完整
+Select a Spring Tools language server JAR	请选择 Spring Tools 语言服务器 JAR
+Spring Boot application is already active	Spring Boot 应用已在运行
+Save changes before starting Spring Boot	请在启动 Spring Boot 前保存更改
+Wait for Spring Tools to finish indexing	请等待 Spring Tools 完成索引
+Enter the session environment values before launching	请在启动前重新填写本次会话的环境变量值
+This run configuration already exists	同名运行配置已存在
+Expected a local Spring Boot health path ending in /health	请输入以 /health 结尾的本地健康端点路径
+Set the port or profiles in one place only	请勿重复指定端口或 Spring Profile
+Set Spring profiles in one place only	请勿重复指定 Spring Profile
+Set the server port in one place only	请勿重复指定服务端口
+Invalid or reserved Spring Boot environment variable	环境变量无效或属于保留变量
+Enter a unique local configuration name	请输入唯一的本地配置名称
+Stop the service before changing its configuration	请先停止服务再修改配置
+Configurations changed. Refresh before saving	运行配置已变化，请刷新后再保存
+Port {} is already in use	端口 {} 已被占用
+Enter session values for {}	请填写本次会话的变量值（{}）
+Missing environment variable {}	缺少环境变量 {}
+The Java debugger could not connect	Java 调试器连接失败
+Spring Boot build failed. Check Java diagnostics	Spring Boot 构建失败，请查看 Java 诊断
+Spring Boot working directory not found	未找到 Spring Boot 工作目录
+Invalid Spring profile	Spring Profile 无效
+Spring Boot worktree is no longer trusted	Spring Boot 工作树已失去信任
+Listener checks require macOS or Linux	监听端口验证需要 macOS 或 Linux
+Build launcher running. Application JVM not verified on this platform	构建进程已启动，当前平台无法验证应用 JVM
+Spring Boot process group cleanup could not be confirmed	无法确认 Spring Boot 进程组是否已退出
+Cannot verify the application JVM. Check the JDK, working directory and build configuration	无法确认应用 JVM，请检查 JDK、工作目录和构建配置
+Sync this worktree in Maven before running Spring Boot	请先在 Maven 面板中同步工作树
+Sync the Maven reactor before running Spring Boot	请先同步 Maven 多模块工程
+The module needs spring-boot-maven-plugin. Sync Maven or use Java mode	模块缺少 spring-boot-maven-plugin，请同步 Maven 或改用 Java 模式
+Maven runner and Spring Boot JDK differ. Align them or use Java mode	Maven 运行器与 Spring Boot 的 JDK 不同，请统一版本或使用 Java 模式
+Maven toolchain and Spring Boot JDK differ. Align them or use Java mode	Maven 工具链与 Spring Boot 的 JDK 不同，请统一版本或使用 Java 模式
+Install Gradle or add a Gradle Wrapper	请安装 Gradle 或添加 Gradle Wrapper
+For custom values, use an environment reference such as --option=${NAME} and list NAME in Environment	保存自定义参数时请使用 --option=${NAME} 这样的引用，并在环境变量中列出 NAME
+List the referenced variable in Environment first	请先在环境变量中列出引用的变量
+Choose a working directory relative to this worktree	请选择相对于当前工作树的工作目录
+Spring Boot classpath crosses a worktree boundary	Spring Boot 类路径超出当前工作树范围
+All beans	全部 Bean
+Alternative candidate	备选项
+Auto-configuration	自动配置
+Building bean graph…	正在构建 Bean 依赖图…
+Candidate limit reached	已达候选数上限
+Check profiles and non-sensitive key=value pairs.	请检查 Profile 和非敏感的 key=value 属性。
+Choose a worktree to explore Spring beans	请选择工作树以浏览 Spring Bean
+Choose worktree	选择工作树
+Clear filters	清除筛选
+Collection member	集合成员
+Component	组件
+Condition not met	条件未满足
+Conditional	有条件
+Conditions	装配条件
+Conditions unresolved	条件尚未确定
+Consumers	使用方
+Could not build the bean graph	无法构建 Bean 依赖图
+Cycles	循环依赖
+Deferred injection	延迟注入
+Excluded	已排除
+Factories	工厂
+Factory method	工厂方法
+FactoryBean	FactoryBean
+Go to configuration	跳转到配置类
+Go to injection	跳转到注入点
+Included	已纳入
+Injection points	注入点
+Multiple candidates	多个候选
+Name match	名称匹配
+No consumers	未找到使用方
+No dependencies	未发现依赖
+No visible candidate	未找到可见候选
+Non-sensitive properties	非敏感属性
+Only matching type	类型唯一匹配
+Possible	可能
+Possible dependency cycle	可能的循环依赖
+Primary candidate	首选候选
+Qualifier match	限定符匹配
+Search Spring beans…	搜索 Spring Bean…
+Selected bean	选中的 Bean
+Self-reference	自身引用
+Simulate conditions	试算条件
+Simulation active	条件试算中
+Some injection sites are unknown	部分注入点类型未知
+Spring Bean Explorer	Spring Bean 浏览器
+Spring Bean Graph	Spring Bean 依赖图
+Static dependency cycle	静态循环依赖
+Strong match	强匹配
+Uncertain	不确定
+Unknown factory product	工厂产品类型未知
+Unknown injection site	注入类型未知
+Unknown origin	来源未知
+Unresolved	未解析
+Unsupported injection	暂不支持的注入方式
+dev, local	dev, local
+feature.enabled=true	feature.enabled=true
+Selection has no unique Spring bean	选区未能唯一定位 Spring Bean
+Configuration class	配置类
+All endpoints	全部端点
+All methods	全部方法
+At cursor	光标处
+Choose a worktree to explore Spring endpoints	请选择工作树以浏览 Spring 端点
+Composed annotation	组合注解
+Consumes	请求媒体类型
+Controller	控制器
+Could not index Spring endpoints	无法建立 Spring 端点索引
+Direct annotation	直接注解
+Functional route	函数式路由
+Functional routes	函数式路由
+Go to parameter	跳转到参数
+Handler method	处理方法
+Handler response	响应信息
+Incomplete mapping evidence	映射依据不完整
+Indexing Spring endpoints…	正在索引 Spring 端点…
+Inherited mapping	继承映射
+Inherited mappings	继承映射
+Mapping conditions	映射条件
+Class mapping	类级映射
+Base path	基础路径
+Mapping declaration	映射声明
+No @ResponseBody	无 @ResponseBody
+No Spring endpoint at the cursor	光标处未找到 Spring 端点
+No static Spring endpoints found	未找到静态 Spring 端点
+Other paths	其他路径
+Potential conflicts	可能冲突
+Produces	响应媒体类型
+Query parameters	查询参数
+REST Endpoint Explorer	REST 端点浏览器
+Remove cursor filter	取消光标位置筛选
+Request parameters	请求参数
+Required	必填
+Response body	响应体
+Response handling	响应处理
+Search controller, HTTP method or URL…	搜索控制器、HTTP 方法或 URL…
+Select a trusted Spring Tools JAR in user settings to discover endpoints.	请在用户设置中选择可信的 Spring Tools JAR，以发现端点。
+Select one of the handlers at the cursor	光标处有多个处理方法，请从列表中选择
+Source analysis only. Runtime registrations are not included.	仅分析源码，不含运行时动态注册的端点。
+Spring Tools index	Spring Tools 索引
+Spring Tools index only. Inherited mappings or request conditions may be incomplete.	仅有 Spring Tools 索引，继承映射或请求条件可能不完整。
+Static mappings	静态映射
+Trust this worktree to explore Spring endpoints	信任此工作树后即可浏览 Spring 端点
+Spring Configuration	Spring 配置
+All keys	全部配置键
+Changed	有差异
+Choose a worktree to explore Spring configuration	请选择工作树以浏览 Spring 配置
+Clear simulated variables	清除模拟的环境变量
+Comparing profiles…	正在比较 Profile…
+Configuration metadata	配置元数据
+Could not compare profiles. Check the selected profiles and variable names.	无法比较，请检查所选的 Profile 和环境变量名。
+Could not index Spring configuration	无法建立 Spring 配置索引
+Could not parse configuration	无法解析配置
+Deprecated key	已弃用的配置键
+Deprecated keys	已弃用的配置键
+Duplicate key	重复的配置键
+Duplicate keys	重复的配置键
+Indexing Spring configuration…	正在索引 Spring 配置…
+Java bindings	Java 绑定
+No Spring configuration key at the cursor	光标处未找到 Spring 配置键
+No Spring configuration keys found	未找到 Spring 配置键
+No active source	无生效来源
+Only the variable name is used. No environment values are read.	仅使用变量名，不读取环境变量值。
+Property type	属性类型
+Property type mismatch	属性类型不匹配
+Remove from B	从 B 移除
+Replacement key	替代配置键
+Search module or key…	搜索模块或配置键…
+Select a configuration key at the cursor	光标处有多个配置键，请从列表中选择
+Simulate in B	在 B 中模拟
+Sources in priority order	配置来源（按优先级从高到低）
+Spring profiles	Spring Profile
+Static comparison in activation order. Maven and Gradle build settings are separate.	按激活顺序静态比较，不含 Maven 和 Gradle 的构建设置。
+Trust this worktree to explore Spring configuration	信任此工作树后即可浏览 Spring 配置
+Unknown key	未知配置键
+Unknown keys	未知配置键
+Unsupported configuration	不支持的配置
+Could not read configuration files	无法读取配置文件
+Sensitive key. Simulation disabled.	敏感配置键，已禁用环境变量模拟
+Select an application module for this configuration	请选择此配置所属的应用模块
+Choose a non-private local Java source file.	请选择未标记为私密的本地 Java 源文件。
+Save and compile this Java file before inspecting its bytecode.	请先保存并编译此 Java 文件，再查看字节码。
+Choose a local file…	选择本地文件…
+Analyzing JVM file…	正在分析 JVM 文件…
+Checking JVM arguments…	正在检查 JVM 参数…
+Waiting for confirmation…	等待确认…
+Listing local JVMs…	正在列出本机 JVM…
+Reading JVM summary…	正在读取 JVM 摘要…
+Opening source…	正在打开源码…
+The source changed. Save and recompile it.	源码已更改，请保存并重新编译。
+The file changed. Open it again.	文件已更改，请重新打开。
+Search this section…	搜索当前分区…
+Workspace access changed. Reopen a trusted local file.	工作区访问权限已更改，请重新打开可信的本地文件。
+Open Class, JFR, HPROF or thread dump	打开 Class、JFR、HPROF 或线程转储
+Could not select a JVM file.	无法选择 JVM 文件。
+List local JVMs once?	允许列出一次本机 JVM 吗？
+Identify local JVMs by process ID, executable path, owner and start time. No arguments, environment variables, attachment or upload.	通过进程 ID、可执行文件路径、所有者和启动时间识别本机 JVM。不读取命令行参数和环境变量，不附加进程，不上传数据。
+Attach to this JVM once?	允许附加到此 JVM 一次吗？
+jcmd will only read the VM version, uptime, heap and GC summary. This may briefly pause the JVM. No arguments or environment variables are collected. Results stay local.	jcmd 仅读取虚拟机版本、运行时长、堆和 GC 摘要，可能使 JVM 短暂停顿。不收集命令行参数或环境变量，结果仅留在本机。
+The selected JVM changed. Confirm again.	选中的 JVM 已更改，请重新确认。
+Target JDK	目标 JDK
+Check compatibility with a target JDK	检查与目标 JDK 的兼容性
+Analyze again	重新分析
+Check	检查
+Processes	进程
+Read PID {} summary…	读取 PID {} 的摘要…
+Open file…	打开文件…
+List local JVMs…	列出本机 JVM…
+Process discovery and attachment each require confirmation.	查找本机 JVM 和附加到指定进程需分别确认。
+No JVMs available in this list	当前列表中没有可选的 JVM
+{} entries omitted	已省略 {} 条记录
+No entries	暂无记录
+Choose a compiled class, JFR, HPROF or thread dump in this workspace.	在工作区中选择已编译的 Class 文件、JFR 录制、HPROF 堆转储或线程转储。
+Check JVM arguments locally without launching Java.	在本地检查 JVM 参数，无需启动 Java。
+JVM inspection requires a trusted, local, unshared workspace.	JVM 分析需要可信且未共享的本地工作区。
+Bytecode	字节码
+Methods	方法
+Signatures	泛型签名
+JDK API	JDK API
+Constant pool	常量池
+Heap dump	堆转储
+Heap records	堆记录
+Heap histogram	堆直方图
+Thread dump	线程转储
+Thread states	线程状态
+Top frames	栈顶帧
+Recording	录制
+Recording events	录制事件
+GC and memory	GC 和内存
+JVM options	JVM 选项
+JVM process	JVM 进程
+Compatibility	兼容性
+HPROF	HPROF
+ID size (bytes)	ID 大小（字节）
+Records	记录数
+Heap segments	堆分段数
+GC roots	GC 根
+Class dumps	类转储数
+Instances	实例数
+Object arrays	对象数组数
+Primitive arrays	基本类型数组数
+Object payload (bytes)	对象数据量（字节）
+Count / payload (bytes)	数量 / 数据量（字节）
+Java threads	Java 线程数
+Stack frames	栈帧数
+Reported deadlocks	已报告的死锁数
+Monitor waits	监视器等待数
+Parking waits	停放等待数
+Events	事件数
+Event span (ms)	事件时间跨度（毫秒）
+GC events	GC 事件数
+GC pauses (ns)	GC 暂停总时长（纳秒）
+Longest GC pause (ns)	GC 最长暂停（纳秒）
+Heap samples	堆采样数
+Peak heap used (bytes)	堆使用峰值（字节）
+Last heap used (bytes)	最近堆使用量（字节）
+Other	其他
+Java annotations	Java 注解
+A later size overrides an earlier value.	后面的内存设置会覆盖之前的值。
+Cannot establish the local JVM owner	无法确认本地 JVM 的所属用户
+Cannot open a regular, unlinked JVM file	请打开未通过链接引用的普通文件
+Cannot prepare a private JVM inspection directory	无法创建私有 JVM 分析目录
+Cannot read HPROF dump	无法读取 HPROF 堆转储
+Cannot read class output. Compile the module and try again.	无法读取类文件。请先编译模块后重试。
+Cannot read the local JVM list	无法读取本机 JVM 列表
+Cannot read thread dump	无法读取线程转储
+Check the Java release and limit JVM options to 256 arguments.	请检查 Java 版本，JVM 参数不能超过 256 个。
+Choose a class, heap dump, thread dump or flight recording	请选择类文件、堆转储、线程转储或飞行记录
+Choose a completed JFR file up to 512 MiB	请选择已完成且不超过 512 MiB 的 JFR 文件
+Choose a file inside the active worktree	请选择当前工作树中的文件
+Class name does not match the selected Java type.	类名与选中的 Java 类型不符。
+Class or source file is empty or too large.	类文件或源文件为空或超出大小限制。
+Compiled for Java	编译目标 Java
+Could not remove the private recording copy.	未能清理飞行记录的私有副本。
+Could not start the JDK tool	无法启动 JDK 工具
+Enter JVM options to check.	请输入要检查的 JVM 参数。
+Incompatible class version	类文件版本不兼容
+Initial heap (-Xms) exceeds maximum heap (-Xmx).	初始堆大小 (-Xms) 大于最大堆大小 (-Xmx)。
+Inspection JDK	分析用 JDK
+Invalid JFR summary	JFR 摘要无效
+Invalid JVM memory size	JVM 内存大小无效
+Invalid class inspection result	类文件分析结果无效
+Invalid or truncated HPROF dump	HPROF 堆转储无效或不完整
+Invalid or truncated HotSpot thread dump	HotSpot 线程转储无效或不完整
+Invalid, incomplete or unsupported flight recording	飞行记录无效、未完成或格式不受支持
+Invalid, truncated or unsupported class file	类文件无效、不完整或版本不受支持
+JDK APIs absent from the selected release	所选版本缺少的 JDK API
+JVM analysis timed out	JVM 分析超时
+JVM diagnostic response is incomplete.	JVM 诊断结果不完整。
+JVM file changed during analysis	文件在 JVM 分析期间已变更
+JVM file is private, excluded, linked or outside the worktree	文件为私有文件、已被排除、指向链接或位于工作树外
+JVM inspection cancelled	已取消 JVM 分析
+JVM inspection requires a trusted local project	请在受信任的本地项目中执行 JVM 分析
+JVM report exceeds the output limit	JVM 报告超过输出限制
+Java project changed. Inspect the file again.	Java 工程已变更。请重新分析文件。
+MaxRAMPercentage must be greater than zero and at most 100.	MaxRAMPercentage 必须大于 0 且不超过 100。
+Module target	模块目标版本
+More than one Java type is declared at the cursor.	光标位置对应多个 Java 类型声明。
+Place the cursor inside a Java type recognized by JDT.	请将光标移到 JDT 已识别的 Java 类型中。
+Multiple garbage collectors are enabled.	同时启用了多个垃圾回收器。
+No unique Java source root and compiler output were found.	无法确认唯一的 Java 源码根和编译输出目录。
+No verified source and line table. Bytecode navigation is unavailable.	无法确认源码与行号表，不能跳转。
+Not checked · value hidden	未检查 · 已隐藏值
+Preview class requires its exact runtime	预览特性需要匹配的 Java 版本
+Required JDK tool not found	找不到所需的 JDK 工具
+Save this Java source before inspecting bytecode.	请先保存 Java 源文件再查看字节码。
+Add a JDK 17 or newer with jcmd in JDK Manager.	请在 JDK 管理器中添加带有 jcmd 的 JDK 17 或更高版本。
+Add a JDK 21 or newer in JDK Manager to read flight recordings.	请在 JDK 管理器中添加 JDK 21 或更高版本以读取 JFR 录制文件。
+Select a compatible JDK in JDK Manager. Class inspection requires JDK 24 or newer.	请在 JDK 管理器中选择兼容版本。类文件分析需要 JDK 24 或更高版本。
+Some JVM options require a runtime-specific check.	部分 JVM 参数需按实际运行时进一步检查。
+Source is newer than the class. Recompile before navigating.	源码比类文件新。请重新编译后再跳转。
+Source or bytecode changed. Inspect the class again.	源码或字节码已变更。请重新分析类文件。
+Target release	目标版本
+The JVM rejected the diagnostic request	JVM 拒绝了诊断请求
+The selected Java release is not supported by the inspection JDK.	分析用 JDK 不支持选定的 Java 版本。
+The source is unavailable or has unsaved changes.	源码不可用或存在未保存的更改。
+This JVM operation needs explicit approval.	此 JVM 操作需要明确授权。
+Thread dump line too long	线程转储中的行过长
+Unavailable in the selected Java release	选定的 Java 版本不支持此选项
+Unsupported HPROF format	暂不支持此 HPROF 格式
+Uptime	运行时长
+Wait for Java project import before opening bytecode.	请等待 Java 工程导入完成后再打开字节码。
+Annotation Processing	注解处理
+Open a Java file to inspect annotation processing.	请打开 Java 文件后查看注解处理。
+Save this Java file before inspecting annotation processing.	请先保存这个 Java 文件，再查看注解处理。
+Search names and paths…	搜索名称和路径…
+The project changed. Refresh annotation processing.	项目已更改，请刷新注解处理信息。
+Reading processor configuration…	正在读取处理器配置…
+Import annotation processors from Gradle?	从 Gradle 导入注解处理器？
+Luma uses the Gradle Wrapper when present. Otherwise it checks user installations, GRADLE_HOME and PATH. The Wrapper may download a Gradle distribution. Gradle resolves dependencies with --offline. Configuration can run project code locally. Import does not request compilation.	Luma 优先使用 Gradle Wrapper。未提供时会依次检查用户指定的安装目录、GRADLE_HOME 和 PATH。Wrapper 仍可能下载 Gradle 发行版。Gradle 使用 --offline 离线解析依赖，配置期间可能在本机执行项目代码。导入不会请求编译。
+Importing from Gradle…	正在从 Gradle 导入…
+Processors	处理器
+Generated roots	生成源码根目录
+Generated types	生成的类型
+Generated members	生成的成员
+Original declarations	原始声明
+Import from Gradle	从 Gradle 导入
+Annotation processing requires a trusted, local, unshared workspace.	请在受信任且未共享的本地工作区中查看注解处理。
+Some processor information is unavailable.	部分处理器信息不可用。
+No processor data. Sync the project in the Maven panel, then refresh.	暂无处理器信息。请在 Maven 面板中同步项目后刷新。
+No annotation processors or generated sources found.	未找到注解处理器或生成的源码。
+Annotation processing is disabled	已禁用注解处理
+Check Lombok against the compiler JDK	请核对 Lombok 与编译 JDK 的兼容性
+Check for a missing MapStruct processor	请检查 MapStruct 处理器是否缺失
+Check the Lombok and MapStruct binding	请检查 Lombok 与 MapStruct 的绑定依赖
+Choose a Java agent outside open worktrees in user settings.	请在用户设置中选择位于所有已打开工作树之外的 Java 代理。
+Compiler error · see Maven Console	编译错误 · 查看 Maven 控制台
+Configured compiler	配置的编译器
+Effective POM · processor path	Effective POM · 处理器路径
+Existing outputs may be stale.	现有生成文件可能已过期。
+Explicit processor	显式指定的处理器
+Generated implementation	生成的实现
+Gradle compiler	Gradle 编译器
+Gradle import cancelled	已取消 Gradle 导入
+Gradle import failed. Check the wrapper, offline cache and compiler toolchain.	Gradle 导入失败，请检查 Wrapper、离线缓存和编译工具链。
+Gradle import timed out	Gradle 导入超时
+Gradle processor path	Gradle 处理器路径
+Gradle processor path unavailable	Gradle 处理器路径不可用
+Gradle was not found. Check the wrapper or PATH.	未找到 Gradle，请检查 Wrapper 或 PATH。
+Import from Gradle to inspect the compile task.	从 Gradle 导入后可查看编译任务的处理器设置。
+JDT symbols unavailable	JDT 符号暂不可用
+JSR 269 service provider	JSR 269 服务声明
+Maven build failed	Maven 构建失败
+Maven configuration has changed	Maven 配置已更改
+Maven runner JVM	Maven 运行器 JVM
+No explicit Maven processor path	未取得明确的 Maven 处理器路径
+Only JDT declarations are available.	当前仅可查看 JDT 声明。
+Open a saved Java source in a trusted local module.	请打开受信任本地模块中已保存的 Java 源文件。
+Open the local Gradle settings directory and check for linked build files.	请打开包含 Gradle 设置文件的本地目录，并检查构建文件是否为链接。
+Processor metadata unavailable in the local repository	本地仓库中无法读取处理器元数据
+Processor path not reported	未提供处理器路径
+Source declaration	原始声明
+Sync Maven and check the compiler plugin configuration.	请同步 Maven 并检查编译器插件配置。
+This Java file is unavailable or no longer matches the project.	Java 文件不可用或已与工程不匹配。
+Wait for Java project import before inspecting processors.	请等待 Java 工程导入完成后再查看注解处理器。
+Wait for indexing and refresh.	请等待索引完成后刷新。
+JDT error · open the source for details	JDT 错误 · 打开源码查看详情
+Open a Java or XML file to inspect persistence mappings.	打开 Java 或 XML 文件以查看持久层映射。
+Save this file before inspecting persistence mappings.	请先保存文件，再查看持久层映射。
+Search mappings and SQL…	搜索映射和 SQL…
+Mappings changed. Save your files and refresh.	映射已变化。请保存文件并刷新。
+All mappings	全部映射
+Entity	实体
+Attribute	属性
+Relationship	实体关系
+Repository	数据访问接口
+Derived query	派生查询
+Native SQL	原生 SQL
+Mapper	映射器
+Mapped statement	映射语句
+Result map	结果映射
+Parameter	参数
+Mapping issue	映射问题
+Confirmed	已确认
+Inferred	推断
+Ambiguous	存在歧义
+Found in cached metadata	已在缓存元数据中找到
+Table absent from cached metadata	缓存元数据中未找到此表
+Column absent from cached metadata	缓存元数据中未找到此列
+Ambiguous metadata	缓存元数据存在歧义
+No active database	无活动数据库
+Unverified mapping	映射待核实
+Declared mapping	显式映射
+Inferred mapping	推断映射
+Query text · read-only	查询文本 · 只读
+Related locations	关联位置
+No persistence mappings found.	未找到持久层映射。
+Persistence requires a trusted, local, unshared workspace.	请在受信任、未共享的本地工作区中查看持久层映射。
+Reading persistence mappings…	正在读取持久层映射…
+Some persistence mappings could not be verified.	部分持久层映射无法核实。
+Persistence	持久层
+Java persistence analysis requires JDK 25 or newer.	Java 持久化分析需要 JDK 25 或更高版本。
+The JDK could not inspect persistence declarations.	JDK 无法解析持久化声明。
+Persistence requires a trusted, local, unshared Java project.	请在已信任且未共享的本地 Java 工程中查看持久化映射。
+Open a Java or XML source in an imported Java module.	请打开已导入 Java 模块中的 Java 或 XML 文件。
+Wait for the Java project import before inspecting mappings.	请等待 Java 工程导入完成后再查看持久化映射。
+The mapping file is unavailable or has changed.	映射文件不可用或已更改。
+The persistence model changed. Refresh to continue.	持久化模型已更改，请刷新。
+Invalid or unsupported mapping XML	映射 XML 格式无效或暂不支持
+XML reference	XML 引用
+Dynamic SQL template	动态 SQL 模板
+XML mapping override	XML 映射覆盖
+Build configuration	构建配置
+Build root	构建根目录
+Bundle	依赖包
+Class output	类文件输出目录
+Executable	可执行文件
+Gradle JVM	Gradle 构建 JVM
+Gradle Projects	Gradle 项目
+Gradle Wrapper	Gradle Wrapper
+Gradle launcher JDK	Gradle 启动 JDK
+Gradle requires a trusted, local, unshared worktree.	Gradle 需要受信任且未共享的本地工作树。
+Gradle runs project code locally. Dependencies resolve with --offline, but the Wrapper may download Gradle.	Gradle 会在本机运行项目代码，并使用 --offline 解析依赖。Wrapper 仍可能下载 Gradle。
+Gradle task	Gradle 任务
+Gradle task completed	Gradle 任务已完成
+Import Gradle project	导入 Gradle 项目
+Import Gradle project?	导入 Gradle 项目？
+Java sources	Java 源码目录
+Java toolchain	Java 工具链
+Library	库
+Loading Gradle project…	正在加载 Gradle 项目…
+Local installation	本地安装
+Locating Gradle build…	正在查找 Gradle 构建…
+No entries in this section.	此分类暂无条目。
+Not configured	未配置
+Open a local project file to choose a Gradle build.	打开本地项目文件以选择 Gradle 构建。
+Open file	打开文件
+Plugin	插件
+Project JDK	项目 JDK
+Refresh Gradle project	刷新 Gradle 项目
+Run Gradle task?	运行 Gradle 任务？
+Running Gradle task…	正在运行 Gradle 任务…
+Search Gradle project…	搜索 Gradle 项目…
+Selection reason	版本选择原因
+Show all modules	显示所有模块
+Show module	查看模块
+Some Gradle data is unavailable.	部分 Gradle 数据不可用。
+Source sets	源集
+Test	测试
+The Gradle project changed. Refresh to continue.	Gradle 项目已变更，请刷新后继续。
+This task and its dependencies can run project code and modify files. Gradle uses --offline, but the Wrapper may download Gradle.	此任务及其依赖任务可能运行项目代码并修改文件。Gradle 使用 --offline，Wrapper 仍可能下载 Gradle。
+Version catalogs	版本目录
+Invalid Gradle report. Check project paths and refresh.	Gradle 报告无效，请检查项目路径并刷新。
+A Gradle operation is already running in this worktree.	此工作树已有 Gradle 操作正在运行。
+Gradle inputs changed. Save your files and refresh the build.	Gradle 配置已变更，请保存文件并刷新构建。
+Gradle needs regular, unlinked build files.	Gradle 构建文件必须是普通文件，不能使用符号链接。
+Multiple Gradle scripts describe the same project. Keep one settings and one build script.	同一项目存在重复的 Gradle 脚本。请分别只保留一份设置脚本和构建脚本。
+Open a file inside a Gradle build or open its root directory.	请打开 Gradle 工程中的文件或工程根目录。
+Open the Gradle settings directory as a trusted worktree.	请将 Gradle 设置文件所在目录作为受信任的工作树打开。
+Gradle build files exceed the import limit.	Gradle 构建文件超出导入大小限制。
+Configure a local Gradle installation, add a Wrapper or check PATH.	请配置本地 Gradle 安装目录、添加 Wrapper 或检查 PATH。
+Incomplete Gradle Wrapper. Restore the script, JAR and properties together.	Gradle Wrapper 不完整，请一并恢复启动脚本、JAR 和属性文件。
+Check the Gradle JVM in the JDK manager.	请在 JDK 管理器中检查 Gradle 构建 JVM。
+Could not start Gradle. Check the installation and executable permissions.	无法启动 Gradle，请检查安装目录与执行权限。
+Gradle operation cancelled.	已取消 Gradle 操作。
+Gradle timed out. Check the Wrapper, available JVMs and offline dependencies.	Gradle 操作超时，请检查 Wrapper、可用的 JVM 和离线依赖。
+Gradle import failed. Check the Wrapper, build scripts, offline cache and Gradle JVM.	Gradle 导入失败，请检查 Wrapper、构建脚本、离线缓存和 Gradle 构建 JVM。
+Gradle task failed. Check the build reports, toolchains and offline dependencies.	Gradle 任务失败，请检查构建报告、工具链和离线依赖。
+Gradle returned no usable project model. Check the distribution version and build plugins.	Gradle 未返回可用的工程模型，请检查发行版版本和构建插件。
+All kinds	所有类型
+All modules	所有模块
+All sources	所有来源
+Apply profiles	应用 Profile
+Apply profiles to update the static analysis.	应用 Profile 以更新静态分析结果。
+Awaiting confirmation…	等待确认…
+Build classpath	构建类路径
+Build dependencies	构建依赖
+Call sites	调用位置
+Choose a candidate source	选择候选源码位置
+Choose a result at the cursor	请选择光标处的一个结果
+Choose a worktree to explore microservices	选择工作树以浏览微服务
+Configuration files	配置文件
+Configuration sources	配置来源
+Conflicting candidates	候选目标冲突
+Consul · default datacenter	Consul · 默认数据中心
+Could not index microservices	无法建立微服务索引
+Could not read the local registry.	无法读取本机注册中心。
+Declared	已声明
+Default or dev,local	默认或 dev,local
+Enter a local port from 1 to 65535.	请输入 1 到 65535 之间的本机端口。
+External target	外部目标
+Feign clients	Feign 客户端
+Feign mappings	Feign 映射
+Gateway routes	Gateway 路由
+Healthy instances	健康实例
+Indexing microservices…	正在建立微服务索引…
+Launch configurations	运行配置
+Local port (1–65535)	本机端口（1–65535）
+Local registry snapshot	本机注册快照
+Microservices Explorer	微服务浏览器
+No instances visible in this registry. Service status unknown.	当前注册中心未返回可见实例，服务状态未知。
+No microservice at the cursor	光标处没有微服务记录
+No microservices found in this worktree	此工作树中未找到微服务
+Not queried	尚未查询
+Read once	仅读取一次
+Read this local registry once?	允许本次只读查询本机注册中心吗？
+Reading local registry…	正在读取本机注册中心…
+Registry	注册中心
+Registry snapshot expired	注册快照已过期
+Related sources	关联源码
+Search service, caller or route…	搜索服务、调用者或路由…
+Select a trusted Spring Tools JAR to explore microservices.	选择受信任的 Spring Tools JAR 以浏览微服务。
+Service discovery	服务发现
+Service name	服务名
+Static analysis	静态分析
+Static candidate	静态候选
+Static profiles	静态 Profile
+Target service	目标服务
+Trust this worktree to explore microservices	信任此工作树后即可浏览微服务
+Unresolved target	目标未解析
+Use comma-separated Spring profile names.	请用逗号分隔 Spring Profile 名称。
+Valid for 60 seconds	有效期 60 秒
+Visible instances	可见实例
+Conditional route	条件路由
+Direct URL	指定直连地址
+Depends on configuration	取决于配置
+The Spring project changed. Refresh Microservices Explorer.	Spring 工程已变更，请刷新微服务浏览器。
+The local registry returned an incomplete or unexpected response.	本机注册中心返回的响应不完整或格式不符。
+Registry access denied. Luma does not send credentials.	注册中心拒绝访问。Luma 不会发送凭据。
+Cannot read the selected local registry. Check the provider and port.	无法读取选定的本机注册中心，请检查服务类型和端口。
+The local registry request timed out.	本机注册中心请求超时。
+Blocker	阻断
+Category	类别
+Code style	代码风格
+Concurrency	并发
+Correctness	正确性
+Could not select a destination.	无法选择保存位置。
+Could not select a local report.	无法选择本地报告。
+Critical	严重
+Dependency risk	依赖风险
+Evidence	证据
+Export redacted summary…	导出脱敏摘要…
+Go to source	跳转到源码
+Import a local XML or JSON report from this workspace	从当前工作区导入本地 XML 或 JSON 报告
+Import report…	导入报告…
+Java Quality & Security	Java 质量与安全
+Major	主要
+Minor	次要
+No findings in the available results.	当前结果中未发现问题。
+Original level	原始级别
+Potential data exposure	潜在数据泄露
+Potential security risk	潜在安全风险
+Redacted summary saved.	脱敏摘要已保存。
+Refresh imported reports and live findings	刷新已导入的报告和实时检查结果
+Report	报告
+Reports	报告
+Resource management	资源管理
+Reused	已复用
+Save all findings to a new JSON file, including filtered results.	将全部问题保存到新的 JSON 文件，包括已筛除的问题。
+Scan	扫描
+Scan Java files in this workspace	扫描当前工作区中的 Java 文件
+Scan Java files or import a local report.	扫描 Java 文件或导入本地报告。
+Suggestion	建议
+The report changed. Review it before exporting.	报告已更新，请核对后重新导出。
+Unverified location	位置尚未确认
+Version not reported	未提供版本
+Waiting for file selection…	正在等待选择文件…
+Invalid or unsupported Java analyzer report.	Java 分析报告无效或格式不受支持。
+Potential dependency risk reported.	报告提示该依赖可能存在风险。
+Review the selected version and dependency path against the advisory before testing an upgrade.	请对照安全公告核实实际选用的版本和依赖路径，再测试升级方案。
+Invalid or unsupported Dependency-Check report.	Dependency-Check 报告无效或不受支持。
+Java Quality and Security	Java 质量与安全
+Quality inputs changed. Refresh the review.	分析输入已更改，请刷新检查结果。
+Compiler diagnostics	编译器诊断
+Partial classpath	类路径不完整
+Local Java analysis	本地 Java 分析
+Select a local XML or JSON report inside the trusted worktree.	请选择受信工作树中的本地 XML 或 JSON 报告。
+Select at most 64 reports per workspace.	每个工作区最多可选择 64 份报告。
+Reading local Java reports…	正在读取本地 Java 报告…
+Choose a new JSON file for the quality summary.	请选择新的 JSON 文件保存质量摘要。
+Check the Code Quality exclusion patterns.	请检查代码质量的排除模式。
+Java quality review requires a trusted local, unshared worktree.	Java 质量检查需要受信任且未共享的本地工作树。
+Saved source	已保存的源码
+Potential sensitive literal. Value withheld.	可能存在敏感字面量。已隐藏原值。
+Some reports could not be read. Check the format, file size and project access.	部分报告无法读取，请检查格式、文件大小和工程访问权限。
+No matching resolved dependency	没有匹配的已解析依赖
+Source changed since this report	生成报告后源码已更改
+Local build report	本地构建报告
+Quality plugin declared in the effective Maven model.	Maven 生效模型中已声明质量插件。
+Check the quality plugin version in the effective Maven model.	请检查 Maven 生效模型中质量插件的版本。
+Sensitive diagnostic text withheld.	已隐藏可能包含敏感信息的诊断文本。
+Review the API, data source and trust boundary. Prefer parameterized queries and constrained input types.	请核实 API、数据来源和信任边界。优先使用参数化查询并限制输入类型。
+Check the original file locally. Remove sensitive literals before committing and use a secret provider.	请在本地核对文件，提交前移除敏感字面量，改用密钥管理服务。
+Check ownership and every exit path. Prefer try-with-resources where appropriate.	请检查资源归属和各个退出路径，在适用时使用 try-with-resources。
+Review shared state, synchronization and interrupt handling.	请检查共享状态、同步机制和中断处理。
+Verify the resolved version and dependency path before changing a dependency.	更改依赖前，请核实实际版本及引入路径。
+Review the effective plugin version and goals in the Maven project.	请核对 Maven 工程中实际生效的插件版本及目标。
+Quick fixes	快速修复
+Withheld	已隐藏
+Java Build Reports	Java 构建报告
+Worktree-relative XML or JSON paths for manual reviews. Use an empty list to skip report discovery.	手动检查时读取的 XML 或 JSON 报告路径，相对于工作树。设为空列表可关闭自动发现。
+Check for Sensitive Literals	检查敏感字面量
+Flag potential hard-coded credentials on manual Java quality scans. Values are withheld.	手动执行 Java 质量检查时标出疑似硬编码的凭据，不显示原值。
+Java Project Context	Java 工程上下文
+Read Java symbols, dependencies and framework relationships	查询 Java 符号、依赖和框架关联
+Patterns match the query operation and worktree path together.	模式同时匹配查询操作和工作树路径。
+Java MCP sharing stopped	已停止共享 Java 上下文
+Select a trusted local Java worktree to share	请选择受信任的本地 Java 工作树
+Share Java context via MCP?	通过 MCP 共享 Java 上下文？
+Copy a one-time share ID to the clipboard. After you approve the connection, one local MCP client can read symbols, paths and project relationships for 10 minutes. The client may send results to its model provider.	将一次性共享编号复制到剪贴板。批准连接后，一个本机 MCP 客户端可在 10 分钟内读取符号、路径和工程关联。客户端可能将结果发送给模型服务商。
+Copy Share ID	复制共享编号
+Java MCP disconnected. Start a new share to reconnect.	Java MCP 已断开。请重新共享以连接。
+Java share ID copied. Connect within 90 seconds.	已复制 Java 共享编号，请在 90 秒内连接。
+Allow this Java MCP connection?	允许此 Java MCP 连接？
+The client name is unverified. Allow only the connection you just started. Use Stop Sharing Java Context to disconnect.	客户端名称未经验证。请仅允许刚刚发起的连接，可通过“停止共享 Java 上下文”断开。
+Java context shared with one MCP client for 10 minutes	已向一个 MCP 客户端共享 Java 上下文，有效期 10 分钟
+Allow this Java context query?	允许本次 Java 上下文查询？
+Module dependencies	模块依赖
+Effective Maven model	Maven 生效模型
+Module impact	模块影响
+Dependency impact	依赖影响
+Call hierarchy	调用层次
+Type hierarchy	类型层次
+Symbol impact	符号影响
+Refactoring impact	重构影响
+REST endpoints	REST 端点
+Property usages	属性用法
+Entity impact	实体影响
+Resolved	已解析
+Candidate	候选
+Symbol, property or coordinate…	符号、属性名或依赖坐标…
+Run Show Java Context from a saved Java file at the symbol.	请在已保存的 Java 文件中将光标移到符号上，再执行“显示 Java 上下文”。
+Check the Java identifier or coordinate.	请检查 Java 标识符或依赖坐标。
+Could not query Java project data.	无法查询 Java 项目数据。
+Spring & persistence	Spring 与持久化
+Share Java context via MCP…	通过 MCP 共享 Java 上下文…
+Stop sharing Java context	停止共享 Java 上下文
+Back to results	返回结果列表
+Add only this record to the current draft	仅将这条记录添加到当前草稿
+Related location	关联位置
+Evidence gaps	证据缺口
+No Java records available.	暂无可用的 Java 记录。
+Revision	修订
+Java context requires an enabled Agent and a trusted, unshared local project.	请启用智能体，并打开受信任且未共享的本地项目。
+Added to Agent draft	已添加到智能体草稿
+Press Enter to query Java context.	按回车键查询 Java 上下文。
+Java Context	Java 上下文
+Tool permissions block adding Java context.	工具权限设置禁止添加 Java 上下文。

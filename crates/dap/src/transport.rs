@@ -78,6 +78,7 @@ pub trait Transport: Send + Sync {
 async fn start(
     binary: &DebugAdapterBinary,
     log_handlers: LogHandlers,
+    authenticated: bool,
     cx: &mut AsyncApp,
 ) -> Result<Box<dyn Transport>> {
     let tcp_connection = binary
@@ -86,7 +87,7 @@ async fn start(
         .filter(|connection| connection.stdio_proxy.is_none());
 
     #[cfg(any(test, feature = "test-support"))]
-    if cfg!(any(test, feature = "test-support")) {
+    if !authenticated {
         if let Some(connection) = tcp_connection {
             return Ok(Box::new(
                 FakeTransport::start_tcp(connection.clone(), cx).await?,
@@ -96,7 +97,7 @@ async fn start(
         }
     }
 
-    if tcp_connection.is_some() {
+    if authenticated || tcp_connection.is_some() {
         Ok(Box::new(
             TcpTransport::start(binary, log_handlers, cx).await?,
         ))
@@ -164,9 +165,13 @@ pub(crate) struct TransportDelegate {
 }
 
 impl TransportDelegate {
-    pub(crate) async fn start(binary: &DebugAdapterBinary, cx: &mut AsyncApp) -> Result<Self> {
+    pub(crate) async fn start(
+        binary: &DebugAdapterBinary,
+        authenticated: bool,
+        cx: &mut AsyncApp,
+    ) -> Result<Self> {
         let log_handlers: LogHandlers = Default::default();
-        let transport = start(binary, log_handlers.clone(), cx).await?;
+        let transport = start(binary, log_handlers.clone(), authenticated, cx).await?;
         Ok(Self {
             transport: Mutex::new(transport),
             log_handlers,
@@ -179,6 +184,7 @@ impl TransportDelegate {
     pub async fn connect(
         &self,
         message_handler: DapMessageHandler,
+        java: Option<crate::client::JavaConnection>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
         let (server_tx, client_rx) = unbounded::<Message>();
@@ -188,9 +194,14 @@ impl TransportDelegate {
             cx.update(|cx| DebuggerSettings::get_global(cx).log_dap_communications);
 
         let connect = self.transport.lock().connect();
-        let (input, output) = connect.await?;
-
-        let log_handler = if log_dap_communications {
+        let (mut input, output) = connect.await?;
+        let private_session = java.is_some();
+        if let Some(java) = java {
+            java.authenticate(&mut input)
+                .await
+                .context("Java debug handshake failed")?;
+        }
+        let log_handler = if log_dap_communications && !private_session {
             Some(self.log_handlers.clone())
         } else {
             None
@@ -206,9 +217,11 @@ impl TransportDelegate {
                     message_handler,
                     pending_requests.clone(),
                     output_log_handler,
+                    private_session,
                 )
                 .await
                 {
+                    _ if private_session => pending_requests.lock().shutdown(),
                     Ok(()) => {
                         pending_requests
                             .lock()
@@ -220,9 +233,11 @@ impl TransportDelegate {
                 }
             }));
 
+            let pending_requests = self.pending_requests.clone();
             tasks.push(cx.background_spawn(async move {
                 match Self::send_to_server(input, client_rx, log_handler).await {
                     Ok(()) => {}
+                    Err(_) if private_session => pending_requests.lock().shutdown(),
                     Err(e) => log::error!("Error handling debugger input: {e}"),
                 }
             }));
@@ -231,6 +246,10 @@ impl TransportDelegate {
         *self.server_tx.lock().await = Some(server_tx.clone());
 
         Ok(())
+    }
+
+    pub(crate) fn close_streams(&self) {
+        self.tasks.lock().clear();
     }
 
     pub(crate) fn tcp_arguments(&self) -> Option<TcpArguments> {
@@ -340,6 +359,7 @@ impl TransportDelegate {
         mut message_handler: DapMessageHandler,
         pending_requests: Arc<Mutex<PendingRequests>>,
         log_handlers: Option<LogHandlers>,
+        private: bool,
     ) -> Result<()>
     where
         Stdout: AsyncRead + Unpin + Send + 'static,
@@ -360,8 +380,13 @@ impl TransportDelegate {
                 ConnectionResult::Result(Ok(Message::Response(res))) => {
                     let tx = pending_requests.lock().remove(res.request_seq)?;
                     if let Some(tx) = tx {
-                        if let Err(e) = tx.send(Self::process_response(res)) {
-                            log::trace!("Did not send response `{:?}` for a cancelled", e);
+                        let response = if private && !res.success {
+                            Err(anyhow!("Java debug request rejected"))
+                        } else {
+                            Self::process_response(res)
+                        };
+                        if tx.send(response).is_err() {
+                            log::trace!("Debug request was cancelled");
                         }
                     } else {
                         message_handler(Message::Response(res))

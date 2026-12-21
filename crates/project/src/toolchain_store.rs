@@ -29,6 +29,64 @@ use crate::{
     worktree_store::WorktreeStore,
 };
 
+impl crate::Project {
+    /// Keep the structured command and arguments until the local task is about
+    /// to launch. A shell command cannot safely be retargeted by string editing.
+    pub fn manages_java_task(&self, task: &task::SpawnInTerminal, cx: &App) -> bool {
+        self.java_task_binding(task, cx).is_some()
+    }
+
+    pub(crate) fn java_task_binding(
+        &self,
+        task: &task::SpawnInTerminal,
+        cx: &App,
+    ) -> Option<crate::java_runtime::JavaTaskBinding> {
+        use crate::java_runtime::{JavaTaskBinding, JdkRole, jdk_settings, resolve_jdk};
+        let role = match task.command.as_deref()? {
+            "java" | "java.exe" => JdkRole::Run,
+            "javac" | "javac.exe" => JdkRole::Compiler,
+            _ => return None,
+        };
+        if !self.is_local() || self.is_shared() {
+            return None;
+        }
+        let config = jdk_settings(cx);
+        let cwd = match &task.cwd {
+            Some(path) => PathBuf::from(shellexpand::tilde(path.to_str()?).as_ref()),
+            None => self.active_project_directory(cx)?.to_path_buf(),
+        };
+        let store = self.toolchain_store.as_ref()?.read(cx);
+        store.as_local_store()?;
+        let tree = store
+            .worktree_store
+            .read(cx)
+            .visible_worktrees(cx)
+            .filter(|worktree| cwd.starts_with(worktree.read(cx).abs_path()))
+            .max_by_key(|worktree| worktree.read(cx).abs_path().components().count())?;
+        let tree = tree.read(cx);
+        if !tree.is_local() || tree.is_single_file() {
+            return None;
+        }
+        let root = tree.abs_path().to_path_buf();
+        let selection = resolve_jdk(&config, &root, Some(&cwd), role, Some(&task.full_label));
+        if selection.home.is_none() && selection.language_level.is_none() {
+            return None;
+        }
+        Some(JavaTaskBinding {
+            worktree: tree.id(),
+            root,
+            cwd,
+            excluded: self.local_java_roots(cx),
+            role,
+            selection,
+        })
+    }
+
+    pub(crate) fn local_java_roots(&self, cx: &App) -> Vec<PathBuf> {
+        crate::java_runtime::local_roots(&self.worktree_store, cx)
+    }
+}
+
 pub struct ToolchainStore {
     mode: ToolchainStoreInner,
     user_toolchains: BTreeMap<ToolchainScope, IndexSet<Toolchain>>,

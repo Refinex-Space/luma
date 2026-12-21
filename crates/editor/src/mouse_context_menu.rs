@@ -3,7 +3,10 @@ use crate::{
     EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
     GoToTypeDefinition, Paste, Rename, RevealInFileManager, RunToCursor, SelectMode,
     SelectionEffects, SelectionExt, ToDisplayPoint, ToggleCodeActions,
-    actions::{Format, FormatSelections},
+    actions::{
+        FindUsages, Format, FormatSelections, OpenInspections, Refactor, ShowSubtypes,
+        ShowSupertypes,
+    },
     selections_collection::SelectionsCollection,
 };
 use gpui::prelude::FluentBuilder;
@@ -332,6 +335,54 @@ impl Editor {
             || (rendered.is_some() && has_selections);
         let singleton = self.buffer.read(cx).as_singleton();
         let disable_ai = DisableAiSettings::is_ai_disabled_for_buffer(singleton.as_ref(), cx);
+        let is_java = singleton.as_ref().is_some_and(|buffer| {
+            (buffer.read(cx).file().is_some() || self.contains_java_class(cx))
+                && buffer
+                    .read(cx)
+                    .language()
+                    .is_some_and(|language| language.name() == "Java")
+        });
+        let gradle_file = rendered.is_none()
+            && window.is_action_available(&crate::actions::ShowGradleProjects, cx)
+            && singleton.as_ref().is_some_and(|buffer| {
+                buffer.read(cx).file().is_some_and(|file| {
+                    let name = file.file_name(cx);
+                    name.ends_with(".gradle")
+                        || name.ends_with(".gradle.kts")
+                        || name.ends_with(".versions.toml")
+                        || matches!(name, "gradle.properties" | "gradle-wrapper.properties")
+                })
+            });
+        let persistence_file = rendered.is_none()
+            && window.is_action_available(&crate::actions::ShowPersistence, cx)
+            && singleton.as_ref().is_some_and(|buffer| {
+                buffer.read(cx).file().is_some_and(|file| {
+                    let ext = std::path::Path::new(file.file_name(cx)).extension();
+                    ext.is_some_and(|value| value == "xml" || value == "java")
+                })
+            });
+        let spring_file = singleton
+            .as_ref()
+            .and_then(|buffer| buffer.read(cx).file())
+            .filter(|file| {
+                let path = std::path::Path::new(file.file_name(cx));
+                // @PropertySource can point at a properties file with a custom name.
+                rendered.is_none()
+                    && (is_java
+                        || project::spring::is_configuration_file(path)
+                        || path
+                            .extension()
+                            .is_some_and(|extension| extension == "properties"))
+                    && self.project().is_some_and(|project| {
+                        project
+                            .read(cx)
+                            .spring_project(file.worktree_id(cx))
+                            .is_some_and(|spring| !spring.modules.is_empty())
+                    })
+            });
+        let is_spring = spring_file.is_some();
+        let show_spring_configuration =
+            spring_file.is_some_and(|file| file.is_local() && !file.is_private());
         let is_markdown = singleton
             .as_ref()
             .and_then(|buffer| buffer.read(cx).language())
@@ -413,6 +464,109 @@ impl Editor {
                 Box::new(FindAllReferences::default()),
                 false,
             );
+            if gradle_file {
+                menu = action(
+                    menu,
+                    ui::t("Gradle Projects"),
+                    Box::new(crate::actions::ShowGradleProjects),
+                    false,
+                );
+            }
+            if persistence_file {
+                menu = action(
+                    menu,
+                    ui::t("Go to Persistence Mapping"),
+                    Box::new(crate::actions::GoToPersistenceMapping),
+                    false,
+                );
+                menu = action(
+                    menu,
+                    ui::t("Java Persistence"),
+                    Box::new(crate::actions::ShowPersistence),
+                    false,
+                );
+            }
+            if is_java && rendered.is_none() {
+                menu = action(menu, ui::t("Find Java Usages"), Box::new(FindUsages), false);
+                menu = action(
+                    menu,
+                    ui::t("Java Refactoring"),
+                    Box::new(Refactor),
+                    read_only,
+                );
+                menu = action(
+                    menu,
+                    ui::t("Java Inspections"),
+                    Box::new(OpenInspections),
+                    false,
+                );
+                menu = action(
+                    menu,
+                    ui::t("Java Annotation Processing"),
+                    Box::new(crate::actions::ShowAnnotationProcessing),
+                    false,
+                );
+                menu = action(
+                    menu,
+                    ui::t("JVM Intelligence"),
+                    Box::new(crate::actions::ShowJvmIntelligence),
+                    false,
+                );
+                menu = action(
+                    menu,
+                    ui::t("Show Supertypes"),
+                    Box::new(ShowSupertypes),
+                    false,
+                );
+                menu = action(menu, ui::t("Show Subtypes"), Box::new(ShowSubtypes), false);
+                if is_spring {
+                    menu = action(
+                        menu.separator(),
+                        ui::t("Spring Beans"),
+                        Box::new(crate::actions::ShowSpringBeans),
+                        false,
+                    );
+                    menu = action(
+                        menu,
+                        ui::t("Spring Bean Graph"),
+                        Box::new(crate::actions::ShowSpringBeanGraph),
+                        false,
+                    );
+                    menu = action(
+                        menu,
+                        ui::t("REST Endpoint Explorer"),
+                        Box::new(crate::actions::ShowSpringEndpoints),
+                        false,
+                    );
+                    menu = action(
+                        menu,
+                        ui::t("Go to Spring Bean"),
+                        Box::new(crate::actions::GoToSpringBean),
+                        false,
+                    );
+                    menu = action(
+                        menu,
+                        ui::t("Find Spring Injections"),
+                        Box::new(crate::actions::FindSpringInjections),
+                        false,
+                    );
+                }
+            }
+            if show_spring_configuration {
+                menu = action(
+                    if is_java { menu } else { menu.separator() },
+                    ui::t("Spring Configuration"),
+                    Box::new(crate::actions::ShowSpringConfiguration),
+                    false,
+                );
+
+                menu = action(
+                    menu,
+                    ui::t("Microservices Explorer"),
+                    Box::new(crate::actions::ShowMicroservices),
+                    false,
+                );
+            }
             menu = action(
                 menu,
                 ui::t("Show Incoming Calls"),

@@ -2,7 +2,11 @@ mod agent;
 pub use agent::set_quality_agent;
 mod engine;
 mod fixes;
+mod inspection_actions;
+mod inspections;
 mod panel;
+pub mod review;
+mod review_store;
 
 use agent::{Recheck, TrackedFix};
 use anyhow::{Context as _, Result};
@@ -30,6 +34,8 @@ use workspace::Workspace;
 actions!(
     code_quality,
     [
+        /// Compare local Java inspection results and build reports.
+        ShowJavaQuality,
         /// Analyze the active file with the local engine.
         AnalyzeCurrentFile,
         /// Analyze files open in this workspace.
@@ -45,7 +51,7 @@ actions!(
     ]
 );
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Hash, PartialEq, Eq)]
 struct Issue {
     rule: String,
     name: String,
@@ -58,17 +64,17 @@ struct Issue {
     fixes: Vec<Fix>,
     related: Vec<Related>,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Hash, PartialEq, Eq)]
 struct Fix {
     message: String,
     edits: Vec<Edit>,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Hash, PartialEq, Eq)]
 struct Related {
     message: String,
     range: [u32; 4],
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Hash, PartialEq, Eq)]
 struct Edit {
     range: [u32; 4],
     text: String,
@@ -101,6 +107,12 @@ impl Settings for Options {
 #[derive(Clone, PartialEq)]
 struct Policy {
     user: Config,
+    visibility: project::WorktreeSettings,
+    local_visibility: Vec<(
+        settings::WorktreeId,
+        std::sync::Arc<util::rel_path::RelPath>,
+        project::WorktreeSettings,
+    )>,
     local: Vec<(
         settings::WorktreeId,
         std::sync::Arc<util::rel_path::RelPath>,
@@ -118,12 +130,22 @@ impl Policy {
             .collect();
         Self {
             user: Options::get_global(cx).0.clone(),
+            visibility: project::WorktreeSettings::get_global(cx).clone(),
+            local_visibility: cx
+                .global::<SettingsStore>()
+                .get_all_locals::<project::WorktreeSettings>()
+                .into_iter()
+                .filter(|(id, _, _)| project.worktree_for_id(*id, cx).is_some())
+                .map(|(id, path, visibility)| (id, path, visibility.clone()))
+                .collect(),
             local,
         }
     }
 }
 
 struct QualityService {
+    java: inspections::Index,
+    review: review_store::State,
     policy: Policy,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
@@ -163,8 +185,7 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
         cx.observe_global::<SettingsStore>(|service, cx| {
             let policy = Policy::read(service.project.read(cx), cx);
             if policy != service.policy {
-                service.policy = policy;
-                service.reconfigure(cx);
+                service.change_review_policy(policy, cx);
             }
         })
         .detach();
@@ -183,6 +204,8 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
         }
         let server = project.read(cx).languages().next_language_server_id();
         QualityService {
+            java: inspections::Index::default(),
+            review: Default::default(),
             policy: Policy::read(project.read(cx), cx),
             project,
             workspace: handle,
@@ -247,6 +270,7 @@ fn register(workspace: &mut Workspace, window: Option<&mut Window>, cx: &mut Con
     })
     .detach();
     panel::register(workspace, service.clone(), window, cx);
+    review::register(workspace, service.clone(), window, cx);
     macro_rules! register {
         ($action:ty, $method:ident $(, $param:expr)?) => {{
             let service = service.clone();
@@ -449,6 +473,14 @@ impl QualityService {
                     }
                     if let Some((old, _)) = service.tracked.get(&id) {
                         let old = old.clone();
+                        if matches!(
+                            event,
+                            BufferEvent::Edited { .. }
+                                | BufferEvent::Reloaded
+                                | BufferEvent::FileHandleChanged
+                        ) {
+                            service.java_edited(&old, cx);
+                        }
                         service.invalidate(&old, cx);
                         if let Some(path) = buffer_path(buffer.read(cx), cx) {
                             if service.current.as_ref() == Some(&old) {
@@ -481,11 +513,19 @@ impl QualityService {
         if let Some(reason) = self.blocked(cx) {
             self.status = reason.into();
         }
+        self.java.retain_open(&self.tracked);
         cx.notify();
     }
 
     fn on_project(&mut self, _: Entity<Project>, event: &project::Event, cx: &mut Context<Self>) {
         match event {
+            project::Event::DiagnosticsUpdated {
+                language_server_id,
+                paths,
+            } => {
+                self.java_diagnostics_changed(*language_server_id, paths, cx);
+            }
+            project::Event::LanguageServerRemoved(server) => self.java_server_removed(*server, cx),
             project::Event::RemoteIdChanged(_)
             | project::Event::WorktreeRemoved(_)
             | project::Event::Closed => self.reconfigure(cx),
@@ -494,8 +534,21 @@ impl QualityService {
                     return;
                 };
                 let root = tree.read(cx).abs_path();
-                for (relative, _, _) in changes.iter() {
+                for (relative, _, change) in changes.iter() {
+                    if *change == project::PathChange::Loaded {
+                        continue;
+                    }
                     let path = tree.read(cx).absolutize(relative);
+                    self.invalidate_review(&path, cx);
+                    if self.java.files.contains_key(&path)
+                        && (*change == project::PathChange::Removed
+                            || self.config(&path, cx).is_none())
+                    {
+                        self.java.files.remove(&path);
+                        self.invalidate(&path, cx);
+                        cx.notify();
+                        continue;
+                    }
                     if matches!(
                         path.file_name().and_then(|s| s.to_str()),
                         Some(
@@ -542,6 +595,7 @@ impl QualityService {
             cx.notify();
         }
         if self.results.remove(path).is_some() {
+            self.refresh_java_report(path, false, cx);
             self.publish(path, &[], cx).log_err();
             cx.notify();
         }
@@ -581,6 +635,8 @@ impl QualityService {
 
     fn reconfigure(&mut self, cx: &mut Context<Self>) {
         self.cancel(cx);
+        self.reset_review(cx);
+        self.reset_java_reports();
         if self.blocked(cx).is_some() {
             self.tracked_fix = None;
         } else if let Some(fix) = &mut self.tracked_fix {
@@ -592,6 +648,7 @@ impl QualityService {
                 store.clear_local_diagnostic_source(self.server, cx)
             });
         }
+        self.load_inspections(cx);
         self.status = self
             .blocked(cx)
             .unwrap_or(ui::t("Waiting for analysis"))
@@ -608,6 +665,7 @@ impl QualityService {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.review.stop();
         if let Some(fix) = &mut self.tracked_fix
             && matches!(fix.state, Recheck::Analyzing(_))
         {
@@ -635,6 +693,10 @@ impl QualityService {
         self.scan(Scope::Open, cx);
     }
     fn scan(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.scan_files(scope, false, cx);
+    }
+
+    fn scan_files(&mut self, scope: Scope, java_only: bool, cx: &mut Context<Self>) {
         if let Some(reason) = self.blocked(cx) {
             self.status = reason.into();
             cx.notify();
@@ -673,6 +735,9 @@ impl QualityService {
                                         continue;
                                     }
                                     let path = snapshot.absolutize(&entry.path);
+                                    if java_only && language_for(&path) != Some("java") {
+                                        continue;
+                                    }
                                     if let Scope::Directory(dir) = &scope
                                         && !path.starts_with(dir)
                                     {
@@ -722,6 +787,9 @@ impl QualityService {
                 cx.notify();
                 return;
             }
+        }
+        if java_only {
+            paths.retain(|path| language_for(path) == Some("java"));
         }
         self.enqueue(paths, limit, matches!(scope, Scope::Current), cx);
     }
@@ -903,17 +971,12 @@ impl QualityService {
                             fix.compare(&result, buffer.read(cx), &options)
                         });
                         let minimum = options.minimum_severity.as_deref().unwrap_or_default();
-                        let mut seen = std::collections::HashSet::new();
-                        result.issues.retain(|issue| {
-                            severity(&issue.severity) >= severity(minimum)
-                                && seen.insert((
-                                    issue.rule.clone(),
-                                    issue.range,
-                                    issue.message.clone(),
-                                ))
-                        });
-                        this.publish(&path, &result.issues, cx)?;
+                        filter_issues(&mut result.issues, minimum);
                         this.results.insert(path.clone(), result);
+                        this.refresh_java_report(&path, false, cx);
+                        if let Some(file) = this.results.get(&path) {
+                            this.publish(&path, &file.issues, cx)?;
+                        }
                         Ok(check.unwrap_or(Recheck::Stale))
                     });
                     if let Some(fix) = this.tracked_fix.as_mut().filter(|_| checking) {
@@ -921,6 +984,7 @@ impl QualityService {
                     }
                     if let Err(error) = outcome {
                         if this.results.remove(&path).is_some() {
+                            this.refresh_java_report(&path, false, cx);
                             this.publish(&path, &[], cx).log_err();
                         }
                         this.failures += 1;
@@ -966,6 +1030,7 @@ impl QualityService {
         } else {
             ui::t("Ready").into()
         };
+        self.finish_review(cx);
         if self.engine.is_some() {
             self.idle = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -987,13 +1052,10 @@ impl QualityService {
             .map_err(|_| anyhow::anyhow!(ui::t("Invalid document path")))?;
         let diagnostics = issues
             .iter()
-            .map(|issue| {
-                let severity = match severity(&issue.severity) {
-                    4 => lsp::DiagnosticSeverity::ERROR,
-                    2 | 3 => lsp::DiagnosticSeverity::WARNING,
-                    1 => lsp::DiagnosticSeverity::INFORMATION,
-                    _ => lsp::DiagnosticSeverity::HINT,
-                };
+            .enumerate()
+            .filter(|(index, _)| !self.java.folded(path, *index))
+            .map(|(_, issue)| {
+                let severity = inspections::sonar_level(&issue.severity);
                 let related = issue
                     .related
                     .iter()
@@ -1033,6 +1095,18 @@ impl QualityService {
             )
         })
     }
+}
+
+fn filter_issues(issues: &mut Vec<Issue>, minimum: &str) {
+    // Distinct flows, severities and fixes are independent evidence, even when
+    // the provider reports exactly the same message at the same coordinates.
+    let mut seen = std::collections::HashSet::new();
+    let keep: Vec<_> = issues
+        .iter()
+        .map(|issue| severity(&issue.severity) >= severity(minimum) && seen.insert(issue))
+        .collect();
+    let mut keep = keep.into_iter();
+    issues.retain(|_| keep.next().unwrap_or(false));
 }
 
 impl FileResult {

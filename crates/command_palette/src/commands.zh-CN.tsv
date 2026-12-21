@@ -37,6 +37,7 @@ git_picker	Git 选择器
 go_to_line	跳转到行
 highlights_tree_view	高亮树视图
 image_viewer	图片查看器
+jdk	JDK
 journal	日志
 keymap_editor	快捷键编辑器
 keystroke_input	按键输入
@@ -45,6 +46,7 @@ line_ending_selector	行尾符选择器
 lsp_command_selector	LSP 命令选择器
 lsp_tool	LSP 工具
 markdown	Markdown
+Maven	Maven 项目
 menu	菜单
 multi_workspace	多工作区
 new_process_modal	新建进程
@@ -568,6 +570,7 @@ OpenDebugAdapterLogs	打开调试适配器日志
 OpenDebugTasks	打开调试任务
 OpenDefaultKeymap	打开默认快捷键
 OpenDefaultSettings	打开默认设置
+OpenDependencyAnalyzer	打开依赖分析器
 OpenDocs	打开文档
 OpenEditPredictionContextView	打开编辑预测上下文视图
 OpenExcerpts	打开代码片段
@@ -589,6 +592,7 @@ OpenKeymapFile	打开快捷键文件
 OpenLanguageServerLogs	打开语言服务器日志
 OpenLicenses	打开许可证
 OpenLog	打开日志
+OpenManager	打开管理器
 OpenMarkdownPreview	打开 Markdown 预览
 OpenModifiedFiles	打开已修改的文件
 OpenNotebook	打开笔记本
@@ -1151,3 +1155,42 @@ NewServer	新建服务器
 QuickConnect	快速连接
 OpenTransfers	打开传输队列
 NewGroup	新建分组
+java	Java
+gradle	Gradle
+ShowGradleProjects	打开 Gradle 项目
+jvm	JVM
+ShowJvmIntelligence	打开 JVM 分析工作台
+ShowAnnotationProcessing	查看注解处理和生成代码
+ShowPersistence	查看 Java 持久化映射
+GoToPersistenceMapping	跳转到持久化映射
+FindUsages	查找用法
+ShowSupertypes	查看父类型
+ShowSubtypes	查看子类型
+ToggleUsages	切换用法面板
+OpenInspections	打开代码检查
+ShowJavaQuality	打开 Java 质量与安全检查
+InspectProject	检查工程
+PreviewOrganizeImports	预览批量整理导入
+spring	Spring
+ShowSpringBeans	查看 Spring Bean
+GoToSpringBean	跳转到 Spring Bean
+FindSpringInjections	查找 Spring 注入点
+SelectSpringLanguageServer	选择 Spring 语言服务器
+RestartSpringLanguageServer	重启 Spring 语言服务器
+Refactor	重构
+UndoRefactoring	撤销上次重构
+ShowJavaTests	打开 Java 测试
+DebugMain	调试 Java 主类
+RunJavaTests	运行 Java 测试
+DebugJavaTests	调试 Java 测试
+InstallJavaDebugTools	安装 Java 调试和测试工具
+AttachJavaDebugger	附加 Java 调试器
+HotCodeReplace	热替换 Java 类
+ShowBootDashboard	打开 Spring Boot 工作台
+ShowSpringBeanGraph	打开 Spring Bean 依赖图
+ShowSpringEndpoints	打开 Spring REST 端点浏览器
+ShowMicroservices	打开微服务浏览器
+ShowSpringConfiguration	查看 Spring 配置与 Profile 差异
+ShareJavaContextViaMcp	通过 MCP 共享 Java 上下文
+StopSharingJavaContext	停止共享 Java 上下文
+ShowJavaContext	显示 Java 上下文

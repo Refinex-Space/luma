@@ -21,6 +21,7 @@ workspace = true
 acp_thread.workspace = true
 action_log.workspace = true
 async-channel.workspace = true
+async-io.workspace = true
 agent-client-protocol.workspace = true
 agent_servers.workspace = true
 agent_settings.workspace = true
@@ -83,7 +84,6 @@ zstd.workspace = true
 
 [dev-dependencies]
 acp_thread = { workspace = true, features = ["test-support"] }
-async-io.workspace = true
 agent_servers = { workspace = true, "features" = ["test-support"] }
 client = { workspace = true, "features" = ["test-support"] }
 clock = { workspace = true, "features" = ["test-support"] }

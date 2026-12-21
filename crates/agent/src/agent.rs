@@ -1,6 +1,8 @@
 pub mod browser;
 mod db;
 mod global_skills;
+#[cfg(unix)]
+pub mod java_mcp;
 mod legacy_thread;
 mod native_agent_server;
 pub mod outline;

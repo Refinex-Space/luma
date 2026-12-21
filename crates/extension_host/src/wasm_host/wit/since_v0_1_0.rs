@@ -472,7 +472,7 @@ impl ExtensionImports for WasmState {
                         .cloned()
                         .unwrap_or_default();
                     if is_jdtls {
-                        project::java_runtime::remove_launcher_override(&mut settings.settings);
+                        project::java_runtime::java_extension_settings(&mut settings.settings, cx);
                     }
                     Ok(serde_json::to_string(&settings::LspSettings {
                         binary: settings.binary.map(|binary| settings::BinarySettings {

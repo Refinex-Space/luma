@@ -1,0 +1,1173 @@
+pub mod archive;
+mod boot;
+pub mod graph;
+mod model;
+mod references;
+mod runner;
+pub mod test_run;
+pub mod usage;
+
+use crate::{
+    Event, Project, Worktree, WorktreeId,
+    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
+};
+pub(crate) use boot::BootRequest;
+use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
+pub use model::{
+    MavenDependency, MavenModel, MavenModule, MavenPlugin, MavenProcessing, MavenProfile,
+};
+use runner::{Completion, Operation, Output, Request};
+use settings::{MavenSettingsContent, SettingsFile, SettingsStore};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use worktree::PathChange;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MavenStatus {
+    Discovered,
+    Syncing,
+    Running(String),
+    Ready,
+    Succeeded,
+    Failed(String),
+    Cancelled,
+    Restricted,
+}
+
+pub struct MavenProject {
+    pub directory: PathBuf,
+    pub model: Option<Arc<MavenModel>>,
+    pub usage: Option<Arc<usage::UsageReport>>,
+    pub profiles: BTreeMap<String, bool>,
+    pub offline: bool,
+    pub status: MavenStatus,
+    pub console: VecDeque<String>,
+    pub version: Option<String>,
+    pub launcher: Option<String>,
+    pub java_version: Option<String>,
+    pub importer_java_version: Option<String>,
+    pub runner_java_version: Option<String>,
+    pub stale: bool,
+    auto_import_paused: bool,
+    pub revision: u64,
+    worktree: WorktreeId,
+}
+
+impl MavenProject {
+    fn new(directory: PathBuf, worktree: WorktreeId, config: &MavenSettingsContent) -> Self {
+        Self {
+            directory,
+            worktree,
+            profiles: initial_profiles(config),
+            offline: config.offline.unwrap_or(false),
+            model: None,
+            usage: None,
+            status: MavenStatus::Discovered,
+            console: VecDeque::new(),
+            version: None,
+            launcher: None,
+            java_version: None,
+            importer_java_version: None,
+            runner_java_version: None,
+            stale: false,
+            auto_import_paused: false,
+            revision: 0,
+        }
+    }
+    fn restrict(&mut self) {
+        self.status = MavenStatus::Restricted;
+        self.model = None;
+        self.usage = None;
+        self.console.clear();
+        self.version = None;
+        self.java_version = None;
+        self.importer_java_version = None;
+        self.runner_java_version = None;
+        self.launcher = None;
+        self.stale = true;
+    }
+    fn line(&mut self, text: String) {
+        if self.console.len() >= 2000 {
+            self.console.pop_front();
+        }
+        self.console.push_back(text);
+    }
+}
+
+fn excluded_directory(name: &str) -> bool {
+    matches!(name, "target" | ".git" | ".m2" | "node_modules" | ".gradle")
+}
+
+fn initial_profiles(settings: &MavenSettingsContent) -> BTreeMap<String, bool> {
+    settings
+        .profiles
+        .iter()
+        .flatten()
+        .map(|item| {
+            if let Some(name) = item.strip_prefix('!') {
+                (name.to_owned(), false)
+            } else {
+                (item.clone(), true)
+            }
+        })
+        .collect()
+}
+
+struct Job {
+    worktree: WorktreeId,
+    directory: PathBuf,
+    generation: u64,
+    cancel: async_channel::Sender<()>,
+    cancel_requested: bool,
+    import: bool,
+    description: bool,
+    analyze: bool,
+}
+
+pub struct MavenStore {
+    project: WeakEntity<Project>,
+    config: MavenSettingsContent,
+    java: settings::JdkSettingsContent,
+    roots: BTreeMap<PathBuf, MavenProject>,
+    discovery: Option<Task<()>>,
+    job: Option<Job>,
+    testing: Option<test_run::TestSession>,
+    queue: BTreeSet<PathBuf>,
+    generation: u64,
+    enabled: bool,
+    closed: bool,
+    // After a collaboration session, even a previously trusted reactor may
+    // contain a newly edited wrapper. Require an explicit sync for each root.
+    resumed_roots: Option<BTreeSet<PathBuf>>,
+    members: BTreeSet<PathBuf>,
+}
+
+impl Project {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn apply_processing_fixture(
+        &mut self,
+        tree: WorktreeId,
+        effective: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let modules = model::parse_effective(effective)
+            .map_err(|_| anyhow::anyhow!("Invalid Maven fixture"))?;
+        let [module] = modules.as_slice() else {
+            anyhow::bail!("Expected one Maven module")
+        };
+        let directory = module
+            .directory()
+            .ok_or_else(|| anyhow::anyhow!("Missing Maven directory"))?
+            .to_owned();
+        anyhow::ensure!(
+            self.java_project(tree)
+                .and_then(|s| s.snapshot())
+                .and_then(|s| s.module(&directory))
+                .is_some(),
+            "Missing Java fixture import"
+        );
+        self.maven(cx).update(cx, |store, cx| {
+            let mut reactor = MavenProject::new(directory.clone(), tree, &store.config);
+            reactor.status = MavenStatus::Ready;
+            reactor.revision = store.get(&directory).map_or(1, |old| old.revision + 1);
+            reactor.model = Some(Arc::new(MavenModel {
+                modules,
+                profiles: Vec::new(),
+                graph: None,
+            }));
+            store.roots.insert(directory, reactor);
+            cx.notify();
+        });
+        Ok(())
+    }
+
+    pub fn maven(&mut self, cx: &mut Context<Self>) -> Entity<MavenStore> {
+        let project = cx.entity();
+        self.maven
+            .get_or_insert_with(|| {
+                let store = cx.new(|cx| MavenStore::new(project, cx));
+                let mut previous = BTreeMap::new();
+                cx.observe(&store, move |project, store, cx| {
+                    let current = store
+                        .read(cx)
+                        .roots()
+                        .map(|root| {
+                            (
+                                root.directory.clone(),
+                                (
+                                    root.worktree,
+                                    root.revision,
+                                    root.stale,
+                                    std::mem::discriminant(&root.status),
+                                ),
+                            )
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                    if current == previous {
+                        return;
+                    }
+                    let changed = previous
+                        .iter()
+                        .chain(&current)
+                        .filter(|(key, _)| previous.get(*key) != current.get(*key))
+                        .map(|(_, state)| state.0)
+                        .collect::<BTreeSet<_>>();
+                    previous = current;
+                    for tree in changed {
+                        project.java_processing_changed(tree, cx);
+                    }
+                })
+                .detach();
+                store
+            })
+            .clone()
+    }
+}
+
+fn user_config(cx: &App) -> MavenSettingsContent {
+    cx.global::<SettingsStore>()
+        .get_content_for_file(SettingsFile::User)
+        .and_then(|settings| settings.maven.clone())
+        .unwrap_or_default()
+}
+
+impl MavenStore {
+    #[cfg(test)]
+    pub(crate) fn fail_processing_fixture(&mut self, directory: &Path, cx: &mut Context<Self>) {
+        let reactor = self.roots.get_mut(directory).expect("Imported reactor");
+        reactor.stale = true;
+        reactor.status = MavenStatus::Failed("test profile".into());
+        cx.notify();
+    }
+
+    pub(crate) fn processing_models(&self, tree: WorktreeId) -> Vec<Arc<MavenModel>> {
+        self.roots()
+            .filter(|root| {
+                self.enabled
+                    && root.worktree == tree
+                    && !matches!(root.status, MavenStatus::Restricted)
+            })
+            .filter_map(|root| root.model.clone())
+            .collect()
+    }
+
+    fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&project, Self::on_project).detach();
+        cx.observe_global::<SettingsStore>(|this, cx| {
+            let config = user_config(cx);
+            let java = crate::java_runtime::jdk_settings(cx);
+            let maven_changed = this.config != config;
+            if this.testing.is_some() && this.java != java {
+                this.abort();
+                cx.notify();
+            }
+            let changed = this
+                .roots
+                .iter()
+                .filter_map(|(path, reactor)| {
+                    let worktree = this
+                        .project
+                        .upgrade()?
+                        .read(cx)
+                        .worktree_for_id(reactor.worktree, cx)?;
+                    let root = worktree.read(cx).abs_path();
+                    let relevant = |config: &settings::JdkSettingsContent| {
+                        config
+                            .projects
+                            .as_ref()
+                            .and_then(|projects| projects.get(root.to_str()?))
+                            .map(|project| {
+                                (
+                                    project.maven_importer.clone(),
+                                    project.maven_runner.clone(),
+                                    project.maven_toolchain.clone(),
+                                    project.compiler.clone(),
+                                    project.language_level,
+                                )
+                            })
+                            .unwrap_or_default()
+                    };
+                    (maven_changed || relevant(&java) != relevant(&this.java)).then(|| path.clone())
+                })
+                .collect::<BTreeSet<_>>();
+            this.java = java;
+            this.config = config;
+            if changed.is_empty() && !maven_changed {
+                return;
+            }
+            if this.running().is_some_and(|root| changed.contains(root)) {
+                this.abort();
+            }
+            for reactor in this
+                .roots
+                .values_mut()
+                .filter(|item| changed.contains(&item.directory))
+            {
+                if maven_changed {
+                    reactor.offline = this.config.offline.unwrap_or(false);
+                    reactor.profiles = initial_profiles(&this.config);
+                }
+                reactor.importer_java_version = None;
+                reactor.runner_java_version = None;
+                reactor.java_version = None;
+                reactor.usage = None;
+                reactor.stale = true;
+            }
+            this.discover(cx);
+        })
+        .detach();
+        if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+            cx.subscribe(&trust, |this, _, event, cx| {
+                let (store, paths, revoke) = match event {
+                    TrustedWorktreesEvent::Restricted(store, paths) => (store, paths, true),
+                    TrustedWorktreesEvent::Trusted(store, paths) => (store, paths, false),
+                };
+                let Some(project) = this.project.upgrade() else {
+                    return;
+                };
+                if *store != project.read(cx).worktree_store().downgrade() {
+                    return;
+                }
+                if revoke {
+                    let affected = |reactor: &MavenProject| {
+                        paths.is_empty() || paths.contains(&PathTrust::Worktree(reactor.worktree))
+                    };
+                    if this
+                        .job
+                        .as_ref()
+                        .and_then(|job| this.roots.get(&job.directory))
+                        .is_some_and(affected)
+                    {
+                        this.abort();
+                    }
+                    for reactor in this.roots.values_mut().filter(|item| affected(item)) {
+                        this.queue.remove(&reactor.directory);
+                        reactor.restrict();
+                    }
+                    cx.notify();
+                } else {
+                    for reactor in this.roots.values_mut() {
+                        if paths.contains(&PathTrust::Worktree(reactor.worktree))
+                            && reactor.status == MavenStatus::Restricted
+                        {
+                            reactor.status = MavenStatus::Discovered;
+                            reactor.stale = false;
+                        }
+                    }
+                    this.discover(cx);
+                }
+            })
+            .detach();
+        }
+        let service = cx.weak_entity();
+        cx.defer(move |cx| {
+            if let Some(service) = service.upgrade() {
+                service.update(cx, |this, cx| this.discover(cx));
+            }
+        });
+        Self {
+            project: project.downgrade(),
+            config: user_config(cx),
+            java: crate::java_runtime::jdk_settings(cx),
+            roots: BTreeMap::new(),
+            discovery: None,
+            generation: 0,
+            job: None,
+            testing: None,
+            queue: BTreeSet::new(),
+            enabled: false,
+            closed: false,
+            resumed_roots: None,
+            members: BTreeSet::new(),
+        }
+    }
+
+    pub fn roots(&self) -> impl Iterator<Item = &MavenProject> {
+        self.roots
+            .values()
+            .filter(|reactor| !self.members.contains(&reactor.directory))
+    }
+    pub fn get(&self, directory: &Path) -> Option<&MavenProject> {
+        self.roots.get(directory)
+    }
+    pub fn settings(&self) -> &MavenSettingsContent {
+        &self.config
+    }
+    pub fn java_settings(
+        &self,
+        reactor: &MavenProject,
+        cx: &App,
+    ) -> Option<&settings::JdkProjectSettings> {
+        let project = self.project.upgrade()?;
+        let worktree = project.read(cx).worktree_for_id(reactor.worktree, cx)?;
+        self.java
+            .projects
+            .as_ref()?
+            .get(worktree.read(cx).abs_path().to_str()?)
+    }
+    /// Return only a live, unambiguous JDT import. Maven's own VM is not a project SDK.
+    pub fn java_snapshot(
+        &self,
+        reactor: &MavenProject,
+        cx: &App,
+    ) -> Option<Arc<crate::java_project::JavaProjectSnapshot>> {
+        let project = self.project.upgrade()?;
+        let state = project.read(cx).java_project(reactor.worktree)?;
+        if state.status() != &crate::java_project::JavaImportStatus::Ready {
+            return None;
+        }
+        state.snapshot().cloned()
+    }
+    pub fn running(&self) -> Option<&Path> {
+        self.job.as_ref().map(|job| job.directory.as_path())
+    }
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn on_project(&mut self, project: Entity<Project>, event: &Event, cx: &mut Context<Self>) {
+        match event {
+            Event::LanguageServerRemoved(id)
+                if self.testing.as_ref().is_some_and(|test| test.server == *id) =>
+            {
+                self.abort();
+                cx.notify();
+            }
+            Event::WorktreeAdded(_)
+            | Event::WorktreeRemoved(_)
+            | Event::RemoteIdChanged(_)
+            | Event::Closed => {
+                if matches!(event, Event::RemoteIdChanged(_)) {
+                    self.resumed_roots = Some(BTreeSet::new());
+                }
+                self.closed |= matches!(event, Event::Closed);
+                if matches!(event, Event::Closed)
+                    || !project.read(cx).is_local()
+                    || project.read(cx).is_shared()
+                {
+                    self.abort();
+                    self.discovery = None;
+                    self.enabled = false;
+                    self.roots.clear();
+                    self.members.clear();
+                    cx.notify();
+                    return;
+                }
+                if let Event::WorktreeRemoved(id) = event {
+                    if self
+                        .job
+                        .as_ref()
+                        .and_then(|job| self.roots.get(&job.directory))
+                        .is_some_and(|root| root.worktree == *id)
+                    {
+                        self.abort()
+                    }
+                    self.roots.retain(|_, root| root.worktree != *id);
+                }
+                self.discover(cx);
+            }
+            Event::WorktreeUpdatedEntries(tree, changes) => {
+                let Some(worktree) = project.read(cx).worktree_for_id(*tree, cx) else {
+                    return;
+                };
+                let tree_root = worktree.read(cx).abs_path();
+                let mut refresh = false;
+                // Never launch a build on edit. Invalidate only explicit bytecode results.
+                let mut invalidated = false;
+                let mut cancel_analysis = false;
+                for reactor in self
+                    .roots
+                    .values_mut()
+                    .filter(|reactor| reactor.worktree == *tree)
+                {
+                    let analyzing = self
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| job.analyze && job.directory == reactor.directory);
+                    if (reactor.usage.is_some() || analyzing)
+                        && changes.iter().any(|(path, _, change)| {
+                            *change != PathChange::Loaded
+                                && !path.components().any(excluded_directory)
+                                && tree_root
+                                    .join(path.as_std_path())
+                                    .starts_with(&reactor.directory)
+                        })
+                    {
+                        reactor.usage = None;
+                        invalidated = true;
+                        cancel_analysis |= analyzing;
+                    }
+                }
+                if cancel_analysis {
+                    self.abort();
+                }
+                if invalidated {
+                    cx.notify();
+                }
+                for (path, _, change) in changes.iter() {
+                    if !matches!(
+                        path.file_name(),
+                        Some(
+                            "pom.xml"
+                                | "mvnw"
+                                | "mvnw.cmd"
+                                | "maven.config"
+                                | "jvm.config"
+                                | "maven-wrapper.properties"
+                                | "extensions.xml"
+                        )
+                    ) {
+                        continue;
+                    }
+                    if path.components().any(excluded_directory) {
+                        continue;
+                    }
+                    refresh = true;
+                    if *change != PathChange::Loaded {
+                        let changed = tree_root.join(path.as_std_path());
+                        for reactor in self.roots.values_mut().filter(|root| {
+                            root.worktree == *tree && changed.starts_with(&root.directory)
+                        }) {
+                            reactor.auto_import_paused = false;
+                            reactor.stale = true;
+                        }
+                    }
+                }
+                if refresh {
+                    if self.job.as_ref().is_some_and(|job| {
+                        (job.import || job.description || self.testing.is_some())
+                            && self
+                                .roots
+                                .get(&job.directory)
+                                .is_some_and(|root| root.stale && root.worktree == *tree)
+                    }) {
+                        self.abort();
+                    }
+                    self.discover(cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn discover(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.upgrade() else {
+            return;
+        };
+        let project = project.read(cx);
+        self.enabled = !self.closed && project.is_local() && !project.is_shared();
+        if project.is_shared() {
+            self.resumed_roots = Some(BTreeSet::new());
+        }
+        if !self.enabled {
+            return;
+        }
+        let trees = project
+            .worktrees(cx)
+            .filter_map(|tree| {
+                let tree = tree.read(cx);
+                (tree.is_local() && tree.is_visible() && !tree.is_single_file())
+                    .then(|| tree.snapshot())
+            })
+            .collect::<Vec<_>>();
+        self.discovery = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let candidates = cx
+                .background_spawn(async move {
+                    let mut candidates = BTreeMap::new();
+                    for tree in trees {
+                        for entry in tree.files(false, 0) {
+                            if entry.is_external
+                                || entry.is_ignored
+                                || entry.is_private
+                                || entry.path.file_name() != Some("pom.xml")
+                            {
+                                continue;
+                            }
+                            if entry.path.components().any(excluded_directory) {
+                                continue;
+                            }
+                            if let Some(parent) = entry.path.parent() {
+                                candidates
+                                    .insert(tree.abs_path().join(parent.as_std_path()), tree.id());
+                            }
+                        }
+                    }
+                    candidates
+                })
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, cx| this.install_candidates(candidates, cx));
+            }
+        }));
+    }
+
+    fn install_candidates(
+        &mut self,
+        candidates: BTreeMap<PathBuf, WorktreeId>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| candidates.get(&job.directory) != Some(&job.worktree))
+        {
+            self.abort()
+        }
+        self.roots
+            .retain(|directory, reactor| candidates.get(directory) == Some(&reactor.worktree));
+        let restricted = self.project.upgrade().and_then(|project| {
+            TrustedWorktrees::try_get_global(cx).map(|trusted| {
+                trusted
+                    .read(cx)
+                    .restricted_worktrees(&project.read(cx).worktree_store(), cx)
+            })
+        });
+        for (directory, tree) in candidates {
+            self.roots.entry(directory.clone()).or_insert_with(|| {
+                let mut reactor = MavenProject::new(directory, tree, &self.config);
+                if restricted
+                    .as_ref()
+                    .is_some_and(|paths| paths.iter().any(|(id, _)| *id == tree))
+                {
+                    reactor.restrict();
+                }
+                reactor
+            });
+        }
+        self.rebuild_members();
+        if self.config.auto_import == Some(true) {
+            for reactor in self.roots.values() {
+                if (reactor.status == MavenStatus::Discovered
+                    || (reactor.stale && reactor.status != MavenStatus::Restricted))
+                    && !reactor.auto_import_paused
+                    && self
+                        .resumed_roots
+                        .as_ref()
+                        .is_none_or(|resumed| resumed.contains(&reactor.directory))
+                    && !reactor
+                        .directory
+                        .ancestors()
+                        .skip(1)
+                        .any(|dir| self.roots.contains_key(dir))
+                {
+                    self.queue.insert(reactor.directory.clone());
+                }
+            }
+            self.next(cx);
+        }
+        cx.notify();
+    }
+
+    fn next(&mut self, cx: &mut Context<Self>) {
+        while self.job.is_none()
+            && let Some(directory) = self.queue.pop_first()
+        {
+            self.start(&directory, Operation::Import, cx);
+        }
+    }
+
+    pub fn sync(&mut self, directory: &Path, cx: &mut Context<Self>) {
+        if self.job.is_none()
+            && let Some(reactor) = self.roots.get_mut(directory)
+        {
+            reactor.auto_import_paused = false;
+        }
+        self.start(directory, Operation::Import, cx);
+        if self.running() == Some(directory)
+            && let Some(resumed) = &mut self.resumed_roots
+        {
+            resumed.insert(directory.to_owned());
+        }
+    }
+
+    fn rebuild_members(&mut self) {
+        self.members.clear();
+        for reactor in self.roots.values() {
+            let Some(model) = reactor.model.as_ref() else {
+                continue;
+            };
+            for (index, module) in model.modules.iter().enumerate() {
+                let base = if index == 0 {
+                    Some(reactor.directory.as_path())
+                } else {
+                    module.directory()
+                };
+                let Some(base) = base else { continue };
+                for relative in &module.modules {
+                    if Path::new(relative).components().any(|part| {
+                        !matches!(
+                            part,
+                            std::path::Component::Normal(_) | std::path::Component::CurDir
+                        )
+                    }) {
+                        continue;
+                    }
+                    let path = base.join(relative);
+                    let path = if path.ends_with("pom.xml") {
+                        path.parent().unwrap_or(&path)
+                    } else {
+                        path.as_path()
+                    };
+                    if path != reactor.directory
+                        && path.starts_with(&reactor.directory)
+                        && self
+                            .roots
+                            .get(path)
+                            .is_some_and(|item| item.worktree == reactor.worktree)
+                    {
+                        self.members.insert(path.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run(
+        &mut self,
+        directory: &Path,
+        module: Option<String>,
+        goals: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.job.is_some() {
+            return;
+        }
+        match runner::goals(goals) {
+            Ok(goals) => self.start(directory, Operation::Run { module, goals }, cx),
+            Err(error) => self.fail(directory, error.to_string(), cx),
+        }
+    }
+    pub fn analyze_dependencies(&mut self, directory: &Path, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(base) = self
+            .get(directory)
+            .filter(|reactor| !reactor.stale)
+            .and_then(|reactor| reactor.model.clone())
+        else {
+            self.fail(directory, "Sync before analyzing dependencies".into(), cx);
+            return;
+        };
+        self.start(directory, Operation::Analyze { base }, cx);
+    }
+
+    /// Recheck the reactor identity both before a background read and before publishing it.
+    pub fn analyzer_repository(
+        &self,
+        directory: &Path,
+        model: &Arc<MavenModel>,
+        cx: &mut App,
+    ) -> Option<PathBuf> {
+        let reactor = self.get(directory)?;
+        if !self.enabled || reactor.stale || !Arc::ptr_eq(model, reactor.model.as_ref()?) {
+            return None;
+        }
+        self.authorized_tree(directory, cx)?;
+        self.processing_repository(reactor, reactor.worktree)
+    }
+
+    // The caller holds the trusted Project update. Re-entering Project
+    // through authorized_tree here would borrow the same entity twice.
+    pub(crate) fn processing_repository(
+        &self,
+        reactor: &MavenProject,
+        tree: WorktreeId,
+    ) -> Option<PathBuf> {
+        if !self.enabled
+            || reactor.stale
+            || reactor.worktree != tree
+            || matches!(reactor.status, MavenStatus::Restricted)
+        {
+            return None;
+        }
+        match self.config.local_repository.as_deref() {
+            Some(path) => runner::configured_path(path).ok(),
+            None => Some(paths::home_dir().join(".m2/repository")),
+        }
+    }
+
+    pub fn describe_plugin(&mut self, directory: &Path, plugin: &str, cx: &mut Context<Self>) {
+        let Some(base) = self
+            .roots
+            .get(directory)
+            .filter(|reactor| !reactor.stale)
+            .and_then(|reactor| reactor.model.clone())
+        else {
+            self.fail(directory, "Sync before loading plugin goals".to_owned(), cx);
+            return;
+        };
+        if base
+            .modules
+            .iter()
+            .any(|module| module.plugins.iter().any(|item| item.coordinate == plugin))
+        {
+            self.start(
+                directory,
+                Operation::Describe {
+                    plugin: plugin.to_owned(),
+                    base,
+                },
+                cx,
+            );
+        }
+    }
+
+    pub fn set_profile(
+        &mut self,
+        directory: &Path,
+        profile: &str,
+        active: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.job.is_some() || !runner::identifier(profile) {
+            return;
+        }
+        if let Some(reactor) = self.roots.get_mut(directory) {
+            if let Some(active) = active {
+                reactor.profiles.insert(profile.to_owned(), active);
+            } else {
+                reactor.profiles.remove(profile);
+            }
+            reactor.stale = true;
+            self.sync(directory, cx);
+        }
+    }
+    pub fn set_offline(&mut self, directory: &Path, offline: bool, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        if let Some(reactor) = self.roots.get_mut(directory) {
+            reactor.offline = offline;
+            reactor.stale = true;
+            self.sync(directory, cx);
+        }
+    }
+
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.job.as_ref().filter(|job| job.import)
+            && let Some(reactor) = self.roots.get_mut(&job.directory)
+        {
+            reactor.auto_import_paused = true;
+        }
+        self.abort();
+        cx.notify();
+    }
+    fn abort(&mut self) {
+        self.queue.clear();
+        if let Some(job) = &mut self.job {
+            job.cancel_requested = true;
+            job.cancel.close();
+            if let Some(reactor) = self.roots.get_mut(&job.directory) {
+                reactor.status = MavenStatus::Cancelled;
+                reactor.stale |= job.import;
+            }
+        }
+    }
+    fn fail(&mut self, directory: &Path, message: String, cx: &mut Context<Self>) {
+        if let Some(reactor) = self.roots.get_mut(directory) {
+            reactor.line(message.clone());
+            reactor.status = MavenStatus::Failed(message);
+            cx.notify();
+        }
+    }
+
+    fn authorized_tree(&self, directory: &Path, cx: &mut App) -> Option<Entity<Worktree>> {
+        let project = self.project.upgrade()?;
+        let project = project.read(cx);
+        if !project.is_local() || project.is_shared() {
+            return None;
+        }
+        let tree_id = self.roots.get(directory)?.worktree;
+        let worktree = project.worktree_for_id(tree_id, cx)?;
+        let tree = worktree.read(cx);
+        if !tree.is_local()
+            || tree.is_single_file()
+            || !tree.is_visible()
+            || !directory.starts_with(tree.abs_path())
+        {
+            return None;
+        }
+        let store = project.worktree_store();
+        let trusted = TrustedWorktrees::try_get_global(cx)?;
+        trusted
+            .update(cx, |trusted, cx| trusted.can_trust(&store, tree_id, cx))
+            .then_some(worktree)
+    }
+
+    fn start(&mut self, directory: &Path, operation: Operation, cx: &mut Context<Self>) {
+        if self.job.is_some() || !self.enabled {
+            return;
+        }
+        let Some(tree) = self.authorized_tree(directory, cx) else {
+            if let Some(reactor) = self.roots.get_mut(directory) {
+                reactor.restrict();
+                cx.notify();
+            }
+            return;
+        };
+        let Some(project) = self.project.upgrade() else {
+            return;
+        };
+        let Some(reactor) = self.roots.get_mut(directory) else {
+            return;
+        };
+        if let Operation::Run {
+            module: Some(module),
+            ..
+        } = &operation
+            && (reactor.stale
+                || !reactor.model.as_ref().is_some_and(|model| {
+                    model
+                        .modules
+                        .iter()
+                        .any(|entry| format!("{}:{}", entry.group_id, entry.artifact_id) == *module)
+                }))
+        {
+            self.fail(
+                directory,
+                "Sync the reactor before running this module".into(),
+                cx,
+            );
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let (cancel, cancelled) = async_channel::bounded(1);
+        let (output, messages) = async_channel::bounded(256);
+        let import = matches!(operation, Operation::Import);
+        self.job = Some(Job {
+            worktree: reactor.worktree,
+            description: matches!(operation, Operation::Describe { .. }),
+            analyze: matches!(operation, Operation::Analyze { .. }),
+            directory: directory.to_owned(),
+            generation,
+            cancel,
+            cancel_requested: false,
+            import,
+        });
+        reactor.usage = None;
+        reactor.console.clear();
+        reactor.version = None;
+        reactor.java_version = None;
+        reactor.launcher = None;
+        reactor.status = match &operation {
+            Operation::Import | Operation::Describe { .. } => MavenStatus::Syncing,
+            Operation::Run { goals, .. } => MavenStatus::Running(goals.join(" ")),
+            Operation::Tests { request, .. } => MavenStatus::Running(request.goals().join(" ")),
+            Operation::Analyze { .. } => {
+                MavenStatus::Running("test-compile dependency:analyze-only".into())
+            }
+        };
+        let request = Request {
+            worktree: tree.read(cx).abs_path(),
+            directory: directory.to_owned(),
+            java: self.java.clone(),
+            excluded_roots: project.read(cx).local_java_roots(cx),
+            config: self.config.clone(),
+            offline: reactor.offline,
+            profiles: reactor.profiles.clone(),
+            operation,
+        };
+        let environment = project.read(cx).environment().clone();
+        let environment = environment.update(cx, |environment, cx| {
+            environment.worktree_environment(tree, cx)
+        });
+        let executor = cx.background_executor().clone();
+        // Closing the cancellation channel also works when the entire Project is dropped.
+        // Keep the worker alive long enough to reap its process tree before dropping reports.
+        cx.background_spawn(async move {
+            let environment = environment.await.unwrap_or_default();
+            let result = if cancelled.is_closed() {
+                Err(anyhow::anyhow!("Maven operation cancelled"))
+            } else {
+                request
+                    .execute(environment, &output, &cancelled, &executor)
+                    .await
+            };
+            if output.send(Output::Finished(result)).await.is_err() {
+                log::debug!("Maven workspace closed");
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let mut usage = None;
+            while let Ok(first) = messages.recv().await {
+                let Some(store) = this.upgrade() else { break };
+                let finished = store.update(cx, |store, cx| {
+                    if store.testing.is_some()
+                        && store
+                            .job
+                            .as_ref()
+                            .is_some_and(|job| job.generation == generation)
+                        && !store.current_test(cx)
+                    {
+                        store.abort();
+                    }
+                    let Some(job) = store
+                        .job
+                        .as_ref()
+                        .filter(|job| job.generation == generation)
+                    else {
+                        return true;
+                    };
+                    // Dropping the receiver after a successful process exit also
+                    // closes the channel. Only an explicit cancellation invalidates results.
+                    let cancelled = job.cancel_requested
+                        || store
+                            .get(&job.directory)
+                            .is_none_or(|root| root.worktree != job.worktree);
+                    let mut cancelled = cancelled;
+                    let mut finished = false;
+                    for message in std::iter::once(first)
+                        .chain(std::iter::from_fn(|| messages.try_recv().ok()).take(255))
+                    {
+                        if !cancelled
+                            && matches!(
+                                message,
+                                Output::Finished(_)
+                                    | Output::ValidateTests(_)
+                                    | Output::TestReady(_)
+                            )
+                            && store.authorized_tree(&job.directory, cx).is_none()
+                        {
+                            job.cancel.close();
+                            if let Some(reactor) = store.roots.get_mut(&job.directory) {
+                                reactor.restrict();
+                            }
+                            cancelled = true;
+                        }
+                        if cancelled {
+                            if let Output::Finished(result) = message {
+                                if let Err(error) = &result
+                                    && error.to_string() != "Maven operation cancelled"
+                                {
+                                    log::warn!("Maven cleanup ended with an error");
+                                    if let Some(reactor) = store.roots.get_mut(&job.directory)
+                                        && reactor.status == MavenStatus::Cancelled
+                                    {
+                                        reactor.status = MavenStatus::Failed(error.to_string());
+                                    }
+                                }
+                                if let Some(test) = store.testing.take() {
+                                    test.finish(Err(result.err().unwrap_or_else(|| {
+                                        anyhow::anyhow!("Maven operation cancelled")
+                                    })));
+                                }
+                                finished = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        let Some(reactor) = store.roots.get_mut(&job.directory) else {
+                            break;
+                        };
+                        match message {
+                            Output::ValidateTests(validate) => {
+                                if store.testing.is_none() || validate.try_send(()).is_err() {
+                                    job.cancel.close();
+                                    cancelled = true;
+                                }
+                            }
+                            Output::TestReady(port) => {
+                                if !store.testing.as_mut().is_some_and(|test| test.ready(port)) {
+                                    job.cancel.close();
+                                    cancelled = true;
+                                }
+                            }
+                            Output::Usage(report) => usage = Some(report),
+                            Output::Line(line) => reactor.line(line),
+                            Output::Launcher(name) => reactor.launcher = Some(name),
+                            Output::Version(version) => reactor.version = Some(version),
+                            Output::Java(version) => {
+                                if job.import || job.description {
+                                    reactor.importer_java_version = Some(version.clone());
+                                } else {
+                                    reactor.runner_java_version = Some(version.clone());
+                                }
+                                reactor.java_version = Some(version);
+                            }
+                            Output::Finished(result) => {
+                                finished = true;
+                                match result {
+                                    Ok(Completion::Model(model)) => {
+                                        reactor.model = Some(model);
+                                        reactor.revision += 1;
+                                        reactor.stale = false;
+                                        reactor.status = MavenStatus::Ready;
+                                    }
+                                    Ok(Completion::Done) => {
+                                        if job.analyze && !reactor.stale {
+                                            reactor.usage = usage.take();
+                                        }
+                                        reactor.status = MavenStatus::Succeeded;
+                                    }
+                                    Ok(Completion::Tests(mut report)) => {
+                                        if store
+                                            .testing
+                                            .as_ref()
+                                            .is_some_and(|test| test.awaiting_debug)
+                                            && report.error.is_none()
+                                        {
+                                            report.success = false;
+                                            report.error = Some(
+                                                "Maven did not start a suspended test JVM".into(),
+                                            );
+                                        }
+                                        reactor.status = if report.success {
+                                            MavenStatus::Succeeded
+                                        } else {
+                                            let error = report
+                                                .error
+                                                .clone()
+                                                .unwrap_or_else(|| "Java tests failed".into());
+                                            reactor.line(error.clone());
+                                            MavenStatus::Failed(error)
+                                        };
+                                        if let Some(test) = store.testing.take() {
+                                            test.finish(Ok(report));
+                                        }
+                                    }
+                                    Err(error) => {
+                                        reactor.stale |= job.import;
+                                        reactor.line(error.to_string());
+                                        reactor.status = MavenStatus::Failed(error.to_string());
+                                        if let Some(test) = store.testing.take() {
+                                            test.finish(Err(error));
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if finished {
+                        store.job = None;
+                        store.rebuild_members();
+                        store.next(cx);
+                    }
+                    cx.notify();
+                    finished
+                });
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests;

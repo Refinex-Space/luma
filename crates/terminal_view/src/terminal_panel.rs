@@ -667,7 +667,11 @@ impl TerminalPanel {
             task.shell.clone()
         };
 
-        let task = prepare_task_for_spawn(task, &shell, is_windows);
+        let task = if project.manages_java_task(task, cx) {
+            task.clone()
+        } else {
+            prepare_task_for_spawn(task, &shell, is_windows)
+        };
 
         if task.allow_concurrent_runs && task.use_new_terminal {
             return self.spawn_in_new_terminal(task, window, cx);

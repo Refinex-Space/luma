@@ -1,0 +1,11 @@
+[versions]
+commons-core = "3.18.0"
+commons-app = "3.19.0"
+junit = "5.11.4"
+
+[libraries]
+commons-core = { module = "org.apache.commons:commons-lang3", version.ref = "commons-core" }
+commons-app = { module = "org.apache.commons:commons-lang3", version.ref = "commons-app" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-launcher = { module = "org.junit.platform:junit-platform-launcher" }

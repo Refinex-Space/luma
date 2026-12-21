@@ -935,6 +935,63 @@ pub struct SettingsObserver {
 /// and sends notifications downstream.
 /// In ssh mode it also monitors ~/.config/zed/{settings, task}.json and sends the content
 /// upstream.
+// The SDK table contains local executable paths and bindings for unrelated
+// worktrees. It must never configure a remote host's Java processes.
+fn remote_user_settings(source: &settings::UserSettingsContent) -> settings::UserSettingsContent {
+    fn remove_local_tools(settings: &mut settings::SettingsContent) {
+        settings.jdk = None;
+        if let Some(settings) = settings.project.lsp.0.get_mut("spring-boot")
+            && let Some(configuration) = settings
+                .settings
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            configuration.remove("server_jar");
+        }
+    }
+    let mut copy = source.clone();
+    remove_local_tools(&mut copy.content);
+    let channels = &mut copy.release_channel_overrides;
+    let platforms = &mut copy.platform_overrides;
+    for settings in [
+        &mut channels.dev,
+        &mut channels.nightly,
+        &mut channels.preview,
+        &mut channels.stable,
+        &mut platforms.macos,
+        &mut platforms.linux,
+        &mut platforms.windows,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        remove_local_tools(settings);
+    }
+    for profile in copy.profiles.values_mut() {
+        remove_local_tools(&mut profile.settings);
+    }
+    copy
+}
+
+#[cfg(test)]
+#[test]
+fn java_runtime_keeps_all_sdk_bindings_on_the_local_machine() -> anyhow::Result<()> {
+    let jdk = serde_json::json!({"default":"/local/java-21"});
+    let original: settings::UserSettingsContent = serde_json::from_value(serde_json::json!({
+        "jdk":jdk, "macos":{"jdk":jdk}, "nightly":{"jdk":jdk}, "ui_language":"en",
+        "lsp":{"spring-boot":{"settings":{"server_jar":"/local/spring-tools.jar","keep":true}}},
+        "profiles":{"development":{"settings":{"jdk":jdk}}}
+    }))?;
+    let serialized = serde_json::to_string(&remote_user_settings(&original))?;
+    assert!(!serialized.contains("local/java-21"));
+    assert!(!serialized.contains("local/spring-tools.jar"));
+    assert!(serialized.contains("keep"));
+    assert!(serialized.contains("ui_language"));
+    assert!(original.content.jdk.is_some());
+    assert!(original.platform_overrides.macos.is_some());
+    Ok(())
+}
+
 impl SettingsObserver {
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_message_handler(Self::handle_update_worktree_settings);
@@ -1070,11 +1127,12 @@ impl SettingsObserver {
                 let mut user_settings = None;
                 user_settings_watcher = Some(cx.observe_global::<SettingsStore>(move |_, cx| {
                     if let Some(new_settings) = cx.global::<SettingsStore>().raw_user_settings() {
-                        if Some(new_settings) != user_settings.as_ref() {
+                        let new_settings = remote_user_settings(new_settings);
+                        if Some(&new_settings) != user_settings.as_ref() {
                             if let Some(new_settings_string) =
-                                serde_json::to_string(new_settings).ok()
+                                serde_json::to_string(&new_settings).ok()
                             {
-                                user_settings = Some(new_settings.clone());
+                                user_settings = Some(new_settings);
                                 upstream_client
                                     .send(proto::UpdateUserSettings {
                                         project_id: REMOTE_SERVER_PROJECT_ID,

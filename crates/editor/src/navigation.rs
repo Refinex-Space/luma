@@ -1443,10 +1443,6 @@ impl Editor {
             if locations.is_empty() {
                 return anyhow::Ok(Navigated::No);
             }
-            for ranges in locations.values_mut() {
-                ranges.sort_unstable_by_key(|range| (range.start, Reverse(range.end)));
-                ranges.dedup();
-            }
             let mut num_locations = 0;
             for ranges in locations.values_mut() {
                 ranges.sort_unstable_by_key(|range| (range.start, Reverse(range.end)));

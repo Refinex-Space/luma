@@ -16,6 +16,9 @@ use serde::Serialize;
 use settings::Settings;
 pub use task::DebugRequest;
 
+/// Separate from extension-provided Java adapters that run their own launcher.
+pub const JAVA_JDT: &str = "Java (JDT)";
+
 pub type VariableReference = u64;
 pub type StackFrameId = u64;
 

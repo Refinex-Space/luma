@@ -1537,7 +1537,7 @@ impl EditPredictionStore {
         }
         // TODO [zeta2] init with recent paths
         match event {
-            project::Event::BufferEdited { source } => {
+            project::Event::BufferEdited { source, .. } => {
                 self.get_or_init_project(&project, cx).last_edit_source = Some(*source);
             }
             project::Event::ActiveEntryChanged(Some(active_entry_id)) => {

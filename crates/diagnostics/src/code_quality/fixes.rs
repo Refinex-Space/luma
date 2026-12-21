@@ -240,6 +240,17 @@ impl QualityService {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_with_actions(path, range, false, window, cx)
+    }
+
+    pub(super) fn reveal_with_actions(
+        &mut self,
+        path: PathBuf,
+        range: [u32; 4],
+        actions: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(location) = self
             .project
             .read(cx)
@@ -248,13 +259,28 @@ impl QualityService {
             return;
         };
         let workspace = self.workspace.clone();
-        cx.spawn_in(window, async move |_, cx| {
+        // A Sonar-only file may never receive a compiler notification. Bind the
+        // menu to the selected report, even if JDT has not published anything.
+        let report = self.java.files.get(&path).cloned();
+        cx.spawn_in(window, async move |service, cx| {
             let item = workspace
                 .update_in(cx, |workspace, window, cx| {
                     workspace.open_path(location, None, true, window, cx)
                 })?
                 .await?;
             if let Some(editor) = item.downcast::<Editor>() {
+                if actions
+                    && !service.read_with(cx, |service, cx| {
+                        service.blocked(cx).is_none()
+                            && service.config(&path, cx).is_some()
+                            && report
+                                .as_ref()
+                                .zip(service.java.files.get(&path))
+                                .is_some_and(|(selected, current)| Arc::ptr_eq(selected, current))
+                    })?
+                {
+                    return Ok(());
+                }
                 editor.update_in(cx, |editor, window, cx| {
                     if let Some(buffer) = editor.buffer().read(cx).as_singleton()
                         && let Some(range) = offsets(buffer.read(cx).as_text_snapshot(), range)
@@ -269,6 +295,13 @@ impl QualityService {
                                         ..MultiBufferOffset(range.end)])
                             },
                         );
+                        if actions {
+                            editor.toggle_code_actions(
+                                &editor::actions::ToggleCodeActions::default(),
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 })?;
             }

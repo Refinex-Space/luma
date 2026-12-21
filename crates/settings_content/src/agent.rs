@@ -721,6 +721,7 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
         "fetch",
         "find_path",
         "find_references",
+        "java_context",
         "get_code_actions",
         "go_to_definition",
         "grep",

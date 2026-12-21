@@ -1,3 +1,5 @@
+mod type_hierarchy;
+
 use std::{
     ops::Range,
     path::PathBuf,
@@ -159,6 +161,7 @@ pub async fn fetch_calls(
 
 pub fn init(cx: &mut App) {
     cx.observe_new(CallHierarchyView::register).detach();
+    cx.observe_new(type_hierarchy::register).detach();
 }
 
 pub struct CallHierarchyView {

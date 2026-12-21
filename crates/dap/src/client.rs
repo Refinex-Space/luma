@@ -34,6 +34,69 @@ pub struct DebugAdapterClient {
     sequence_count: AtomicU64,
     binary: DebugAdapterBinary,
     transport_delegate: TransportDelegate,
+    private_session: bool,
+}
+
+// Keep the single-use credential out of DebugAdapterBinary, history, RPC and logs.
+pub struct JavaConnection {
+    host: std::net::IpAddr,
+    port: u16,
+    token: String,
+}
+
+impl JavaConnection {
+    pub fn parse(mut reply: serde_json::Value) -> Result<Self> {
+        use std::net::IpAddr;
+        let invalid = "Invalid Java debug server endpoint";
+        let (host, port, token) = {
+            anyhow::ensure!(reply["protocolVersion"] == 2, invalid);
+            let host = reply["host"]
+                .as_str()
+                .and_then(|host| host.parse::<IpAddr>().ok())
+                .filter(IpAddr::is_loopback)
+                .ok_or_else(|| anyhow::anyhow!(invalid))?;
+            let port = reply["port"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!(invalid))?;
+            let serde_json::Value::String(token) = reply["authToken"].take() else {
+                anyhow::bail!(invalid)
+            };
+            anyhow::ensure!(
+                token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                invalid
+            );
+            (host, port, token)
+        };
+        let port = u16::try_from(port)
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or_else(|| anyhow::anyhow!(invalid))?;
+        Ok(Self { host, port, token })
+    }
+
+    pub fn tcp(&self) -> crate::adapters::TcpArguments {
+        crate::adapters::TcpArguments {
+            host: self.host,
+            port: self.port,
+            timeout: Some(10000),
+            stdio_proxy: None,
+        }
+    }
+
+    pub(crate) async fn authenticate(
+        self,
+        writer: &mut (impl futures::AsyncWrite + Unpin),
+    ) -> Result<()> {
+        use futures::AsyncWriteExt as _;
+        let token = self.token;
+        {
+            writer.write_all(b"JavaDebug-Auth: ").await?;
+            writer.write_all(token.as_bytes()).await?;
+            writer.write_all(b"\r\n\r\n").await?;
+            writer.flush().await?;
+        }
+        Ok(())
+    }
 }
 
 pub type DapMessageHandler = Box<dyn FnMut(Message) + 'static + Send + Sync>;
@@ -45,14 +108,39 @@ impl DebugAdapterClient {
         message_handler: DapMessageHandler,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
-        let transport_delegate = TransportDelegate::start(&binary, cx).await?;
+        Self::start_with_java_session(id, binary, message_handler, None, cx).await
+    }
+
+    pub async fn start_with_java_session(
+        id: SessionId,
+        binary: DebugAdapterBinary,
+        message_handler: DapMessageHandler,
+        java: Option<JavaConnection>,
+        cx: &mut AsyncApp,
+    ) -> Result<Self> {
+        if let Some(connection) = &java {
+            anyhow::ensure!(
+                binary.command.is_none()
+                    && binary
+                        .connection
+                        .as_ref()
+                        .is_some_and(|tcp| tcp.host == connection.host
+                            && tcp.port == connection.port
+                            && tcp.stdio_proxy.is_none()),
+                "Unexpected Java debug transport"
+            );
+        }
+        let transport_delegate = TransportDelegate::start(&binary, java.is_some(), cx).await?;
         let this = Self {
+            private_session: java.is_some(),
             id,
             binary,
             transport_delegate,
             sequence_count: AtomicU64::new(1),
         };
-        this.connect(message_handler, cx).await?;
+        this.transport_delegate
+            .connect(message_handler, java, cx)
+            .await?;
 
         Ok(this)
     }
@@ -69,7 +157,10 @@ impl DebugAdapterClient {
         message_handler: DapMessageHandler,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        self.transport_delegate.connect(message_handler, cx).await
+        anyhow::ensure!(!self.private_session, "Request a fresh Java debug session");
+        self.transport_delegate
+            .connect(message_handler, None, cx)
+            .await
     }
 
     pub async fn create_child_connection(
@@ -132,7 +223,9 @@ impl DebugAdapterClient {
             R::COMMAND,
             sequence_id
         );
-        log::debug!("  request: {request:?}");
+        if !self.private_session {
+            log::debug!("  request: {request:?}");
+        }
 
         self.send_message(Message::Request(request)).await?;
 
@@ -145,7 +238,9 @@ impl DebugAdapterClient {
             command,
             sequence_id
         );
-        log::debug!("  response: {response:?}");
+        if !self.private_session {
+            log::debug!("  response: {response:?}");
+        }
 
         match response.success {
             true => {
@@ -185,6 +280,9 @@ impl DebugAdapterClient {
     pub fn kill(&self) {
         log::debug!("Killing DAP process");
         self.transport_delegate.transport.lock().kill();
+        if self.private_session {
+            self.transport_delegate.close_streams();
+        }
         self.transport_delegate.pending_requests.lock().shutdown();
     }
 
@@ -544,5 +642,39 @@ mod tests {
             called_event_handler.load(std::sync::atomic::Ordering::SeqCst),
             "Event handler was not called"
         );
+    }
+}
+
+#[cfg(test)]
+mod java_tests {
+    use super::JavaConnection;
+    use serde_json::json;
+
+    #[test]
+    fn java_endpoints_reject_remote_hosts_and_incomplete_handshakes() -> anyhow::Result<()> {
+        smol::block_on(async {
+            let mut wire = Vec::new();
+            assert!(JavaConnection::parse(json!(4567)).is_err());
+            assert!(wire.is_empty());
+            let token = "1b".repeat(32);
+            let valid =
+                json!({"host":"127.0.0.1","port":4567,"protocolVersion":2,"authToken":token});
+            let endpoint = JavaConnection::parse(valid.clone())?;
+            assert!(endpoint.tcp().host.is_loopback());
+            endpoint.authenticate(&mut wire).await?;
+            assert_eq!(wire, format!("JavaDebug-Auth: {token}\r\n\r\n").as_bytes());
+            for (field, value) in [
+                ("host", json!("192.0.2.1")),
+                ("authToken", json!("\r\n")),
+                ("authToken", json!(null)),
+                ("port", json!(65536)),
+                ("protocolVersion", json!(3)),
+            ] {
+                let mut invalid = valid.clone();
+                invalid[field] = value;
+                assert!(JavaConnection::parse(invalid).is_err());
+            }
+            Ok(())
+        })
     }
 }

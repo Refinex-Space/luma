@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE hibernate-mapping PUBLIC "-//Hibernate/Hibernate Mapping DTD 3.0//EN"
+        "http://www.hibernate.org/dtd/hibernate-mapping-3.0.dtd">
+<hibernate-mapping package="com.example.crm" default-access="field">
+    <class name="LegacyRecord" table="legacy_records">
+        <id name="id" column="legacy_id" type="long">
+            <generator class="assigned"/>
+        </id>
+        <property name="label" column="legacy_label" type="string"/>
+    </class>
+    <query name="LegacyRecord.byLabel">from LegacyRecord l where l.label = :label</query>
+</hibernate-mapping>

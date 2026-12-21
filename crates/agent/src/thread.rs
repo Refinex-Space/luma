@@ -2607,6 +2607,7 @@ impl Thread {
 
         let code_action_store: CodeActionStore = cx.new(|_cx| None);
         self.add_tool(FindReferencesTool::new(self.project.clone()));
+        self.add_tool(crate::JavaContextTool::new(&self.project));
         self.add_tool(GetCodeActionsTool::new(
             self.project.clone(),
             code_action_store.clone(),
@@ -4942,6 +4943,7 @@ impl Thread {
                         | "list_directory"
                         | "diagnostics"
                         | "find_references"
+                        | "java_context"
                         | "go_to_definition"
                         | "get_code_actions"
                 )

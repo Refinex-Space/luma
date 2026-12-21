@@ -19,6 +19,10 @@ The terminal tool can also run with additional OS-level restrictions when [Zed A
 
 ## Read & Search Tools
 
+### `java_context`
+
+Use this read-only tool to trace Java symbols, Maven dependencies, Spring beans, HTTP routes, configuration bindings and persistence mappings in a trusted local worktree. Get precise UTF-16 positions from `symbols` before asking for references, implementations or the impact of a refactoring. Check the reported sources, confidence and coverage gaps. [Java project context](../languages/java.md#java-agent-context) lists the operations, examples and external client setup.
+
 ### `diagnostics`
 
 Gets errors and warnings for either a specific file or the entire project, useful after making edits to determine if further changes are needed.

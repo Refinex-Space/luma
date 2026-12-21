@@ -757,6 +757,7 @@ impl PromptCompletionProvider {
                 project.read(cx).absolute_path(&project_path, cx)?,
                 project_path.path.file_name()?.to_string().into(),
             ),
+            SymbolLocation::JavaClass { .. } => return None,
             SymbolLocation::OutsideProject {
                 abs_path,
                 signature: _,
@@ -2167,7 +2168,8 @@ pub(crate) fn search_symbols(
                         SymbolLocation::InProject(project_path) => project
                             .entry_for_path(project_path, cx)
                             .is_some_and(|e| !e.is_ignored),
-                        SymbolLocation::OutsideProject { .. } => false,
+                        SymbolLocation::OutsideProject { .. }
+                        | SymbolLocation::JavaClass { .. } => false,
                     })
             });
         // Try to support rust-analyzer's path based symbols feature which

@@ -1068,9 +1068,8 @@ impl ThreadView {
                         "delete_path" => IconName::ToolDeleteFile,
                         "read_file" | "copy_path" | "move_path" => IconName::File,
                         "list_directory" | "create_directory" => IconName::Folder,
-                        "grep" | "find_path" | "find_references" | "go_to_definition" => {
-                            IconName::ToolSearch
-                        }
+                        "grep" | "find_path" | "find_references" | "java_context"
+                        | "go_to_definition" => IconName::ToolSearch,
                         "spawn_agent" | "create_thread" | "list_agents_and_models" => {
                             IconName::Thread
                         }

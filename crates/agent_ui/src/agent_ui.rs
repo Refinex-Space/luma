@@ -11,6 +11,9 @@ mod diagnostics;
 pub mod draft_prompt_store;
 mod entry_view_state;
 mod external_source_prompt;
+pub mod java_context;
+#[cfg(unix)]
+pub mod java_mcp;
 mod mention_set;
 mod message_editor;
 mod mode_selector;
@@ -316,6 +319,8 @@ actions!(
         ResetFastModeWarnings,
         /// Opens the "Add Context" menu in the message editor.
         OpenAddContextMenu,
+        /// Previews Java project evidence for the current Agent draft.
+        ShowJavaContext,
         /// Interrupts the current generation and sends the message immediately.
         SendImmediately,
         /// Sends the next queued message immediately.
@@ -691,12 +696,15 @@ pub fn init(
         init_language_model_settings(cx);
     }
     agent_panel::init(cx);
+    #[cfg(unix)]
+    java_mcp::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(open_agent_registry);
+        workspace.register_action(java_context::show);
     })
     .detach();
     cx.observe_new(ManageProfilesModal::register).detach();

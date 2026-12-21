@@ -1,0 +1,24 @@
+spring:
+  application:
+    name: fixture-client
+server:
+  port: 8000
+demo:
+  client:
+    displayName: base-yml
+    retryCount: 4
+    transport:
+      port: 8101
+    hosts:
+      - base-a
+      - base-b
+---
+spring:
+  config:
+    activate:
+      on-profile: dev
+demo:
+  client:
+    retry-count: 6
+    transport:
+      port: 8201

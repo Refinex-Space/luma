@@ -29,7 +29,10 @@ use futures::{
     channel::mpsc::{self, UnboundedSender},
     future::{Shared, join_all},
 };
-use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, SharedString, Task, TaskExt};
+use gpui::{
+    App, AppContext, AsyncApp, Context, Entity, EventEmitter, SharedString, Task, TaskExt,
+    WeakEntity,
+};
 use http_client::HttpClient;
 use language::{Buffer, LanguageToolchainStore};
 use managed_resources::ManagedResourceStore;
@@ -85,6 +88,7 @@ pub struct RemoteDapStore {
 }
 
 pub struct DapStore {
+    java_project: Option<WeakEntity<crate::Project>>,
     mode: DapStoreMode,
     downstream_client: Option<(AnyProtoClient, u64)>,
     breakpoint_store: Entity<BreakpointStore>,
@@ -225,12 +229,17 @@ impl DapStore {
         Self {
             mode,
             next_session_id: 0,
+            java_project: None,
             downstream_client: None,
             breakpoint_store,
             worktree_store,
             sessions: Default::default(),
             adapter_options: Default::default(),
         }
+    }
+
+    pub(crate) fn bind_java_project(&mut self, project: WeakEntity<crate::Project>) {
+        self.java_project = Some(project);
     }
 
     pub fn get_debug_adapter_binary(
@@ -241,6 +250,26 @@ impl DapStore {
         console: UnboundedSender<String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<DebugAdapterBinary>> {
+        if definition.adapter.as_ref() == dap::JAVA_JDT {
+            let Some(adapter) = DapRegistry::global(cx).adapter(dap::JAVA_JDT) else {
+                return Task::ready(Err(anyhow!("Java adapter unavailable")));
+            };
+            if !matches!(self.mode, DapStoreMode::Local(_))
+                || self.downstream_client.is_some()
+                || self.java_project.is_none()
+                || !self.sessions.contains_key(&session_id)
+            {
+                return Task::ready(Err(anyhow!(
+                    "Java debugging requires an explicit local session"
+                )));
+            }
+            let delegate = self.delegate(worktree, console, cx);
+            return cx.spawn(async move |_, cx| {
+                adapter
+                    .get_binary(&delegate, &definition, None, None, None, cx)
+                    .await
+            });
+        }
         match &self.mode {
             DapStoreMode::Local(_) => {
                 let Some(adapter) = DapRegistry::global(cx).adapter(&definition.adapter) else {
@@ -565,7 +594,7 @@ impl DapStore {
         cx.spawn({
             let session = session.clone();
             async move |this, cx| {
-                let binary = this
+                let mut binary = this
                     .update(cx, |this, cx| {
                         this.get_debug_adapter_binary(
                             definition.clone(),
@@ -576,8 +605,32 @@ impl DapStore {
                         )
                     })?
                     .await?;
+                let java = if definition.adapter.as_ref() == dap::JAVA_JDT {
+                    let project = this
+                        .read_with(cx, |store, _| {
+                            store.java_project.as_ref().and_then(WeakEntity::upgrade)
+                        })?
+                        .context("Java project closed")?;
+                    let tree = worktree.read_with(cx, |tree, _| tree.id());
+                    Some(
+                        super::java::prepare(
+                            project,
+                            tree,
+                            definition.label.to_string(),
+                            &mut binary,
+                            cx,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
                 session
                     .update(cx, |session, cx| {
+                        if session.is_terminated() {
+                            return Task::ready(Err(anyhow!("Debug session stopped")));
+                        }
+                        session.java_session = java;
                         session.boot(binary, worktree, dap_store, cx)
                     })
                     .await

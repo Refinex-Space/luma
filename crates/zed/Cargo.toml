@@ -29,6 +29,11 @@ test-support = [
     "title_bar/test-support",
 ]
 visual-tests = [
+    "diagnostics/test-support",
+    "database_ui/test-support",
+    "lsp_locations/test-support",
+    "debugger_ui/test-support",
+    "dep:lsp",
     "gpui/test-support",
     "gpui_platform/screen-capture",
     "gpui_platform/test-support",
@@ -164,6 +169,7 @@ languages = { workspace = true, features = ["load-grammars"] }
 line_ending_selector.workspace = true
 lsp_command_selector.workspace = true
 log.workspace = true
+lsp = { workspace = true, optional = true }
 lsp_locations.workspace = true
 managed_resources.workspace = true
 markdown.workspace = true

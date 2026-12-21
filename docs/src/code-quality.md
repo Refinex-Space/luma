@@ -9,6 +9,74 @@ Use **Code Quality** in the bottom dock or search for **Code Quality: Toggle Foc
 - **Analyze** offers the current file, open files, current file’s directory or workspace. The directory action uses the active file’s parent. For a module rooted there, it includes nested files. Scans are bounded. Cancel stops pending work and the engine. Previously completed results may remain. Use **Restart Analyzer** to discard results and recheck open files.
 - When an analyzer supplies a fix, inspect the proposed edits in the panel or use **Show Code Actions** in the editor. Applying it modifies the buffer. Review before saving. One undo restores a multi-edit fix. If the file has changed, open it and reanalyze first. Only fixes confined to the analyzed file are offered.
 
+## Java inspections {#java-inspections}
+
+Open a Java file in a trusted local folder. Right-click and choose **Java Inspections**, select **Java** in the Code Quality panel, or run `java::OpenInspections`. The list combines the compiler diagnostics published by JDT LS with the offline SonarLint findings. A shared or restricted workspace pauses this view. The regular editor continues to show its language server diagnostics.
+
+- Use **Current File** to narrow the list. Search for a file, message, or rule. **Filter** limits results by source or severity. Raw severity levels remain available in the details.
+- Select a row or press Space to inspect the original evidence. **JDT LS + SonarLint** means both engines reported a verified equivalent problem at the same UTF-16 range. The details keep each message, rule, available fixes and related locations. A naming warning can appear separately from an unused-variable warning on the same identifier.
+- Press Enter or double-click to open the location. **Editor actions** opens the editor's context-sensitive actions at the finding. **Preview quick fixes** requests edits for the selected compiler diagnostic. Review the edits and choose one. Actions that require a command or affect another file remain in the editor workflow.
+- **Mute in file** hides a rule for this file in the current inspection view. Use **Show muted findings** to restore it. **Disable rule for user** updates the rule in user settings. A `jdtls:` override filters the inspection list only. Compiler errors remain visible. A `java:` override changes the Sonar rule activation. The **Inspect** menu can re-enable disabled user rules. Java annotations and comments such as `@SuppressWarnings` are interpreted by each analyzer.
+- **Inspect** offers the active file, open Java files, or Java files in the workspace. `java::InspectProject` queues a bounded Sonar scan. JDT LS contributes its existing compiler reports. A scan does not build the project. **Cancel** stops pending and active checks. Completed results can remain.
+- Choose **Preview organize imports in open files** or run `java::PreviewOrganizeImports` to ask JDT LS about up to 32 eligible open files. Review every proposed import edit before applying the batch. The preview refuses ambiguous actions, edits outside the import section, invalid positions, overlapping edits and changed documents. Cancel leaves the buffers untouched. Apply edits in memory and undo once per affected file. Save when ready.
+
+For example, these settings hide an unused-import notice from the Java inspection list and keep the Sonar unused-import rule enabled.
+
+```json [settings]
+{
+  "code_quality": {
+    "rules": {
+      "jdtls:268435844": { "enabled": false },
+      "java:S1128": { "enabled": true }
+    }
+  }
+}
+```
+
+An unused declaration warning can miss indirect access through dependency injection, tests, generated code or reflection. Check those paths before removing the declaration. JDT LS and Sonar can have different classpaths. Review any limited-analysis notice before relying on a clean result.
+
+## Java quality and security {#java-quality-review}
+
+Open **Java Inspections → Inspect → Java Quality and Security**, or run `code_quality::ShowJavaQuality` from the command palette. Use a trusted local workspace that is not shared. Opening the view displays available diagnostics. It does not run a build or download an advisory database.
+
+- **Scan** combines JDT LS diagnostics, local SonarLint results and build reports. The optional sensitive literal check examines saved Java files, Gradle build scripts and Spring application or bootstrap configuration. It highlights the key and withholds the value. Review these candidates locally before committing.
+- **Import report** reads one XML or JSON file in the worktree. Import additional reports to compare analyzers. **Refresh** rereads reports and **Cancel** stops work in progress. Regenerate build reports after changing source or dependencies.
+- Search by file, rule, message, module or dependency. Filter by analyzer, level, category or uncertain location. Each group retains original severity, tool version when available, evidence and remediation advice. Confirm the data flow, runtime settings and actual version before treating a static warning as a vulnerability.
+- Open a verified location to inspect the code. Use **Java Inspections** for the original JDT LS and SonarLint fixes. Imported reports cannot supply executable fixes or Agent context.
+- **Export summary** writes a new JSON file for all groups, including filtered rows. It excludes diagnostic text, snippets, absolute paths and tool-supplied suggestions. Review relative filenames, rule IDs and dependency coordinates before sharing it.
+
+| Report                 | Input                                                                   |
+| ---------------------- | ----------------------------------------------------------------------- |
+| SpotBugs               | Native `BugCollection` XML, typically `target/spotbugsXml.xml`          |
+| PMD                    | XML or JSON, typically `target/pmd.xml` or `target/pmd.json`            |
+| Checkstyle             | XML, typically `target/checkstyle-result.xml`                           |
+| OWASP Dependency-Check | JSON report schema 1.1, typically `target/dependency-check-report.json` |
+
+A scan checks conventional Maven and Gradle report locations. Use the following user or project settings to replace discovery with paths relative to the worktree. An empty list disables discovery and keeps manual imports available. Turn off **Check for Sensitive Literals** to skip Luma's extra check.
+
+```json [settings]
+{
+  "code_quality": {
+    "java_reports": [
+      "api/target/pmd.xml",
+      "target/dependency-check-report.json"
+    ],
+    "java_sensitive_literals": true,
+    "rules": {
+      "pmd:UnusedLocalVariable": { "enabled": false },
+      "java:S2095": { "enabled": true },
+      "java:S2245": { "enabled": true }
+    }
+  }
+}
+```
+
+The offline Java analyzer includes security hotspots. Rules follow the analyzer defaults unless you override them. For example, `java:S2245` asks you to check whether a random value is used for a security-sensitive purpose. A random bucket assignment can be harmless.
+
+Use the exact namespaced rule key shown in the details. The existing language, exclusion, file size, count and severity settings apply. A review accepts up to 64 reports and 16 MiB per report. Manually imported reports take priority over automatic discovery. Check the coverage indicator for missing or skipped inputs.
+
+Import the Maven or Gradle project before inspecting dependency reports. Luma uses the resolved version and compatible coordinates to identify consuming modules. A transitive dependency may point to the build file without an exact declaration line. Ambiguous sources and stale locations remain unverified. The effective Maven model can identify quality plugins and configured goals. Their presence alone does not establish that a goal has run.
+
 ## Discuss a finding in the Agent panel
 
 Right-click an issue or open its details. **Add to Agent** appends the issue and affected code to your draft. **Explain with Agent** requests an explanation without edits. **Ask Agent to Fix** prepares a request for a minimal fix and focused test. The last two choices also appear in the editor's code actions. The panel’s sparkle button is a shortcut for adding context.
@@ -73,6 +141,12 @@ or `~/.gradle`. Unresolved context can hide type-dependent findings.
 If you see no findings, check workspace trust, file type, scan coverage, active filters, size limit, exclusions and the rule key. A parse failure is distinct from a clean result. A damaged or missing analyzer stops checks without blocking editing. Repair by reinstalling a complete package. For source builds, follow the [bundle guide](./development/code-quality-bundle.md) and then restart the analyzer. There is no silent runtime download.
 
 ## 本地代码质量 {#zh}
+
+在 Java 检查的「检查」菜单选择「Java 质量与安全」，或执行 `code_quality::ShowJavaQuality`。打开工作区只展示已有诊断。手动扫描会合并 JDT LS、SonarLint 和本地构建报告，并检查已保存的 Java 文件、Gradle 构建脚本和 Spring 配置中的疑似敏感字面量。它不会运行构建插件、联网更新漏洞库或上传分析结果。静态发现需要结合实际依赖版本、调用路径和部署环境复核。
+
+离线 Java 分析器保留安全热点，按分析器默认配置和项目规则开关运行。例如启用 `java:S2245` 后，需要复核随机值是否用于安全敏感场景。普通的随机分桶可能没有风险。
+
+通过来源、级别、类别和搜索框筛选问题，选择条目可比较不同工具的证据。支持 SpotBugs 原生 XML、PMD XML 或 JSON、Checkstyle XML 和 Dependency-Check 1.1 JSON。每次最多读取 64 份报告，手动导入优先。先导入 Maven 或 Gradle 工程有助于核对实际依赖。源码变化后需重新生成相应的构建报告。导出的 JSON 摘要包含所有分组，排除诊断正文、绝对路径和代码片段。项目设置、报告路径和限制见[配置示例](#java-quality-review)。
 
 打开受信任的本地项目目录，再打开受支持的文件。完整安装包默认按需启动分析，无需登录、联网或另装 Java 和 Node。Luma 独立集成 SonarSource 组件，未获得官方认证。单文件窗口请先打开所属目录。受限、共享和远程项目暂停检查。
 

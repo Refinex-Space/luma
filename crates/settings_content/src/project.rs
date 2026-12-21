@@ -21,6 +21,36 @@ use crate::{
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct LspSettingsMap(pub HashMap<Arc<str>, LspSettings>);
 
+/// Local Maven execution policy. Executable and configuration paths come from user settings only.
+#[with_fallible_options]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Eq)]
+pub struct MavenSettingsContent {
+    /// Import and refresh trusted local reactors without an explicit sync action.
+    pub auto_import: Option<bool>,
+    /// Prefer the project's Maven Wrapper when available. Defaults to true.
+    pub use_wrapper: Option<bool>,
+    /// Maven distribution directory to use when not using the Wrapper.
+    pub home: Option<String>,
+    /// JDK home for model and dependency resolution.
+    pub importer_java_home: Option<String>,
+    /// JDK home for lifecycle and plugin goals.
+    pub runner_java_home: Option<String>,
+    /// User settings.xml. Maven handles authentication, proxies and mirrors.
+    pub settings: Option<String>,
+    /// Global settings.xml.
+    pub global_settings: Option<String>,
+    /// User toolchains.xml. Toolchain selection stays with Maven.
+    pub toolchains: Option<String>,
+    /// Global toolchains.xml.
+    pub global_toolchains: Option<String>,
+    /// Override the Maven local repository directory.
+    pub local_repository: Option<String>,
+    /// Pass Maven's offline flag for imports and goals.
+    pub offline: Option<bool>,
+    /// Explicitly active profiles, with a leading ! to deactivate a profile.
+    pub profiles: Option<Vec<String>>,
+}
+
 impl IntoIterator for LspSettingsMap {
     type Item = (Arc<str>, LspSettings);
     type IntoIter = std::collections::hash_map::IntoIter<Arc<str>, LspSettings>;
@@ -43,6 +73,11 @@ pub struct CodeQualitySettingsContent {
     pub exclude: Option<Vec<String>>,
     /// Overrides by rule key, for example "python:S139".
     pub rules: Option<BTreeMap<String, CodeQualityRule>>,
+    /// Worktree-relative local XML/JSON reports to read during a manual Java review.
+    /// An empty list disables automatic report discovery. Commands and URLs are not accepted.
+    pub java_reports: Option<Vec<String>>,
+    /// Check for potential hard-coded credentials on explicit Java workspace scans.
+    pub java_sensitive_literals: Option<bool>,
     /// Maximum file size in KiB.
     pub max_file_kb: Option<u32>,
     /// Maximum Java heap size in MiB.
@@ -1167,6 +1202,8 @@ mod tests {
         let mut user = crate::SettingsContent::parse_json_with_comments(
             r#"{"code_quality": {
                 "enabled": true,
+                "java_reports": ["target/pmd.xml"],
+                "java_sensitive_literals": true,
                 "languages": {"js": false, "py": true},
                 "rules": {"python:S139": {"enabled": true, "parameters": {"format": "old"}}}
             }}"#,
@@ -1174,6 +1211,8 @@ mod tests {
         let project = ProjectSettingsContent::parse_json_with_comments(
             r#"{"code_quality": {
                 "automatic": false,
+                "java_reports": [],
+                "java_sensitive_literals": false,
                 "languages": {"py": false},
                 "rules": {"python:S139": {"parameters": {"format": "new"}}}
             }}"#,
@@ -1185,6 +1224,8 @@ mod tests {
             .context("missing Code Quality settings")?;
         assert_eq!(quality.enabled, Some(true));
         assert_eq!(quality.automatic, Some(false));
+        assert_eq!(quality.java_reports, Some(Vec::new()));
+        assert_eq!(quality.java_sensitive_literals, Some(false));
         assert_eq!(
             quality.languages,
             Some(BTreeMap::from([("js".into(), false), ("py".into(), false)]))

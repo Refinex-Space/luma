@@ -64,9 +64,12 @@ The `tool_permissions` setting lets you customize tool permissions by specifying
 | `move_path`        | Source and destination paths                     |
 | `copy_path`        | Source and destination paths                     |
 | `create_directory` | The directory path                               |
+| `java_context`     | Operation and worktree path, including targets   |
 | `fetch`            | The URL                                          |
 | `search_web`       | The search query                                 |
 | `skill`            | The absolute path to the skill's `SKILL.md` file |
+
+Java context rules match strings such as `references orders/src/Service.java`. Luma checks each returned source and related location before disclosing the page. A denied target blocks the response. Queries across the whole project also require access to the worktree root. The [Java context adapter](../languages/java.md#java-agent-context) requires a separate, explicit connection approval.
 
 For [MCP tools](./mcp.md), use the format `mcp:<server>:<tool_name>`.
 For example, a tool called `create_issue` on a server called `github` would be `mcp:github:create_issue`.

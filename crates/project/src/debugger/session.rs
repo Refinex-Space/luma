@@ -168,7 +168,9 @@ pub struct RunningMode {
     executor: BackgroundExecutor,
     is_started: bool,
     has_ever_stopped: bool,
-    messages_tx: UnboundedSender<Message>,
+    // Only SSH sessions can reconnect. Keeping this sender alive for a
+    // single-use Java transport would mask EOF and leave the owned JVM alive.
+    messages_tx: Option<UnboundedSender<Message>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -199,9 +201,11 @@ impl RunningMode {
         parent_session: Option<Entity<Session>>,
         worktree: WeakEntity<Worktree>,
         binary: DebugAdapterBinary,
+        java: Option<dap::client::JavaConnection>,
         messages_tx: futures::channel::mpsc::UnboundedSender<Message>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
+        let single_use = java.is_some();
         let message_handler = Box::new({
             let messages_tx = messages_tx.clone();
             move |message| {
@@ -216,7 +220,14 @@ impl RunningMode {
                 .create_child_connection(session_id, binary.clone(), message_handler, cx)
                 .await?
         } else {
-            DebugAdapterClient::start(session_id, binary.clone(), message_handler, cx).await?
+            DebugAdapterClient::start_with_java_session(
+                session_id,
+                binary.clone(),
+                message_handler,
+                java,
+                cx,
+            )
+            .await?
         };
 
         Ok(Self {
@@ -227,7 +238,7 @@ impl RunningMode {
             executor: cx.background_executor().clone(),
             is_started: false,
             has_ever_stopped: false,
-            messages_tx,
+            messages_tx: (!single_use).then_some(messages_tx),
         })
     }
 
@@ -548,7 +559,7 @@ impl RunningMode {
 
     fn reconnect_for_ssh(&self, cx: &mut AsyncApp) -> Option<Task<Result<()>>> {
         let client = self.client.clone();
-        let messages_tx = self.messages_tx.clone();
+        let messages_tx = self.messages_tx.clone()?;
         let message_handler = Box::new(move |message| {
             messages_tx.unbounded_send(message).ok();
         });
@@ -690,6 +701,7 @@ type IsEnabled = bool;
 pub struct OutputToken(pub usize);
 /// Represents a current state of a single debug adapter and provides ways to mutate it.
 pub struct Session {
+    pub(super) java_session: Option<super::java::JavaSession>,
     pub state: SessionState,
     active_snapshot: SessionSnapshot,
     snapshots: VecDeque<SessionSnapshot>,
@@ -871,6 +883,7 @@ impl Session {
             .detach();
 
             Self {
+                java_session: None,
                 state: SessionState::Booting(None),
                 snapshots: VecDeque::with_capacity(DEBUG_HISTORY_LIMIT),
                 selected_snapshot_index: None,
@@ -927,6 +940,16 @@ impl Session {
             .is_some_and(|adapter| {
                 adapter.keep_session_on_last_child_exit(&binary.request_args.configuration)
             });
+        let java = self
+            .java_session
+            .as_mut()
+            .and_then(super::java::JavaSession::take_connection);
+        let private = java.is_some();
+        if self.adapter.as_ref() == dap::JAVA_JDT && (!private || self.parent_session.is_some()) {
+            return Task::ready(Err(anyhow!(
+                "Java debugging requires a fresh authenticated connection"
+            )));
+        }
         let (message_tx, mut message_rx) = futures::channel::mpsc::unbounded();
         let (initialized_tx, initialized_rx) = futures::channel::oneshot::channel();
 
@@ -947,7 +970,10 @@ impl Session {
                     }
                 } else if let Message::Request(request) = message {
                     let Ok(_) = this.update(cx, |this, cx| {
-                        if request.command == StartDebugging::COMMAND {
+                        if private {
+                            this.java_reverse_request(request, cx)
+                                .detach_and_log_err(cx);
+                        } else if request.command == StartDebugging::COMMAND {
                             this.handle_start_debugging_request(request, cx)
                                 .detach_and_log_err(cx);
                         } else if request.command == RunInTerminal::COMMAND {
@@ -959,8 +985,53 @@ impl Session {
                     };
                 }
             }
+            if private && let Some(session) = this.upgrade() {
+                session
+                    .update(cx, |session, cx| {
+                        session.end_session(SessionEndReason::AdapterTerminated, cx)
+                    })
+                    .detach();
+            }
         })];
         self.background_tasks = background_tasks;
+        if private {
+            // This also detects trust revocation while the target is stopped and
+            // the adapter is not emitting events.
+            self.background_tasks
+                .push(cx.spawn(async move |session, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(1))
+                            .await;
+                        if !session
+                            .update(cx, |session, cx| {
+                                if session.is_terminated() {
+                                    return false;
+                                }
+                                if session
+                                    .java_session
+                                    .as_ref()
+                                    .is_none_or(|java| java.current(cx).is_err())
+                                {
+                                    session
+                                        .console_output(cx)
+                                        .unbounded_send(
+                                            "Java worktree or server changed. Session closed.\n"
+                                                .into(),
+                                        )
+                                        .log_err();
+                                    session.shutdown(cx).detach();
+                                    return false;
+                                }
+                                true
+                            })
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                }));
+        }
         let id = self.id;
         let parent_session = self.parent_session.clone();
 
@@ -970,6 +1041,7 @@ impl Session {
                 parent_session,
                 worktree.downgrade(),
                 binary.clone(),
+                java,
                 message_tx,
                 cx,
             )
@@ -991,13 +1063,28 @@ impl Session {
             this.update(cx, |session, cx| session.request_initialize(cx))?
                 .await?;
 
+            if let Some(verify) = this.read_with(cx, |session, cx| {
+                session
+                    .java_session
+                    .as_ref()
+                    .and_then(|java| java.verify_before_attach(cx))
+            })? {
+                verify.await?;
+            }
+            this.update(cx, |session, cx| {
+                if let Some(java) = &session.java_session {
+                    java.current(cx)?;
+                }
+                anyhow::ensure!(!session.is_terminated(), "Debug session stopped");
+                anyhow::Ok(())
+            })??;
             let result = this
                 .update(cx, |session, cx| {
                     session.initialize_sequence(initialized_rx, dap_store.clone(), cx)
                 })?
                 .await;
 
-            if result.is_err() {
+            if result.is_err() && !private {
                 let mut console = this.update(cx, |session, cx| session.console_output(cx))?;
 
                 console
@@ -1041,10 +1128,12 @@ impl Session {
     }
 
     pub fn on_app_quit(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        if self.adapter.as_ref() == dap::JAVA_JDT {
+            return self.end_session(SessionEndReason::StopRequested, cx);
+        }
         let Some(client) = self.adapter_client() else {
             return Task::ready(());
         };
-
         let supports_terminate = self
             .capabilities
             .support_terminate_debuggee
@@ -1144,6 +1233,67 @@ impl Session {
             SessionState::Running(local_mode) => Some(local_mode),
             SessionState::Booting(_) => None,
         }
+    }
+
+    fn java_reverse_request(
+        &mut self,
+        request: dap::messages::Request,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let console = self.console_output(cx);
+        if !self.is_terminated()
+            && request.command == RunInTerminal::COMMAND
+            && let Some(java) = self.java_session.as_mut()
+            && let Some(launch) =
+                java.dashboard_request(request.arguments.as_ref().unwrap_or(&Value::Null), cx)
+        {
+            return cx.spawn(async move |session, cx| {
+                let result = launch.await;
+                if result.is_err() {
+                    console
+                        .unbounded_send("Spring Boot launch failed. See the dashboard.\n".into())
+                        .log_err();
+                }
+                session
+                    .update(cx, |session, cx| {
+                        session.respond_to_client(
+                            request.seq,
+                            result.is_ok(),
+                            request.command,
+                            result.ok().map(|pid| serde_json::json!({"processId":pid})),
+                            cx,
+                        )
+                    })?
+                    .await
+            });
+        }
+        let result = if !self.is_terminated() && request.command == RunInTerminal::COMMAND {
+            self.java_session
+                .as_mut()
+                .context("Java session is unavailable")
+                .and_then(|java| {
+                    java.launch(
+                        &request.arguments.unwrap_or_default(),
+                        console.clone(),
+                        cx.weak_entity(),
+                        cx,
+                    )
+                })
+        } else {
+            Err(anyhow!(
+                "Java debug adapter requested an unsupported reverse operation"
+            ))
+        };
+        if let Err(error) = &result {
+            console.unbounded_send(format!("{error}\n")).log_err();
+        }
+        self.respond_to_client(
+            request.seq,
+            result.is_ok(),
+            request.command,
+            result.ok().map(|pid| serde_json::json!({"processId":pid})),
+            cx,
+        )
     }
 
     fn handle_start_debugging_request(
@@ -1557,6 +1707,9 @@ impl Session {
                 self.clear_active_debug_line(cx);
             }
             Events::Terminated(_) => {
+                if let Some(java) = self.java_session.as_mut() {
+                    java.test_ended();
+                }
                 self.end_session(SessionEndReason::AdapterTerminated, cx)
                     .detach();
             }
@@ -1739,8 +1892,8 @@ impl Session {
     ) -> Task<Option<T::Response>> {
         if !T::is_supported(capabilities) {
             log::warn!(
-                "Attempted to send a DAP request that isn't supported: {:?}",
-                request
+                "Attempted to send an unsupported DAP request: {}",
+                std::any::type_name::<T>()
             );
             let error = Err(anyhow::Error::msg(
                 "Couldn't complete request because it's not supported",
@@ -2228,8 +2381,9 @@ impl Session {
             return;
         }
 
-        let supports_dap_restart =
-            self.capabilities.supports_restart_request.unwrap_or(false) && !self.is_terminated();
+        let supports_dap_restart = self.java_session.is_none()
+            && self.capabilities.supports_restart_request.unwrap_or(false)
+            && !self.is_terminated();
 
         self.restart_task = Some(cx.spawn(async move |this, cx| {
             this.update(cx, |session, cx| {
@@ -2273,7 +2427,13 @@ impl Session {
         self.active_snapshot.thread_states.exit_all_threads();
         cx.notify();
 
-        let terminate_debuggee = reason == SessionEndReason::StopRequested;
+        let terminate_debuggee = reason == SessionEndReason::StopRequested
+            && (self.java_session.is_none() || !self.is_attached());
+        let private = self.java_session.is_some();
+        let reaped = self
+            .java_session
+            .as_mut()
+            .and_then(super::java::JavaSession::end);
         let task = match &mut self.state {
             SessionState::Running(_) => {
                 if terminate_debuggee
@@ -2309,13 +2469,28 @@ impl Session {
 
         cx.emit(SessionStateEvent::Shutdown(reason));
 
-        cx.spawn(async move |this, cx| {
-            task.await;
-            let _ = this.update(cx, |this, _| {
-                if let Some(adapter_client) = this.adapter_client() {
-                    adapter_client.kill();
+        let client = self.adapter_client();
+        cx.spawn(async move |_, cx| {
+            if private {
+                let timeout = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(5));
+                futures::select_biased! {
+                    _ = task.fuse()=>{},
+                    _ = timeout.fuse()=>log::warn!("Java debugger disconnect timed out"),
                 }
-            });
+            } else {
+                task.await;
+            }
+            if let Some(client) = client {
+                client.kill();
+            }
+            if let Some(reaped) = reaped {
+                futures::select_biased!{
+                    _=reaped.recv().fuse()=>{},
+                    _=cx.background_executor().timer(std::time::Duration::from_secs(7)).fuse()=>log::warn!("Timed out waiting for the Java process group"),
+                }
+            }
         })
     }
 
@@ -3036,6 +3211,10 @@ impl Session {
     }
 
     pub fn terminate_threads(&mut self, thread_ids: Option<Vec<ThreadId>>, cx: &mut Context<Self>) {
+        if self.java_session.is_some() && self.is_attached() {
+            self.shutdown(cx).detach();
+            return;
+        }
         if self
             .capabilities
             .supports_terminate_threads_request

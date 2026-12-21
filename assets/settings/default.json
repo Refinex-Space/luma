@@ -1355,6 +1355,7 @@
           "fetch": true,
           "find_path": true,
           "find_references": true,
+          "java_context": true,
           "database": true,
           "get_code_actions": true,
           "go_to_definition": true,
@@ -1383,6 +1384,7 @@
           "fetch": true,
           "find_path": true,
           "find_references": true,
+          "java_context": true,
           "database": true,
           "get_code_actions": true,
           "go_to_definition": true,
@@ -1822,6 +1824,9 @@
     // Use lowercase file extensions, e.g. { "js": false }.
     "languages": {},
     "exclude": [],
+    // Manual Java quality scans use conventional build reports unless you set
+    // "java_reports" to worktree-relative paths. Use [] to skip discovery.
+    "java_sensitive_literals": true,
     // Overrides by rule key, e.g. { "python:S139": { "enabled": false } }.
     "rules": {},
     "max_file_kb": 1024,
@@ -2623,6 +2628,8 @@
       "language_servers": ["herb", "!ruby-lsp", "..."],
     },
     "Java": {
+      "semantic_tokens": "combined",
+      "inlay_hints": { "enabled": true },
       "prettier": {
         "allowed": true,
         "plugins": ["prettier-plugin-java"],

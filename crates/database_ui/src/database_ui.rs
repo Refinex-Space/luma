@@ -4,6 +4,8 @@ mod console;
 mod elastic_view;
 mod external;
 mod integration;
+pub mod java_orm;
+mod orm_catalog;
 mod redis_key;
 mod routine;
 mod schema;
@@ -289,6 +291,7 @@ pub fn add_to_workspace(
         })
         .detach()
     });
+    java_orm::register(workspace, &panel, cx);
     workspace.add_panel(panel, window, cx);
     workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
         workspace.toggle_panel_focus::<DatabasePanel>(window, cx);
@@ -441,6 +444,8 @@ impl DatabasePanel {
     }
 
     fn invalidate_metadata(&mut self, source: &Source) {
+        // A separate SQL tab can own the lookup below while the tree still shows this target.
+        self.invalidate_orm_page(source);
         let key = self.cache_key(source);
         self.catalogs.remove(&key);
         if let Some(connection) = self.connection_for_mut(source) {
@@ -1054,6 +1059,7 @@ impl DatabasePanel {
             return;
         };
         let previous = self.connections.get(&id).map(|current| current.session.id);
+        let requested_revision = self.connections.get(&id).map(|current| current.revision);
         let job = Self::execute(
             session.clone(),
             saved.credential,
@@ -1084,6 +1090,10 @@ impl DatabasePanel {
                 }
                 match result {
                     Ok(page) => {
+                        // A metadata change may have invalidated this request
+                        // while the same session was loading the catalog.
+                        let fresh = requested_revision
+                            == this.connections.get(&id).map(|current| current.revision);
                         this.invalidate_metadata(session.source());
                         this.clear_children(session.source());
                         let back = this.back.entry(id).or_default();
@@ -1101,15 +1111,15 @@ impl DatabasePanel {
                         }
                         let revision = Uuid::new_v4();
                         this.catalogs.remove(&id);
-                        if session.source().engine.is_sql()
+                        if fresh
+                            && session.source().engine.is_sql()
                             && !session.source().lists_databases()
                             && cursor == 0
                             && filter.is_empty()
                             && page.next.is_none()
                             && !page.truncated
                         {
-                            let snapshot =
-                                Task::ready(Ok(std::sync::Arc::new(page.clone()))).shared();
+                            let snapshot = orm_catalog::ready_catalog(page.clone());
                             this.catalogs.insert(id, (revision, snapshot));
                         }
                         if let Some(connection) = this.connections.get_mut(&id) {

@@ -71,6 +71,27 @@ pub(super) fn try_handle_client_command(
 
     let arguments = command.arguments.as_deref().unwrap_or_default();
     let project = workspace.read(cx).project().clone();
+    if let Some(kind) = java_lens_kind(&command.command) {
+        // A resolved CodeLens contains a snapshot of locations. Refresh by symbol
+        // instead of opening stale paths or executing this client command on JDT.
+        if project
+            .read(cx)
+            .lsp_store()
+            .read(cx)
+            .language_server_for_id(action.server_id)
+            .is_some_and(|server| server.name().0 == "jdtls")
+        {
+            window.dispatch_action(
+                Box::new(crate::actions::OpenJavaLens {
+                    anchor: action.range.start,
+                    server_id: action.server_id,
+                    kind,
+                }),
+                cx,
+            );
+            return true;
+        }
+    }
     let path_style = workspace.read(cx).path_style(cx);
     let client_command = project
         .read(cx)
@@ -97,6 +118,15 @@ pub(super) fn try_handle_client_command(
             try_show_references(arguments, action, editor, window, cx)
         }
         None => false,
+    }
+}
+
+fn java_lens_kind(command: &str) -> Option<project::java_project::JavaUsageKind> {
+    use project::java_project::JavaUsageKind;
+    match command {
+        "java.show.references" => Some(JavaUsageKind::References),
+        "java.show.implementations" => Some(JavaUsageKind::Implementations),
+        _ => None,
     }
 }
 
@@ -339,7 +369,14 @@ impl Editor {
                 .items
                 .iter()
                 .any(|item| displayed_title(item).is_some());
-            if new_all_pending && old_has_rendered {
+            if new_all_pending
+                && old_has_rendered
+                && !old
+                    .line
+                    .items
+                    .iter()
+                    .any(|item| java_lens_action(item).is_some())
+            {
                 kept_blocks.push(old);
                 continue;
             }
@@ -582,18 +619,34 @@ impl Editor {
     }
 }
 
-/// Whether two lens lines would render the same on screen — same indent
-/// and same titles in the same order. Used to skip recreating a renderer
-/// (and thus a click handler) when nothing about the displayed line
-/// changed; the captured [`CodeAction`] inside the existing renderer keeps
-/// pointing at the right spot because its anchors track buffer edits.
+fn java_lens_action(item: &CodeLensItem) -> Option<project::java_project::JavaUsageKind> {
+    java_lens_kind(&item.action.lsp_action.command()?.command)
+}
+
+fn same_lens_item(previous: &CodeLensItem, current: &CodeLensItem) -> bool {
+    if displayed_title(previous) != displayed_title(current) {
+        return false;
+    }
+    // JDT can replace a declaration without changing its reference count.
+    // A reused renderer would still dispatch its old anchor and server ID.
+    match (java_lens_action(previous), java_lens_action(current)) {
+        (None, None) => true,
+        (old, new) => {
+            old == new
+                && previous.action.server_id == current.action.server_id
+                && previous.action.range == current.action.range
+                && previous.title.is_some() == current.title.is_some()
+        }
+    }
+}
+
 fn rendered_text_matches(a: &CodeLensLine, b: &CodeLensLine) -> bool {
     a.indent_column == b.indent_column
         && a.items.len() == b.items.len()
         && a.items
             .iter()
             .zip(&b.items)
-            .all(|(x, y)| displayed_title(x) == displayed_title(y))
+            .all(|(x, y)| same_lens_item(x, y))
 }
 
 /// Text rendered for a code lens item, or `None` if it should not render
@@ -763,6 +816,49 @@ mod tests {
         scroll::ScrollAnchor,
         test::{build_editor_with_project, editor_lsp_test_context::EditorLspTestContext},
     };
+
+    #[test]
+    fn java_lens_equal_counts_cannot_reuse_a_different_click_target() {
+        let buffer_id = text::BufferId::new(10).expect("buffer id");
+        let item = super::CodeLensItem {
+            title: Some("3 references".into()),
+            action: project::CodeAction {
+                server_id: lsp::LanguageServerId(1),
+                range: text::Anchor::min_min_range_for_buffer(buffer_id),
+                resolved: true,
+                lsp_action: project::LspAction::Command(lsp::Command {
+                    title: "3 references".into(),
+                    command: "java.show.references".into(),
+                    arguments: None,
+                }),
+            },
+        };
+        assert!(super::same_lens_item(&item, &item));
+        let mut replaced = item.clone();
+        replaced.action.range = text::Anchor::min_max_range_for_buffer(buffer_id);
+        assert!(!super::same_lens_item(&item, &replaced));
+        let mut restarted = item.clone();
+        restarted.action.server_id = lsp::LanguageServerId(2);
+        assert!(!super::same_lens_item(&item, &restarted));
+    }
+
+    #[test]
+    fn java_lens_commands_match_jdt_protocol_only() {
+        use project::java_project::JavaUsageKind;
+        assert_eq!(
+            super::java_lens_kind("java.show.references"),
+            Some(JavaUsageKind::References)
+        );
+        assert_eq!(
+            super::java_lens_kind("java.show.implementations"),
+            Some(JavaUsageKind::Implementations)
+        );
+        assert_eq!(super::java_lens_kind("editor.action.showReferences"), None);
+        assert_eq!(
+            super::java_lens_kind("java.project.resolveSourceAttachment"),
+            None
+        );
+    }
 
     #[gpui::test]
     async fn test_code_lens_blocks(cx: &mut TestAppContext) {

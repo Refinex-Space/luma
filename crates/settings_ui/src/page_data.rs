@@ -3683,7 +3683,7 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
         ]
     }
 
-    fn code_quality_section() -> [SettingsPageItem; 12] {
+    fn code_quality_section() -> [SettingsPageItem; 14] {
         macro_rules! setting {
             ($field:ident, $files:expr, $title:literal, $description:literal $(, $renderer:ident)?) => {
                 SettingsPageItem::SettingItem(SettingItem {
@@ -3737,6 +3737,19 @@ fn languages_and_tools_page(cx: &App) -> SettingsPage {
                 "Rule Overrides",
                 "Enable or disable rules and set parameters by rule key.",
                 unimplemented
+            ),
+            setting!(
+                java_reports,
+                USER | PROJECT,
+                "Java Build Reports",
+                "Worktree-relative XML or JSON paths for manual reviews. Use an empty list to skip report discovery.",
+                unimplemented
+            ),
+            setting!(
+                java_sensitive_literals,
+                USER | PROJECT,
+                "Check for Sensitive Literals",
+                "Flag potential hard-coded credentials on manual Java quality scans. Values are withheld."
             ),
             setting!(
                 minimum_severity,

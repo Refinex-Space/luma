@@ -3,7 +3,9 @@ mod toolbar_controls;
 
 mod buffer_diagnostics;
 mod code_quality;
-pub use code_quality::set_quality_agent;
+#[cfg(any(test, feature = "test-support"))]
+pub use code_quality::review as quality_review;
+pub use code_quality::{ShowJavaQuality, set_quality_agent};
 mod diagnostic_renderer;
 
 #[cfg(test)]

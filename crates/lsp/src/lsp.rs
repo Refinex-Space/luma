@@ -522,6 +522,53 @@ impl LanguageServer {
         workspace_folders: Option<Arc<Mutex<BTreeSet<Uri>>>>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
+        Self::spawn_process(
+            stderr_capture,
+            server_id,
+            server_name,
+            binary,
+            root_path,
+            code_action_kinds,
+            workspace_folders,
+            None,
+            cx,
+        )
+    }
+
+    /// Starts a server with just the supplied environment in a private working directory.
+    /// Its LSP workspace remains the original project, independent of the process cwd.
+    pub fn new_isolated(
+        server_id: LanguageServerId,
+        server_name: LanguageServerName,
+        binary: LanguageServerBinary,
+        root_path: &Path,
+        working_dir: &Path,
+        cx: &mut AsyncApp,
+    ) -> Result<Self> {
+        Self::spawn_process(
+            Arc::new(Mutex::new(None)),
+            server_id,
+            server_name,
+            binary,
+            root_path,
+            None,
+            None,
+            Some(working_dir),
+            cx,
+        )
+    }
+
+    fn spawn_process(
+        stderr_capture: Arc<Mutex<Option<String>>>,
+        server_id: LanguageServerId,
+        server_name: LanguageServerName,
+        binary: LanguageServerBinary,
+        root_path: &Path,
+        code_action_kinds: Option<Vec<CodeActionKind>>,
+        workspace_folders: Option<Arc<Mutex<BTreeSet<Uri>>>>,
+        private_dir: Option<&Path>,
+        cx: &mut AsyncApp,
+    ) -> Result<Self> {
         let working_dir = if root_path.is_dir() {
             root_path
         } else {
@@ -529,16 +576,22 @@ impl LanguageServer {
         };
         let root_uri = Uri::from_file_path(&working_dir)
             .map_err(|()| anyhow!("{working_dir:?} is not a valid URI"))?;
-        log::info!(
-            "starting language server process. binary path: \
+        if private_dir.is_none() {
+            log::info!(
+                "starting language server process. binary path: \
             {:?}, working directory: {:?}, args: {:?}",
-            binary.path,
-            working_dir,
-            binary.arguments
-        );
+                binary.path,
+                working_dir,
+                binary.arguments
+            );
+        }
         let mut command = util::command::new_command(&binary.path);
+        let isolated = private_dir.is_some();
+        if isolated {
+            command.env_clear();
+        }
         command
-            .current_dir(working_dir)
+            .current_dir(private_dir.unwrap_or(working_dir))
             .args(&binary.arguments)
             .envs(binary.env.clone().unwrap_or_default())
             .stdin(Stdio::piped())
@@ -548,11 +601,20 @@ impl LanguageServer {
 
         let mut server = command
             .spawn()
-            .with_context(|| format!("failed to spawn command {command:?}",))?;
+            .with_context(|| format!("failed to start language server {server_name}"))?;
 
-        let stdin = server.stdin.take().unwrap();
-        let stdout = server.stdout.take().unwrap();
-        let stderr = server.stderr.take().unwrap();
+        let stdin = server
+            .stdin
+            .take()
+            .context("missing language server stdin")?;
+        let stdout = server
+            .stdout
+            .take()
+            .context("missing language server stdout")?;
+        let stderr = server
+            .stderr
+            .take()
+            .context("missing language server stderr")?;
         let server = Self::new_internal(
             server_id,
             server_name,
@@ -565,8 +627,17 @@ impl LanguageServer {
             binary,
             root_uri,
             workspace_folders,
+            isolated,
             cx,
             move |notification| {
+                if isolated {
+                    log::debug!(
+                        "Unhandled server message {} from {}",
+                        notification.method,
+                        server_id
+                    );
+                    return false;
+                }
                 log::info!(
                     "Language server with id {} sent unhandled notification {}:\n{}",
                     server_id,
@@ -592,6 +663,7 @@ impl LanguageServer {
         binary: LanguageServerBinary,
         root_uri: Uri,
         workspace_folders: Option<Arc<Mutex<BTreeSet<Uri>>>>,
+        isolated: bool,
         cx: &mut AsyncApp,
         on_unhandled_notification: F,
     ) -> Self
@@ -610,6 +682,9 @@ impl LanguageServer {
             Arc::new(Mutex::new(Some(HashMap::<_, ResponseHandler>::default())));
         let pending_respond_tasks = PendingRespondTasks::default();
         let io_handlers = Arc::new(Mutex::new(HashMap::default()));
+        // Isolated servers can receive application configuration and secrets.
+        // Exclude payloads from trace output as well as protocol log subscribers.
+        let observable = (!isolated).then(|| io_handlers.clone());
 
         let stdout_input_task = cx.spawn({
             let unhandled_notification_wrapper = {
@@ -634,7 +709,7 @@ impl LanguageServer {
             };
             let notification_handlers = notification_handlers.clone();
             let response_handlers = response_handlers.clone();
-            let io_handlers = io_handlers.clone();
+            let io_handlers = observable.clone();
             let pending_respond_tasks = pending_respond_tasks.clone();
             async move |cx| {
                 Self::handle_incoming_messages(
@@ -652,7 +727,7 @@ impl LanguageServer {
         });
         let stderr_input_task = stderr
             .map(|stderr| {
-                let io_handlers = io_handlers.clone();
+                let io_handlers = observable.clone();
                 let stderr_captures = stderr_capture.clone();
                 cx.background_spawn(async move {
                     Self::handle_stderr(stderr, io_handlers, stderr_captures)
@@ -671,7 +746,7 @@ impl LanguageServer {
                 serialized_rx,
                 output_done_tx,
                 response_handlers.clone(),
-                io_handlers.clone(),
+                observable,
             )
             .log_err()
         });
@@ -733,7 +808,7 @@ impl LanguageServer {
         notification_handlers: Arc<Mutex<HashMap<&'static str, NotificationHandler>>>,
         response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
         pending_respond_tasks: PendingRespondTasks,
-        io_handlers: Arc<Mutex<HashMap<i32, IoHandler>>>,
+        io_handlers: Option<Arc<Mutex<HashMap<i32, IoHandler>>>>,
         cx: &mut AsyncApp,
     ) -> anyhow::Result<()>
     where
@@ -789,7 +864,7 @@ impl LanguageServer {
 
     async fn handle_stderr<Stderr>(
         stderr: Stderr,
-        io_handlers: Arc<Mutex<HashMap<i32, IoHandler>>>,
+        io_handlers: Option<Arc<Mutex<HashMap<i32, IoHandler>>>>,
         stderr_capture: Arc<Mutex<Option<String>>>,
     ) -> anyhow::Result<()>
     where
@@ -806,7 +881,9 @@ impl LanguageServer {
                 return Ok(());
             }
 
-            if let Ok(message) = std::str::from_utf8(&buffer) {
+            if let Some(io_handlers) = &io_handlers
+                && let Ok(message) = std::str::from_utf8(&buffer)
+            {
                 log::trace!("incoming stderr message:{message}");
                 for handler in io_handlers.lock().values_mut() {
                     handler(IoKind::StdErr, message);
@@ -827,7 +904,7 @@ impl LanguageServer {
         outbound_rx: async_channel::Receiver<String>,
         output_done_tx: barrier::Sender,
         response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
-        io_handlers: Arc<Mutex<HashMap<i32, IoHandler>>>,
+        io_handlers: Option<Arc<Mutex<HashMap<i32, IoHandler>>>>,
     ) -> anyhow::Result<()>
     where
         Stdin: AsyncWrite + Unpin + Send + 'static,
@@ -841,9 +918,11 @@ impl LanguageServer {
         });
         let mut content_len_buffer = Vec::new();
         while let Ok(message) = outbound_rx.recv().await {
-            log::trace!("outgoing message:{}", message);
-            for handler in io_handlers.lock().values_mut() {
-                handler(IoKind::StdIn, &message);
+            if let Some(io_handlers) = &io_handlers {
+                log::trace!("outgoing message:{}", message);
+                for handler in io_handlers.lock().values_mut() {
+                    handler(IoKind::StdIn, &message);
+                }
             }
 
             content_len_buffer.clear();
@@ -1102,6 +1181,11 @@ impl LanguageServer {
                     call_hierarchy: Some(CallHierarchyClientCapabilities {
                         dynamic_registration: Some(true),
                     }),
+                    type_hierarchy: (self.name().0.as_ref() == "jdtls").then_some(
+                        TypeHierarchyClientCapabilities {
+                            dynamic_registration: Some(false),
+                        },
+                    ),
                     document_symbol: Some(DocumentSymbolClientCapabilities {
                         hierarchical_document_symbol_support: Some(true),
                         dynamic_registration: Some(true),
@@ -1490,6 +1574,10 @@ impl LanguageServer {
         self.server_id
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.response_handlers.lock().is_some() && !self.outbound_tx.is_closed()
+    }
+
     /// Get the process ID of the running language server, if available.
     pub fn process_id(&self) -> Option<u32> {
         self.server.lock().as_ref().map(|child| child.id())
@@ -1559,7 +1647,7 @@ impl LanguageServer {
                                     Ok(response) => match deserialize_result(&response) {
                                         Ok(deserialized) => Ok(deserialized),
                                         Err(error) => {
-                                            log::error!("failed to deserialize response from language server: {}. response from language server: {:?}", error, response);
+                                            log::error!("failed to decode language server response to {} ({} bytes)", T::METHOD, response.len());
                                             Err(error).context("failed to deserialize response")
                                         }
                                     }
@@ -1939,6 +2027,7 @@ impl FakeLanguageServer {
             binary.clone(),
             root,
             Some(workspace_folders.clone()),
+            false,
             cx,
             |_| false,
         );
@@ -1958,6 +2047,7 @@ impl FakeLanguageServer {
                     binary,
                     Self::root_path(),
                     Some(workspace_folders),
+                    false,
                     cx,
                     move |msg| {
                         notifications_tx
@@ -2714,6 +2804,7 @@ mod tests {
             },
             FakeLanguageServer::root_path(),
             None,
+            false,
             &mut cx.to_async(),
             |_| false,
         );

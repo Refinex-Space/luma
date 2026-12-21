@@ -19,6 +19,9 @@ struct LoadFailure {
 
 pub(crate) struct Branch {
     connection: Connection,
+    // The tree keeps displaying its last page when a grant or metadata revision changes.
+    page_origin: Option<(Uuid, Uuid)>,
+    orm_generation: Uuid,
     pending: Option<Task<()>>,
     error: Option<LoadFailure>,
     loaded: bool,
@@ -31,9 +34,41 @@ impl Branch {
     pub(crate) fn loading(&self) -> bool {
         self.pending.is_some()
     }
+
+    pub(crate) fn complete_page(&self) -> bool {
+        self.loaded
+            && self.page_origin == Some((self.connection.session.id, self.connection.revision))
+            && !self.loading()
+            && self.error.is_none()
+            && self.cursor == 0
+            && self.connection.filter.is_empty()
+            && !self.connection.page.truncated
+            && self.connection.page.next.is_none()
+    }
 }
 
 impl Databases {
+    #[cfg(test)]
+    pub(crate) fn test_active_branch(connection: Connection, cursor: u64) -> Self {
+        let name = connection.session.source().database.clone();
+        let branch = Branch {
+            page_origin: Some((connection.session.id, connection.revision)),
+            orm_generation: Uuid::new_v4(),
+            connection,
+            pending: None,
+            error: None,
+            loaded: true,
+            tables_folded: false,
+            cursor,
+            back: Vec::new(),
+        };
+        Self {
+            branches: HashMap::from([(name.clone(), branch)]),
+            current: Some(name),
+            ..Self::default()
+        }
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn test_scroll(&self) -> gpui::UniformListScrollHandle {
         self.scroll.clone()
@@ -59,6 +94,13 @@ impl Databases {
 }
 
 impl DatabasePanel {
+    pub(crate) fn invalidate_orm_page(&mut self, source: &Source) {
+        if let Some(branch) = self.branch_mut(source) {
+            branch.page_origin = None;
+            branch.orm_generation = Uuid::new_v4();
+        }
+    }
+
     pub(crate) fn active_connection(&self, id: Uuid) -> Option<&Connection> {
         self.databases
             .get(&id)
@@ -307,6 +349,8 @@ impl DatabasePanel {
                     filter: String::new(),
                     columns: Default::default(),
                 },
+                page_origin: None,
+                orm_generation: Uuid::new_v4(),
                 pending: None,
                 error: None,
                 loaded: false,
@@ -349,6 +393,7 @@ impl DatabasePanel {
         let Some(branch) = self.branch_mut(source) else {
             return;
         };
+        let generation = branch.orm_generation;
         let request = Self::execute(
             session.clone(),
             credential,
@@ -375,37 +420,15 @@ impl DatabasePanel {
                     {
                         return;
                     }
-                    if result.is_ok() {
-                        panel.invalidate_metadata(&source);
-                        panel.clear_children(&source);
-                        panel.catalogs.remove(&session.id);
-                    }
-                    let Some(branch) = panel.branch_mut(&source) else {
-                        return;
-                    };
-                    branch.pending = None;
                     match result {
                         Ok(page) => {
-                            if cursor == 0 {
-                                branch.back.clear();
-                            } else if branch.back.last() == Some(&cursor) {
-                                branch.back.pop();
-                            } else if cursor != branch.cursor {
-                                branch.back.push(branch.cursor);
-                            }
-                            branch.cursor = cursor;
-                            branch.connection.filter = filter;
-                            branch.connection.page = page;
-                            branch.connection.revision = Uuid::new_v4();
-                            branch.connection.columns.clear();
-                            branch.loaded = true;
-                            if panel.databases.get(&source.id).is_some_and(|tree| {
-                                tree.requested.as_ref() == Some(&source.database)
-                            }) {
-                                panel.select_branch(source.id, Some(source.database));
-                            }
+                            panel.publish_branch_page(&session, page, filter, cursor, generation)
                         }
                         Err(error) => {
+                            let Some(branch) = panel.branch_mut(&source) else {
+                                return;
+                            };
+                            branch.pending = None;
                             branch.error = Some(LoadFailure {
                                 message: t(&error.to_string()).into(),
                                 filter,
@@ -418,6 +441,61 @@ impl DatabasePanel {
                 .log_err();
         }));
         cx.notify();
+    }
+
+    fn publish_branch_page(
+        &mut self,
+        session: &Session,
+        page: Page,
+        filter: String,
+        cursor: u64,
+        generation: Uuid,
+    ) {
+        let source = session.source();
+        // Publishing a page itself invalidates metadata. Check for earlier invalidations
+        // before that happens, even if a separate query tab owns the connection revision.
+        let current = self
+            .database_branch(source)
+            .is_some_and(|branch| branch.orm_generation == generation);
+        self.invalidate_metadata(source);
+        self.clear_children(source);
+        self.catalogs.remove(&session.id);
+        let Some(branch) = self.branch_mut(source) else {
+            return;
+        };
+        branch.pending = None;
+        if cursor == 0 {
+            branch.back.clear();
+        } else if branch.back.last() == Some(&cursor) {
+            branch.back.pop();
+        } else if cursor != branch.cursor {
+            branch.back.push(branch.cursor);
+        }
+        branch.cursor = cursor;
+        branch.connection.filter = filter;
+        branch.connection.page = page;
+        branch.connection.revision = Uuid::new_v4();
+        branch.page_origin = current.then_some((session.id, branch.connection.revision));
+        branch.connection.columns.clear();
+        branch.loaded = true;
+        if self
+            .databases
+            .get(&source.id)
+            .is_some_and(|tree| tree.requested.as_ref() == Some(&source.database))
+        {
+            self.select_branch(source.id, Some(source.database.clone()));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_branch_page(
+        &self,
+        source: &Source,
+    ) -> impl FnOnce(&mut Self, Page) + use<> {
+        let branch = self.database_branch(source).expect("synthetic branch");
+        let session = branch.connection.session.clone();
+        let generation = branch.orm_generation;
+        move |panel, page| panel.publish_branch_page(&session, page, String::new(), 0, generation)
     }
 }
 

@@ -14,6 +14,7 @@ use task::{
 use tree_sitter::{Query, StreamingIterator as _};
 use workspace::Workspace;
 
+mod maven_panel;
 mod modal;
 
 pub use modal::{Rerun, ShowAttachModal, Spawn, TaskOverrides, TasksModal};
@@ -101,6 +102,7 @@ pub fn insert_task_json_into_editor(
 }
 
 pub fn init(cx: &mut App) {
+    cx.observe_new(maven_panel::register).detach();
     cx.observe_new(
         |workspace: &mut Workspace, _: Option<&mut Window>, _: &mut Context<Workspace>| {
             workspace

@@ -1,0 +1,10 @@
+spring:
+  config:
+    import: "optional:consul:"
+  cloud:
+    consul:
+      discovery:
+        enabled: true
+        register: false
+      config:
+        enabled: true
