@@ -917,7 +917,23 @@ Browsing the cache never downloads an artifact or edits a POM.
 
 ### Maven settings {#maven-settings}
 
-Click the gear in Maven to open **Settings → Maven**. Choose when to reload:
+Click the gear in Maven to open **Settings → Maven**. **Automatic** prefers
+the trusted project's Wrapper, then a configured home, `M2_HOME`, `MAVEN_HOME`,
+`PATH`, and a bundled distribution if available. **Use Maven Wrapper** requires
+a Wrapper. Select an installation to pin its version. **Detect again** refreshes
+the list without running Maven or downloading anything. Detection uses the cached
+project environment or the app environment until the project shell has loaded.
+
+Select **Override** to edit a path. Clear it to return to automatic detection.
+Luma checks `maven.repo.local` in `.mvn/maven.config`, then `localRepository`
+in user and global settings, then `~/.m2/repository`. Use an explicit repository
+for custom launchers, shell properties or unresolved XML variables. The preview
+recognizes Maven 3.9's one-argument-per-line format. To disable project options
+with an installed Maven 3 launcher, turn off **Use .mvn/maven.config**. This
+changes Maven's multi-module base folder. Keep the option on for Wrappers,
+JVM configuration or core extensions.
+
+Choose when to reload:
 
 - **External changes** (default): import once, then reload on external changes
   to POMs and Maven build configuration. After editing a POM, click the Maven
@@ -928,6 +944,18 @@ Click the gear in Maven to open **Settings → Maven**. Choose when to reload:
 **Skip tests** passes `-DskipTests` to Maven goals. You can still run Java
 tests explicitly. **Open or create settings.xml** and **Open or create
 toolchains.xml** use the configured paths or the files under `~/.m2`.
+
+Use the project tab for build and test options in `.zed/settings.json`. For
+example, set **Build threads (-T)** to `4`, `1C`, or `1.5C`. Thread count,
+failure mode and recursive execution apply to goals. Imports still read the
+full reactor, and explicit module runs retain their upstream dependencies.
+Console privacy filters apply at every output level. Test reruns apply to
+explicit runs outside the debugger. Reset test settings to inherit the POM.
+
+In the user tab, enable optional source, Javadoc or `annotations` classifier
+downloads for online imports. Missing attachments do not invalidate the model.
+Use **Maven projects** to restore ignored or unlinked roots and manage local
+installations. Removing an installation from the list leaves its files in place.
 
 Or add this to your user settings to keep imports manual:
 
@@ -952,14 +980,14 @@ imports resume.
 These optional paths accept absolute paths or `~/`. They apply only to
 Maven processes launched by Luma.
 
-| Setting                           | Purpose                                                                                                               |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `home`                            | Maven distribution directory. Set `use_wrapper` to `false` to prefer it. Without a Wrapper or home, Luma uses `PATH`. |
-| `importer_java_home`              | JDK for imports and plugin descriptions.                                                                              |
-| `runner_java_home`                | JDK for running phases and goals.                                                                                     |
-| `settings`, `global_settings`     | Maven user and global settings files. Keep mirrors, server authentication, and proxy credentials in Maven settings.   |
-| `local_repository`                | Override Maven's local repository directory.                                                                          |
-| `toolchains`, `global_toolchains` | Maven toolchain files. Maven plugins select the compiler or other toolchain JDK.                                      |
+| Setting                           | Purpose                                                                                                             |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `home`                            | Maven distribution folder. Set `use_wrapper` to `false` to prefer it.                                               |
+| `importer_java_home`              | JDK for imports and plugin descriptions.                                                                            |
+| `runner_java_home`                | JDK for running phases and goals.                                                                                   |
+| `settings`, `global_settings`     | Maven user and global settings files. Keep mirrors, server authentication, and proxy credentials in Maven settings. |
+| `local_repository`                | Override Maven's local repository directory.                                                                        |
+| `toolchains`, `global_toolchains` | Maven toolchain files. Maven plugins select the compiler or other toolchain JDK.                                    |
 
 Project-specific JDK Manager choices take precedence over these Maven
 defaults. The importer and runner inherit the shell's Java environment when

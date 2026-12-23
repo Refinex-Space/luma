@@ -460,7 +460,11 @@ impl Navigator {
                 &project.directory,
                 project.model.as_deref(),
                 many,
-                store.settings().local_repository.as_deref(),
+                project
+                    .repository
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .or(store.settings().local_repository.as_deref()),
             );
         }
         self.cursor =
@@ -961,7 +965,10 @@ impl MavenPanel {
         let offline = current.is_some_and(|project| project.offline);
         let ignored =
             current.is_some_and(|project| self.store.read(cx).excluded(&project.directory));
-        let skip_tests = self.store.read(cx).settings().skip_tests.unwrap_or(false);
+        let override_tests = current.and_then(MavenProject::project_skip_tests);
+        let skip_tests = override_tests
+            .or(self.store.read(cx).settings().skip_tests)
+            .unwrap_or(false);
         let restricted = current.is_some_and(|project| project.status == MavenStatus::Restricted);
         let icon = |id: &'static str, icon, label: &'static str| {
             IconButton::new(id, icon)
@@ -1198,14 +1205,17 @@ impl MavenPanel {
             .child(
                 icon("maven-skip-tests", IconName::Slash, ui::t("Skip tests"))
                     .toggle_state(skip_tests)
-                    .disabled(busy)
+                    .disabled(busy || override_tests.is_some())
+                    .when(override_tests.is_some(), |button| {
+                        button.tooltip(Tooltip::text(ui::t("Set in Maven project settings")))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(app) = this.app_state.upgrade() {
                             settings::update_settings_file(
                                 app.fs.clone(),
                                 cx,
                                 move |settings, _| {
-                                    settings.maven.get_or_insert_default().skip_tests =
+                                    settings.project.maven.get_or_insert_default().skip_tests =
                                         Some(!skip_tests);
                                 },
                             );

@@ -7056,3 +7056,45 @@ Sync before running a goal	请先同步 Maven 项目再运行目标
 Maven views	Maven 视图
 Double-click or press Enter to run	双击或按回车键运行
 Maven Dependencies	依赖项
+Maven environment	Maven 环境
+Use .mvn/maven.config	使用 .mvn/maven.config 中的设置
+Advanced Maven paths	高级配置文件
+Run goals recursively	递归执行目标
+Print exception stack traces	打印异常堆栈
+Always update snapshots	始终更新快照
+Maven output level	输出级别
+Checksum policy	校验和策略
+Multi-module failure policy	多模块构建失败策略
+Build threads (-T)	构建线程数 (-T)
+Maven import	导入
+Download sources on import	导入时下载源码
+Download Javadoc on import	导入时下载 Javadoc
+Download external annotations on import	导入时下载外部注解
+Maven runner	运行程序
+Maven test runs	测试运行
+Retry failed tests (0–10)	失败重试次数 (0–10)
+Trim test stack traces	精简测试堆栈
+Maven projects	Maven 项目
+Ignored projects	已忽略的项目
+Unlinked projects	已取消链接的项目
+Custom Maven installations	自定义 Maven 发行版
+Select Maven path	选择 Maven 路径
+Choose Maven installation…	选择其他 Maven 安装目录…
+Detect again	重新检测
+Detected JDKs	已检测到的 JDK
+Override	重写
+Maven unavailable. Check the installation or Wrapper.	未找到可用的 Maven，请检查安装目录或 Wrapper。
+Check the path and file format.	请检查路径和文件格式。
+Effective JDK	实际使用的 JDK
+Bundled Maven	内置 Maven
+Maven Wrapper	Maven Wrapper
+Wrapper cache	Wrapper 缓存
+Warn	警告
+Fatal	致命错误
+Strict	严格
+Fail fast	立即停止
+Fail at end	最后报告失败
+Fail never	忽略失败退出码
+Set in Maven project settings	已在 Maven 项目设置中指定
+Use a thread count such as 4, 1C or 1.5C.	请输入有效线程数，如 4、1C 或 1.5C。
+Edit Maven home	编辑 Maven 安装目录

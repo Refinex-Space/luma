@@ -214,8 +214,11 @@ async fn pom_reload_button_tracks_discovery_and_exclusions(cx: &mut TestAppConte
     for ignored in [true, false] {
         cx.update_global::<settings::SettingsStore, _>(|store, cx| {
             store.update_user_settings(cx, |settings| {
-                settings.maven.get_or_insert_default().ignored_projects =
-                    ignored.then(|| vec![root.to_owned()]);
+                settings
+                    .project
+                    .maven
+                    .get_or_insert_default()
+                    .ignored_projects = ignored.then(|| vec![root.to_owned()]);
             });
         });
         cx.run_until_parked();

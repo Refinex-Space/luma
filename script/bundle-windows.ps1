@@ -409,6 +409,10 @@ python "$PSScriptRoot\prepare-code-quality" --jdtls-jdk --target $target --outpu
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to prepare the JDT LS JDK"
 }
+python "$PSScriptRoot\prepare-maven" "$innoDir\maven"
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to prepare the Maven bundle"
+}
 BuildInstaller
 
 if($env:CI) {

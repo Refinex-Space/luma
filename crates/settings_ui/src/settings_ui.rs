@@ -1,5 +1,6 @@
 mod components;
 mod jdk_manager;
+mod maven_settings;
 mod page_data;
 pub mod pages;
 
@@ -225,6 +226,25 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
             return None;
         }
         let this = *self;
+        if matches!(current_file, SettingsUiFile::Project(_))
+            && this
+                .json_path
+                .is_some_and(|path| path.starts_with("maven."))
+        {
+            let file = current_file.clone();
+            return Some(Box::new(move |window, cx| {
+                update_settings_file(
+                    file.clone(),
+                    this.json_path,
+                    window,
+                    cx,
+                    move |settings, app| {
+                        (this.write)(settings, None, app);
+                    },
+                )
+                .log_err();
+            }));
+        }
         let store = SettingsStore::global(cx);
         let default_value = (this.pick)(store.raw_default_settings());
         let is_default = store
@@ -567,9 +587,19 @@ fn init_renderers(cx: &mut App) {
                 )
             },
         )
-        .add_basic_renderer::<bool>(render_toggle_button)
+        .add_basic_renderer::<bool>(|field, file, metadata, title, description, window, cx| {
+            if field.json_path == Some("maven.trim_test_stack_trace") {
+                maven_settings::test_option(field, file, title, &[false, true], &["Inherit", "Off", "On"], cx)
+            } else {
+                render_toggle_button(field, file, metadata, title, description, window, cx)
+            }
+        })
         .add_basic_renderer::<page_data::MarkdownWidth>(render_markdown_width)
         .add_basic_renderer::<page_data::MavenReload>(render_dropdown)
+        .add_basic_renderer::<settings::MavenOutput>(render_dropdown)
+        .add_basic_renderer::<settings::MavenChecksums>(render_dropdown)
+        .add_basic_renderer::<settings::MavenFailure>(render_dropdown)
+        .add_renderer::<Vec<PathBuf>>(maven_settings::render_list)
         .add_basic_renderer::<String>(|field, file, metadata, title, description, window, cx| {
             if field.json_path == Some("markdown_preview.image_asset_directory") {
                 render_image_location(field, file, title, description, window, cx)
@@ -643,7 +673,13 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::EditPredictionDataCollectionChoice>(render_dropdown)
         .add_basic_renderer::<f32>(render_editable_number_field)
         .add_basic_renderer::<settings::AutoCompactThreshold>(render_text_field)
-        .add_basic_renderer::<u32>(render_editable_number_field)
+        .add_basic_renderer::<u32>(|field, file, metadata, title, description, window, cx| {
+            if field.json_path == Some("maven.test_reruns") {
+                maven_settings::test_option(field, file, title, &[0,1,2,3,4,5,6,7,8,9,10], &["Inherit","0","1","2","3","4","5","6","7","8","9","10"], cx)
+            } else {
+                render_editable_number_field(field, file, metadata, title, description, window, cx)
+            }
+        })
         .add_basic_renderer::<u64>(render_editable_number_field)
         .add_basic_renderer::<usize>(render_editable_number_field)
         .add_basic_renderer::<NonZero<usize>>(render_editable_number_field)
@@ -1034,6 +1070,7 @@ fn active_language_mut() -> Option<std::sync::RwLockWriteGuard<'static, Option<S
 }
 
 pub struct SettingsWindow {
+    maven: maven_settings::State,
     title_bar: Option<Entity<PlatformTitleBar>>,
     original_window: Option<WindowHandle<MultiWorkspace>>,
     files: Vec<(SettingsUiFile, FocusHandle)>,
@@ -1261,6 +1298,9 @@ impl SettingsPageItem {
                     });
 
                 let field = match field_renderer_or_warning {
+                    Ok(_) if maven_settings::is_path(setting_item) => {
+                        settings_window.render_maven_path(setting_item, window, cx)
+                    }
                     Ok(field_renderer) => window.with_id(item_index, |window| {
                         field_renderer(
                             settings_window,
@@ -1288,7 +1328,14 @@ impl SettingsPageItem {
                     ),
                 };
 
-                let field = if padding {
+                let field = if padding
+                    && setting_item
+                        .field
+                        .json_path()
+                        .is_some_and(|key| key.starts_with("maven."))
+                {
+                    field.py_2()
+                } else if padding {
                     field.map(apply_padding)
                 } else {
                     field
@@ -1298,6 +1345,11 @@ impl SettingsPageItem {
             };
 
         match self {
+            SettingsPageItem::SectionHeader("Advanced Maven paths")
+                if !settings_window.has_query =>
+            {
+                settings_window.render_maven_disclosure(cx)
+            }
             SettingsPageItem::SectionHeader(header) => {
                 SettingsSectionHeader::new(SharedString::new_static(ui::t(header)))
                     .into_any_element()
@@ -1577,11 +1629,17 @@ fn render_settings_item_layout(
                             )
                         }),
                 )
-                .child(
-                    Label::new(SharedString::new_static(ui::t(description)))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .render_code_spans(),
+                .when(
+                    !description.is_empty()
+                        || !json_path.is_some_and(|path| path.starts_with("maven.")),
+                    |column| {
+                        column.child(
+                            Label::new(SharedString::new_static(ui::t(description)))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .render_code_spans(),
+                        )
+                    },
                 ),
         )
         .child(control)
@@ -2155,6 +2213,7 @@ impl SettingsWindow {
 
             current_file: current_file,
             project_setting_file_buffers: HashMap::default(),
+            maven: Default::default(),
             pages: vec![],
             sub_page_stack: vec![],
             opening_link: false,
@@ -3660,6 +3719,9 @@ impl SettingsWindow {
             .iter()
             .enumerate()
             .filter(move |&(item_index, _)| self.filter_table[page_idx][item_index])
+            .filter(move |(_, item)| {
+                self.has_query || self.maven.advanced || !maven_settings::is_advanced(item)
+            })
     }
 
     fn render_sub_page_breadcrumbs(
@@ -4118,6 +4180,11 @@ impl SettingsWindow {
                 (active_page_render_fn)(self, &current_sub_page.scroll_handle, window, cx);
         } else {
             page_header = self.render_files_header(window, cx).into_any_element();
+            if self.current_page().title == "Maven" && self.current_file == SettingsUiFile::User {
+                self.refresh_maven_preview(cx);
+            } else {
+                self.maven.clear_preview();
+            }
 
             page_content = self
                 .render_current_page_items(window, cx)
@@ -5399,9 +5466,13 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
 
     // The JSON path uniquely identifies the setting this field edits, making
     // it a stable, collision-free element ID within the page.
-    SettingsInputField::new(field.json_path.unwrap_or("settings-text-field"))
+    let is_maven_threads = field.json_path == Some("maven.threads");
+    let input = SettingsInputField::new(field.json_path.unwrap_or("settings-text-field"))
         .tab_index(0)
         .aria_label(title)
+        .when(is_maven_threads, |editor| {
+            editor.fill_width().with_placeholder("4, 1C, 1.5C")
+        })
         .when(!description.is_empty(), |editor| {
             editor.aria_description(description)
         })
@@ -5423,7 +5494,25 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
             |editor| editor.confirm_on_focus_out(),
         )
         .on_confirm({
-            move |new_text, window, cx| {
+            move |mut new_text, window, cx| {
+                if is_maven_threads {
+                    new_text = new_text
+                        .map(|value| value.trim().to_owned())
+                        .filter(|value| !value.is_empty());
+                    if new_text
+                        .as_deref()
+                        .is_some_and(|value| !project::maven::environment::valid_threads(value))
+                    {
+                        drop(window.prompt(
+                            gpui::PromptLevel::Warning,
+                            ui::t("Use a thread count such as 4, 1C or 1.5C."),
+                            None,
+                            &["OK"],
+                            cx,
+                        ));
+                        return;
+                    }
+                }
                 update_settings_file(
                     file.clone(),
                     field.json_path,
@@ -5435,8 +5524,16 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
                 )
                 .log_err(); // todo(settings_ui) don't log err
             }
-        })
-        .into_any_element()
+        });
+    if is_maven_threads {
+        div()
+            .w(rems_from_px(144_f32))
+            .flex_none()
+            .child(input)
+            .into_any_element()
+    } else {
+        input.into_any_element()
+    }
 }
 
 fn render_toggle_button<B: Into<bool> + From<bool> + Copy>(
@@ -5974,6 +6071,7 @@ pub mod test {
                 files: Vec::default(),
                 current_file: SettingsUiFile::User,
                 project_setting_file_buffers: HashMap::default(),
+                maven: Default::default(),
                 pages: vec![dummy_page],
                 search_bar,
                 navbar_entry: 0,
@@ -6376,6 +6474,7 @@ pub mod test {
             files: Vec::default(),
             current_file: crate::SettingsUiFile::User,
             project_setting_file_buffers: HashMap::default(),
+            maven: Default::default(),
             pages,
             search_bar: cx.new(|cx| Editor::single_line(window, cx)),
             navbar_entry: selected_idx.expect("Must have a selected navbar entry"),

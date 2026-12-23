@@ -1,5 +1,6 @@
 pub mod archive;
 mod boot;
+pub mod environment;
 pub mod graph;
 mod model;
 mod references;
@@ -40,6 +41,9 @@ pub enum MavenStatus {
 
 pub struct MavenProject {
     pub directory: PathBuf,
+    pub repository: Option<PathBuf>,
+    environment_revision: u64,
+    build_options: MavenSettingsContent,
     pub model: Option<Arc<MavenModel>>,
     pub usage: Option<Arc<usage::UsageReport>>,
     pub profiles: BTreeMap<String, bool>,
@@ -115,6 +119,9 @@ impl MavenProject {
     fn new(directory: PathBuf, worktree: WorktreeId, config: &MavenSettingsContent) -> Self {
         Self {
             directory,
+            repository: None,
+            environment_revision: 0,
+            build_options: Default::default(),
             worktree,
             profiles: initial_profiles(config),
             offline: config.offline.unwrap_or(false),
@@ -135,6 +142,7 @@ impl MavenProject {
         }
     }
     fn restrict(&mut self) {
+        self.repository = None;
         self.status = MavenStatus::Restricted;
         self.model = None;
         self.usage = None;
@@ -321,8 +329,58 @@ impl Project {
 fn user_config(cx: &App) -> MavenSettingsContent {
     cx.global::<SettingsStore>()
         .get_content_for_file(SettingsFile::User)
-        .and_then(|settings| settings.maven.clone())
+        .and_then(|settings| settings.project.maven.clone())
         .unwrap_or_default()
+}
+
+fn project_options(
+    tree: WorktreeId,
+    directory: &Path,
+    root: &Path,
+    cx: &App,
+) -> MavenSettingsContent {
+    let store = cx.global::<SettingsStore>();
+    let mut options = MavenSettingsContent::default();
+    for (relative, settings) in store.local_settings(tree) {
+        if directory.starts_with(root.join(relative.as_std_path()))
+            && let Some(local) = &settings.maven
+        {
+            apply_build_options(&mut options, local);
+        }
+    }
+    options
+}
+
+fn apply_build_options(config: &mut MavenSettingsContent, local: &MavenSettingsContent) {
+    macro_rules! allow {
+        ($($field:ident),*) => {
+            $(if local.$field.is_some() { config.$field.clone_from(&local.$field); })*
+        };
+    }
+    allow!(
+        recursive,
+        print_errors,
+        update_snapshots,
+        skip_tests,
+        output_level,
+        checksum_policy,
+        failure_mode,
+        threads,
+        test_reruns,
+        trim_test_stack_trace
+    );
+}
+
+impl MavenProject {
+    pub fn project_skip_tests(&self) -> Option<bool> {
+        self.build_options.skip_tests
+    }
+
+    fn execution_config(&self, user: &MavenSettingsContent) -> MavenSettingsContent {
+        let mut config = user.clone();
+        apply_build_options(&mut config, &self.build_options);
+        config
+    }
 }
 
 impl MavenStore {
@@ -355,6 +413,7 @@ impl MavenStore {
             previous.auto_import = config.auto_import;
             previous.auto_reload_external = config.auto_reload_external;
             previous.skip_tests = config.skip_tests;
+            previous.installations.clone_from(&config.installations);
             previous
                 .ignored_projects
                 .clone_from(&config.ignored_projects);
@@ -392,7 +451,11 @@ impl MavenStore {
                             })
                             .unwrap_or_default()
                     };
-                    (maven_changed || relevant(&java) != relevant(&this.java)).then(|| path.clone())
+                    (maven_changed
+                        || relevant(&java) != relevant(&this.java)
+                        || project_options(reactor.worktree, path, &root, cx)
+                            != reactor.build_options)
+                        .then(|| path.clone())
                 })
                 .collect::<BTreeSet<_>>();
             this.java = java;
@@ -417,6 +480,18 @@ impl MavenStore {
                 .values_mut()
                 .filter(|item| changed.contains(&item.directory))
             {
+                if let Some(tree) = this
+                    .project
+                    .upgrade()
+                    .and_then(|project| project.read(cx).worktree_for_id(reactor.worktree, cx))
+                {
+                    reactor.build_options = project_options(
+                        reactor.worktree,
+                        &reactor.directory,
+                        &tree.read(cx).abs_path(),
+                        cx,
+                    );
+                }
                 if previous.offline != this.config.offline {
                     reactor.offline = this.config.offline.unwrap_or(false);
                 }
@@ -733,6 +808,9 @@ impl MavenStore {
                                     && (job.import || job.description || self.testing.is_some())
                             });
                             reactor.auto_import_paused = false;
+                            if path.file_name() != Some("pom.xml") {
+                                reactor.environment_revision += 1;
+                            }
                             reactor.external_change = !saving;
                             reactor.stale = true;
                         }
@@ -841,6 +919,18 @@ impl MavenStore {
             }
             self.roots.entry(directory.clone()).or_insert_with(|| {
                 let mut reactor = MavenProject::new(directory, tree, &self.config);
+                if let Some(worktree) = self
+                    .project
+                    .upgrade()
+                    .and_then(|project| project.read(cx).worktree_for_id(tree, cx))
+                {
+                    reactor.build_options = project_options(
+                        tree,
+                        &reactor.directory,
+                        &worktree.read(cx).abs_path(),
+                        cx,
+                    );
+                }
                 if restricted
                     .as_ref()
                     .is_some_and(|paths| paths.iter().any(|(id, _)| *id == tree))
@@ -1030,6 +1120,9 @@ impl MavenStore {
             || matches!(reactor.status, MavenStatus::Restricted)
         {
             return None;
+        }
+        if let Some(repository) = &reactor.repository {
+            return Some(repository.clone());
         }
         match self.config.local_repository.as_deref() {
             Some(path) => runner::configured_path(path).ok(),
@@ -1241,12 +1334,14 @@ impl MavenStore {
                 _ => None,
             },
         });
+        let config = reactor.execution_config(&self.config);
+        let output_level = config.output_level.unwrap_or_default();
         let request = Request {
             worktree: tree.read(cx).abs_path(),
             directory: directory.to_owned(),
             java: self.java.clone(),
             excluded_roots: project.read(cx).local_java_roots(cx),
-            config: self.config.clone(),
+            config,
             offline: reactor.offline,
             profiles: reactor.profiles.clone(),
             operation,
@@ -1358,7 +1453,12 @@ impl MavenStore {
                                 }
                             }
                             Output::Usage(report) => usage = Some(report),
-                            Output::Line(line) => reactor.line(line),
+                            Output::Line(line) => {
+                                if runner::visible(output_level, &line) {
+                                    reactor.line(line);
+                                }
+                            }
+                            Output::Repository(path) => reactor.repository = Some(path),
                             Output::Launcher(name) => reactor.launcher = Some(name),
                             Output::Version(version) => reactor.version = Some(version),
                             Output::Java(version) => {

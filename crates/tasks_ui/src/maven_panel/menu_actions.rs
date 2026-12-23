@@ -239,7 +239,7 @@ fn change_link(directory: PathBuf, unlink: bool, restore: bool, window: &mut Win
         workspace.read(cx).app_state().fs.clone(),
         cx,
         move |settings, _| {
-            let maven = settings.maven.get_or_insert_default();
+            let maven = settings.project.maven.get_or_insert_default();
             let paths = if unlink {
                 &mut maven.unlinked_projects
             } else {

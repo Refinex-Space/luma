@@ -22,6 +22,8 @@ pub struct SettingsInputField {
     display_clear_button: bool,
     clear_on_confirm: bool,
     confirm_on_focus_out: bool,
+    focus_on_create: bool,
+    fill_width: bool,
     action_slot: Option<AnyElement>,
     color: Option<Color>,
     aria_label: Option<SharedString>,
@@ -47,6 +49,8 @@ impl SettingsInputField {
             display_clear_button: false,
             clear_on_confirm: false,
             confirm_on_focus_out: false,
+            focus_on_create: false,
+            fill_width: false,
             action_slot: None,
             color: None,
             aria_label: None,
@@ -89,6 +93,16 @@ impl SettingsInputField {
 
     pub fn confirm_on_focus_out(mut self) -> Self {
         self.confirm_on_focus_out = true;
+        self
+    }
+
+    pub fn focus_on_create(mut self) -> Self {
+        self.focus_on_create = true;
+        self
+    }
+
+    pub fn fill_width(mut self) -> Self {
+        self.fill_width = true;
         self
     }
 
@@ -178,6 +192,9 @@ impl RenderOnce for SettingsInputField {
                     editor.set_placeholder_text(placeholder, window, cx);
                 }
                 editor.set_text_style_refinement(styles);
+                if self.focus_on_create {
+                    window.defer(cx, move |window, cx| window.focus(&editor_focus_handle, cx));
+                }
                 editor
             }
         });
@@ -264,7 +281,16 @@ impl RenderOnce for SettingsInputField {
             .py_1()
             .px_2()
             .h_8()
-            .min_w_64()
+            .map(|field| {
+                if self.fill_width {
+                    field
+                        .min_w_0()
+                        .w_full()
+                        .when(display_confirm_button, |field| field.pr_8())
+                } else {
+                    field.min_w_64()
+                }
+            })
             .rounded_md()
             .border_1()
             .border_color(theme_colors.border)

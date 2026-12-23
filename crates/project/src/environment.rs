@@ -36,6 +36,18 @@ pub enum ProjectEnvironmentEvent {
 impl EventEmitter<ProjectEnvironmentEvent> for ProjectEnvironment {}
 
 impl ProjectEnvironment {
+    pub(crate) fn cached_local_environment(
+        &self,
+        root: Arc<Path>,
+    ) -> Option<&HashMap<String, String>> {
+        self.cli_environment.as_ref().or_else(|| {
+            self.local_environments
+                .get(&(Shell::System, root))?
+                .peek()?
+                .as_ref()
+        })
+    }
+
     pub fn new(
         cli_environment: Option<HashMap<String, String>>,
         worktree_store: WeakEntity<WorktreeStore>,

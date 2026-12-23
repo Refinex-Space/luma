@@ -21,10 +21,109 @@ use crate::{
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct LspSettingsMap(pub HashMap<Arc<str>, LspSettings>);
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MavenOutput {
+    Debug,
+    #[default]
+    Info,
+    Warn,
+    Error,
+    Fatal,
+    Disabled,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MavenChecksums {
+    #[default]
+    Default,
+    Strict,
+    Warn,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MavenFailure {
+    #[default]
+    Default,
+    #[strum(serialize = "Fail fast")]
+    FailFast,
+    #[strum(serialize = "Fail at end")]
+    FailAtEnd,
+    #[strum(serialize = "Fail never")]
+    FailNever,
+}
+
 /// Local Maven execution policy. Executable and configuration paths come from user settings only.
 #[with_fallible_options]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Eq)]
 pub struct MavenSettingsContent {
+    /// Run goals recursively. Defaults to true. Model imports always need the reactor.
+    pub recursive: Option<bool>,
+    /// Request exception stack traces (-e). Console privacy filters still apply.
+    pub print_errors: Option<bool>,
+    /// Force snapshot updates (-U) when online.
+    pub update_snapshots: Option<bool>,
+    /// Minimum console severity. Defaults to info.
+    pub output_level: Option<MavenOutput>,
+    pub checksum_policy: Option<MavenChecksums>,
+    pub failure_mode: Option<MavenFailure>,
+    /// Build threads, e.g. 4, 1C or 1.5C. Unset uses Maven's default.
+    pub threads: Option<String>,
+    /// Honor .mvn/maven.config. Defaults to true.
+    pub use_maven_config: Option<bool>,
+    /// Require the project launcher instead of falling back to a local installation.
+    pub require_wrapper: Option<bool>,
+    /// Additional local Maven distributions available in the installation picker.
+    pub installations: Option<Vec<PathBuf>>,
+    /// Fetch optional dependency attachments after online imports. All default to false.
+    pub download_sources: Option<bool>,
+    pub download_documentation: Option<bool>,
+    pub download_annotations: Option<bool>,
+    /// Rerun failing Surefire/Failsafe tests this many times for explicit test runs.
+    pub test_reruns: Option<u32>,
+    /// Trim Surefire/Failsafe test stack traces. Unset inherits the POM.
+    pub trim_test_stack_trace: Option<bool>,
     /// Import and refresh trusted local reactors without an explicit sync action. Defaults to false.
     pub auto_import: Option<bool>,
     /// Reload imported reactors on external changes. Defaults to true unless auto_import is explicitly false.
@@ -130,6 +229,9 @@ pub struct ProjectSettingsContent {
     /// Local, offline Code Quality analysis in trusted workspaces.
     pub code_quality: Option<CodeQualitySettingsContent>,
 
+    /// Maven settings for local imports and builds. Projects may override build options only.
+    pub maven: Option<MavenSettingsContent>,
+
     /// Configuration for language servers.
     ///
     /// The following settings can be overridden for specific language servers:
@@ -172,7 +274,7 @@ pub struct ProjectSettingsContent {
 crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
-        code_quality, terminal, context_server_timeout, load_direnv, git_hosting_providers, disable_ai,
+        code_quality, maven, terminal, context_server_timeout, load_direnv, git_hosting_providers, disable_ai,
     },
     defaults: { lsp, dap, context_servers },
 });

@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn maven_project_options_cannot_change_execution_authority() {
+    let mut config = MavenSettingsContent::default();
+    let local = MavenSettingsContent {
+        auto_import: Some(true),
+        offline: Some(false),
+        home: Some("untrusted".into()),
+        settings: Some("untrusted".into()),
+        runner_java_home: Some("untrusted".into()),
+        use_wrapper: Some(true),
+        download_sources: Some(true),
+        skip_tests: Some(true),
+        threads: Some("2C".into()),
+        ..Default::default()
+    };
+    apply_build_options(&mut config, &local);
+    assert_eq!(
+        config,
+        MavenSettingsContent {
+            skip_tests: Some(true),
+            threads: Some("2C".into()),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
 fn maven_dependency_download_limits_filters_to_one_coordinate() -> anyhow::Result<()> {
     let download = |dependency| {
         MavenAction::Download {
@@ -100,6 +126,68 @@ fn trust(project: &Entity<Project>, cx: &mut TestAppContext) {
         )
     });
     advance(cx);
+}
+
+#[gpui::test]
+async fn maven_build_settings_follow_the_reactor_and_trust(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/example"));
+    let (project, store, _) = workspace(root, json!({"threads":"1C"}), cx).await;
+    assert!(
+        store
+            .update(cx, |store, cx| store.preview_input(root, cx))
+            .is_none()
+    );
+    trust(&project, cx);
+    let tree = store.read_with(cx, |store, _| store.get(root).expect("root").worktree);
+    let nested = root.join("library");
+    let set = |text: Option<&str>, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_local_settings(
+                        tree,
+                        settings::LocalSettingsPath::InWorktree(
+                            util::rel_path::RelPath::from_unix_str("library")
+                                .expect("library")
+                                .into(),
+                        ),
+                        settings::LocalSettingsKind::Settings,
+                        text,
+                        cx,
+                    )
+                    .expect("project Maven settings");
+            });
+        });
+        advance(cx);
+    };
+    set(
+        Some(
+            r#"{"maven":{"threads":"2C","skip_tests":true,"home":"untrusted","auto_import":true}}"#,
+        ),
+        cx,
+    );
+    store.update(cx, |store, cx| {
+        let child = store.preview_input(&nested, cx).expect("trusted child");
+        assert_eq!(child.config.threads.as_deref(), Some("2C"));
+        assert_eq!(child.config.skip_tests, Some(true));
+        assert!(child.config.home.is_none() && child.config.auto_import.is_none());
+        assert_eq!(
+            store
+                .preview_input(root, cx)
+                .expect("trusted root")
+                .config
+                .threads
+                .as_deref(),
+            Some("1C")
+        );
+        assert!(store.running().is_none());
+    });
+    set(None, cx);
+    store.update(cx, |store, cx| {
+        let child = store.preview_input(&nested, cx).expect("trusted child");
+        assert_eq!(child.config.threads.as_deref(), Some("1C"));
+        assert_eq!(child.config.skip_tests, None);
+    });
 }
 
 #[gpui::test]

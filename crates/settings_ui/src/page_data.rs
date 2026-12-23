@@ -96,20 +96,26 @@ pub(super) enum MavenReload {
 
 fn maven_page() -> SettingsPage {
     macro_rules! option {
-        ($field:ident, $title:literal, $description:literal) => {
+        ($field:ident, $title:literal, $files:expr) => {
             SettingsPageItem::SettingItem(SettingItem {
                 title: $title,
-                description: $description,
+                description: "",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some(concat!("maven.", stringify!($field))),
-                    pick: |settings| settings.maven.as_ref()?.$field.as_ref(),
+                    pick: |settings| settings.project.maven.as_ref()?.$field.as_ref(),
                     write: |settings, value, _| {
-                        settings.maven.get_or_insert_default().$field = value
+                        settings.project.maven.get_or_insert_default().$field = value
                     },
                 }),
-                metadata: None,
-                files: USER,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    should_do_titlecase: Some(false),
+                    display_confirm_button: true,
+                    display_clear_button: true,
+                    ..Default::default()
+                })),
+                files: $files,
             })
         };
     }
@@ -121,14 +127,15 @@ fn maven_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some(concat!("maven.", stringify!($field))),
-                    pick: |settings| settings.maven.as_ref()?.$field.as_ref(),
+                    pick: |settings| settings.project.maven.as_ref()?.$field.as_ref(),
                     write: |settings, value, _| {
-                        settings.maven.get_or_insert_default().$field =
+                        settings.project.maven.get_or_insert_default().$field =
                             value.filter(|text| !text.trim().is_empty())
                     },
                 }),
                 metadata: Some(Box::new(SettingsFieldMetadata {
                     placeholder: Some($placeholder),
+                    allow_unset: true,
                     display_confirm_button: true,
                     display_clear_button: true,
                     treat_missing_text_as_empty: true,
@@ -141,6 +148,23 @@ fn maven_page() -> SettingsPage {
     SettingsPage {
         title: "Maven",
         items: Box::new([
+            SettingsPageItem::SectionHeader("Maven environment"),
+            path!(home, "Maven home", "PATH"),
+            path!(settings, "User settings file", "~/.m2/settings.xml"),
+            path!(local_repository, "Local repository", "~/.m2/repository"),
+            option!(use_maven_config, "Use .mvn/maven.config", USER),
+            SettingsPageItem::SectionHeader("Advanced Maven paths"),
+            path!(
+                global_settings,
+                "Global settings file",
+                "${maven.home}/conf/settings.xml"
+            ),
+            path!(toolchains, "User toolchains file", "~/.m2/toolchains.xml"),
+            path!(
+                global_toolchains,
+                "Global toolchains file",
+                "${maven.home}/conf/toolchains.xml"
+            ),
             SettingsPageItem::SectionHeader("Maven sync"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Reload Maven projects",
@@ -149,7 +173,7 @@ fn maven_page() -> SettingsPage {
                     organization_override: None,
                     json_path: Some("maven.auto_import"),
                     pick: |settings| {
-                        let maven = settings.maven.as_ref()?;
+                        let maven = settings.project.maven.as_ref()?;
                         let auto = maven.auto_import;
                         let external = maven.auto_reload_external;
                         if auto.is_none() && external.is_none() {
@@ -164,7 +188,7 @@ fn maven_page() -> SettingsPage {
                         })
                     },
                     write: |settings, mode, _| {
-                        let maven = settings.maven.get_or_insert_default();
+                        let maven = settings.project.maven.get_or_insert_default();
                         maven.auto_import = mode.map(|mode| mode == MavenReload::All);
                         maven.auto_reload_external = mode.map(|mode| mode == MavenReload::External);
                     },
@@ -175,39 +199,38 @@ fn maven_page() -> SettingsPage {
                 })),
                 files: USER,
             }),
-            option!(
-                offline,
-                "Work offline",
-                "Use only artifacts in the local Maven repository."
-            ),
-            option!(
-                use_wrapper,
-                "Use Maven Wrapper",
-                "Prefer the project’s mvnw or mvnw.cmd over Maven home."
-            ),
-            path!(home, "Maven home", "PATH"),
-            path!(local_repository, "Local repository", "~/.m2/repository"),
-            SettingsPageItem::SectionHeader("Maven configuration files"),
-            path!(settings, "User settings file", "~/.m2/settings.xml"),
-            path!(
-                global_settings,
-                "Global settings file",
-                "${maven.home}/conf/settings.xml"
-            ),
-            path!(toolchains, "User toolchains file", "~/.m2/toolchains.xml"),
-            path!(
-                global_toolchains,
-                "Global toolchains file",
-                "${maven.home}/conf/toolchains.xml"
-            ),
-            SettingsPageItem::SectionHeader("Importing and running"),
+            option!(offline, "Work offline", USER),
+            SettingsPageItem::SectionHeader("Build"),
+            option!(recursive, "Run goals recursively", USER | PROJECT),
+            option!(print_errors, "Print exception stack traces", USER | PROJECT),
+            option!(update_snapshots, "Always update snapshots", USER | PROJECT),
+            option!(output_level, "Maven output level", USER | PROJECT),
+            option!(checksum_policy, "Checksum policy", USER | PROJECT),
+            option!(failure_mode, "Multi-module failure policy", USER | PROJECT),
+            option!(threads, "Build threads (-T)", USER | PROJECT),
+            SettingsPageItem::SectionHeader("Maven import"),
             path!(importer_java_home, "Maven importer JDK", "JAVA_HOME"),
-            path!(runner_java_home, "Maven runner JDK", "JAVA_HOME"),
+            option!(download_sources, "Download sources on import", USER),
+            option!(download_documentation, "Download Javadoc on import", USER),
             option!(
-                skip_tests,
-                "Skip tests",
-                "Pass -DskipTests to Maven goals. Explicit Java test runs are unaffected."
+                download_annotations,
+                "Download external annotations on import",
+                USER
             ),
+            SettingsPageItem::SectionHeader("Maven runner"),
+            path!(runner_java_home, "Maven runner JDK", "JAVA_HOME"),
+            option!(skip_tests, "Skip tests", USER | PROJECT),
+            SettingsPageItem::SectionHeader("Maven test runs"),
+            option!(test_reruns, "Retry failed tests (0–10)", USER | PROJECT),
+            option!(
+                trim_test_stack_trace,
+                "Trim test stack traces",
+                USER | PROJECT
+            ),
+            SettingsPageItem::SectionHeader("Maven projects"),
+            option!(ignored_projects, "Ignored projects", USER),
+            option!(unlinked_projects, "Unlinked projects", USER),
+            option!(installations, "Custom Maven installations", USER),
         ]),
     }
 }
@@ -12477,6 +12500,40 @@ fn write_helix_mode_inner(settings: &mut SettingsContent, value: Option<bool>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn maven_paths_render_without_user_overrides() {
+        let page = maven_page();
+        let mut paths = 0;
+        for item in page.items.iter() {
+            let SettingsPageItem::SettingItem(item) = item else {
+                continue;
+            };
+            if matches!(
+                item.field.json_path(),
+                Some(
+                    "maven.home"
+                        | "maven.settings"
+                        | "maven.global_settings"
+                        | "maven.local_repository"
+                        | "maven.toolchains"
+                        | "maven.global_toolchains"
+                        | "maven.importer_java_home"
+                        | "maven.runner_java_home"
+                )
+            ) {
+                assert!(
+                    item.metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata.allow_unset),
+                    "{:?} shows NO DEFAULT",
+                    item.field.json_path()
+                );
+                paths += 1;
+            }
+        }
+        assert_eq!(paths, 8);
+    }
+
     #[gpui::test]
     fn prompt_enhancer_model_can_be_changed_and_cleared(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
@@ -12591,7 +12648,7 @@ mod tests {
                 })
                 .expect("Maven reload setting");
             let mut content = SettingsContent::default();
-            content.maven.get_or_insert_default().auto_import = Some(false);
+            content.project.maven.get_or_insert_default().auto_import = Some(false);
             assert!((field.pick)(&content) == Some(&MavenReload::Manual));
             for mode in [MavenReload::All, MavenReload::External, MavenReload::Manual] {
                 (field.write)(&mut content, Some(mode), cx);

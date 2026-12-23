@@ -11,7 +11,7 @@ use collections::HashMap;
 use futures::{AsyncRead, AsyncReadExt as _, FutureExt as _};
 use gpui::BackgroundExecutor;
 use regex::Regex;
-use settings::MavenSettingsContent;
+use settings::{MavenChecksums, MavenFailure, MavenOutput, MavenSettingsContent};
 use std::{
     collections::BTreeMap,
     env,
@@ -25,8 +25,8 @@ use std::{
 };
 use util::process::Child;
 
-const MVN: &str = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
-const WRAPPER: &str = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
+pub(super) const MVN: &str = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
+pub(super) const WRAPPER: &str = if cfg!(windows) { "mvnw.cmd" } else { "mvnw" };
 const REPORT_LIMIT: u64 = 64 * 1024 * 1024;
 
 pub(super) enum Operation {
@@ -55,6 +55,7 @@ pub(super) enum Completion {
 }
 
 pub(super) enum Output {
+    Repository(PathBuf),
     Launcher(String),
     Version(String),
     Java(String),
@@ -126,7 +127,7 @@ pub(super) fn configured_path(value: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn local_file(path: &Path, root: &Path) -> Result<()> {
+pub(super) fn local_file(path: &Path, root: &Path) -> Result<()> {
     let actual = path
         .canonicalize()
         .map_err(|_| anyhow!("Maven project file is missing or inaccessible"))?;
@@ -137,7 +138,7 @@ fn local_file(path: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_regular(path: &Path, limit: u64) -> Result<String> {
+pub(super) fn read_regular(path: &Path, limit: u64) -> Result<String> {
     let metadata = path
         .symlink_metadata()
         .map_err(|_| anyhow!("Maven did not produce the expected report"))?;
@@ -230,8 +231,23 @@ fn offline_distribution(
     )
 }
 
+pub(super) fn visible(level: MavenOutput, line: &str) -> bool {
+    let error = line.starts_with("[ERROR]") || line.starts_with("[FATAL]");
+    match level {
+        MavenOutput::Debug => true,
+        MavenOutput::Info => !line.starts_with("[DEBUG]"),
+        MavenOutput::Warn => error || line.starts_with("[WARN"),
+        MavenOutput::Error => error,
+        MavenOutput::Fatal => line.starts_with("[FATAL]"),
+        MavenOutput::Disabled => false,
+    }
+}
+
 impl Request {
-    fn launcher(&self, environment: &HashMap<String, String>) -> Result<(PathBuf, &'static str)> {
+    pub(super) fn launcher(
+        &self,
+        environment: &HashMap<String, String>,
+    ) -> Result<(PathBuf, &'static str)> {
         let root = self
             .worktree
             .canonicalize()
@@ -245,7 +261,7 @@ impl Request {
             "Maven project outside the trusted worktree"
         );
         local_file(&directory.join("pom.xml"), &root)?;
-        if self.config.use_wrapper.unwrap_or(true) {
+        if self.config.use_wrapper.unwrap_or(true) || self.config.require_wrapper == Some(true) {
             for ancestor in directory
                 .ancestors()
                 .take_while(|path| path.starts_with(&root))
@@ -268,22 +284,31 @@ impl Request {
                 return Ok((wrapper, WRAPPER));
             }
         }
+        self.installed_launcher(environment)
+    }
+
+    pub(super) fn installed_launcher(
+        &self,
+        environment: &HashMap<String, String>,
+    ) -> Result<(PathBuf, &'static str)> {
+        ensure!(
+            self.config.require_wrapper != Some(true),
+            "Maven Wrapper is required but missing"
+        );
         let path = if let Some(home) = &self.config.home {
             configured_path(home)?.join("bin").join(MVN)
         } else {
-            let paths = environment
-                .get("PATH")
-                .map(OsString::from)
-                .or_else(|| env::var_os("PATH"));
-            which::which_in(MVN, paths, &directory).map_err(|_| {
-                anyhow!("Maven not found. Configure maven.home or add a Maven Wrapper")
-            })?
+            super::environment::system_launcher(environment, &self.excluded_roots).ok_or_else(
+                || anyhow!("Maven not found. Configure maven.home or add a Maven Wrapper"),
+            )?
         };
         let launcher = path
             .canonicalize()
             .map_err(|_| anyhow!("Maven home has no usable bin/mvn launcher"))?;
         ensure!(
-            launcher.is_file() && !launcher.starts_with(&root),
+            launcher.is_file()
+                && !self.excluded_roots.iter().any(|root| launcher
+                    .starts_with(root.canonicalize().unwrap_or_else(|_| root.clone()))),
             "Choose a Maven installation outside the project"
         );
         Ok((launcher, MVN))
@@ -385,6 +410,73 @@ impl Request {
         }
         if self.offline {
             command.arg("-o");
+        } else if self.config.update_snapshots == Some(true) {
+            command.arg("-U");
+        }
+        if self.config.print_errors == Some(true) {
+            command.arg("-e");
+        }
+        if self.config.output_level == Some(MavenOutput::Debug) {
+            command.arg("-X");
+        }
+        match self.config.checksum_policy.unwrap_or_default() {
+            MavenChecksums::Default => {}
+            MavenChecksums::Strict => {
+                command.arg("-C");
+            }
+            MavenChecksums::Warn => {
+                command.arg("-c");
+            }
+        }
+        if let Operation::Run { module, .. } = &self.operation {
+            if self.config.recursive == Some(false) && module.is_none() {
+                command.arg("-N");
+            }
+            match self.config.failure_mode.unwrap_or_default() {
+                MavenFailure::Default => {}
+                MavenFailure::FailFast => {
+                    command.arg("-ff");
+                }
+                MavenFailure::FailAtEnd => {
+                    command.arg("-fae");
+                }
+                MavenFailure::FailNever => {
+                    command.arg("-fn");
+                }
+            }
+            if let Some(threads) = &self.config.threads {
+                ensure!(
+                    super::environment::valid_threads(threads),
+                    "Invalid Maven thread count. Use 4, 1C or 1.5C"
+                );
+                command.arg(format!("-T{threads}"));
+            }
+        }
+        // Maven's launcher otherwise searches for .mvn above the trusted worktree.
+        let base = super::environment::project_base(&self.directory, &self.worktree)?;
+        let directory = base.join(".mvn");
+        if self.config.use_maven_config == Some(false)
+            && directory.join("maven.config").try_exists()?
+        {
+            ensure!(
+                label == MVN
+                    && !directory.join("jvm.config").exists()
+                    && !directory.join("extensions.xml").exists(),
+                "Cannot isolate maven.config with a Wrapper, jvm.config or extensions.xml. Enable project configuration or select an installed Maven"
+            );
+            let home = Path::new(command.get_program())
+                .parent()
+                .and_then(Path::parent)
+                .context("Invalid Maven launcher")?;
+            ensure!(
+                !home.join(".mvn").try_exists()?
+                    && super::environment::version(home)
+                        .is_some_and(|version| version.starts_with("3.")),
+                "Disabling maven.config requires an installed Apache Maven 3 distribution"
+            );
+            command.env("MAVEN_BASEDIR", home.to_owned());
+        } else {
+            command.env("MAVEN_BASEDIR", base);
         }
         for (flag, path) in [
             ("-gs", &self.config.global_settings),
@@ -425,15 +517,34 @@ impl Request {
     }
 
     pub(super) async fn execute(
-        self,
+        mut self,
         environment: HashMap<String, String>,
         output: &Sender<Output>,
         cancelled: &Receiver<()>,
         executor: &BackgroundExecutor,
     ) -> Result<Completion> {
+        self.apply_project_offline();
         let toolchains = self.toolchains()?;
         let toolchains_path = toolchains.as_ref().map(|file| file.path());
         let (mut command, launcher) = self.command(&environment, toolchains_path)?;
+        if matches!(self.operation, Operation::Import) {
+            let home = (launcher != WRAPPER)
+                .then(|| super::environment::installation_home(Path::new(command.get_program())))
+                .flatten();
+            let mut preview = super::environment::Preview::default();
+            preview.resolve_paths(
+                &self.config,
+                &self.directory,
+                &self.worktree,
+                home.as_deref(),
+            );
+            if let Some(repository) = preview.paths.remove("maven.local_repository") {
+                output
+                    .send(Output::Repository(repository))
+                    .await
+                    .map_err(|_| anyhow!("Maven console closed"))?;
+            }
+        }
         output
             .send(Output::Launcher(launcher.to_owned()))
             .await
@@ -611,6 +722,25 @@ impl Request {
                 Ok(graph) => result.graph = Some(Arc::new(graph)),
                 Err(_) => output.send(Output::Line("[WARNING] Maven verbose dependency paths unavailable. See the resolved tree in Dependencies.".into())).await.map_err(|_| anyhow!("Maven console closed"))?,
             }
+            if !self.offline {
+                for (enabled, classifier) in [
+                    (self.config.download_sources, "sources"),
+                    (self.config.download_documentation, "javadoc"),
+                    (self.config.download_annotations, "annotations"),
+                ] {
+                    if enabled != Some(true) { continue; }
+                    let download = async {
+                        let (mut command, _) = self.command(&environment, toolchains_path)?;
+                        command.arg("org.apache.maven.plugins:maven-dependency-plugin:3.8.1:resolve")
+                            .arg(format!("-Dclassifier={classifier}"));
+                        run(command, output, cancelled, executor, Duration::from_secs(300)).await
+                    };
+                    if let Err(error) = download.await {
+                        if cancelled.is_closed() { return Err(error); }
+                        output.send(Output::Line(format!("[WARNING] Maven {classifier} download failed: {error}"))).await.map_err(|_| anyhow!("Maven console closed"))?;
+                    }
+                }
+            }
             Ok(Completion::Model(Arc::new(result)))
         }
         .await;
@@ -769,6 +899,22 @@ fn console_line(bytes: &[u8]) -> Option<Output> {
     }
     // Arbitrary plugin output and environment dumps can include entire secrets.
     // Keep Maven's diagnostics and progress, never raw properties, URIs or XML.
+    if let Some(debug) = line.strip_prefix("[DEBUG] ") {
+        for message in [
+            "Reading global settings",
+            "Reading user settings",
+            "Reading global toolchains",
+            "Reading user toolchains",
+            "Using local repository",
+            "Resolving plugin prefix",
+            "Resolving artifact",
+        ] {
+            if debug.starts_with(message) {
+                return Some(Output::Line(format!("[DEBUG] {message}")));
+            }
+        }
+        return None;
+    }
     let trusted_prefix = [
         "[INFO]",
         "[WARNING]",
@@ -798,6 +944,11 @@ fn console_line(bytes: &[u8]) -> Option<Output> {
         ));
     }
     if line.starts_with("[ERROR]") || line.starts_with("[FATAL]") {
+        let severity = if line.starts_with("[FATAL]") {
+            "[FATAL]"
+        } else {
+            "[ERROR]"
+        };
         for (pattern, category) in [
             (
                 "Unknown lifecycle phase",
@@ -834,9 +985,12 @@ fn console_line(bytes: &[u8]) -> Option<Output> {
             ("settings.xml", "Check Maven settings.xml"),
         ] {
             if line.contains(pattern) {
-                return Some(Output::Line(format!("[ERROR] {category}")));
+                return Some(Output::Line(format!("{severity} {category}")));
             }
         }
+    }
+    if line.starts_with("[FATAL]") {
+        return Some(Output::Line("[FATAL] Maven reported a fatal error".into()));
     }
     if PRIVATE.is_match(line) {
         let description = if line.contains("401") || line.contains("403") || line.contains("407") {
@@ -977,6 +1131,24 @@ mod tests {
     }
 
     #[test]
+    fn maven_output_levels_keep_debug_values_private() -> Result<()> {
+        let Some(Output::Line(debug)) =
+            console_line(b"[DEBUG] Reading user settings from /private/path")
+        else {
+            bail!("missing settings event");
+        };
+        assert_eq!(debug, "[DEBUG] Reading user settings");
+        assert!(visible(MavenOutput::Debug, &debug));
+        assert!(!visible(MavenOutput::Info, &debug));
+        assert!(console_line(b"[DEBUG] user properties: hidden").is_none());
+        assert!(visible(MavenOutput::Warn, "[WARNING] test"));
+        assert!(!visible(MavenOutput::Error, "[WARNING] test"));
+        assert!(visible(MavenOutput::Fatal, "[FATAL] test"));
+        assert!(!visible(MavenOutput::Disabled, "[FATAL] test"));
+        Ok(())
+    }
+
+    #[test]
     fn console_output_cannot_announce_a_debug_listener() -> Result<()> {
         let lines = b"[INFO] Listening for transport dt_socket at address: 54657\nListening for transport dt_socket at address: 5005\n";
         let (sender, messages) = async_channel::bounded(4);
@@ -1042,6 +1214,86 @@ mod java_runtime_tests {
             profiles: Default::default(),
             operation: Operation::Import,
         }
+    }
+
+    #[test]
+    fn maven_goal_options_are_scoped_and_offline_wins() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let root = base.join("project");
+        let home = base.join("maven");
+        fs::create_dir_all(home.join("bin"))?;
+        fs::create_dir_all(root.join(".mvn"))?;
+        fs::create_dir_all(home.join("lib"))?;
+        fs::write(home.join("lib/maven-core-3.9.12.jar"), [])?;
+        fs::write(home.join("bin").join(MVN), [])?;
+        fs::write(root.join("pom.xml"), "<project/>")?;
+        fs::write(root.join(".mvn/maven.config"), "-X")?;
+        let mut request = request(&root);
+        request.config = MavenSettingsContent {
+            home: Some(home.display().to_string()),
+            recursive: Some(false),
+            print_errors: Some(true),
+            update_snapshots: Some(true),
+            checksum_policy: Some(MavenChecksums::Strict),
+            failure_mode: Some(MavenFailure::FailAtEnd),
+            threads: Some("1.5C".into()),
+            use_maven_config: Some(false),
+            ..Default::default()
+        };
+        let args = |request: &Request| -> Result<Vec<String>> {
+            let (command, _) = request.command(&HashMap::default(), None)?;
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == "MAVEN_BASEDIR" && value == Some(home.as_os_str()))
+            );
+            Ok(command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect())
+        };
+        let import = args(&request)?;
+        assert!(
+            ["-o", "-e", "-C"]
+                .iter()
+                .all(|arg| import.iter().any(|value| value == arg))
+        );
+        assert!(
+            !import
+                .iter()
+                .any(|value| matches!(value.as_str(), "-N" | "-U" | "-fae" | "-T1.5C"))
+        );
+        request.operation = Operation::Run {
+            module: None,
+            goals: vec!["validate".into()],
+        };
+        request.offline = false;
+        let run = args(&request)?;
+        assert!(
+            ["-N", "-U", "-fae", "-T1.5C"]
+                .iter()
+                .all(|arg| run.iter().any(|value| value == arg))
+        );
+        request.config.threads = Some("4 -e".into());
+        assert!(request.command(&HashMap::default(), None).is_err());
+        request.config.threads = None;
+        fs::write(root.join(".mvn/jvm.config"), "-Xmx256m")?;
+        assert!(request.command(&HashMap::default(), None).is_err());
+        request.config.use_maven_config = Some(true);
+        fs::write(root.join(".mvn/maven.config"), "--offline\n")?;
+        request.apply_project_offline();
+        let (command, _) = request.command(&HashMap::default(), None)?;
+        assert!(command.get_args().any(|arg| arg == "-o"));
+        assert!(!command.get_args().any(|arg| arg == "-U"));
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "MAVEN_BASEDIR" && value == Some(root.as_os_str()))
+        );
+        request.config.home = Some(base.join("missing").display().to_string());
+        assert!(request.command(&HashMap::default(), None).is_err());
+        Ok(())
     }
 
     #[test]

@@ -3084,6 +3084,8 @@ fn run_isolated_maven_visual(output: &Path) -> Result<()> {
             std::env::set_var("LUMA_JAVA_DEBUG_VISUAL", &output);
         }
         if let Some(maven) = navigator_home {
+            std::env::set_var("MAVEN_HOME", &maven);
+            std::env::set_var("JAVA_HOME", &importer);
             std::env::set_var("LUMA_MAVEN_NAVIGATOR_HOME", maven);
             ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
         }
@@ -3747,6 +3749,52 @@ fn run_maven_preview(
         keys("enter", cx)?;
         wait(cx, |status| matches!(status, MavenStatus::Succeeded))?;
         capture("11-console", cx)?;
+        let before_drag = cx.capture_screenshot(handle.into())?;
+        let left = gpui::MouseButton::Left;
+        let divider = |x| point(px(x), px(520.));
+        cx.simulate_mouse_down(handle.into(), divider(288.), left, Modifiers::none());
+        for x in [302., 350., 410.] {
+            cx.simulate_mouse_move(handle.into(), divider(x), Some(left), Modifiers::none());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(handle.into(), divider(410.), left, Modifiers::none());
+        capture("11a-resized", cx)?;
+        let after_drag = cx.capture_screenshot(handle.into())?;
+        let scale = before_drag.width() / 1280;
+        anyhow::ensure!(
+            before_drag.get_pixel(360 * scale, 640 * scale)
+                != after_drag.get_pixel(360 * scale, 640 * scale),
+            "Maven build divider did not resize the tree"
+        );
+        let double_click = |position, cx: &mut VisualTestAppContext| {
+            cx.simulate_event(
+                handle.into(),
+                gpui::MouseDownEvent {
+                    button: left,
+                    position,
+                    click_count: 2,
+                    ..Default::default()
+                },
+            );
+            cx.simulate_event(
+                handle.into(),
+                gpui::MouseUpEvent {
+                    button: left,
+                    position,
+                    click_count: 2,
+                    ..Default::default()
+                },
+            );
+            cx.run_until_parked();
+        };
+        double_click(divider(410.), cx);
+        capture("11b-reset", cx)?;
+        let after_reset = cx.capture_screenshot(handle.into())?;
+        anyhow::ensure!(
+            before_drag.get_pixel(360 * scale, 640 * scale)
+                == after_reset.get_pixel(360 * scale, 640 * scale),
+            "Double-click did not restore the Maven build divider"
+        );
         anyhow::ensure!(
             cx.read(
                 |cx| service.read(cx).get(root).is_some_and(|project| project
@@ -3768,25 +3816,7 @@ fn run_maven_preview(
             cx.read(|cx| service.read(cx).running().is_none()),
             "Single click started Maven"
         );
-        cx.simulate_event(
-            handle.into(),
-            gpui::MouseDownEvent {
-                button: gpui::MouseButton::Left,
-                position: validate,
-                click_count: 2,
-                ..Default::default()
-            },
-        );
-        cx.simulate_event(
-            handle.into(),
-            gpui::MouseUpEvent {
-                button: gpui::MouseButton::Left,
-                position: validate,
-                click_count: 2,
-                ..Default::default()
-            },
-        );
-        cx.run_until_parked();
+        double_click(validate, cx);
         anyhow::ensure!(
             cx.read(|cx| service.read(cx).get(root).is_some_and(
                 |project| matches!(&project.status,MavenStatus::Running(goal) if goal=="validate")
@@ -3815,30 +3845,152 @@ fn run_maven_preview(
         capture("13c-pom-maven", cx)?;
         cx.simulate_click(handle.into(), point(px(830.), px(340.)), Modifiers::none());
         cx.run_until_parked();
-        let preferences = open_visual_window(
-            cx,
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(0.), px(0.)),
-                    size: size(px(960.), px(820.)),
-                })),
-                focus: false,
-                show: false,
-                ..Default::default()
-            },
-            move |window, cx| {
-                cx.new(|cx| SettingsWindow::test_with_workspace(Some(handle), window, cx))
-            },
-        )?;
-        focus(cx)?;
-        cx.simulate_click(handle.into(), point(px(1187.), px(53.)), Modifiers::none());
+        let open_preferences = |width,
+                                height,
+                                cx: &mut VisualTestAppContext|
+         -> Result<WindowHandle<SettingsWindow>> {
+            let preferences = open_visual_window(
+                cx,
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| SettingsWindow::test_with_workspace(Some(handle), window, cx))
+                },
+            )?;
+            focus(cx)?;
+            cx.simulate_click(handle.into(), point(px(1187.), px(53.)), Modifiers::none());
+            cx.run_until_parked();
+            cx.update_window(preferences.into(), |_, window, _| window.refresh())?;
+            cx.run_until_parked();
+            Ok(preferences)
+        };
+        let save_preferences = |preferences: WindowHandle<SettingsWindow>,
+                                name: &str,
+                                cx: &mut VisualTestAppContext|
+         -> Result<()> {
+            cx.run_until_parked();
+            cx.update_window(preferences.into(), |_, window, _| window.refresh())?;
+            cx.run_until_parked();
+            let path = output.join(format!("{name}.png"));
+            anyhow::ensure!(!path.is_symlink(), "Unexpected screenshot link");
+            let image = cx.capture_screenshot(preferences.into())?;
+            if name == "20-narrow" {
+                anyhow::ensure!(
+                    image.width() == 626 * image.height() / 710,
+                    "Unexpected narrow viewport"
+                );
+            }
+            image.save(path)?;
+            Ok(())
+        };
+        let preferences = open_preferences(960., 820., cx)?;
+        let capture_settings =
+            |name: &str, cx: &mut VisualTestAppContext| save_preferences(preferences, name, cx);
+        capture_settings("14-settings", cx)?;
+        settings
+            .as_object_mut()
+            .context("Expected visual settings")?
+            .remove("maven");
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.set_user_settings(&settings.to_string(), cx).result()
+        })?;
+        capture_settings("15-automatic", cx)?;
+        preferences.update(cx, |settings, _, _| {
+            anyhow::ensure!(
+                settings.test_maven_home() == std::env::var_os("MAVEN_HOME").map(PathBuf::from),
+                "Automatic Maven detection failed"
+            );
+            Ok::<_, anyhow::Error>(())
+        })??;
+        cx.simulate_click(
+            preferences.into(),
+            point(px(806.), px(154.)),
+            Modifiers::none(),
+        );
+        capture_settings("16-installations", cx)?;
+        let controls = |cx: &mut VisualTestAppContext| {
+            preferences.update(cx, |settings, _, _| settings.test_maven_controls())
+        };
+        anyhow::ensure!(controls(cx)?.0, "Maven installation picker did not open");
+        // PopoverMenu defers focus for two frames; offscreen windows have no display link.
+        for _ in 0..2 {
+            cx.update_window(preferences.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })?;
+            cx.run_until_parked();
+        }
+        cx.dispatch_action(preferences.into(), menu::SelectNext);
+        capture_settings("16a-keyboard", cx)?;
+        cx.dispatch_action(preferences.into(), menu::SelectNext);
+        cx.dispatch_action(preferences.into(), menu::SelectNext);
+        capture_settings("16b-home-detail", cx)?;
+        cx.dispatch_action(preferences.into(), menu::Cancel);
         cx.run_until_parked();
-        cx.update_window(preferences.into(), |_, window, _| window.refresh())?;
+        anyhow::ensure!(
+            !controls(cx)?.0,
+            "Maven installation picker did not dismiss"
+        );
+        cx.simulate_click(
+            preferences.into(),
+            point(px(330.), px(399.)),
+            Modifiers::none(),
+        );
+        capture_settings("17-advanced", cx)?;
+        anyhow::ensure!(controls(cx)?.1, "Advanced Maven paths did not expand");
+        cx.simulate_click(
+            preferences.into(),
+            point(px(910.), px(220.)),
+            Modifiers::none(),
+        );
+        capture_settings("18-override", cx)?;
+        anyhow::ensure!(
+            controls(cx)?.2,
+            "Maven settings override did not start editing"
+        );
+        cx.simulate_input(preferences.into(), "unsaved");
+        capture_settings("18a-editing", cx)?;
+        cx.dispatch_action(preferences.into(), menu::Cancel);
         cx.run_until_parked();
-        let settings_path = output.join("14-settings.png");
-        anyhow::ensure!(!settings_path.is_symlink(), "Unexpected screenshot link");
-        cx.capture_screenshot(preferences.into())?
-            .save(settings_path)?;
+        anyhow::ensure!(!controls(cx)?.2, "Maven settings edit did not cancel");
+        cx.simulate_click(
+            preferences.into(),
+            point(px(320.), px(35.)),
+            Modifiers::none(),
+        );
+        capture_settings("19-project", cx)?;
+        anyhow::ensure!(
+            preferences.update(cx, |settings, _, _| settings.test_maven_project_scope())?,
+            "Unexpected Maven project scope"
+        );
+        cx.update_window(preferences.into(), |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+        let preferences = open_preferences(626., 710., cx)?;
+        save_preferences(preferences, "20-narrow", cx)?;
+        anyhow::ensure!(
+            preferences
+                .update(cx, |settings, _, _| settings.test_maven_home())?
+                .is_some(),
+            "Missing narrow Maven settings"
+        );
+        for (name, offset) in [("21-import", -625.), ("22-runner", -650.)] {
+            cx.simulate_event(
+                preferences.into(),
+                gpui::ScrollEvent {
+                    position: point(px(444.), px(405.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(offset))),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    ..Default::default()
+                },
+            );
+            save_preferences(preferences, name, cx)?;
+        }
         cx.update_window(preferences.into(), |_, window, _| window.remove_window())?;
         cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
         cx.run_until_parked();

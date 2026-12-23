@@ -19,6 +19,7 @@ pub(super) fn register(
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             issues_only: false,
+            tree_ratio: None,
         }
     });
     workspace.add_panel(panel, window, cx);
@@ -67,7 +68,10 @@ struct BuildPanel {
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
     issues_only: bool,
+    tree_ratio: Option<f32>,
 }
+
+struct BuildDivider;
 
 impl EventEmitter<PanelEvent> for BuildPanel {}
 
@@ -127,7 +131,37 @@ impl Render for BuildPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         let panel = v_flex()
+            .key_context("MavenBuildPanel")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() || !this.focus.is_focused(window) {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "home" => this.scroll.scroll_to_item(0, ScrollStrategy::Top),
+                    "end" => this.scroll.scroll_to_bottom(),
+                    "escape" if this.issues_only => this.issues_only = false,
+                    "escape" => cx.emit(PanelEvent::Close),
+                    "up" => {
+                        this.issues_only = false;
+                        this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    }
+                    "down" => {
+                        if latest(this.store.read(cx)).is_some_and(|root| {
+                            matches!(root.status, MavenStatus::Failed(_))
+                                || root.console.iter().any(|line| {
+                                    matches!(line_color(line), Color::Warning | Color::Error)
+                                })
+                        }) {
+                            this.issues_only = true;
+                            this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .size_full()
             .bg(colors.panel_background);
         let store = self.store.read(cx);
@@ -221,7 +255,8 @@ impl Render for BuildPanel {
                     Color::Accent
                 }))
                 .child(Label::new(label).truncate().size(LabelSize::Small))
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
                     this.issues_only = filter;
                     this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     cx.notify();
@@ -321,15 +356,56 @@ impl Render for BuildPanel {
         )
         .track_scroll(&self.scroll)
         .size_full();
+        let highlight = colors.border_focused;
+        let divider = div()
+            .id("maven-build-divider")
+            .absolute()
+            .right(px(-4.))
+            .top_0()
+            .w(px(8.))
+            .h_full()
+            .block_mouse_except_scroll()
+            .cursor_col_resize()
+            .group("maven-build-divider")
+            .child(
+                div()
+                    .ml(px(3.))
+                    .w(px(2.))
+                    .h_full()
+                    .group_hover("maven-build-divider", |line| line.bg(highlight)),
+            )
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                if event.click_count() == 2 {
+                    this.tree_ratio = None;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .on_drag(BuildDivider, |_, _, _, cx| cx.new(|_| gpui::Empty));
         panel.child(header).child(
             h_flex()
+                .id("maven-build-body")
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .on_drag_move::<BuildDivider>(cx.listener(
+                    |this, event: &gpui::DragMoveEvent<BuildDivider>, _, cx| {
+                        let width = event.bounds.size.width;
+                        if width > px(0.) {
+                            let desired = event.event.position.x - event.bounds.left();
+                            this.tree_ratio = Some((desired / width).clamp(0.12, 0.65));
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop::<BuildDivider>(|_, _, _| {})
                 .child(
                     v_flex()
-                        .w(relative(0.30))
-                        .max_w(px(300.))
+                        .relative()
+                        .w(relative(self.tree_ratio.unwrap_or(0.28)))
+                        .min_w(px(132.))
+                        .when(self.tree_ratio.is_none(), |tree| tree.max_w(px(300.)))
+                        .flex_none()
                         .h_full()
                         .px_1()
                         .py_1()
@@ -344,7 +420,8 @@ impl Render for BuildPanel {
                                 ui::t("Errors and warnings").into(),
                                 true,
                             ))
-                        }),
+                        })
+                        .child(divider),
                 )
                 .child(
                     div()

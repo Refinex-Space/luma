@@ -647,7 +647,13 @@ impl MavenPanel {
         let coordinate = node.coordinate.clone();
         let references = matches!(link, Link::References(_));
         let cached_pom = matches!(link, Link::CachedPom);
-        let cache = if self.store.read(cx).settings().local_repository.is_some() {
+        let cache = if self
+            .store
+            .read(cx)
+            .get(&directory)
+            .is_some_and(|project| project.repository.is_some())
+            || self.store.read(cx).settings().local_repository.is_some()
+        {
             ui::t("Configured cache")
         } else {
             ui::t("Default cache only · Maven settings may differ")
@@ -1068,7 +1074,7 @@ impl MavenPanel {
     ) -> Vec<Detail> {
         let mut rows = Vec::new();
         let store = self.store.read(cx);
-        let cache = if store.settings().local_repository.is_some() {
+        let cache = if project.repository.is_some() || store.settings().local_repository.is_some() {
             ui::t("Configured cache")
         } else {
             ui::t("Default cache only · Maven settings may differ")
