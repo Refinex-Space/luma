@@ -3408,6 +3408,7 @@ fn run_maven_preview(
     if navigator {
         settings["maven"]["home"] = std::env::var("LUMA_MAVEN_NAVIGATOR_HOME")?.into();
         settings["maven"]["use_wrapper"] = false.into();
+        settings["maven"]["auto_reload_external"] = true.into();
         settings["ui_language"] = "zh-CN".into();
         settings["theme"] = if output.ends_with("light") {
             "Luma Light"
@@ -3562,6 +3563,27 @@ fn run_maven_preview(
             cx.run_until_parked();
             Ok(())
         };
+        let right_click = |x, y, cx: &mut VisualTestAppContext| {
+            let position = point(px(x), px(y));
+            cx.simulate_mouse_down(
+                handle.into(),
+                position,
+                gpui::MouseButton::Right,
+                Modifiers::none(),
+            );
+            cx.simulate_mouse_up(
+                handle.into(),
+                position,
+                gpui::MouseButton::Right,
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+        };
+        let hover = |x, y, cx: &mut VisualTestAppContext| {
+            cx.simulate_mouse_move(handle.into(), point(px(x), px(y)), None, Modifiers::none());
+            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(400));
+        };
         cx.update(|cx| service.update(cx, |store, cx| store.sync(root, cx)));
         wait(cx, |status| matches!(status, MavenStatus::Ready))?;
         anyhow::ensure!(
@@ -3578,6 +3600,97 @@ fn run_maven_preview(
             "Expected the isolated inventory reactor with api, services and services/web"
         );
         capture("02-reactor", cx)?;
+        anyhow::ensure!(
+            cx.read(|cx| workspace
+                .read(cx)
+                .bottom_dock()
+                .read(cx)
+                .visible_panel()
+                .is_some_and(|panel| panel.persistent_name() == "MavenBuildPanel")),
+            "Missing Maven build output"
+        );
+        let pom = cx
+            .read(|cx| {
+                workspace
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .find_project_path(root.join("pom.xml"), cx)
+            })
+            .context("Missing root POM")?;
+        let task = cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_path(pom, None, true, window, cx)
+            })
+        })?;
+        cx.background_executor.allow_parking();
+        let item = cx.foreground_executor.block_test(task);
+        cx.background_executor.forbid_parking();
+        let editor = item?
+            .downcast::<editor::Editor>()
+            .context("Expected a POM editor")?;
+        let buffer = cx
+            .read(|cx| editor.read(cx).buffer().read(cx).as_singleton())
+            .context("Missing POM buffer")?;
+        cx.update(|cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "<!-- local edit -->\n")], None, cx)
+            })
+        });
+        capture("02a-reload", cx)?;
+        let revision = cx
+            .read(|cx| service.read(cx).get(root).map(|root| root.revision))
+            .context("Missing Maven revision")?;
+        cx.simulate_click(handle.into(), point(px(908.), px(95.)), Modifiers::none());
+        spring::wait_for(cx, 10, "POM save and reload", |cx| {
+            Ok((!buffer.read(cx).is_dirty()
+                && service.read(cx).get(root).is_some_and(|root| {
+                    root.revision > revision || root.status == MavenStatus::Syncing
+                }))
+            .then_some(()))
+        })?;
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| service
+                .read(cx)
+                .get(root)
+                .is_some_and(|root| root.revision == revision + 1
+                    && root.status == MavenStatus::Ready
+                    && !root.stale)),
+            "Save and reload did not produce exactly one fresh Maven model"
+        );
+        let pom = root.join("pom.xml");
+        let saved = std::fs::read_to_string(&pom)?;
+        let original = saved
+            .strip_prefix("<!-- local edit -->\n")
+            .context("POM change was not saved")?;
+        std::fs::write(&pom, original)?;
+        spring::wait_for(cx, 10, "external POM change", |cx| {
+            Ok(service
+                .read(cx)
+                .get(root)
+                .filter(|root| root.revision > revision + 1 || root.status == MavenStatus::Syncing)
+                .map(|_| ()))
+        })?;
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        capture("02a-external-sync", cx)?;
+        right_click(172., 105., cx);
+        capture("02a-editor-menu", cx)?;
+        hover(244., 286., cx);
+        capture("02a-editor-maven", cx)?;
+        cx.simulate_click(handle.into(), point(px(445.), px(290.)), Modifiers::none());
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).running() == Some(root)),
+            "Editor Maven submenu did not sync the root POM"
+        );
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        right_click(1056., 140., cx);
+        capture("02b-project-menu", cx)?;
+        cx.simulate_click(handle.into(), point(px(112.), px(88.)), Modifiers::none());
+        cx.run_until_parked();
         keys("home right", cx)?;
         capture("03-profiles", cx)?;
         keys("down space", cx)?;
@@ -3593,20 +3706,9 @@ fn run_maven_preview(
         keys("home left down down right", cx)?;
         capture("05-lifecycle", cx)?;
         let validate = point(px(1056.), px(212.));
-        cx.simulate_mouse_down(
-            handle.into(),
-            validate,
-            gpui::MouseButton::Right,
-            Modifiers::none(),
-        );
-        cx.simulate_mouse_up(
-            handle.into(),
-            validate,
-            gpui::MouseButton::Right,
-            Modifiers::none(),
-        );
+        right_click(1056., 212., cx);
         capture("05a-actions", cx)?;
-        cx.simulate_click(handle.into(), point(px(600.), px(440.)), Modifiers::none());
+        cx.simulate_click(handle.into(), point(px(112.), px(88.)), Modifiers::none());
         cx.run_until_parked();
         keys("left down right right right", cx)?;
         capture("06-plugins", cx)?;
@@ -3693,6 +3795,51 @@ fn run_maven_preview(
         );
         wait(cx, |status| matches!(status, MavenStatus::Succeeded))?;
         capture("13-reactor-console", cx)?;
+        let context = handle.update(cx, |_, window, cx| window.to_async(cx))?;
+        cx.background_executor.allow_parking();
+        let files = cx
+            .foreground_executor
+            .block_test(ProjectPanel::load(workspace.downgrade(), context));
+        cx.background_executor.forbid_parking();
+        let files = files?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_panel(files, window, cx);
+                workspace.open_panel::<ProjectPanel>(window, cx);
+            });
+        })?;
+        capture("13a-files", cx)?;
+        right_click(128., 154., cx);
+        capture("13b-pom-menu", cx)?;
+        hover(192., 376., cx);
+        capture("13c-pom-maven", cx)?;
+        cx.simulate_click(handle.into(), point(px(830.), px(340.)), Modifiers::none());
+        cx.run_until_parked();
+        let preferences = open_visual_window(
+            cx,
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(960.), px(820.)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| SettingsWindow::test_with_workspace(Some(handle), window, cx))
+            },
+        )?;
+        focus(cx)?;
+        cx.simulate_click(handle.into(), point(px(1187.), px(53.)), Modifiers::none());
+        cx.run_until_parked();
+        cx.update_window(preferences.into(), |_, window, _| window.refresh())?;
+        cx.run_until_parked();
+        let settings_path = output.join("14-settings.png");
+        anyhow::ensure!(!settings_path.is_symlink(), "Unexpected screenshot link");
+        cx.capture_screenshot(preferences.into())?
+            .save(settings_path)?;
+        cx.update_window(preferences.into(), |_, window, _| window.remove_window())?;
         cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
         cx.run_until_parked();
         return Ok(());

@@ -966,6 +966,7 @@ ToggleFilterMenu	切换筛选菜单
 ToggleFilters	切换筛选条件
 ToggleDevTools	切换开发者工具
 ToggleFocus	切换焦点
+ToggleBuildPanel	切换构建面板
 ToggleFocusNav	切换导航焦点
 ToggleFold	切换折叠
 ToggleFoldAll	切换全部折叠

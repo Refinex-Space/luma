@@ -20,6 +20,30 @@ use zed_actions::preview::{
     markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
 };
 
+pub struct MavenMenu(
+    pub fn(ui::ContextMenu, &std::path::Path, &mut Window, &mut gpui::App) -> ui::ContextMenu,
+);
+
+impl gpui::Global for MavenMenu {}
+
+impl MavenMenu {
+    pub fn append(
+        menu: ui::ContextMenu,
+        pom: std::path::PathBuf,
+        cx: &gpui::App,
+    ) -> ui::ContextMenu {
+        let Some(&Self(build)) = cx.try_global::<Self>() else {
+            return menu;
+        };
+        menu.submenu_with_colored_icon(
+            "Maven",
+            ui::IconName::Maven,
+            ui::Color::Accent,
+            move |menu, window, cx| build(menu, &pom, window, cx),
+        )
+    }
+}
+
 #[derive(Debug)]
 pub enum MenuPosition {
     /// When the editor is scrolled, the context menu stays on the exact
@@ -464,6 +488,20 @@ impl Editor {
                 Box::new(FindAllReferences::default()),
                 false,
             );
+            if rendered.is_none()
+                && !read_only
+                && let Some(file) = singleton.as_ref().and_then(|buffer| buffer.read(cx).file())
+                && file.file_name(cx) == "pom.xml"
+                && file.is_local()
+                && !file.is_private()
+                && let Some(project) = self.project().map(|project| project.read(cx))
+                && project.is_local()
+                && !project.is_shared()
+                && let Some(path) =
+                    project.absolute_path(&project::ProjectPath::from_file(file.as_ref(), cx), cx)
+            {
+                menu = MavenMenu::append(menu, path, cx);
+            }
             if gradle_file {
                 menu = action(
                     menu,

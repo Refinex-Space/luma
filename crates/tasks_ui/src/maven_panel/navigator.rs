@@ -44,6 +44,7 @@ struct Node {
 pub(super) struct Navigator {
     expanded: BTreeSet<Key>,
     known: BTreeSet<PathBuf>,
+    pub(super) ignored: Option<Vec<PathBuf>>,
     visible: Vec<Node>,
     cursor: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -416,6 +417,7 @@ impl Navigator {
     }
 
     pub(super) fn rebuild(&mut self, store: &MavenStore) {
+        self.ignored.clone_from(&store.settings().ignored_projects);
         let old = self
             .cursor
             .and_then(|index| self.visible.get(index))
@@ -430,6 +432,30 @@ impl Navigator {
             .retain(|key| store.get(&key.0.directory).is_some());
         let many = store.roots().nth(1).is_some();
         for project in store.roots() {
+            if store.excluded(&project.directory) {
+                let target = Target {
+                    directory: project.directory.clone(),
+                    module: None,
+                };
+                self.add(
+                    &target,
+                    Kind::Project,
+                    0,
+                    format!(
+                        "{} · {}",
+                        project
+                            .directory
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy(),
+                        ui::t("Ignored project")
+                    ),
+                    project.directory.display().to_string(),
+                    IconName::EyeOff,
+                    false,
+                );
+                continue;
+            }
             self.reactor(
                 &project.directory,
                 project.model.as_deref(),
@@ -518,7 +544,7 @@ impl MavenPanel {
                 .current(cx)
                 .is_some_and(|project| !project.stale && project.model.is_some());
             match kind {
-                Kind::Import => self.sync(cx),
+                Kind::Import => self.sync(window, cx),
                 Kind::Goal(goal) if fresh => {
                     self.navigator.input = true;
                     if let Some(goals) = &self.goals {
@@ -750,53 +776,135 @@ impl MavenPanel {
                         return None;
                     }
                     let key = context_key.clone();
-                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                        let act = |view: Option<View>| {
-                            let panel = panel.clone();
-                            let key = key.clone();
-                            move |window: &mut Window, cx: &mut App| {
-                                panel.update(cx, |this, cx| {
-                                    if this.busy(cx) || !this.tree_current(index, &key, cx) {
-                                        return;
-                                    }
-                                    this.select_tree_target(&key.0, window, cx);
-                                    this.navigator.cursor = Some(index);
-                                    if let Some(view) = view {
-                                        this.show(view, cx);
-                                    } else {
-                                        this.open_pom(window, cx);
-                                    }
-                                })
+                    Some(ContextMenu::build(
+                        window,
+                        cx,
+                        move |mut menu, window, cx| {
+                            if matches!(key.1, Kind::Profiles) {
+                                let store = panel.read(cx).store.clone();
+                                let directory = key.0.directory;
+                                let disabled = store
+                                    .read(cx)
+                                    .get(&directory)
+                                    .is_none_or(|project| project.profiles.is_empty());
+                                return menu.item(
+                                    ui::ContextMenuEntry::new(ui::t("Reset Maven profiles"))
+                                        .icon(IconName::RotateCcw)
+                                        .disabled(disabled)
+                                        .handler(move |_, cx| {
+                                            store.update(cx, |store, cx| {
+                                                store.reset_profiles(&directory, cx)
+                                            });
+                                        }),
+                                );
                             }
-                        };
-                        if let Kind::Goal(goal) = &key.1 {
-                            let panel = panel.clone();
-                            let run_key = key.clone();
-                            menu = menu
-                                .entry(
-                                    format!("{} {goal}", ui::t("Run")),
-                                    None,
-                                    move |window, cx| {
-                                        panel.update(cx, |this, cx| {
-                                            this.tree_click(index, &run_key, true, window, cx)
-                                        });
-                                    },
+                            if matches!(key.1, Kind::Project) {
+                                let target = &key.0;
+                                let store = panel.read(cx).store.read(cx);
+                                let directory = match &target.module {
+                                    None => Some(target.directory.as_path()),
+                                    Some(module) => store
+                                        .get(&target.directory)
+                                        .and_then(|root| root.model.as_ref())
+                                        .and_then(|model| {
+                                            model
+                                                .modules
+                                                .iter()
+                                                .find(|entry| module_id(entry) == *module)
+                                        })
+                                        .and_then(MavenModule::directory)
+                                        .filter(|path| path.starts_with(&target.directory)),
+                                };
+                                if let Some(directory) = directory {
+                                    let pom = directory.join("pom.xml");
+                                    let ignored = store.excluded(directory);
+                                    menu = menu_actions::pom_menu(menu, &pom, window, cx);
+                                    if ignored {
+                                        return menu;
+                                    }
+                                    menu = menu.separator();
+                                }
+                            }
+                            let act = |view: Option<View>| {
+                                let panel = panel.clone();
+                                let key = key.clone();
+                                move |window: &mut Window, cx: &mut App| {
+                                    panel.update(cx, |this, cx| {
+                                        if this.busy(cx) || !this.tree_current(index, &key, cx) {
+                                            return;
+                                        }
+                                        this.select_tree_target(&key.0, window, cx);
+                                        this.navigator.cursor = Some(index);
+                                        if let Some(view) = view {
+                                            this.show(view, cx);
+                                        } else {
+                                            this.open_pom(window, cx);
+                                        }
+                                    })
+                                }
+                            };
+                            if let Kind::Dependency(path) = &key.1 {
+                                let store = &panel.read(cx).store;
+                                let disabled = store
+                                    .read(cx)
+                                    .get(&key.0.directory)
+                                    .is_none_or(|root| root.stale || root.offline);
+                                menu = menu_actions::downloads(
+                                    menu,
+                                    store,
+                                    &key.0.directory,
+                                    key.0.module.clone(),
+                                    path.last().map(String::as_str),
+                                    disabled,
                                 )
                                 .separator();
-                        }
-                        menu.entry(ui::t("Open Maven POM"), None, act(None))
-                            .entry(
-                                View::EffectivePom.label(),
-                                None,
-                                act(Some(View::EffectivePom)),
-                            )
-                            .entry(
-                                View::Dependencies.label(),
-                                None,
-                                act(Some(View::Dependencies)),
-                            )
-                            .entry(View::Analyzer.label(), None, act(Some(View::Analyzer)))
-                    }))
+                            }
+                            if matches!(key.1, Kind::Profile(_)) {
+                                let panel = panel.clone();
+                                let profile = key.clone();
+                                menu = menu
+                                    .entry(
+                                        ui::t("Toggle Maven profile"),
+                                        None,
+                                        move |window, cx| {
+                                            panel.update(cx, |this, cx| {
+                                                this.tree_click(index, &profile, true, window, cx)
+                                            });
+                                        },
+                                    )
+                                    .separator();
+                            }
+                            if let Kind::Goal(goal) = &key.1 {
+                                let panel = panel.clone();
+                                let run_key = key.clone();
+                                menu = menu
+                                    .entry(
+                                        format!("{} {goal}", ui::t("Run")),
+                                        None,
+                                        move |window, cx| {
+                                            panel.update(cx, |this, cx| {
+                                                this.tree_click(index, &run_key, true, window, cx)
+                                            });
+                                        },
+                                    )
+                                    .separator();
+                            }
+                            menu.entry(ui::t("Open Maven POM"), None, act(None))
+                                .when(!matches!(key.1, Kind::Project), |menu| {
+                                    menu.entry(
+                                        View::EffectivePom.label(),
+                                        None,
+                                        act(Some(View::EffectivePom)),
+                                    )
+                                })
+                                .entry(
+                                    View::Dependencies.label(),
+                                    None,
+                                    act(Some(View::Dependencies)),
+                                )
+                                .entry(View::Analyzer.label(), None, act(Some(View::Analyzer)))
+                        },
+                    ))
                 })
                 .into_any_element(),
         )
@@ -844,9 +952,16 @@ impl MavenPanel {
     pub(super) fn tree_view(&self, cx: &Context<Self>) -> Div {
         let border = cx.theme().colors().border_variant;
         let current = self.current(cx);
+        let selected_goal = self.navigator.cursor.and_then(|index| {
+            let key = &self.navigator.visible.get(index)?.key;
+            matches!(key.1, Kind::Goal(_)).then(|| (index, key.clone()))
+        });
         let busy = self.busy(cx);
         let enabled = self.can_execute(cx);
         let offline = current.is_some_and(|project| project.offline);
+        let ignored =
+            current.is_some_and(|project| self.store.read(cx).excluded(&project.directory));
+        let skip_tests = self.store.read(cx).settings().skip_tests.unwrap_or(false);
         let restricted = current.is_some_and(|project| project.status == MavenStatus::Restricted);
         let icon = |id: &'static str, icon, label: &'static str| {
             IconButton::new(id, icon)
@@ -874,6 +989,23 @@ impl MavenPanel {
                     .flex_1(),
             )
             .child(
+                icon(
+                    "maven-tree-lifecycle",
+                    IconName::ListTodo,
+                    View::Lifecycle.label(),
+                )
+                .disabled(!enabled)
+                .on_click(cx.listener(|this, _, _, cx| this.show(View::Lifecycle, cx))),
+            )
+            .child(
+                icon(
+                    "maven-tree-settings",
+                    IconName::Settings,
+                    ui::t("Maven settings"),
+                )
+                .on_click(|_, window, cx| open_settings(window, cx)),
+            )
+            .child(
                 PopoverMenu::new("maven-tree-menu")
                     .trigger_with_tooltip(
                         IconButton::new("maven-tree-views", IconName::Ellipsis)
@@ -885,7 +1017,21 @@ impl MavenPanel {
                     .anchor(gpui::Anchor::TopRight)
                     .menu(move |window, cx| {
                         let panel = panel.upgrade()?;
-                        Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                        Some(ContextMenu::build(window, cx, |mut menu, window, cx| {
+                            let open = panel.clone();
+                            menu = menu_actions::project_links(menu, panel.read(cx), window, cx);
+                            menu = menu
+                                .item(
+                                    ui::ContextMenuEntry::new(ui::t("Open Maven POM"))
+                                        .icon(IconName::FileCode)
+                                        .disabled(panel.read(cx).current(cx).is_none_or(
+                                            |project| project.status == MavenStatus::Restricted,
+                                        ))
+                                        .handler(move |window, cx| {
+                                            open.update(cx, |this, cx| this.open_pom(window, cx))
+                                        }),
+                                )
+                                .separator();
                             for view in View::TABS {
                                 let panel = panel.clone();
                                 menu = menu.item(
@@ -925,7 +1071,112 @@ impl MavenPanel {
                     ui::t("Sync Maven projects"),
                 )
                 .disabled(!enabled)
-                .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.sync(window, cx))),
+            )
+            .child(
+                PopoverMenu::new("maven-sync-options")
+                    .trigger_with_tooltip(
+                        icon(
+                            "maven-sync-choose",
+                            IconName::ChevronDown,
+                            ui::t("Sync options"),
+                        )
+                        .icon_size(IconSize::XSmall)
+                        .disabled(busy),
+                        Tooltip::text(ui::t("Sync options")),
+                    )
+                    .menu({
+                        let store = self.store.clone();
+                        move |window, cx| {
+                            let changed = store.clone();
+                            let all = store.clone();
+                            Some(ContextMenu::build(window, cx, |menu, _, _| {
+                                menu.entry(
+                                    ui::t("Sync changed Maven projects"),
+                                    None,
+                                    move |_, cx| {
+                                        changed.update(cx, |store, cx| store.sync_all(true, cx))
+                                    },
+                                )
+                                .entry(ui::t("Reload all Maven projects"), None, move |_, cx| {
+                                    all.update(cx, |store, cx| store.sync_all(false, cx))
+                                })
+                                .separator()
+                                .entry(
+                                    ui::t("Maven settings"),
+                                    None,
+                                    open_settings,
+                                )
+                            }))
+                        }
+                    }),
+            )
+            .child(
+                icon(
+                    "maven-generate",
+                    IconName::MavenLifecycle,
+                    ui::t("Generate sources and update folders"),
+                )
+                .disabled(!enabled || current.is_some_and(|project| project.stale))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(directory) = &this.directory {
+                        this.store.update(cx, |store, cx| {
+                            store.run_action(
+                                directory,
+                                this.module.clone(),
+                                project::maven::MavenAction::GenerateSources,
+                                cx,
+                            )
+                        });
+                    }
+                })),
+            )
+            .child(
+                PopoverMenu::new("maven-download-menu")
+                    .trigger_with_tooltip(
+                        icon(
+                            "maven-download",
+                            IconName::Download,
+                            ui::t("Download sources and documentation"),
+                        )
+                        .disabled(
+                            !enabled || offline || current.is_some_and(|project| project.stale),
+                        ),
+                        Tooltip::text(ui::t("Download sources and documentation")),
+                    )
+                    .menu({
+                        let owner = cx.weak_entity();
+                        move |window, cx| {
+                            let panel = owner.upgrade()?;
+                            let panel = panel.read(cx);
+                            let directory = panel.directory.clone()?;
+                            let store = panel.store.clone();
+                            let module = panel.module.clone();
+                            Some(ContextMenu::build(window, cx, |menu, _, _| {
+                                menu_actions::downloads(
+                                    menu, &store, &directory, module, None, false,
+                                )
+                            }))
+                        }
+                    }),
+            )
+            .child(separator())
+            .child(
+                icon(
+                    "maven-tree-run",
+                    IconName::PlayOutlined,
+                    ui::t("Run selected Maven goal"),
+                )
+                .disabled(
+                    !enabled
+                        || current.is_some_and(|project| project.stale)
+                        || selected_goal.is_none(),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some((index, key)) = &selected_goal {
+                        this.tree_click(*index, key, true, window, cx);
+                    }
+                })),
             )
             .child(
                 icon(
@@ -945,13 +1196,21 @@ impl MavenPanel {
                 })),
             )
             .child(
-                icon(
-                    "maven-tree-pom",
-                    IconName::FileCode,
-                    ui::t("Open Maven POM"),
-                )
-                .disabled(current.is_none() || restricted)
-                .on_click(cx.listener(|this, _, window, cx| this.open_pom(window, cx))),
+                icon("maven-skip-tests", IconName::Slash, ui::t("Skip tests"))
+                    .toggle_state(skip_tests)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(app) = this.app_state.upgrade() {
+                            settings::update_settings_file(
+                                app.fs.clone(),
+                                cx,
+                                move |settings, _| {
+                                    settings.maven.get_or_insert_default().skip_tests =
+                                        Some(!skip_tests);
+                                },
+                            );
+                        }
+                    })),
             )
             .child(separator())
             .child(
@@ -976,30 +1235,12 @@ impl MavenPanel {
             )
             .child(
                 icon(
-                    "maven-tree-lifecycle",
-                    IconName::ListTodo,
-                    View::Lifecycle.label(),
-                )
-                .disabled(!enabled)
-                .on_click(cx.listener(|this, _, _, cx| this.show(View::Lifecycle, cx))),
-            )
-            .child(
-                icon(
                     "maven-tree-analyzer",
                     IconName::GitGraph,
                     View::Analyzer.label(),
                 )
                 .disabled(current.is_none_or(|project| project.stale || project.model.is_none()))
                 .on_click(cx.listener(|this, _, _, cx| this.show(View::Analyzer, cx))),
-            )
-            .child(
-                icon(
-                    "maven-tree-console",
-                    IconName::FileTextOutlined,
-                    View::Console.label(),
-                )
-                .disabled(current.is_none() || restricted)
-                .on_click(cx.listener(|this, _, _, cx| this.show(View::Console, cx))),
             )
             .child(separator())
             .child(
@@ -1054,16 +1295,6 @@ impl MavenPanel {
                     window.focus(&this.focus, cx);
                     cx.notify();
                 })),
-            )
-            .child(
-                icon(
-                    "maven-tree-settings",
-                    IconName::Settings,
-                    ui::t("Open user settings"),
-                )
-                .on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(zed_actions::OpenSettingsFile), cx)
-                }),
             );
         let body = uniform_list(
             "maven-navigation",
@@ -1096,7 +1327,7 @@ impl MavenPanel {
             .when_some(current, |panel, project| {
                 panel
                     .when(
-                        !busy && (project.model.is_none() || project.stale),
+                        !busy && !ignored && (project.model.is_none() || project.stale),
                         |panel| {
                             if restricted {
                                 panel.child(
@@ -1126,7 +1357,11 @@ impl MavenPanel {
                                         )
                                         .disabled(!enabled)
                                         .tab_index(0_isize)
-                                        .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.sync(window, cx)
+                                            }),
+                                        ),
                                     ),
                                 )
                             }

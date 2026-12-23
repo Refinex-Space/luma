@@ -1817,6 +1817,14 @@
   //
   // Default: true
   "lsp_document_links": true,
+  // Maven is configured in user settings. Only external changes reload imported projects by default.
+  "maven": {
+    "auto_import": false,
+    "auto_reload_external": true,
+    "use_wrapper": true,
+    "offline": false,
+    "skip_tests": false,
+  },
   // Offline Code Quality analysis for trusted local workspaces.
   "code_quality": {
     "enabled": true,

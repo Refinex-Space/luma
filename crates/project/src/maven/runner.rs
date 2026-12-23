@@ -495,6 +495,9 @@ impl Request {
             return Ok(Completion::Tests(reports.finish(status)));
         }
         if let Operation::Run { module, goals } = &self.operation {
+            if self.config.skip_tests == Some(true) {
+                command.arg("-DskipTests");
+            }
             if let Some(module) = module {
                 ensure!(
                     module.split(':').count() == 2 && module.split(':').all(identifier),

@@ -213,6 +213,7 @@ pub enum IconName {
     LockOff,
     MagnifyingGlass,
     Maven,
+    MavenBuild,
     MavenLibrary,
     MavenLifecycle,
     MavenPhase,

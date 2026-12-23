@@ -5942,6 +5942,53 @@ Effective POM	有效 POM
 Lifecycle	生命周期
 Dependencies	依赖
 Maven Console	Maven 控制台
+Maven	Maven
+Maven settings	Maven 设置
+Maven sync	Maven 同步
+Reload Maven projects	重新加载 Maven 项目
+External changes reload imported projects. All changes also imports trusted projects and runs Maven on save.	「仅外部更改」会重新加载已导入的项目。「所有更改」还会导入受信任的项目，并在保存时运行 Maven。
+External changes	仅外部更改
+All changes	所有更改
+Manual	手动
+Work offline	离线工作
+Use only artifacts in the local Maven repository.	仅使用 Maven 本地仓库中的构件。
+Use Maven Wrapper	使用 Maven Wrapper
+Prefer the project’s mvnw or mvnw.cmd over Maven home.	优先使用项目中的 mvnw 或 mvnw.cmd。
+Maven home	Maven 安装目录
+Maven configuration files	Maven 配置文件
+User settings file	用户设置文件
+Global settings file	全局设置文件
+User toolchains file	用户工具链文件
+Global toolchains file	全局工具链文件
+Importing and running	导入与运行
+Skip tests	跳过测试
+Pass -DskipTests to Maven goals. Explicit Java test runs are unaffected.	为 Maven 目标添加 -DskipTests，不影响单独运行的 Java 测试。
+Maven build	Maven 构建
+Build	构建
+Sync	同步
+Sync finished	同步完成
+Sync failed	同步失败
+Build failed	构建失败
+Errors and warnings	错误和警告
+Save and load Maven changes	保存并加载 Maven 更改
+Load Maven changes	加载 Maven 更改
+Resolve the POM conflict before syncing	请先解决 POM 文件冲突，再同步
+Download sources	下载源代码
+Download documentation	下载文档
+Download sources and documentation	下载源代码和文档
+Link Maven project	链接 Maven 项目
+Unlink Maven project	取消链接 Maven 项目
+Ignore project	忽略项目
+Ignored project	已忽略的项目
+Unignore project	取消忽略项目
+Sync project	同步项目
+Sync options	同步选项
+Sync changed Maven projects	同步有更改的 Maven 项目
+Reload all Maven projects	重新加载所有 Maven 项目
+Generate sources and update folders	生成源代码并更新文件夹
+Open or create settings.xml	打开或创建 settings.xml
+Open or create toolchains.xml	打开或创建 toolchains.xml
+Show effective POM	显示有效的 POM
 Optional	可选
 Version source	版本来源
 Exclusion	已排除
@@ -7000,6 +7047,9 @@ No repositories reported	未报告仓库
 Show Maven projects	显示 Maven 项目树
 Open Maven POM	打开项目 POM
 Run Maven goal	运行 Maven 目标
+Run selected Maven goal	运行选中的 Maven 目标
+Toggle Maven profile	切换 Maven 配置
+Reset Maven profiles	重置 Maven 配置文件的激活状态
 Maven tree	项目与模块
 Expand projects	展开项目
 Sync before running a goal	请先同步 Maven 项目再运行目标

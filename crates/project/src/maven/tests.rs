@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn maven_dependency_download_limits_filters_to_one_coordinate() -> anyhow::Result<()> {
+    let download = |dependency| {
+        MavenAction::Download {
+            sources: true,
+            documentation: true,
+            dependency: Some(dependency),
+        }
+        .goals()
+    };
+    assert_eq!(
+        download("org.example:inventory:jar:1")?,
+        [
+            "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:sources",
+            "org.apache.maven.plugins:maven-dependency-plugin:3.8.1:resolve",
+            "-Dclassifier=javadoc",
+            "-DincludeGroupIds=org.example",
+            "-DincludeArtifactIds=inventory",
+        ]
+    );
+    for invalid in ["org.example:a,b:1", "org.example:-Dexec:1", "a", "*:b:1"] {
+        assert!(download(invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn maven_goals_never_become_cli_options() {
     assert!(
         runner::goals(
@@ -26,7 +52,7 @@ fn maven_goals_never_become_cli_options() {
 
 use crate::trusted_worktrees;
 use futures::StreamExt as _;
-use gpui::TestAppContext;
+use gpui::{BorrowAppContext as _, TestAppContext};
 use serde_json::json;
 use settings::SettingsStore;
 
@@ -72,6 +98,156 @@ fn trust(project: &Entity<Project>, cx: &mut TestAppContext) {
             collections::HashSet::from_iter([PathTrust::Worktree(tree)]),
             cx,
         )
+    });
+    advance(cx);
+}
+
+#[gpui::test]
+async fn maven_editor_save_waits_for_explicit_reload(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/example"));
+    let (project, store, _) = workspace(root, json!({}), cx).await;
+    trust(&project, cx);
+    let path = project
+        .read_with(cx, |project, cx| {
+            project.find_project_path(root.join("pom.xml"), cx)
+        })
+        .expect("pom");
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(path, cx))
+        .await
+        .expect("open pom");
+    store.update(cx, |store, _| {
+        let reactor = store.roots.get_mut(root).expect("root");
+        reactor.model = Some(Arc::new(MavenModel {
+            modules: Vec::new(),
+            profiles: Vec::new(),
+            graph: None,
+        }));
+        reactor.status = MavenStatus::Ready;
+    });
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "<project/>")], None, cx)
+    });
+    project
+        .update(cx, |project, cx| project.save_buffer(buffer, cx))
+        .await
+        .expect("save");
+    advance(cx);
+    store.read_with(cx, |store, _| {
+        let root = store.get(root).expect("reactor");
+        assert!(root.stale);
+        assert!(root.build.is_none());
+        assert!(!store.should_import(&root.directory));
+    });
+}
+
+#[gpui::test]
+async fn maven_sync_all_rechecks_members_and_cancels_pending_roots(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/example"));
+    let (project, store, _) = workspace(root, json!({"auto_import":false}), cx).await;
+    store.update(cx, |store, cx| {
+        store.sync_all(false, cx);
+        assert!(store.running().is_none() && store.queue.is_empty());
+    });
+    trust(&project, cx);
+    store.update(cx, |store, cx| {
+        for reactor in store.roots.values_mut() {
+            reactor.model = Some(Arc::new(MavenModel {
+                modules: Vec::new(),
+                profiles: Vec::new(),
+                graph: None,
+            }));
+            reactor.status = MavenStatus::Ready;
+        }
+        store.sync_all(true, cx);
+        assert!(store.running().is_none());
+        store.members.insert(root.join("library"));
+        store.sync_all(false, cx);
+        assert_eq!(store.running(), Some(root));
+        assert_eq!(
+            store.queue.keys().cloned().collect::<Vec<_>>(),
+            [root.join("application")]
+        );
+        store.cancel(cx);
+        assert!(store.queue.is_empty());
+    });
+    advance(cx);
+    assert!(store.read_with(cx, |store, _| store.running().is_none()));
+}
+
+#[gpui::test]
+async fn maven_selective_reload_and_link_state(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/example"));
+    let (project, store, fs) = workspace(root, json!({"auto_reload_external": true}), cx).await;
+    trust(&project, cx);
+    let pom = root.join("pom.xml");
+    store.update(cx, |store, _| {
+        let reactor = store.roots.get_mut(root).expect("reactor");
+        assert_eq!(reactor.status, MavenStatus::Discovered);
+        reactor.revision = 1;
+        reactor.model = Some(Arc::new(MavenModel {
+            modules: Vec::new(),
+            profiles: Vec::new(),
+            graph: None,
+        }));
+        reactor.status = MavenStatus::Ready;
+        reactor.stale = true;
+        reactor.external_change = true;
+        assert!(store.should_import(root));
+        store.roots.get_mut(root).expect("reactor").external_change = false;
+        assert!(!store.should_import(root));
+        store.config.auto_import = Some(true);
+        assert!(store.should_import(root));
+        store.config.auto_import = None;
+    });
+    fs.insert_file(pom, b"changed externally".to_vec()).await;
+    cx.run_until_parked();
+    store.read_with(cx, |store, _| assert!(store.should_import(root)));
+    for field in ["ignored_projects", "unlinked_projects"] {
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|settings, cx| {
+                settings
+                    .set_user_settings(&json!({"maven":{(field):[root]}}).to_string(), cx)
+                    .result()
+                    .expect("user settings");
+            });
+        });
+        advance(cx);
+        store.update(cx, |store, cx| {
+            assert!(!store.should_import(root));
+            assert_eq!(
+                store.roots().count(),
+                usize::from(field == "ignored_projects")
+            );
+            store.sync(root, cx);
+            assert!(store.running().is_none());
+        });
+    }
+}
+
+#[gpui::test]
+async fn maven_reset_profiles_only_resyncs_the_selected_project(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/example"));
+    let (project, store, _) = workspace(root, json!({"profiles":["dev","!ci"]}), cx).await;
+    store.update(cx, |store, cx| {
+        store.reset_profiles(root, cx);
+        assert_eq!(store.get(root).expect("root").profiles.len(), 2);
+        assert!(store.running().is_none());
+    });
+    trust(&project, cx);
+    store.update(cx, |store, cx| {
+        store.reset_profiles(root, cx);
+        assert!(store.get(root).expect("root").profiles.is_empty());
+        assert_eq!(store.running(), Some(root));
+        assert_eq!(
+            store
+                .get(&root.join("library"))
+                .expect("library")
+                .profiles
+                .len(),
+            2
+        );
+        store.cancel(cx);
     });
     advance(cx);
 }
@@ -574,6 +750,7 @@ async fn maven_identity_and_cancel_survive_delayed_rediscovery(cx: &mut TestAppC
             import: true,
             description: false,
             analyze: false,
+            refresh_after_success: false,
         };
         store.job = Some(job());
         store.cancel(cx);
@@ -666,5 +843,16 @@ async fn reactor_members_use_aggregation_directories_not_build_order(cx: &mut Te
         }));
         store.rebuild_members();
         assert_eq!(store.members, BTreeSet::from([root.join("library")]));
+        let (parent, module) = store
+            .target_for_pom(&root.join("library/pom.xml"))
+            .expect("module");
+        assert_eq!(parent.directory, root);
+        assert_eq!(module.as_deref(), Some("org.example:library"));
+        let (independent, module) = store
+            .target_for_pom(&root.join("application/pom.xml"))
+            .expect("separate project");
+        assert_eq!(independent.directory, root.join("application"));
+        assert!(module.is_none());
+        assert!(store.target_for_pom(&root.join("target/pom.xml")).is_none());
     });
 }

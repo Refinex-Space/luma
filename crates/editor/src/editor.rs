@@ -205,6 +205,7 @@ use lsp::{
     LanguageServerId,
 };
 use markdown::Markdown;
+pub use mouse_context_menu::MavenMenu;
 use mouse_context_menu::MouseContextMenu;
 use movement::TextLayoutDetails;
 use multi_buffer::{

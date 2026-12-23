@@ -25,8 +25,16 @@ pub struct LspSettingsMap(pub HashMap<Arc<str>, LspSettings>);
 #[with_fallible_options]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Eq)]
 pub struct MavenSettingsContent {
-    /// Import and refresh trusted local reactors without an explicit sync action.
+    /// Import and refresh trusted local reactors without an explicit sync action. Defaults to false.
     pub auto_import: Option<bool>,
+    /// Reload imported reactors on external changes. Defaults to true unless auto_import is explicitly false.
+    pub auto_reload_external: Option<bool>,
+    /// Skip tests for Maven goals, without affecting explicit Java test runs. Defaults to false.
+    pub skip_tests: Option<bool>,
+    /// Reactor directories excluded from Maven execution until restored.
+    pub ignored_projects: Option<Vec<PathBuf>>,
+    /// Reactor directories removed from the navigator until linked again.
+    pub unlinked_projects: Option<Vec<PathBuf>>,
     /// Prefer the project's Maven Wrapper when available. Defaults to true.
     pub use_wrapper: Option<bool>,
     /// Maven distribution directory to use when not using the Wrapper.
@@ -45,7 +53,7 @@ pub struct MavenSettingsContent {
     pub global_toolchains: Option<String>,
     /// Override the Maven local repository directory.
     pub local_repository: Option<String>,
-    /// Pass Maven's offline flag for imports and goals.
+    /// Pass Maven's offline flag for imports and goals. Defaults to false.
     pub offline: Option<bool>,
     /// Explicitly active profiles, with a leading ! to deactivate a profile.
     pub profiles: Option<Vec<String>>,

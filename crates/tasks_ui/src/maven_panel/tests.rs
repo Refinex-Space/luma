@@ -184,6 +184,69 @@ async fn non_maven_workspace_has_no_maven_status_icon(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn pom_reload_button_tracks_discovery_and_exclusions(cx: &mut TestAppContext) {
+    crate::tests::init_test(cx);
+    let root = Path::new(util::path!("/repo"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, serde_json::json!({"pom.xml": "<project/>"}))
+        .await;
+    let project = Project::test(fs, [root], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+    let path = project.read_with(&*cx, |project, cx| {
+        project
+            .find_project_path(root.join("pom.xml"), cx)
+            .expect("POM")
+    });
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_path(path, None, true, window, cx)
+        })
+        .await
+        .expect("open POM");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("maven-reload-pom").is_some());
+    cx.dispatch_action(ToggleFocus);
+    cx.run_until_parked();
+    for ignored in [true, false] {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.maven.get_or_insert_default().ignored_projects =
+                    ignored.then(|| vec![root.to_owned()]);
+            });
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("maven-reload-pom").is_some(), !ignored);
+        let row = cx.debug_bounds("maven-tree-0").expect("root POM").center();
+        cx.simulate_mouse_down(row, gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(row, gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("MENU_ITEM-Unignore project").is_some()
+                || cx.debug_bounds("MENU_ITEM-取消忽略项目").is_some(),
+            ignored
+        );
+        assert_eq!(
+            cx.debug_bounds("MENU_ITEM-Sync project").is_some()
+                || cx.debug_bounds("MENU_ITEM-同步项目").is_some(),
+            !ignored
+        );
+        cx.simulate_click(gpui::point(px(90.), px(230.)), gpui::Modifiers::none());
+        cx.run_until_parked();
+        project.read_with(&*cx, |project, cx| {
+            let store = project.maven_store().expect("store").read(cx);
+            assert!(store.running().is_none());
+            assert!(store.roots().all(|root| root.build.is_none()));
+        });
+    }
+}
+
+#[gpui::test]
 async fn restoring_selecting_and_filling_a_goal_never_executes_maven(cx: &mut TestAppContext) {
     crate::tests::init_test(cx);
     let fs = FakeFs::new(cx.executor());

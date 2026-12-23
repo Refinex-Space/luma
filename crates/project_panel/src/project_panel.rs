@@ -1180,6 +1180,14 @@ impl ProjectPanel {
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
+            let pom = (!is_dir
+                && !entry.is_external
+                && !entry.is_ignored
+                && !entry.is_private
+                && project.is_local()
+                && !project.is_shared()
+                && file_name == Path::new("pom.xml"))
+            .then(|| worktree.abs_path().join(entry.path.as_std_path()));
 
             let settings = ProjectPanelSettings::get_global(cx);
             let visible_worktrees_count = project.visible_worktrees(cx).count();
@@ -1260,6 +1268,7 @@ impl ProjectPanel {
                         Box::new(OpenInTerminal),
                     )
                     .map(previews)
+                    .when_some(pom, |menu, pom| editor::MavenMenu::append(menu, pom, cx))
                     .when(is_dir, |menu| {
                         menu.separator()
                             .action_with_icon(

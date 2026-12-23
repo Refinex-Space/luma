@@ -821,8 +821,20 @@ Luma discovers candidate POMs in the worktree. After import, a reactor
 groups modules by aggregation. Expand a project or module to see
 **Lifecycle**, **Plugins**, **Dependencies**, and **Repositories**.
 The top-level **Maven Profiles** group controls profile activation for its
-reactor. A profile change starts a sync. Right-click a module to open its
+reactor. Right-click the group to reset all profile overrides for that reactor.
+A profile change starts a sync. Right-click a module to open its
 POM or inspect its effective model.
+
+Right-click `pom.xml` in the Project Panel or editor and choose **Maven**.
+**Sync project** reloads the owning reactor. **Generate sources and update
+folders** runs `generate-sources` and reloads the model on success. Download
+sources or Javadoc while online. **Ignore project** pauses a root and keeps
+it visible. **Unlink Maven project** hides it. Right-click its POM again
+to reverse either choice. Both choices apply to the folder and its children.
+
+With Maven docked on the side, the bottom **Build** panel shows the latest
+sync or goal, elapsed time, and filtered output. Choose **Errors and warnings**
+to narrow the log. Use {#action Maven::ToggleBuildPanel} to reopen the panel.
 
 Use the arrow keys to navigate. Click a goal once or press Space to fill
 the goal field. Double-click a goal or press Enter to run it directly.
@@ -905,8 +917,19 @@ Browsing the cache never downloads an artifact or edits a POM.
 
 ### Maven settings {#maven-settings}
 
-Open **user settings** with the gear in the Maven toolbar. The following
-example keeps imports manual and uses the project's Wrapper when present.
+Click the gear in Maven to open **Settings → Maven**. Choose when to reload:
+
+- **External changes** (default): import once, then reload on external changes
+  to POMs and Maven build configuration. After editing a POM, click the Maven
+  icon in the editor’s upper-right corner to save and load its changes.
+- **All changes**: also import trusted roots and reload after editor saves.
+- **Manual**: use **Sync project** or the sync menu in the Maven toolbar.
+
+**Skip tests** passes `-DskipTests` to Maven goals. You can still run Java
+tests explicitly. **Open or create settings.xml** and **Open or create
+toolchains.xml** use the configured paths or the files under `~/.m2`.
+
+Or add this to your user settings to keep imports manual:
 
 ```json [settings]
 {
@@ -919,8 +942,9 @@ example keeps imports manual and uses the project's Wrapper when present.
 }
 ```
 
-Set `auto_import` to `true` to import trusted reactor roots and resync
-after build configuration changes. Restoring a dock alone does not grant
+Set `auto_import` to `true` for all changes, or set `auto_import` to `false`
+and `auto_reload_external` to `true` for external changes only.
+Restoring a dock alone does not grant
 permission to run Maven. Maven execution is disabled in shared and remote
 workspaces. After sharing ends, sync each reactor manually before automatic
 imports resume.

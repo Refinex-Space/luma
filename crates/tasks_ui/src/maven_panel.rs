@@ -19,6 +19,8 @@ use workspace::{
 };
 
 mod analyzer;
+mod build;
+mod menu_actions;
 mod navigator;
 
 const PHASES: [&str; 9] = [
@@ -34,8 +36,25 @@ actions!(
         ToggleFocus,
         /// Opens the dependency analyzer for the current Maven reactor.
         OpenDependencyAnalyzer,
+        /// Shows the Maven build and synchronization output.
+        ToggleBuildPanel,
     ]
 );
+
+pub(super) fn init(cx: &mut App) {
+    cx.set_global(editor::MavenMenu(menu_actions::pom_menu));
+    cx.observe_new(menu_actions::install_reload).detach();
+}
+
+fn open_settings(window: &mut Window, cx: &mut App) {
+    window.dispatch_action(
+        Box::new(zed_actions::OpenSettingsPage {
+            page: "Maven".into(),
+            target: Some(zed_actions::OpenSettingsAtTarget::User),
+        }),
+        cx,
+    );
+}
 
 pub(super) fn register(
     workspace: &mut Workspace,
@@ -57,6 +76,7 @@ pub(super) fn register(
     let store = workspace
         .project()
         .update(cx, |project, cx| project.maven(cx));
+    build::register(workspace, &store, window, cx);
     let panel = cx.new(|cx: &mut Context<MavenPanel>| {
         cx.observe_in(&store, window, |this, _, window, cx| {
             if !this.active || this.current(cx).is_none_or(|project| project.stale) {
@@ -447,6 +467,10 @@ impl MavenPanel {
 
     fn can_execute(&self, cx: &App) -> bool {
         self.store.read(cx).enabled()
+            && self
+                .directory
+                .as_deref()
+                .is_some_and(|directory| !self.store.read(cx).excluded(directory))
             && !self.busy(cx)
             && self
                 .current(cx)
@@ -485,7 +509,10 @@ impl MavenPanel {
                 .map(|row| (&row.directory, row.revision)));
         let new_model = model.as_ref().map(Arc::downgrade).unwrap_or_default();
         let model_changed = changed || removed || !self.model.ptr_eq(&new_model);
-        if roots_changed || model_changed {
+        if roots_changed
+            || model_changed
+            || self.navigator.ignored != store.settings().ignored_projects
+        {
             self.rebuild_projects(cx);
         }
         if model_changed {
@@ -598,11 +625,24 @@ impl MavenPanel {
         cx.notify();
     }
 
-    fn sync(&mut self, cx: &mut Context<Self>) {
+    fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.can_execute(cx)
             && let Some(directory) = &self.directory
         {
-            self.store.update(cx, |store, cx| store.sync(directory, cx));
+            let pom = self
+                .current(cx)
+                .and_then(|project| project.model.as_deref())
+                .and_then(|model| self.selected_module(model))
+                .and_then(MavenModule::directory)
+                .map(|target| target.join("pom.xml"))
+                .filter(|pom| {
+                    self.store
+                        .read(cx)
+                        .target_for_pom(pom)
+                        .is_some_and(|(root, _)| &root.directory == directory)
+                })
+                .unwrap_or_else(|| directory.join("pom.xml"));
+            menu_actions::sync_pom(&self.store, &pom, window, cx);
             if self.view != View::Projects {
                 self.show(View::Console, cx);
             }
@@ -620,7 +660,9 @@ impl MavenPanel {
                 self.store.update(cx, |store, cx| {
                     store.run(directory, self.module.clone(), goals.trim(), cx)
                 });
-                self.show(View::Console, cx);
+                if self.view != View::Projects || !self.busy(cx) {
+                    self.show(View::Console, cx);
+                }
             }
         }
     }
@@ -1047,7 +1089,7 @@ impl MavenPanel {
                             .tab_index(0_isize)
                             .start_icon(Icon::new(IconName::CloudDownload).size(IconSize::Small))
                             .style(ButtonStyle::Filled)
-                            .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.sync(window, cx))),
                     )
                 },
             )
@@ -1162,7 +1204,7 @@ impl MavenPanel {
                     } else {
                         Color::Default
                     })
-                    .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.sync(window, cx))),
             )
             .child(
                 action("maven-offline", IconName::Disconnected)
@@ -1182,12 +1224,10 @@ impl MavenPanel {
             )
             .child(
                 action("maven-settings", IconName::Settings)
-                    .aria_label(ui::t("Open user settings"))
-                    .tooltip(Tooltip::text(ui::t("Open user settings")))
+                    .aria_label(ui::t("Maven settings"))
+                    .tooltip(Tooltip::text(ui::t("Maven settings")))
                     .tab_index(0_isize)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(zed_actions::OpenSettingsFile), cx)
-                    }),
+                    .on_click(|_, window, cx| open_settings(window, cx)),
             )
             .when(sidebar, |bar| {
                 bar.child(
@@ -1280,6 +1320,9 @@ impl MavenPanel {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let (mut message, color) = match &project.status {
+            _ if self.store.read(cx).excluded(&project.directory) => {
+                (ui::t("Ignored project").to_owned(), Color::Muted)
+            }
             MavenStatus::Discovered => (ui::t("Not imported").to_owned(), Color::Muted),
             MavenStatus::Syncing => (ui::t("Syncing Maven project…").to_owned(), Color::Accent),
             MavenStatus::Running(goals) => {
@@ -1404,7 +1447,7 @@ impl MavenPanel {
                         .tab_index(0_isize)
                         .label_size(LabelSize::Small)
                         .disabled(!self.can_execute(cx))
-                        .on_click(cx.listener(|this, _, _, cx| this.sync(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.sync(window, cx))),
                 )
             })
             .when(!compact && !runtime.is_empty(), |bar| {

@@ -569,6 +569,7 @@ fn init_renderers(cx: &mut App) {
         )
         .add_basic_renderer::<bool>(render_toggle_button)
         .add_basic_renderer::<page_data::MarkdownWidth>(render_markdown_width)
+        .add_basic_renderer::<page_data::MavenReload>(render_dropdown)
         .add_basic_renderer::<String>(|field, file, metadata, title, description, window, cx| {
             if field.json_path == Some("markdown_preview.image_asset_directory") {
                 render_image_location(field, file, title, description, window, cx)
