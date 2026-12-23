@@ -14,6 +14,7 @@ use settings::{CommandAliasTarget, SettingsStore};
 #[derive(RegisterSetting)]
 pub struct WorkspaceSettings {
     pub active_pane_modifiers: ActivePanelModifiers,
+    pub tool_windows: settings::ToolWindowSettings,
     pub bottom_dock_layout: settings::BottomDockLayout,
     pub pane_split_direction_horizontal: settings::PaneSplitDirectionHorizontal,
     pub pane_split_direction_vertical: settings::PaneSplitDirectionVertical,
@@ -114,6 +115,7 @@ impl Settings for WorkspaceSettings {
                         .unwrap(),
                 ),
             },
+            tool_windows: workspace.tool_windows.clone().unwrap_or_default(),
             bottom_dock_layout: workspace.bottom_dock_layout.unwrap(),
             pane_split_direction_horizontal: workspace.pane_split_direction_horizontal.unwrap(),
             pane_split_direction_vertical: workspace.pane_split_direction_vertical.unwrap(),

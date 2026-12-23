@@ -1479,6 +1479,27 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn layout_menu_switches_toolbars_without_opening_docks(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        cx.simulate_resize(gpui::size(px(1240.), px(800.)));
+        cx.run_until_parked();
+        for enabled in [true, false] {
+            assert_eq!(cx.debug_bounds("right-tool-windows").is_some(), enabled);
+            open_layout_menu(cx);
+            select_layout_mode("MENU_ITEM-Side Toolbars", cx);
+            assert_eq!(cx.debug_bounds("right-tool-windows").is_some(), !enabled);
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(
+                    workspace
+                        .all_docks()
+                        .iter()
+                        .all(|dock| !dock.read(cx).is_open())
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn compact_layout_menu_keeps_dock_labels_aligned(cx: &mut TestAppContext) {
         let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
         workspace.update_in(cx, |workspace, window, cx| {

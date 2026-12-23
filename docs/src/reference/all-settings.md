@@ -2484,7 +2484,7 @@ Like `extend_list_on_newline`, this can be set per language under `languages`.
 ```json [settings]
 {
   "status_bar": {
-    "show_active_file": false,
+    "show_active_file": true,
     "active_language_button": true,
     "cursor_position_button": true,
     "line_endings_button": false,
@@ -2496,7 +2496,7 @@ Like `extend_list_on_newline`, this can be set per language under `languages`.
 
 **Options**
 
-- `show_active_file`: Whether to show the name of the active file in the status bar
+- `show_active_file`: Show the active file path on the left. Click a folder to browse its contents, or click the file to reveal it in the project panel. Right-click a segment to copy its path.
 - `active_language_button`: Whether to show the active language button (clicking it opens the language selector)
 - `cursor_position_button`: Whether to show the cursor position button (clicking it opens the go-to-line/column input)
 - `line_endings_button`: Whether to show the active line endings button (clicking it opens the line-ending selector)

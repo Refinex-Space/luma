@@ -216,6 +216,56 @@ fn layout_menu(
                 ))
                 .separator();
         }
+        if !agent_mode {
+            use settings::Settings as _;
+            let tools = &workspace::WorkspaceSettings::get_global(cx).tool_windows;
+            let enabled = tools.sidebars.unwrap_or(true);
+            let handle = workspace.downgrade();
+            let fs = state.app_state().fs.clone();
+            menu = menu.toggleable_entry(
+                ui::t("Side Toolbars"),
+                enabled,
+                IconPosition::End,
+                None,
+                move |window, cx| {
+                    let fs = fs.clone();
+                    let result = settings::update_settings_file_with_completion(
+                        fs,
+                        cx,
+                        move |content, _| {
+                            content
+                                .workspace
+                                .tool_windows
+                                .get_or_insert_default()
+                                .sidebars = Some(!enabled);
+                        },
+                    );
+                    cx.spawn(async move |_| -> anyhow::Result<()> { result.await? })
+                        .detach_and_notify_err(handle.clone(), window, cx);
+                },
+            );
+            if enabled && (tools.buttons.is_some() || tools.maven_dock.is_some()) {
+                let handle = workspace.downgrade();
+                let fs = state.app_state().fs.clone();
+                menu = menu.entry(
+                    ui::t("Reset Tool Buttons and Maven Dock"),
+                    None,
+                    move |window, cx| {
+                        let fs = fs.clone();
+                        let result =
+                            settings::update_settings_file_with_completion(fs, cx, |content, _| {
+                                let settings =
+                                    content.workspace.tool_windows.get_or_insert_default();
+                                settings.buttons = None;
+                                settings.maven_dock = None;
+                            });
+                        cx.spawn(async move |_| -> anyhow::Result<()> { result.await? })
+                            .detach_and_notify_err(handle.clone(), window, cx);
+                    },
+                );
+            }
+            menu = menu.separator();
+        }
         if !show_dock_buttons {
             if !agent_mode {
                 let (label, _, available) = focus_entry(state, cx);

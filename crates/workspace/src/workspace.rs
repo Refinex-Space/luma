@@ -1712,6 +1712,7 @@ pub struct Workspace {
     maximized_pane: Option<WeakEntity<Pane>>,
     center: PaneGroup,
     left_dock: Entity<Dock>,
+    tool_bars: workbench::ToolBars,
     left_dock_buttons: Entity<PanelButtons>,
     bottom_dock: Entity<Dock>,
     right_dock: Entity<Dock>,
@@ -2114,6 +2115,10 @@ impl Workspace {
         let left_dock = Dock::new(DockPosition::Left, modal_layer.clone(), window, cx);
         let bottom_dock = Dock::new(DockPosition::Bottom, modal_layer.clone(), window, cx);
         let right_dock = Dock::new(DockPosition::Right, modal_layer.clone(), window, cx);
+        let tool_bars = workbench::ToolBars::new(
+            [left_dock.clone(), bottom_dock.clone(), right_dock.clone()],
+            cx,
+        );
         let left_dock_buttons = cx.new(|cx| PanelButtons::new(left_dock.clone(), cx));
         let bottom_dock_buttons = cx.new(|cx| PanelButtons::new(bottom_dock.clone(), cx));
         let right_dock_buttons = cx.new(|cx| PanelButtons::new(right_dock.clone(), cx));
@@ -2253,6 +2258,7 @@ impl Workspace {
             notifications: Notifications::default(),
             suppressed_notifications: HashSet::default(),
             left_dock,
+            tool_bars,
             left_dock_buttons,
             bottom_dock,
             right_dock,
@@ -2611,6 +2617,14 @@ impl Workspace {
 
     pub fn weak_handle(&self) -> WeakEntity<Self> {
         self.weak_self.clone()
+    }
+
+    fn tool_bars_visible(&self, cx: &App) -> bool {
+        self.status_bar_visible(cx)
+            && WorkspaceSettings::get_global(cx)
+                .tool_windows
+                .sidebars
+                .unwrap_or(true)
     }
 
     pub fn left_dock(&self) -> &Entity<Dock> {
@@ -9356,13 +9370,17 @@ impl Workspace {
             .flex_none()
             .child(dock.clone())
             .when(dock_is_open, |this| {
-                let gap = dock::DOCK_GAP;
+                let gap = if self.tool_bars_visible(cx) {
+                    dock::SIDE_GAP
+                } else {
+                    dock::DOCK_GAP
+                };
                 match position {
                     DockPosition::Left => this.mr(gap),
                     DockPosition::Right => this.ml(gap),
                     DockPosition::Bottom => this.mt(gap),
                 }
-                .child(workbench::frame(cx))
+                .child(workbench::frame(self.tool_bars_visible(cx), cx))
             })
             .children(leader_border);
 
@@ -9581,7 +9599,7 @@ impl Workspace {
                 cx,
             ))
             .when(!self.is_agent_mode(), |this| {
-                this.child(workbench::frame(cx))
+                this.child(workbench::frame(self.tool_bars_visible(cx), cx))
             })
     }
 
@@ -10548,6 +10566,9 @@ impl Render for Workspace {
                 this.child(
                     div()
                         .id("titlebar-region")
+                        .when(self.tool_bars_visible(cx), |row| {
+                            dock::tool_drop_target(row, settings::ToolWindowPosition::Top)
+                        })
                         .track_focus(&self.titlebar_focus_handle)
                         .tab_group()
                         .role(gpui::Role::Toolbar)
@@ -10575,6 +10596,9 @@ impl Render for Workspace {
                 )
             })
             .children(self.window_tabs_item.clone())
+            .when(self.tool_bars_visible(cx), |row| {
+                row.child(self.tool_bars.top.clone())
+            })
             .on_modifiers_changed(move |_, _, cx| {
                 for &id in &notification_entities {
                     cx.notify(id);
@@ -10979,6 +11003,20 @@ impl Render for Workspace {
                             }))
                             .children(self.render_notifications(window, cx))
                             .map(|content| {
+                                if self.tool_bars_visible(cx) {
+                                    let navigation =
+                                        self.status_bar.read(cx).navigation_items(cx).collect();
+                                    return h_flex()
+                                        .w_full()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .bg(colors.background)
+                                        .px(workbench::TOOL_BAR_INSET)
+                                        .pt(dock::SIDE_GAP)
+                                        .child(self.tool_bars.sidebar(true, navigation))
+                                        .child(content)
+                                        .child(self.tool_bars.sidebar(false, Vec::new()));
+                                }
                                 h_flex()
                                     .w_full()
                                     .flex_1()
@@ -11001,6 +11039,9 @@ impl Render for Workspace {
                                     .child(content)
                             }),
                     )
+                    .when(self.tool_bars_visible(cx), |row| {
+                        row.child(self.tool_bars.bottom.clone())
+                    })
                     .when(self.status_bar_visible(cx), |parent| {
                         parent.child(self.status_bar.clone())
                     })
@@ -17719,6 +17760,8 @@ mod tests {
             let center_column_count = workspace.center.full_height_column_count();
             assert_eq!(center_column_count, 2);
 
+            // The frame between updates measures the content area without the toolbars.
+            workspace.bounds.size.width = px(1920.);
             let dock = workspace.right_dock().read(cx);
             assert_eq!(workspace.dock_size(&dock, window, cx).unwrap(), px(640.));
 
@@ -21038,8 +21081,119 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_tool_window_corners_and_rows(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(panel, window, cx);
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        cx.run_until_parked();
+        let button = cx.debug_bounds("ICON-Terminal").expect("bottom tool");
+        assert!(button.center().x < px(40.) && button.center().y > px(600.));
+        use settings::ToolWindowPosition::*;
+        let settings_fs = workspace.read_with(cx, |workspace, _| workspace.app_state.fs.clone());
+        settings_fs
+            .create_dir(paths::settings_file().parent().expect("settings parent"))
+            .await
+            .expect("test settings directory");
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_mouse_down(button.center(), gpui::MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(
+            button.center() + gpui::point(px(12.), px(0.)),
+            gpui::MouseButton::Left,
+            modifiers,
+        );
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(cx.has_active_drag()));
+        let target = gpui::point(px(1182.), px(150.));
+        cx.simulate_mouse_move(target, gpui::MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(target, gpui::MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        let moved = cx
+            .debug_bounds("ICON-Terminal")
+            .expect("dropped button")
+            .center();
+        assert!(moved.x > px(1160.) && moved.y < px(100.), "{moved:?}");
+        let saved = settings_fs
+            .load(paths::settings_file())
+            .await
+            .expect("saved layout");
+        assert!(saved.contains("right_top") && saved.contains("SecondTestPanel"));
+        let status = cx
+            .debug_bounds("workspace-status-bar")
+            .expect("status bar")
+            .center();
+        cx.simulate_mouse_down(moved, gpui::MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(
+            moved - gpui::point(px(12.), px(0.)),
+            gpui::MouseButton::Left,
+            modifiers,
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(status, gpui::MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(status, gpui::MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        let row = cx.debug_bounds("tool-window-Bottom").expect("bottom row");
+        assert!(
+            row.contains(
+                &cx.debug_bounds("ICON-Terminal")
+                    .expect("status drop")
+                    .center()
+            )
+        );
+        for position in [LeftTop, RightTop, RightBottom, LeftBottom, Top, Bottom] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .workspace
+                        .tool_windows
+                        .get_or_insert_default()
+                        .buttons = Some(vec![settings::ToolWindowButton {
+                        panel: "SecondTestPanel".into(),
+                        position,
+                    }]);
+                });
+            });
+            cx.run_until_parked();
+            let button = cx
+                .debug_bounds("ICON-Terminal")
+                .expect("moved button")
+                .center();
+            assert_eq!(
+                button.y < px(400.),
+                matches!(position, LeftTop | RightTop | Top),
+                "{position:?}"
+            );
+            assert_eq!(
+                button.x > px(1160.),
+                matches!(position, RightTop | RightBottom),
+                "{position:?}"
+            );
+            assert!(!workspace.read_with(cx, |workspace, cx| {
+                workspace.bottom_dock().read(cx).is_open()
+            }));
+        }
+    }
+
+    #[gpui::test]
     async fn test_status_bar_aligns_with_workbench_content(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .workspace
+                    .tool_windows
+                    .get_or_insert_default()
+                    .sidebars = Some(false);
+            });
+        });
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
@@ -21053,7 +21207,7 @@ mod tests {
         cx.run_until_parked();
         let original = cx.debug_bounds("ICON-Terminal").expect("terminal button");
         workspace.update_in(cx, |workspace, window, cx| {
-            let item = cx.new(|_| crate::active_file_name::ActiveFileName::new());
+            let item = cx.new(|_| crate::active_file_name::ActiveFileName::new(workspace));
             workspace.status_bar().update(cx, |bar, cx| {
                 bar.add_navigation_item(item, window, cx);
             });
@@ -21074,6 +21228,15 @@ mod tests {
     #[gpui::test]
     async fn agent_workspace_status_bar_tracks_the_visible_tool_rail(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .workspace
+                    .tool_windows
+                    .get_or_insert_default()
+                    .sidebars = Some(false);
+            });
+        });
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (multi, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
@@ -21095,7 +21258,7 @@ mod tests {
             .expect("terminal without rail")
             .left();
         workspace.update_in(cx, |workspace, window, cx| {
-            let item = cx.new(|_| crate::active_file_name::ActiveFileName::new());
+            let item = cx.new(|_| crate::active_file_name::ActiveFileName::new(workspace));
             workspace
                 .status_bar()
                 .update(cx, |bar, cx| bar.add_navigation_item(item, window, cx));

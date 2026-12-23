@@ -1471,7 +1471,7 @@ impl Render for LspButton {
                         .ok()
                         .flatten()
                 })
-                .anchor(Anchor::BottomLeft)
+                .anchor(Anchor::BottomRight)
                 .with_handle(self.popover_menu_handle.clone())
                 .trigger_with_tooltip(
                     IconButton::new("zed-lsp-tool-button", IconName::BoltOutlined)

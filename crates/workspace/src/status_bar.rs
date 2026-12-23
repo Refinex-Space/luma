@@ -117,10 +117,18 @@ impl Focusable for StatusBar {
 
 impl Render for StatusBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use settings::Settings as _;
         let sidebar = SidebarStatus::query(&self.multi_workspace, cx);
+        let sidebars = crate::WorkspaceSettings::get_global(cx)
+            .tool_windows
+            .sidebars
+            .unwrap_or(true);
 
         h_flex()
             .id("status-bar")
+            .when(sidebars, |bar| {
+                crate::dock::tool_drop_target(bar, settings::ToolWindowPosition::Bottom)
+            })
             .debug_selector(|| "workspace-status-bar".into())
             .track_focus(&self.focus_handle)
             .key_context("StatusBar")
@@ -185,7 +193,7 @@ impl Render for StatusBar {
                     .border_b(px(1.0))
                     .border_color(cx.theme().colors().status_bar_background),
             })
-            .child(self.render_left_tools(&sidebar, window, cx))
+            .child(self.render_left_tools(&sidebar, sidebars, window, cx))
             .child(self.render_right_tools(&sidebar, cx))
     }
 }
@@ -194,6 +202,7 @@ impl StatusBar {
     fn render_left_tools(
         &self,
         sidebar: &SidebarStatus,
+        sidebars: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -203,11 +212,13 @@ impl StatusBar {
         let toggle = (sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Left)
             .then(|| self.render_sidebar_toggle(sidebar, cx));
         h_flex()
+            .debug_selector(|| "status-path-area".into())
+            .flex_1()
             .gap(gap)
             .min_w_0()
             .overflow_x_hidden()
             .map(|row| {
-                if sidebar.agent_mode || self.navigation_items.is_empty() {
+                if sidebar.agent_mode || self.navigation_items.is_empty() || sidebars {
                     return row.children(toggle);
                 }
                 let content_left = workbench::TOOL_BAR_INSET
@@ -228,16 +239,24 @@ impl StatusBar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         h_flex()
+            .id("status-tools")
+            .debug_selector(|| "status-tools-area".into())
             .flex_shrink_0()
+            .max_w(relative(0.72))
             .gap_1()
-            .overflow_x_hidden()
+            .overflow_x_scroll()
             .children(
                 self.right_items
                     .iter()
                     .enumerate()
                     .rev()
                     .map(|(index, item)| {
-                        render_hideable_item("status-bar-right", index, item.as_ref(), cx)
+                        div().flex_none().child(render_hideable_item(
+                            "status-bar-right",
+                            index,
+                            item.as_ref(),
+                            cx,
+                        ))
                     }),
             )
             .when(

@@ -28,7 +28,12 @@ pub struct DiagnosticIndicator {
 
 impl Render for DiagnosticIndicator {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let indicator = h_flex().gap_2().min_w_0().overflow_x_hidden();
+        let indicator = h_flex()
+            .debug_selector(|| "status-project-diagnostics".into())
+            .gap_2()
+            .min_w_0()
+            .max_w(rems(17.))
+            .overflow_x_hidden();
         if !ProjectSettings::get_global(cx).diagnostics.button {
             return indicator.hidden();
         }

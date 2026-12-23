@@ -27,11 +27,23 @@ impl Render for SearchButton {
         }
 
         let focus_handle = self.pane_item_focus_handle.clone();
+        let sidebars = workspace::WorkspaceSettings::get_global(cx)
+            .tool_windows
+            .sidebars
+            .unwrap_or(true);
         button.child(
             IconButton::new("project-search-indicator", SEARCH_ICON)
-                .icon_size(IconSize::Custom(rems_from_px(19_f32)))
-                .width(rems_from_px(34_f32))
-                .size(ButtonSize::Large)
+                .icon_size(IconSize::Custom(rems_from_px(if sidebars {
+                    17_f32
+                } else {
+                    19_f32
+                })))
+                .width(rems_from_px(if sidebars { 28_f32 } else { 34_f32 }))
+                .size(if sidebars {
+                    ButtonSize::Medium
+                } else {
+                    ButtonSize::Large
+                })
                 .icon_color(Color::Muted)
                 .tab_index(0isize)
                 .aria_label(ui::t("Project Search"))

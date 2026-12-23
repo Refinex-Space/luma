@@ -810,7 +810,10 @@ after changing external build logic, user Gradle properties or local caches.
 
 Open a local folder containing a `pom.xml`. In the command palette, search
 for **Maven** and choose **Maven: Toggle Focus**. You can also click the
-box icon in the bottom dock. Select the top-level project and click
+**m** icon on the right toolbar. Click it again to hide Maven. Right-click
+the icon to move the button or dock the panel on the left, right, or bottom.
+To restore the single toolbar, turn off **Layout → Side Toolbars**.
+Select the top-level project and click
 **Import Maven project**. Importing can execute the project's Wrapper,
 extensions, and Maven plugins. Only import projects you trust.
 

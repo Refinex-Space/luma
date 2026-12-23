@@ -6977,3 +6977,19 @@ Added to Agent draft	已添加到智能体草稿
 Press Enter to query Java context.	按回车键查询 Java 上下文。
 Java Context	Java 上下文
 Tool permissions block adding Java context.	工具权限设置禁止添加 Java 上下文。
+Side Toolbars	双侧工具栏
+Reset Tool Buttons and Maven Dock	重置工具按钮和 Maven 停靠位置
+Left Tools	左侧工具
+Right Tools	右侧工具
+Move Button	移动按钮
+Upper Left	左上
+Lower Left	左下
+Upper Right	右上
+Lower Right	右下
+Top Row	顶部行
+Bottom Row	底部行
+Use Default Position	使用默认位置
+Active File Path	当前文件路径
+Show the clickable path of the active file in the status bar.	在状态栏中显示可点击的当前文件路径。
+Hidden Folders	已折叠的目录
+Show All in Project Panel	在项目面板中查看全部

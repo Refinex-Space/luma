@@ -52,10 +52,18 @@ impl Settings for DatabaseSettings {
         let panel = content.database_panel.clone().unwrap_or_default();
         Self {
             button: panel.button.unwrap_or(true),
-            dock: if panel.dock == Some(settings::DockPosition::Right) {
-                DockPosition::Right
-            } else {
-                DockPosition::Left
+            dock: match panel.dock {
+                Some(settings::DockPosition::Right) => DockPosition::Right,
+                None if content
+                    .workspace
+                    .tool_windows
+                    .as_ref()
+                    .and_then(|tools| tools.sidebars)
+                    .unwrap_or(true) =>
+                {
+                    DockPosition::Right
+                }
+                _ => DockPosition::Left,
             },
             width: panel
                 .default_width
