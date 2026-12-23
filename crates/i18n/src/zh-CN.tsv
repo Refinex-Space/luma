@@ -6993,3 +6993,16 @@ Active File Path	当前文件路径
 Show the clickable path of the active file in the status bar.	在状态栏中显示可点击的当前文件路径。
 Hidden Folders	已折叠的目录
 Show All in Project Panel	在项目面板中查看全部
+Maven Profiles	配置文件
+Repositories	仓库
+Local repository	本地仓库
+No repositories reported	未报告仓库
+Show Maven projects	显示 Maven 项目树
+Open Maven POM	打开项目 POM
+Run Maven goal	运行 Maven 目标
+Maven tree	项目与模块
+Expand projects	展开项目
+Sync before running a goal	请先同步 Maven 项目再运行目标
+Maven views	Maven 视图
+Double-click or press Enter to run	双击或按回车键运行
+Maven Dependencies	依赖项

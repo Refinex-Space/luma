@@ -637,3 +637,34 @@ async fn maven_analyzer_uses_only_a_current_trusted_snapshot(cx: &mut TestAppCon
         assert!(store.analyzer_repository(root, &model, cx).is_none())
     });
 }
+
+#[gpui::test]
+async fn reactor_members_use_aggregation_directories_not_build_order(cx: &mut TestAppContext) {
+    let root = Path::new(util::path!("/orders"));
+    let (_project, store, _) = workspace(root, json!({}), cx).await;
+    // The first aggregator owns library/application, not the independent /orders/application.
+    let xml = format!(
+        r#"<projects>
+      <project><groupId>org.example</groupId><artifactId>library</artifactId><version>1</version>
+        <modules><module>application</module></modules>
+        <build><outputDirectory>{}/library/target/classes</outputDirectory></build>
+      </project>
+      <project><groupId>org.example</groupId><artifactId>orders</artifactId><version>1</version>
+        <modules><module>library</module></modules>
+        <build><outputDirectory>{}/target/classes</outputDirectory></build>
+      </project>
+    </projects>"#,
+        root.display(),
+        root.display()
+    );
+    let modules = model::parse_effective(&xml).expect("effective Maven report");
+    store.update(cx, |store, _| {
+        store.roots.get_mut(root).expect("reactor").model = Some(Arc::new(MavenModel {
+            modules,
+            profiles: vec![],
+            graph: None,
+        }));
+        store.rebuild_members();
+        assert_eq!(store.members, BTreeSet::from([root.join("library")]));
+    });
+}

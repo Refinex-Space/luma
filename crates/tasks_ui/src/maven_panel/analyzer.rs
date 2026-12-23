@@ -457,6 +457,45 @@ impl MavenPanel {
         cx.notify();
     }
 
+    pub(super) fn analyze_path(
+        &mut self,
+        path: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.model.upgrade() else {
+            return;
+        };
+        let index = self
+            .module
+            .as_ref()
+            .and_then(|module| {
+                model
+                    .modules
+                    .iter()
+                    .position(|candidate| module_id(candidate) == *module)
+            })
+            .or_else(|| model.root_index(self.directory.as_deref()?));
+        let occurrence = model.graph.as_ref().and_then(|graph| {
+            let mut current = graph.root(index?)?;
+            for coordinate in path {
+                current = graph.node(current)?.children.iter().copied().find(|id| {
+                    graph.node(*id).is_some_and(|node| {
+                        node.resolution == MavenResolution::Selected
+                            && &node.coordinate == coordinate
+                    })
+                })?;
+            }
+            Some(current)
+        });
+        if let Some(id) = occurrence {
+            self.show(View::Analyzer, cx);
+            self.reveal_node(id, window, cx);
+        } else {
+            self.show(View::Dependencies, cx);
+        }
+    }
+
     fn reveal_node(&mut self, id: MavenNodeId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.model.upgrade() else {
             return;

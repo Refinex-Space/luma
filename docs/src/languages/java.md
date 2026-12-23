@@ -818,9 +818,22 @@ Select the top-level project and click
 extensions, and Maven plugins. Only import projects you trust.
 
 Luma discovers candidate POMs in the worktree. After import, a reactor
-groups its modules under one entry. Select the reactor to build everything,
-or select a module to include it and its required projects (`-pl` and
-`-am`). Use the view menu in a narrow window.
+groups modules by aggregation. Expand a project or module to see
+**Lifecycle**, **Plugins**, **Dependencies**, and **Repositories**.
+The top-level **Maven Profiles** group controls profile activation for its
+reactor. A profile change starts a sync. Right-click a module to open its
+POM or inspect its effective model.
+
+Use the arrow keys to navigate. Click a goal once or press Space to fill
+the goal field. Double-click a goal or press Enter to run it directly.
+A root goal runs on the whole reactor. A module goal includes its required
+projects (`-pl` and `-am`). Press `/` to enter a custom goal.
+
+Expand a dependency to see its resolved children. Double-click it to
+inspect the corresponding path in Dependency Analyzer when available.
+Repositories shows IDs from the effective model and the local repository
+if explicitly configured. Use **…** to open detailed views and the back
+arrow to return to the tree.
 
 | View                | What you can do                                                                                             |
 | ------------------- | ----------------------------------------------------------------------------------------------------------- |

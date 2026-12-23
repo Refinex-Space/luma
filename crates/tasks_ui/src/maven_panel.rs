@@ -19,6 +19,11 @@ use workspace::{
 };
 
 mod analyzer;
+mod navigator;
+
+const PHASES: [&str; 9] = [
+    "clean", "validate", "compile", "test", "package", "verify", "install", "site", "deploy",
+];
 #[cfg(test)]
 mod tests;
 
@@ -76,7 +81,16 @@ pub(super) fn register(
             model: Weak::new(),
             projects: Vec::new(),
             collapsed_projects: BTreeSet::new(),
-            view: View::EffectivePom,
+            navigator: navigator::Navigator::default(),
+            view: if WorkspaceSettings::get_global(cx)
+                .tool_windows
+                .sidebars
+                .unwrap_or(true)
+            {
+                View::Projects
+            } else {
+                View::EffectivePom
+            },
             rows: Rows::default(),
             projects_scroll: UniformListScrollHandle::new(),
             scroll: UniformListScrollHandle::new(),
@@ -249,10 +263,7 @@ impl Rows {
         match view {
             View::Projects | View::Console | View::Analyzer => {}
             View::Lifecycle => {
-                for phase in [
-                    "clean", "validate", "compile", "test", "package", "verify", "install",
-                    "deploy", "site",
-                ] {
+                for phase in PHASES {
                     rows.add(phase, "", 0, RowAction::Goal(phase.to_owned()));
                 }
             }
@@ -397,6 +408,7 @@ struct MavenPanel {
     directory: Option<PathBuf>,
     module: Option<String>,
     model: Weak<MavenModel>,
+    navigator: navigator::Navigator,
     projects: Vec<ProjectRow>,
     collapsed_projects: BTreeSet<PathBuf>,
     view: View,
@@ -423,7 +435,9 @@ impl MavenPanel {
                 .iter()
                 .find(|candidate| module_id(candidate) == *module)
         } else {
-            model.modules.first()
+            model
+                .modules
+                .get(model.root_index(self.directory.as_deref()?)?)
         }
     }
 
@@ -441,7 +455,9 @@ impl MavenPanel {
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let current = self.current(cx);
+        let current = store
+            .roots()
+            .find(|reactor| Some(&reactor.directory) == self.directory.as_ref());
         let directory = current
             .or_else(|| store.roots().next())
             .map(|project| project.directory.clone());
@@ -490,6 +506,7 @@ impl MavenPanel {
     }
 
     fn rebuild_projects(&mut self, cx: &App) {
+        self.navigator.rebuild(self.store.read(cx));
         self.projects.clear();
         self.collapsed_projects
             .retain(|directory| self.store.read(cx).get(directory).is_some());
@@ -586,12 +603,16 @@ impl MavenPanel {
             && let Some(directory) = &self.directory
         {
             self.store.update(cx, |store, cx| store.sync(directory, cx));
-            self.show(View::Console, cx);
+            if self.view != View::Projects {
+                self.show(View::Console, cx);
+            }
         }
     }
 
     fn run(&mut self, cx: &mut Context<Self>) {
         if self.can_execute(cx)
+            && !(self.view == View::Projects
+                && self.current(cx).is_some_and(|project| project.stale))
             && let (Some(directory), Some(editor)) = (&self.directory, &self.goals)
         {
             let goals = editor.read(cx).text(cx);
@@ -671,8 +692,20 @@ impl MavenPanel {
         }
         let key = event.keystroke.key.as_str();
         if key == "escape" {
+            if self.focus.is_focused(window) {
+                if self.view == View::Projects {
+                    self.navigator.input = false;
+                } else {
+                    self.show(View::Projects, cx);
+                }
+            }
             window.focus(&self.focus, cx);
         } else if !self.focus.is_focused(window) {
+            return;
+        } else if self.view == View::Projects && key != "/" {
+            if self.tree_key(key, window, cx) {
+                cx.stop_propagation();
+            }
             return;
         } else if self.view == View::Analyzer
             && !self.in_projects
@@ -682,6 +715,7 @@ impl MavenPanel {
             cx.notify();
             return;
         } else if key == "/" {
+            self.navigator.input = true;
             if let Some(goals) = &self.goals {
                 window.focus(&goals.focus_handle(cx), cx);
             }
@@ -1070,10 +1104,6 @@ impl MavenPanel {
         let offline = project.is_some_and(|project| project.offline);
         let failed =
             project.is_some_and(|project| matches!(project.status, MavenStatus::Failed(_)));
-        let has_goal = self
-            .goals
-            .as_ref()
-            .is_some_and(|editor| !editor.read(cx).text(cx).trim().is_empty());
         let sync_label = if failed {
             ui::t("Retry")
         } else {
@@ -1099,6 +1129,17 @@ impl MavenPanel {
                     .border_b_1()
                     .border_color(cx.theme().colors().border_variant)
                     .debug_selector(|| "maven-sidebar-header".into())
+                    .child(
+                        IconButton::new("maven-back", IconName::ArrowLeft)
+                            .aria_label(ui::t("Show Maven projects"))
+                            .tooltip(Tooltip::text(ui::t("Show Maven projects")))
+                            .icon_size(IconSize::Small)
+                            .tab_index(0_isize)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show(View::Projects, cx);
+                                window.focus(&this.focus, cx);
+                            })),
+                    )
                     .child(
                         Label::new("Maven")
                             .weight(gpui::FontWeight::SEMIBOLD)
@@ -1157,7 +1198,25 @@ impl MavenPanel {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
                 )
             });
-        let goals = h_flex()
+        (if sidebar { v_flex() } else { h_flex() })
+            .w_full()
+            .flex_shrink_0()
+            .when(!sidebar, |bar| bar.px_2().py_1())
+            .when(sidebar, |bar| bar.pb_1())
+            .gap_1()
+            .child(controls)
+            .child(self.goals_bar(sidebar, cx))
+    }
+
+    fn goals_bar(&self, sidebar: bool, cx: &Context<Self>) -> impl IntoElement {
+        let enabled = self.can_execute(cx)
+            && (self.view != View::Projects
+                || self.current(cx).is_some_and(|project| !project.stale));
+        let has_goal = self
+            .goals
+            .as_ref()
+            .is_some_and(|editor| !editor.read(cx).text(cx).trim().is_empty());
+        h_flex()
             .min_w_0()
             .when(sidebar, |bar| bar.w_full().px_2())
             .when(!sidebar, |bar| bar.flex_1())
@@ -1211,15 +1270,7 @@ impl MavenPanel {
                             .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
                     )
                 }
-            });
-        (if sidebar { v_flex() } else { h_flex() })
-            .w_full()
-            .flex_shrink_0()
-            .when(!sidebar, |bar| bar.px_2().py_1())
-            .when(sidebar, |bar| bar.pb_1())
-            .gap_1()
-            .child(controls)
-            .child(goals)
+            })
     }
 
     fn status(
@@ -1368,6 +1419,9 @@ impl MavenPanel {
     }
 
     fn content(&self, compact: bool, sidebar: bool, short: bool, cx: &Context<Self>) -> Div {
+        if self.view == View::Projects {
+            return self.tree_view(cx);
+        }
         let border = cx.theme().colors().border_variant;
         let target = self
             .module
@@ -1380,51 +1434,44 @@ impl MavenPanel {
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            format!("{name} · {target}")
+            if sidebar
+                && let Some(module) = self
+                    .module
+                    .as_deref()
+                    .and_then(|id| id.split_once(':').map(|(_, name)| name))
+            {
+                module.to_owned()
+            } else {
+                format!("{name} · {target}")
+            }
         } else {
             target
         };
-        let show_projects = self.view != View::Projects && project.is_some();
+        let show_projects = project.is_some();
         v_flex()
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .child(self.toolbar(compact, sidebar, cx))
-            .when(sidebar && !short && show_projects, |body| {
-                body.child(
-                    div()
-                        .debug_selector(|| "maven-project-tree".into())
-                        .w_full()
-                        .h(rems_from_px(26. * self.projects.len().min(7) as f32 + 7.))
-                        .py(px(3.))
-                        .max_h(relative(0.30))
-                        .flex_shrink_0()
-                        .border_t_1()
-                        .border_color(border)
-                        .child(self.project_list(cx)),
-                )
-            })
-            .when(sidebar && !short && project.is_some(), |body| {
-                body.child(
-                    h_flex()
-                        .w_full()
-                        .h_8()
-                        .flex_shrink_0()
-                        .px_1()
-                        .justify_around()
-                        .border_t_1()
-                        .border_color(border)
-                        .children(View::TABS.into_iter().enumerate().map(|(index, view)| {
-                            IconButton::new(("maven-tab", index), view.icon())
-                                .icon_color(Color::Muted)
-                                .selected_icon_color(Color::Accent)
-                                .aria_label(view.label())
-                                .tooltip(Tooltip::text(view.label()))
-                                .toggle_state(self.view == view)
-                                .tab_index(0_isize)
-                                .on_click(cx.listener(move |this, _, _, cx| this.show(view, cx)))
-                        })),
-                )
-            })
+            .when(
+                sidebar
+                    && !short
+                    && show_projects
+                    && !matches!(self.view, View::Analyzer | View::Console),
+                |body| {
+                    body.child(
+                        div()
+                            .debug_selector(|| "maven-project-tree".into())
+                            .w_full()
+                            .h(rems_from_px(26. * self.projects.len().min(7) as f32 + 7.))
+                            .py(px(3.))
+                            .max_h(relative(0.30))
+                            .flex_shrink_0()
+                            .border_t_1()
+                            .border_color(border)
+                            .child(self.project_list(cx)),
+                    )
+                },
+            )
             .child(
                 h_flex()
                     .flex_1()
@@ -1450,9 +1497,20 @@ impl MavenPanel {
                                         .border_b_1()
                                         .border_color(border)
                                         .child(
-                                            Label::new(View::Projects.label())
-                                                .size(LabelSize::Small)
-                                                .weight(gpui::FontWeight::MEDIUM),
+                                            Button::new("maven-show-tree", View::Projects.label())
+                                                .label_size(LabelSize::Small)
+                                                .tab_index(0_isize)
+                                                .start_icon(
+                                                    Icon::new(IconName::ListTree)
+                                                        .size(IconSize::Small),
+                                                )
+                                                .tooltip(Tooltip::text(ui::t(
+                                                    "Show Maven projects",
+                                                )))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.show(View::Projects, cx);
+                                                    window.focus(&this.focus, cx);
+                                                })),
                                         )
                                         .child(
                                             Label::new(
@@ -1553,6 +1611,9 @@ impl Render for MavenPanel {
                     .is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
                 {
                     this.run(cx);
+                    cx.stop_propagation();
+                } else if this.view == View::Projects && this.focus.is_focused(window) {
+                    this.tree_key("enter", window, cx);
                     cx.stop_propagation();
                 } else {
                     cx.propagate();

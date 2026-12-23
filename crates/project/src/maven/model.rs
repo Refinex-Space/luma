@@ -38,7 +38,45 @@ pub struct MavenModule {
     pub output_directory: Option<PathBuf>,
 }
 
+impl MavenModel {
+    /// Maven may list the aggregator after its children in build order.
+    pub fn root_index(&self, directory: &Path) -> Option<usize> {
+        if self.modules.len() == 1 {
+            return Some(0);
+        }
+        let mut matches = self
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, module)| module.directory() == Some(directory));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+}
+
 impl MavenModule {
+    /// Resolve only the paths Maven reported, without probing the filesystem.
+    pub fn aggregated_directories<'a>(
+        &'a self,
+        base: &'a Path,
+    ) -> impl Iterator<Item = PathBuf> + 'a {
+        self.modules.iter().filter_map(move |relative| {
+            let mut path = base.to_owned();
+            for part in Path::new(relative).components() {
+                match part {
+                    Component::Normal(segment) => path.push(segment),
+                    Component::CurDir => {}
+                    Component::ParentDir if path.pop() => {}
+                    _ => return None,
+                }
+            }
+            if path.ends_with("pom.xml") {
+                path.pop();
+            }
+            Some(path)
+        })
+    }
+
     /// A custom output or source root need not be relative to the project at all.
     pub fn directory(&self) -> Option<&Path> {
         let candidates = [

@@ -696,36 +696,23 @@ impl MavenStore {
             let Some(model) = reactor.model.as_ref() else {
                 continue;
             };
+            let root = model.root_index(&reactor.directory);
             for (index, module) in model.modules.iter().enumerate() {
-                let base = if index == 0 {
+                let base = if root == Some(index) {
                     Some(reactor.directory.as_path())
                 } else {
                     module.directory()
                 };
                 let Some(base) = base else { continue };
-                for relative in &module.modules {
-                    if Path::new(relative).components().any(|part| {
-                        !matches!(
-                            part,
-                            std::path::Component::Normal(_) | std::path::Component::CurDir
-                        )
-                    }) {
-                        continue;
-                    }
-                    let path = base.join(relative);
-                    let path = if path.ends_with("pom.xml") {
-                        path.parent().unwrap_or(&path)
-                    } else {
-                        path.as_path()
-                    };
+                for path in module.aggregated_directories(base) {
                     if path != reactor.directory
                         && path.starts_with(&reactor.directory)
                         && self
                             .roots
-                            .get(path)
+                            .get(&path)
                             .is_some_and(|item| item.worktree == reactor.worktree)
                     {
-                        self.members.insert(path.to_owned());
+                        self.members.insert(path);
                     }
                 }
             }

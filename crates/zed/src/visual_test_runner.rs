@@ -37,6 +37,7 @@
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, or compact directory.
 //!   LUMA_JDK_VISUAL - Capture the isolated JDK manager in this absolute directory.
 //!   LUMA_JDK_17, LUMA_JDK_21, LUMA_JDK_25 - Optional absolute homes for sample metadata.
+//!   LUMA_MAVEN_NAVIGATOR_HOME - Use an installed Maven home with the isolated inventory tree fixture.
 //!   LUMA_MAVEN_VISUAL - Capture the Maven dock in this directory. Requires the isolated
 //!   LUMA_MAVEN_FIXTURE, LUMA_MAVEN_IMPORTER and LUMA_MAVEN_RUNNER absolute paths.
 //!   LUMA_JAVA_DEBUG_VISUAL - Capture Java test discovery, an offline Surefire run
@@ -2989,6 +2990,9 @@ fn run_isolated_maven_visual(output: &Path) -> Result<()> {
     }
 
     let fixture = fixture_path("LUMA_MAVEN_FIXTURE")?;
+    let navigator_home = std::env::var_os("LUMA_MAVEN_NAVIGATOR_HOME")
+        .map(|_| fixture_path("LUMA_MAVEN_NAVIGATOR_HOME"))
+        .transpose()?;
     let importer = fixture_path("LUMA_MAVEN_IMPORTER")?;
     let runner = fixture_path("LUMA_MAVEN_RUNNER")?;
     let bundles = if std::env::var_os("LUMA_JAVA_DEBUG_VISUAL").is_some() {
@@ -3078,6 +3082,10 @@ fn run_isolated_maven_visual(output: &Path) -> Result<()> {
         if let Some((_, recording)) = &bundles {
             std::env::set_var("LUMA_JAVA_TEST_RECORDING", recording);
             std::env::set_var("LUMA_JAVA_DEBUG_VISUAL", &output);
+        }
+        if let Some(maven) = navigator_home {
+            std::env::set_var("LUMA_MAVEN_NAVIGATOR_HOME", maven);
+            ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
         }
         std::env::set_var("LUMA_MAVEN_IMPORTER", importer);
         std::env::set_var("LUMA_MAVEN_RUNNER", runner);
@@ -3396,8 +3404,29 @@ fn run_maven_preview(
             "runner_java_home": std::env::var("LUMA_MAVEN_RUNNER")?,
         }
     });
-    // This scenario exercises the wide bottom-dock controls at fixed coordinates.
-    settings["tool_windows"] = serde_json::json!({"sidebars":false});
+    let navigator = std::env::var_os("LUMA_MAVEN_NAVIGATOR_HOME").is_some();
+    if navigator {
+        settings["maven"]["home"] = std::env::var("LUMA_MAVEN_NAVIGATOR_HOME")?.into();
+        settings["maven"]["use_wrapper"] = false.into();
+        settings["ui_language"] = "zh-CN".into();
+        settings["theme"] = if output.ends_with("light") {
+            "Luma Light"
+        } else {
+            "Luma Dark"
+        }
+        .into();
+        cx.update(|cx| -> Result<()> {
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/luma/luma.json"),
+            )?;
+            Ok(())
+        })?;
+    } else {
+        // The original scenario exercises the wide bottom dock at fixed coordinates.
+        settings["tool_windows"] = serde_json::json!({"sidebars":false});
+    }
     let java_debug = std::env::var_os("LUMA_JAVA_DEBUG_VISUAL").is_some();
     if java_debug {
         settings["code_quality"] = serde_json::json!({"automatic": false});
@@ -3498,6 +3527,175 @@ fn run_maven_preview(
         cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
         cx.run_until_parked();
         return result;
+    }
+    if navigator {
+        let focus = |cx: &mut VisualTestAppContext| -> Result<()> {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.focus(&workspace.focus_handle(cx), cx)
+            })?;
+            cx.capture_screenshot(handle.into())?;
+            Ok(())
+        };
+        focus(cx)?;
+        let toggle = cx.read(|cx| cx.build_action("Maven::ToggleFocus", None))?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_action(toggle, cx)
+        })?;
+        capture("01-discovered", cx)?;
+        let panel = cx
+            .read(|cx| {
+                workspace
+                    .read(cx)
+                    .right_dock()
+                    .read(cx)
+                    .visible_panel()
+                    .cloned()
+            })
+            .filter(|panel| panel.persistent_name() == "MavenPanel")
+            .context("Right Maven dock missing")?;
+        let keys = |input: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.focus(&panel.panel_focus_handle(cx), cx)
+            })?;
+            cx.run_until_parked();
+            cx.simulate_keystrokes(handle.into(), input);
+            cx.run_until_parked();
+            Ok(())
+        };
+        cx.update(|cx| service.update(cx, |store, cx| store.sync(root, cx)));
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).roots().count() == 1
+                && service
+                    .read(cx)
+                    .get(root)
+                    .and_then(|project| project.model.as_ref())
+                    .is_some_and(|model| model.modules.len() == 4
+                        && model
+                            .root_index(root)
+                            .and_then(|i| model.modules.get(i))
+                            .is_some_and(|module| module.artifact_id == "inventory"))),
+            "Expected the isolated inventory reactor with api, services and services/web"
+        );
+        capture("02-reactor", cx)?;
+        keys("home right", cx)?;
+        capture("03-profiles", cx)?;
+        keys("down space", cx)?;
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        anyhow::ensure!(
+            cx.read(|cx| service
+                .read(cx)
+                .get(root)
+                .is_some_and(|project| project.profiles.get("integration") == Some(&true))),
+            "Profile switch failed"
+        );
+        capture("04-profile-active", cx)?;
+        keys("home left down down right", cx)?;
+        capture("05-lifecycle", cx)?;
+        let validate = point(px(1056.), px(212.));
+        cx.simulate_mouse_down(
+            handle.into(),
+            validate,
+            gpui::MouseButton::Right,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            handle.into(),
+            validate,
+            gpui::MouseButton::Right,
+            Modifiers::none(),
+        );
+        capture("05a-actions", cx)?;
+        cx.simulate_click(handle.into(), point(px(600.), px(440.)), Modifiers::none());
+        cx.run_until_parked();
+        keys("left down right right right", cx)?;
+        capture("06-plugins", cx)?;
+        keys("down enter", cx)?;
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        anyhow::ensure!(
+            cx.read(|cx| service
+                .read(cx)
+                .get(root)
+                .and_then(|project| project.model.as_ref())
+                .is_some_and(|model| model
+                    .modules
+                    .iter()
+                    .flat_map(|module| &module.plugins)
+                    .any(|plugin| plugin.goals.iter().any(|goal| goal == "effective-pom")))),
+            "Maven did not load plugin goals"
+        );
+        capture("06a-goals", cx)?;
+        keys("home down down down left down down right", cx)?;
+        capture("07-repositories", cx)?;
+        keys("left end right end right", cx)?;
+        capture("08-modules", cx)?;
+        keys("end up right right right", cx)?;
+        capture("09-dependencies", cx)?;
+        keys("down enter", cx)?;
+        capture("09a-analyzer", cx)?;
+        keys(
+            "escape left left left left up up right right down space",
+            cx,
+        )?;
+        capture("10-selected", cx)?;
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).running().is_none()),
+            "Selection executed Maven"
+        );
+        keys("enter", cx)?;
+        wait(cx, |status| matches!(status, MavenStatus::Succeeded))?;
+        capture("11-console", cx)?;
+        anyhow::ensure!(
+            cx.read(
+                |cx| service.read(cx).get(root).is_some_and(|project| project
+                    .console
+                    .iter()
+                    .any(|line| line.contains("Building inventory-web"))
+                    && !project
+                        .console
+                        .iter()
+                        .any(|line| line.contains("Building inventory-api")))
+            ),
+            "Expected a module-scoped validate run"
+        );
+        keys("escape home down down right", cx)?;
+        capture("12-restored", cx)?;
+        cx.simulate_click(handle.into(), validate, Modifiers::none());
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).running().is_none()),
+            "Single click started Maven"
+        );
+        cx.simulate_event(
+            handle.into(),
+            gpui::MouseDownEvent {
+                button: gpui::MouseButton::Left,
+                position: validate,
+                click_count: 2,
+                ..Default::default()
+            },
+        );
+        cx.simulate_event(
+            handle.into(),
+            gpui::MouseUpEvent {
+                button: gpui::MouseButton::Left,
+                position: validate,
+                click_count: 2,
+                ..Default::default()
+            },
+        );
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).get(root).is_some_and(
+                |project| matches!(&project.status,MavenStatus::Running(goal) if goal=="validate")
+            )),
+            "Double click did not launch validate"
+        );
+        wait(cx, |status| matches!(status, MavenStatus::Succeeded))?;
+        capture("13-reactor-console", cx)?;
+        cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+        return Ok(());
     }
     // The hidden Metal window has no display link. Paint the workspace once so
     // action dispatch sees the same focused pane as an interactive window.
