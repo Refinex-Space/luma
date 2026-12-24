@@ -6,58 +6,6 @@ use gpui::{App, Context, Focusable, Window, canvas, point, px};
 use ui::prelude::*;
 use util::ResultExt as _;
 
-pub fn settings_menu(id: &'static str, anchor: gpui::Anchor, rail: bool) -> impl IntoElement {
-    ui::PopoverMenu::new(id)
-        .trigger_with_tooltip(
-            IconButton::new(id, IconName::Gear)
-                .aria_label(ui::t("Project and IDE settings"))
-                .tab_index(0isize)
-                .icon_color(Color::Muted)
-                .when(rail, |button| {
-                    button
-                        .icon_size(IconSize::Custom(rems_from_px(19_f32)))
-                        .width(tool_button_size())
-                        .size(ButtonSize::Large)
-                }),
-            ui::Tooltip::text(ui::t("Project and IDE settings")),
-        )
-        .menu(|window, cx| {
-            Some(ui::ContextMenu::build(window, cx, |menu, _, _| {
-                menu.action_with_icon(
-                    ui::t("Project Structure…"),
-                    IconName::FileTree,
-                    Box::new(crate::OpenProjectStructure::default()),
-                )
-                .action_with_icon(
-                    ui::t("Project Settings…"),
-                    IconName::Folder,
-                    Box::new(zed_actions::OpenProjectSettings),
-                )
-                .separator()
-                .action_with_icon(
-                    ui::t("Settings"),
-                    IconName::Settings,
-                    Box::new(zed_actions::OpenSettings),
-                )
-                .action(ui::t("Keymap"), Box::new(zed_actions::OpenKeymap))
-                .action(
-                    ui::t("Extensions"),
-                    Box::new(zed_actions::Extensions::default()),
-                )
-                .separator()
-                .action(
-                    ui::t("Themes…"),
-                    Box::new(zed_actions::theme_selector::Toggle::default()),
-                )
-                .action(
-                    ui::t("Icon Themes…"),
-                    Box::new(zed_actions::icon_theme_selector::Toggle::default()),
-                )
-            }))
-        })
-        .anchor(anchor)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkbenchLayout {
     Coding,
@@ -273,18 +221,6 @@ impl ToolBars {
         } else {
             ("right-tool-windows", &self.right_top, &self.right_bottom)
         };
-        let command =
-            |id: &'static str, icon, label: &'static str, action: Box<dyn gpui::Action>| {
-                IconButton::new(id, icon)
-                    .icon_size(IconSize::Custom(rems_from_px(17_f32)))
-                    .icon_color(Color::Muted)
-                    .width(stripe_button_size())
-                    .size(ButtonSize::Medium)
-                    .aria_label(label)
-                    .tab_index(0isize)
-                    .tooltip(ui::Tooltip::for_action_title(label, action.as_ref()))
-                    .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-            };
         v_flex()
             .id(id)
             .debug_selector(|| id.into())
@@ -327,20 +263,7 @@ impl ToolBars {
                     } else {
                         settings::ToolWindowPosition::RightBottom
                     }))
-                    .child(bottom.clone())
-                    .when(!left, |bar| {
-                        bar.child(command(
-                            "rail-extensions",
-                            IconName::Blocks,
-                            ui::t("Extensions"),
-                            Box::new(zed_actions::Extensions::default()),
-                        ))
-                        .child(settings_menu(
-                            "rail-settings",
-                            gpui::Anchor::BottomRight,
-                            true,
-                        ))
-                    }),
+                    .child(bottom.clone()),
             )
     }
 }
@@ -348,25 +271,15 @@ impl ToolBars {
 pub(super) fn tool_bar(
     panels: gpui::Entity<PanelButtons>,
     navigation: Vec<AnyElement>,
-    cx: &App,
 ) -> impl IntoElement + use<> {
-    let command = |id: &'static str, icon, label: &'static str, action: Box<dyn gpui::Action>| {
-        IconButton::new(id, icon)
-            .icon_size(IconSize::Custom(rems_from_px(19_f32)))
-            .icon_color(Color::Muted)
-            .width(tool_button_size())
-            .size(ButtonSize::Large)
-            .aria_label(label)
-            .tab_index(0isize)
-            .tooltip(ui::Tooltip::for_action_title(label, action.as_ref()))
-            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-    };
     v_flex()
         .id("tool-window-bar")
+        .debug_selector(|| "tool-window-bar".into())
         .role(gpui::Role::Toolbar)
         .aria_label(ui::t("Tool Windows"))
         .tab_group()
         .flex_none()
+        .w(tool_button_size())
         .h_full()
         .mr(crate::dock::DOCK_GAP)
         .pt(px(1.))
@@ -381,18 +294,6 @@ pub(super) fn tool_bar(
                 .child(panels)
                 .children(navigation),
         )
-        .child(div().mx_1p5().h_px().bg(cx.theme().colors().border))
-        .child(command(
-            "rail-extensions",
-            IconName::Blocks,
-            ui::t("Extensions"),
-            Box::new(zed_actions::Extensions::default()),
-        ))
-        .child(settings_menu(
-            "rail-settings",
-            gpui::Anchor::BottomLeft,
-            true,
-        ))
 }
 
 // GPUI clips child views to a rectangular content mask. Paint only the four

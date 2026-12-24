@@ -5060,7 +5060,7 @@ fn window_and_layout_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Show GitHub Sign In",
-                description: "Show the GitHub sign-in button in the title bar.",
+                description: "Show Sign In with GitHub in the title bar settings menu.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("title_bar.show_sign_in"),
@@ -5078,8 +5078,8 @@ fn window_and_layout_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Show User Menu",
-                description: "Show the user menu button in the titlebar.",
+                title: "Show Settings Menu",
+                description: "Show the settings gear in the title bar.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("title_bar.show_user_menu"),
@@ -5098,7 +5098,7 @@ fn window_and_layout_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Show GitHub Avatar",
-                description: "Show your GitHub avatar in the title bar.",
+                description: "Show your avatar in the GitHub repositories dialog.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("title_bar.show_user_picture"),

@@ -5,11 +5,9 @@ use gpui::{
 };
 use platform_title_bar::TitleBarSettings;
 use settings::Settings as _;
-use ui::{Avatar, ButtonLike, CopyButton, Divider, Tooltip, prelude::*};
+use ui::{Avatar, ButtonLike, ContextMenuEntry, CopyButton, Divider, Tooltip, prelude::*};
 use util::ResultExt as _;
-use workspace::ModalView;
-
-use crate::{TitleBar, workbench::TitleBarWidth};
+use workspace::{ModalView, Workspace};
 
 struct SharedGitHub(Entity<GitHub>);
 impl Global for SharedGitHub {}
@@ -257,66 +255,32 @@ impl GitHub {
         }
         cx.notify();
     }
-}
 
-impl TitleBar {
-    pub(super) fn github_button(&self, width: TitleBarWidth, cx: &App) -> impl IntoElement {
-        let github = self.github.clone();
-        let workspace = self.workspace.clone();
-        let account = github
-            .read(cx)
-            .identity
-            .as_ref()
-            .map(|(_, account)| account);
-        let label = if account.is_some() {
+    pub(super) fn menu_entry(
+        github: Entity<Self>,
+        workspace: gpui::WeakEntity<Workspace>,
+        cx: &App,
+    ) -> Option<ContextMenuEntry> {
+        let label = if github.read(cx).signed_in() {
             ui::t("GitHub Repositories")
-        } else {
+        } else if TitleBarSettings::get_global(cx).show_sign_in {
             ui::t("Sign In with GitHub")
+        } else {
+            return None;
         };
-        let avatar = account.filter(|_| TitleBarSettings::get_global(cx).show_user_picture);
-        ButtonLike::new("github-account")
-            .aria_label(label)
-            .tab_index(0isize)
-            .tooltip(Tooltip::text(label))
-            .child(
-                h_flex()
-                    .debug_selector(|| "github-button".into())
-                    .gap_1()
-                    .map(|row| {
-                        if let Some(account) = avatar {
-                            row.child(
-                                Avatar::new(SharedString::from(format!(
-                                    "https://avatars.githubusercontent.com/u/{}?s=48",
-                                    account.id
-                                )))
-                                .size(px(18.)),
-                            )
-                        } else {
-                            row.child(Icon::new(IconName::Github).size(IconSize::Small))
-                        }
-                    })
-                    .when(width == TitleBarWidth::Wide, |row| {
-                        row.child(
-                            div().max_w(rems(9.)).truncate().child(
-                                Label::new(
-                                    account
-                                        .map(|a| a.login.clone())
-                                        .unwrap_or_else(|| ui::t("Sign In").to_string()),
-                                )
-                                .size(LabelSize::Small),
-                            ),
-                        )
-                    }),
-            )
-            .on_click(move |_, window, cx| {
-                workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.toggle_modal(window, cx, |_, cx| {
-                            GitHubDialog::new(github.clone(), cx)
-                        });
-                    })
-                    .log_err();
-            })
+        Some(
+            ContextMenuEntry::new(label)
+                .icon(IconName::Github)
+                .handler(move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.toggle_modal(window, cx, |_, cx| {
+                                GitHubDialog::new(github.clone(), cx)
+                            });
+                        })
+                        .log_err();
+                }),
+        )
     }
 }
 
@@ -378,7 +342,21 @@ impl Render for GitHubDialog {
                     h_flex()
                         .justify_between()
                         .gap_2()
-                        .child(Label::new(format!("@{}", account.login)).truncate())
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_2()
+                                .when(TitleBarSettings::get_global(cx).show_user_picture, |row| {
+                                    row.child(
+                                        Avatar::new(SharedString::from(format!(
+                                            "https://avatars.githubusercontent.com/u/{}?s=48",
+                                            account.id
+                                        )))
+                                        .size(px(20.)),
+                                    )
+                                })
+                                .child(Label::new(format!("@{}", account.login)).truncate()),
+                        )
                         .child(
                             Button::new(
                                 "disconnect-github",

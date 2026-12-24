@@ -9,7 +9,7 @@ Local editing works without signing in. GitHub repository browsing and Zed servi
 
 ## GitHub repositories
 
-Select the GitHub button in the title bar. Choose one of the available connections.
+Open the gear menu in the upper-right corner of the title bar and select **Sign In with GitHub**. If you're already connected, select **GitHub Repositories** to browse repositories or sign out.
 
 - **Sign In with GitHub** appears in builds configured with a Luma GitHub App. Enter the displayed device code at [github.com/login/device](https://github.com/login/device). Check the app name and permissions before authorizing. Close the dialog to cancel a pending authorization. Luma uses the system keychain for the session and checks for a saved login when you open the dialog. Sign in again if the session expires.
 - **Connect GitHub CLI** uses your current github.com account for this Luma session. If needed, install [GitHub CLI](https://cli.github.com/) and run `gh auth login` in a terminal first. Disconnecting in Luma leaves the CLI signed in. The CLI may have broader permissions than Luma uses.
@@ -50,6 +50,6 @@ Your Zed account's email address is the address provided by GitHub OAuth. If you
 
 Stripe is used for billing, and will use your Zed account's email address when starting a subscription. Changes to your Zed account email address do not currently update the email address used in Stripe. See [Updating Billing Information](./account/billing.md#updating-billing-info) for how to change this email address.
 
-## Hiding the GitHub sign-in button
+## Hiding GitHub sign-in
 
-Set `title_bar.show_sign_in` to `false` to hide the signed-out GitHub button. See [Visual Customization](./visual-customization.md).
+Set `title_bar.show_sign_in` to `false` to hide **Sign In with GitHub** in the gear menu. You can still open **GitHub Repositories** while signed in. See [Visual Customization](./visual-customization.md).

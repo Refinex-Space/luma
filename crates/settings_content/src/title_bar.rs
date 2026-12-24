@@ -118,7 +118,7 @@ pub struct TitleBarSettingsContent {
     ///
     /// Default: true
     pub show_onboarding_banner: Option<bool>,
-    /// Whether to show your GitHub avatar in the title bar.
+    /// Whether to show your avatar in the GitHub repositories dialog.
     ///
     /// Default: true
     pub show_user_picture: Option<bool>,
@@ -134,11 +134,11 @@ pub struct TitleBarSettingsContent {
     ///
     /// Default: true
     pub show_project_items: Option<bool>,
-    /// Whether to show the GitHub sign-in button in the title bar.
+    /// Whether to show GitHub sign-in in the title bar settings menu.
     ///
     /// Default: true
     pub show_sign_in: Option<bool>,
-    /// Whether to show the user menu button in the title bar.
+    /// Whether to show the settings gear in the title bar.
     ///
     /// Default: true
     pub show_user_menu: Option<bool>,

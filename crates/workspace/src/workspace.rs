@@ -31,7 +31,7 @@ pub mod welcome;
 mod workbench;
 pub mod workspace_error;
 mod workspace_settings;
-pub use workbench::{WorkbenchLayout, settings_menu};
+pub use workbench::WorkbenchLayout;
 
 pub use dock::Panel;
 pub use multi_workspace::{
@@ -11111,7 +11111,6 @@ impl Render for Workspace {
                                             workbench::tool_bar(
                                                 self.left_dock_buttons.clone(),
                                                 navigation.collect(),
-                                                cx,
                                             ),
                                         )
                                     })
@@ -21293,15 +21292,14 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        let settings = cx.debug_bounds("ICON-Gear").expect("tool window bar");
+        let bar = cx.debug_bounds("tool-window-bar").expect("tool window bar");
+        assert!(cx.debug_bounds("ICON-Gear").is_none());
+        assert!(cx.debug_bounds("ICON-Blocks").is_none());
         let terminal = cx.debug_bounds("ICON-Terminal").expect("terminal button");
         let padding =
             cx.update(|window, cx| DynamicSpacing::Base04.rems(cx).to_pixels(window.rem_size()));
-        assert!(original.origin.x < settings.right());
-        assert_eq!(
-            terminal.origin.x + padding,
-            settings.right() + dock::DOCK_GAP
-        );
+        assert!(original.origin.x < bar.right());
+        assert_eq!(terminal.origin.x + padding, bar.right() + dock::DOCK_GAP);
     }
 
     #[gpui::test]

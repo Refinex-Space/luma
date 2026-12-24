@@ -650,11 +650,11 @@
     "show_project_items": true,
     // Whether to show onboarding banners in the titlebar.
     "show_onboarding_banner": true,
-    // Whether to show your GitHub avatar in the title bar.
+    // Whether to show your avatar in the GitHub repositories dialog.
     "show_user_picture": true,
-    // Whether to show the user menu in the titlebar.
+    // Whether to show the settings gear in the title bar.
     "show_user_menu": true,
-    // Whether to show the GitHub sign-in button in the title bar.
+    // Whether to show GitHub sign-in in the title bar settings menu.
     "show_sign_in": true,
     // Whether to show the menus in the titlebar.
     "show_menus": false,

@@ -3719,7 +3719,7 @@ Show Git diff indicators in the scrollbar.	在滚动条中标出 Git 差异。
 Show Git diff information in the editor.	在编辑器中显示 Git 差异信息。
 Show Git status information in the editor.	在编辑器中显示 Git 状态信息。
 Show GitHub Avatar	显示 GitHub 头像
-Show GitHub Sign In	显示 GitHub 登录按钮
+Show GitHub Sign In	显示 GitHub 登录入口
 Show Go models	显示 Go 模型
 Show Incoming Calls	显示传入调用
 Show Indent Guides	显示缩进参考线
@@ -3757,7 +3757,7 @@ Show Turn Stats	显示轮次统计
 Auto-Load Reply Images	自动加载回复中的图片
 Preview public HTTPS images in new replies in trusted local projects. Image hosts can see your IP address.	在受信任的本地项目中，自动预览新回复里的公开 HTTPS 图片。图片网站可看到你的 IP 地址。
 Show Type Hints	显示类型提示
-Show User Menu	显示用户菜单
+Show Settings Menu	显示设置菜单
 Show User Picture	显示用户头像
 Show Value Hints	显示值提示
 Show Welcome	显示欢迎页
@@ -3814,7 +3814,7 @@ Show the Git file status on a tab item.	在标签页上显示文件的 Git 状�
 Show the Git panel button in the status bar.	在状态栏中显示 Git 面板按钮。
 Show the Git status in the outline panel.	在大纲面板中显示 Git 状态。
 Show the Git status in the project panel.	在项目面板中显示 Git 状态。
-Show the GitHub sign-in button in the title bar.	在标题栏显示 GitHub 登录按钮。
+Show Sign In with GitHub in the title bar settings menu.	在标题栏设置菜单中显示“通过 GitHub 登录”。
 Show the active language button in the status bar.	在状态栏中显示当前语言按钮。
 Show the active line endings button in the status bar.	在状态栏中显示当前行尾符按钮。
 Show the avatar of the author of the commit.	显示提交作者的头像。
@@ -3842,14 +3842,14 @@ Show the signature help pop-up after completions or bracket pairs are inserted.	
 Show the tab bar buttons (New, Split Pane, Zoom).	显示标签栏中的新建、拆分窗格和缩放按钮。
 Show the tab bar in the editor.	在编辑器中显示标签栏。
 Show the terminal button in the status bar.	在状态栏中显示终端按钮。
-Show the user menu button in the titlebar.	在标题栏中显示用户菜单按钮。
+Show the settings gear in the title bar.	在标题栏显示设置齿轮。
 Show the worktree name button in the titlebar.	在标题栏中显示工作树名称按钮。
 Show this file's full contents at this commit as added.	将此提交中文件的全部内容显示为新增内容。
 Show user picture in the titlebar.	在标题栏中显示用户头像。
 Show voting thumbs up/down icon buttons for feedback on agent edits.	显示赞成和反对按钮，用于反馈智能体的修改。
 Show wrap guides (vertical rulers).	显示标记换行位置的垂直参考线。
 Show wrap guides in the editor.	在编辑器中显示换行参考线。
-Show your GitHub avatar in the title bar.	在标题栏显示你的 GitHub 头像。
+Show your avatar in the GitHub repositories dialog.	在 GitHub 仓库窗口显示你的头像。
 Showing diagnostics from the most recent call	显示最近一次通话的诊断信息
 Shows all modules or libraries loaded by the program	显示程序加载的所有模块或库
 Shows current values of local and global variables in the current stack frame	显示当前堆栈帧中局部变量和全局变量的值

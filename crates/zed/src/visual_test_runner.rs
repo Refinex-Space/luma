@@ -2770,17 +2770,21 @@ fn run_jdk_preview(
     })?;
     cx.capture_screenshot(handle.into())?;
     let before = cx.read(|cx| cx.windows());
-    cx.simulate_click(
-        handle.into(),
-        point(px(1212.), px(17.)),
-        gpui::Modifiers::none(),
-    );
-    for _ in 0..2 {
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.simulate_next_frame(cx)
-        })?;
-        cx.run_until_parked();
-    }
+    let open_gear = |cx: &mut VisualTestAppContext| -> Result<()> {
+        cx.simulate_click(
+            handle.into(),
+            point(px(1264.), px(17.)),
+            gpui::Modifiers::none(),
+        );
+        for _ in 0..2 {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })?;
+            cx.run_until_parked();
+        }
+        Ok(())
+    };
+    open_gear(cx)?;
     capture("structure-menu", cx)?;
     cx.dispatch_action(handle.into(), menu::SelectFirst);
     cx.dispatch_action(handle.into(), menu::Confirm);
@@ -2792,16 +2796,17 @@ fn run_jdk_preview(
                 .find(|window| !before.contains(window))
         })
         .context("Project Structure did not open a separate window")?;
-    let capture_structure = |name: &str, cx: &mut VisualTestAppContext| -> Result<()> {
-        cx.update_window(structure, |_, window, _| window.refresh())?;
-        cx.run_until_parked();
-        let mut screenshot = tempfile::NamedTempFile::new_in(output)?;
-        cx.capture_screenshot(structure)?
-            .write_to(&mut screenshot, image::ImageFormat::Png)?;
-        screenshot.persist(output.join(format!("{name}.png")))?;
-        Ok(())
-    };
-    capture_structure("structure-project", cx)?;
+    let capture_window =
+        |window: gpui::AnyWindowHandle, name: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+            cx.update_window(window, |_, window, _| window.refresh())?;
+            cx.run_until_parked();
+            let mut screenshot = tempfile::NamedTempFile::new_in(output)?;
+            cx.capture_screenshot(window)?
+                .write_to(&mut screenshot, image::ImageFormat::Png)?;
+            screenshot.persist(output.join(format!("{name}.png")))?;
+            Ok(())
+        };
+    capture_window(structure, "structure-project", cx)?;
     let target = handle
         .update(cx, |multi, _, cx| {
             multi
@@ -2820,11 +2825,45 @@ fn run_jdk_preview(
         },
     );
     cx.run_until_parked();
-    capture_structure("structure-module", cx)?;
+    capture_window(structure, "structure-module", cx)?;
     anyhow::ensure!(cx.read(|cx| cx.windows().len()) == before.len() + 1);
     anyhow::ensure!(cx.read(jdk_settings) == initial);
     cx.update_window(structure, |_, window, _| window.remove_window())?;
     cx.run_until_parked();
+    let mut settings_handle = None;
+    for (name, offset) in [
+        ("project-settings", 1),
+        ("user-settings", 2),
+        ("project-settings-reopened", 1),
+    ] {
+        handle.update(cx, |multi, window, cx| {
+            window.activate_window();
+            window.focus(&multi.workspace().focus_handle(cx), cx)
+        })?;
+        cx.run_until_parked();
+        open_gear(cx)?;
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        for _ in 0..offset {
+            cx.dispatch_action(handle.into(), menu::SelectNext);
+        }
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        cx.run_until_parked();
+        let settings = cx
+            .read(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<SettingsWindow>())
+            })
+            .context("Settings did not open from the gear menu")?;
+        anyhow::ensure!(
+            settings_handle.get_or_insert(settings).window_id() == settings.window_id()
+        );
+        capture_window(settings.into(), name, cx)?;
+    }
+    if let Some(settings) = settings_handle {
+        settings.update(cx, |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+    }
     handle.update(cx, |multi, window, cx| {
         window.focus(&multi.workspace().focus_handle(cx), cx)
     })?;

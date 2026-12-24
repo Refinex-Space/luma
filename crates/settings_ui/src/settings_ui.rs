@@ -475,7 +475,10 @@ pub fn init(cx: &mut App) {
     cx.set_global(queue);
 
     cx.on_action(|_: &OpenSettings, cx| {
-        open_settings_editor(None, None, None, cx);
+        let workspace = cx
+            .active_window()
+            .and_then(|window| window.downcast::<MultiWorkspace>());
+        open_settings_editor_at_target(None, Some(SettingsFileTarget::User), workspace, cx);
     });
     cx.on_action(|_: &client::SignIn, cx| {
         let origin = cx.active_window();
@@ -525,7 +528,12 @@ pub fn init(cx: &mut App) {
             })
             .register_action(|_, _: &OpenSettings, window, cx| {
                 let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-                open_settings_editor(None, None, window_handle, cx);
+                open_settings_editor_at_target(
+                    None,
+                    Some(SettingsFileTarget::User),
+                    window_handle,
+                    cx,
+                );
             })
             .register_action(|workspace, _: &OpenProjectSettings, window, cx| {
                 workspace.with_project_directory(window, cx, |_, tree, window, cx| {
@@ -795,7 +803,9 @@ fn select_settings_file_target(
         .iter()
         .position(|(file, _)| match target_file {
             SettingsFileTarget::User => matches!(file, SettingsUiFile::User),
-            SettingsFileTarget::Project(worktree_id) => file.worktree_id() == Some(worktree_id),
+            SettingsFileTarget::Project(worktree_id) => matches!(
+                file, SettingsUiFile::Project((id, path)) if *id == worktree_id && path.is_empty()
+            ),
         });
     if let Some(file_index) = file_index {
         settings_window.change_file(file_index, window, cx);
@@ -951,14 +961,16 @@ fn open_settings_editor_with(
         .find_map(|window| window.downcast::<SettingsWindow>());
 
     if let Some(existing_window) = existing_window {
-        existing_window
-            .update(cx, |settings_window, window, cx| {
-                settings_window.original_window = workspace_handle;
-
-                window.activate_window();
-                callback(settings_window, window, cx);
-            })
-            .ok();
+        // Both the workspace and the settings window can dispatch this action.
+        // Wait for GPUI to release the caller before refreshing the tabs.
+        cx.defer(move |cx| {
+            existing_window
+                .update(cx, |settings_window, window, cx| {
+                    settings_window.activate_from(workspace_handle, window, cx);
+                    callback(settings_window, window, cx);
+                })
+                .log_err();
+        });
         return;
     }
 
@@ -1034,8 +1046,7 @@ fn open_settings_editor_with(
                     }
                     for (workspace_handle, callback) in requests {
                         settings_window.update(cx, |settings_window, window, cx| {
-                            settings_window.original_window = workspace_handle;
-                            window.activate_window();
+                            settings_window.activate_from(workspace_handle, window, cx);
                             callback(settings_window, window, cx);
                         })?;
                     }
@@ -2821,12 +2832,27 @@ impl SettingsWindow {
         self.build_search_index();
     }
 
+    fn activate_from(
+        &mut self,
+        workspace: Option<WindowHandle<MultiWorkspace>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if workspace.is_some() && self.original_window != workspace {
+            self.original_window = workspace;
+            self.fetch_files(window, cx);
+            cx.notify();
+        }
+        window.activate_window();
+    }
+
     #[track_caller]
     fn fetch_files(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.worktree_root_dirs.clear();
         let prev_files = self.files.clone();
         let settings_store = cx.global::<SettingsStore>();
         let mut ui_files = vec![];
+        let mut project_roots = HashSet::new();
         let mut all_files = settings_store.get_all_files();
         if !all_files.contains(&settings::SettingsFile::User) {
             all_files.push(settings::SettingsFile::User);
@@ -2854,6 +2880,10 @@ impl SettingsWindow {
 
                 self.worktree_root_dirs
                     .insert(worktree_id, directory_name.as_unix_str().to_string());
+                if matches!(&settings_ui_file, SettingsUiFile::Project((_, path)) if path.is_empty())
+                {
+                    project_roots.insert(worktree_id);
+                }
             }
 
             let focus_handle = prev_files
@@ -2872,7 +2902,7 @@ impl SettingsWindow {
 
             for worktree in all_projects(self.original_window.as_ref(), cx)
                 .flat_map(|project| project.read(cx).visible_worktrees(cx))
-                .filter(|tree| !self.worktree_root_dirs.contains_key(&tree.read(cx).id()))
+                .filter(|tree| project_roots.insert(tree.read(cx).id()))
             {
                 let worktree = worktree.read(cx);
                 let worktree_id = worktree.id();
@@ -3104,8 +3134,17 @@ impl SettingsWindow {
                     self.display_name(&file)
                         .expect("Files should always have a name"),
                 )
+                .start_icon(
+                    Icon::new(match file {
+                        SettingsUiFile::User => IconName::Person,
+                        SettingsUiFile::Project(_) => IconName::Folder,
+                        SettingsUiFile::Server(_) => IconName::Server,
+                    })
+                    .size(IconSize::Small),
+                )
                 .toggle_state(file == &self.current_file)
-                .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                .selected_style(ButtonStyle::Filled)
+                .selected_label_color(Color::Accent)
                 .track_focus(focus_handle)
                 .on_click(cx.listener({
                     let focus_handle = focus_handle.clone();
@@ -7479,6 +7518,102 @@ pub mod test {
                 cx,
             ));
         });
+    }
+
+    #[gpui::test]
+    async fn settings_actions_select_user_and_project_root_in_one_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app_state = cx.update(|cx| {
+            register_settings(cx);
+            release_channel::init("0.0.0".parse().expect("test version"), cx);
+            crate::init(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state.clone(), cx);
+            app_state
+        });
+        let root = std::path::Path::new(util::path!("/example"));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(root, serde_json::json!({"api": {}}))
+            .await;
+        let project = Project::test(app_state.fs.clone(), [root], cx).await;
+        let tree_id = project.read_with(cx, |project, cx| {
+            project
+                .visible_worktrees(cx)
+                .next()
+                .expect("test project")
+                .read(cx)
+                .id()
+        });
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(None, project, app_state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let open = |action: Box<dyn Action>, cx: &mut gpui::VisualTestContext| {
+            multi.update_in(cx, |multi, window, cx| {
+                window.activate_window();
+                window.focus(&multi.workspace().focus_handle(cx), cx);
+            });
+            cx.run_until_parked();
+            multi.update_in(cx, |_, window, cx| window.dispatch_action(action, cx));
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let mut windows = cx
+                    .windows()
+                    .into_iter()
+                    .filter_map(|window| window.downcast::<SettingsWindow>());
+                let settings = windows.next().expect("settings window");
+                assert!(windows.next().is_none());
+                settings
+            })
+        };
+        let project_file = SettingsUiFile::Project((tree_id, RelPath::empty().into()));
+        cx.cx
+            .update(|cx| open_settings_editor(None, None, None, cx));
+        cx.run_until_parked();
+        let settings = open(Box::new(OpenProjectSettings), cx);
+        settings
+            .read_with(cx, |window, _| {
+                assert_eq!(window.current_file, project_file)
+            })
+            .expect("project settings");
+        let user = open(Box::new(OpenSettings), cx);
+        assert_eq!(user.window_id(), settings.window_id());
+        user.read_with(cx, |window, _| {
+            assert_eq!(window.current_file, SettingsUiFile::User)
+        })
+        .expect("user settings");
+
+        let nested = RelPath::from_unix_str("api")
+            .expect("module path")
+            .to_owned()
+            .into_arc();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_local_settings(
+                    tree_id,
+                    settings::LocalSettingsPath::InWorktree(nested.clone()),
+                    settings::LocalSettingsKind::Settings,
+                    Some(r#"{"tab_size": 2}"#),
+                    cx,
+                )
+                .expect("nested settings");
+        });
+        cx.run_until_parked();
+        let reopened = open(Box::new(OpenProjectSettings), cx);
+        assert_eq!(reopened.window_id(), settings.window_id());
+        reopened
+            .read_with(cx, |window, _| {
+                assert_eq!(window.current_file, project_file);
+                assert!(
+                    window.files.iter().any(
+                        |(file, _)| *file == SettingsUiFile::Project((tree_id, nested.clone()))
+                    )
+                );
+            })
+            .expect("reopened project settings");
     }
 
     #[gpui::test]
