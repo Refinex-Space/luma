@@ -86,7 +86,7 @@ impl SidebarStatus {
             .map(|mw| {
                 let mw = mw.read(cx);
                 let agent_mode = mw.workspace().read(cx).is_agent_mode();
-                let enabled = mw.multi_workspace_enabled(cx) && !agent_mode;
+                let enabled = mw.uses_standalone_sidebar(cx);
                 Self {
                     agent_mode,
                     open: mw.sidebar_open() && enabled,

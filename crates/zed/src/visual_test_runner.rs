@@ -70,6 +70,7 @@
 //!   (target/java-integration/complete), LUMA_TEST_SPRING_JAR, LUMA_TEST_SPRING_JDK,
 //!   JAVA_8_HOME and MAVEN_REPO_LOCAL to absolute paths, as in the integration test.
 //!   LUMA_NATIVE_VISUAL - Capture the isolated native runtime scenario into this directory.
+//!   LUMA_NATIVE_HISTORY - With LUMA_NATIVE_VISUAL, capture Classic chat and thread history.
 //!   LUMA_NATIVE_GALLERY - Check inline images, turn boundaries, menus and permissions.
 //!   LUMA_NATIVE_DETAILS - Exercise the session inspector and native runtime settings.
 //!   LUMA_NATIVE_LIGHT - Use the bundled Luma Light theme in the native fixture.
@@ -5408,6 +5409,20 @@ fn run_native_runtime_preview(
     })?;
     if logged_out {
         capture("sign-in", cx)?;
+        return cleanup_sidebar_test_window(handle, cx);
+    }
+    if std::env::var_os("LUMA_NATIVE_HISTORY").is_some() {
+        cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_agent_mode(false, window, cx);
+                workspace.focus_panel::<AgentPanel>(window, cx);
+            });
+        })?;
+        capture("classic-chat", cx)?;
+        handle.update(cx, |multi, window, cx| multi.toggle_sidebar(window, cx))?;
+        capture("classic-history", cx)?;
+        handle.update(cx, |multi, window, cx| multi.toggle_sidebar(window, cx))?;
+        capture("classic-back", cx)?;
         return cleanup_sidebar_test_window(handle, cx);
     }
     if gallery {

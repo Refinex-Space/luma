@@ -5031,6 +5031,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<Entity<T>> {
         let panel = self.focus_or_unfocus_panel::<T>(window, cx, &mut |_, _, _| true)?;
+        if T::persistent_name() == agent_workspace::AGENT_PANEL
+            && !self.is_agent_mode()
+            && let Some(multi) = self.multi_workspace().and_then(WeakEntity::upgrade)
+        {
+            // Selecting a thread can focus the panel while the sidebar is still updating.
+            let workspace_id = cx.entity_id();
+            window.defer(cx, move |window, cx| {
+                multi.update(cx, |multi, cx| {
+                    if multi.sidebar_open()
+                        && multi.workspace().entity_id() == workspace_id
+                        && !multi.workspace().read(cx).is_agent_mode()
+                    {
+                        multi.close_sidebar(window, cx);
+                    }
+                });
+            });
+        }
         panel.to_any().downcast().ok()
     }
 
@@ -6199,11 +6216,11 @@ impl Workspace {
             Center,
         }
 
-        let origin: Origin = if self
+        let standalone_sidebar = self
             .sidebar_focus_handle
             .as_ref()
-            .is_some_and(|h| h.contains_focused(window, cx))
-        {
+            .filter(|_| !self.agent_mode_available(cx));
+        let origin: Origin = if standalone_sidebar.is_some_and(|h| h.contains_focused(window, cx)) {
             Origin::Sidebar
         } else {
             [
@@ -6239,10 +6256,7 @@ impl Workspace {
         let try_dock =
             |dock: &Entity<Dock>| dock.read(cx).is_open().then(|| Target::Dock(dock.clone()));
 
-        let sidebar_target = self
-            .sidebar_focus_handle
-            .as_ref()
-            .map(|h| Target::Sidebar(h.clone()));
+        let sidebar_target = standalone_sidebar.map(|h| Target::Sidebar(h.clone()));
 
         let sidebar_on_right = self
             .multi_workspace
