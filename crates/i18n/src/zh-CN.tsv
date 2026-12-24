@@ -3066,6 +3066,12 @@ Reference an ordered primary or unique key	请按主键或唯一键的顺序指�
 Reference this file in the original conversation draft.	将此文件引用到原会话的草稿中。
 Referenced table	引用的表
 References	引用
+Usages	用法
+1 usage	1 个用法
+{count} usages	{count} 个用法
+No usages found	未找到用法
+Could not load usages	无法加载用法
+Open in Usages panel	在用法面板中打开
 References in views, routines and queries may need updating.	可能需要更新视图、存储例程和查询中的表引用。
 Refresh	刷新
 Refresh Diagnostics	刷新诊断

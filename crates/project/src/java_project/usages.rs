@@ -335,6 +335,10 @@ impl JavaUsages {
 }
 
 impl JavaUsage {
+    pub fn uri(&self) -> &Uri {
+        &self.uri
+    }
+
     fn from_location(
         location: WireLocation,
         tree: &worktree::Snapshot,

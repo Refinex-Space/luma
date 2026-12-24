@@ -1943,6 +1943,7 @@ impl EditorElement {
     fn layout_inline_diagnostics(
         &self,
         line_layouts: &[LineWithInvisibles],
+        usage_widths: &HashMap<DisplayRow, Pixels>,
         crease_trailers: &[Option<CreaseTrailerLayout>],
         row_block_types: &HashMap<DisplayRow, bool>,
         content_origin: gpui::Point<Pixels>,
@@ -2059,7 +2060,8 @@ impl EditorElement {
                     )
                 };
 
-                let padded_line = line_end + padding;
+                let padded_line =
+                    line_end + usage_widths.get(&row).copied().unwrap_or_default() + padding;
                 let min_start = Pixels::from(
                     ScrollPixelOffset::from(content_origin.x + min_x) - scroll_pixel_position.x,
                 );
@@ -2174,6 +2176,7 @@ impl EditorElement {
     fn layout_inline_blame(
         &self,
         display_row: DisplayRow,
+        usage_width: Pixels,
         row_info: &RowInfo,
         line_layout: &LineWithInvisibles,
         crease_trailer: Option<&CreaseTrailerLayout>,
@@ -2232,7 +2235,7 @@ impl EditorElement {
                 )
             };
 
-            let padded_line_end = line_end + padding;
+            let padded_line_end = line_end + usage_width + padding;
 
             let min_column_in_pixels = column_pixels(
                 &self.style,
@@ -6077,6 +6080,9 @@ impl EditorElement {
                 self.paint_redactions(layout, window);
                 self.paint_navigation_overlays(layout, window, cx);
                 self.paint_cursors(layout, window, cx);
+                for lens in layout.usage_lenses.values_mut() {
+                    lens.paint(window, cx);
+                }
                 self.paint_inline_diagnostics(layout, window, cx);
                 self.paint_inline_blame(layout, window, cx);
                 self.paint_inline_code_actions(layout, window, cx);
@@ -9553,6 +9559,31 @@ impl Element for EditorElement {
                     )
                     .width;
 
+                    let mut usage_lenses = if is_minimap || self.split_side.is_some() {
+                        HashMap::default()
+                    } else {
+                        self.editor.read(cx).usage_lenses(
+                            &snapshot,
+                            start_row..end_row,
+                            line_height,
+                            style.text.font_size.to_pixels(window.rem_size()) * 0.9,
+                            self.editor.downgrade(),
+                            cx,
+                        )
+                    };
+                    let usage_padding = em_width * 1.5;
+                    let mut usage_widths = HashMap::default();
+                    let mut longest_line_width = longest_line_width;
+                    for (&row, element) in &mut usage_lenses {
+                        if let Some(line) = line_layouts.get(row.minus(start_row) as usize) {
+                            let width = usage_padding
+                                + element
+                                    .layout_as_root(AvailableSpace::min_size(), window, cx)
+                                    .width;
+                            usage_widths.insert(row, width);
+                            longest_line_width = longest_line_width.max(line.width + width);
+                        }
+                    }
                     let scrollbar_layout_information = ScrollbarLayoutInformation::new(
                         text_hitbox.bounds,
                         glyph_grid_cell,
@@ -9792,8 +9823,34 @@ impl Element for EditorElement {
                         })
                         .unzip();
 
+                    usage_lenses.retain(|row, element| {
+                        let index = row.minus(start_row) as usize;
+                        let Some(line) = line_layouts.get(index) else {
+                            return false;
+                        };
+                        let line_end = crease_trailers
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .map(|trailer| trailer.bounds.right())
+                            .unwrap_or_else(|| {
+                                Pixels::from(
+                                    ScrollPixelOffset::from(content_origin.x + line.width)
+                                        - scroll_pixel_position.x,
+                                )
+                            });
+                        let y = content_origin.y
+                            + line_height * (row.as_f64() - scroll_position.y) as f32;
+                        element.prepaint_as_root(
+                            point(line_end + usage_padding, y),
+                            AvailableSpace::min_size(),
+                            window,
+                            cx,
+                        );
+                        true
+                    });
                     let mut inline_diagnostics = self.layout_inline_diagnostics(
                         &line_layouts,
+                        &usage_widths,
                         &crease_trailers,
                         &row_block_types,
                         content_origin,
@@ -9836,6 +9893,7 @@ impl Element for EditorElement {
                                 let crease_trailer_layout = crease_trailer.as_ref();
                                 if let Some(layout) = self.layout_inline_blame(
                                     display_row,
+                                    usage_widths.get(&display_row).copied().unwrap_or_default(),
                                     row_info,
                                     line_layout,
                                     crease_trailer_layout,
@@ -10370,6 +10428,7 @@ impl Element for EditorElement {
                         line_elements,
                         line_numbers,
                         blamed_display_rows,
+                        usage_lenses,
                         inline_diagnostics,
                         point_diagnostic_underline_offset,
                         inline_blame_layout,
@@ -10578,6 +10637,7 @@ pub struct EditorLayout {
     line_numbers: Arc<HashMap<MultiBufferRow, LineNumberLayout>>,
     display_hunks: Vec<(DisplayDiffHunk, Option<Hitbox>)>,
     blamed_display_rows: Option<Vec<AnyElement>>,
+    usage_lenses: HashMap<DisplayRow, AnyElement>,
     inline_diagnostics: HashMap<DisplayRow, AnyElement>,
     point_diagnostic_underline_offset: Pixels,
     inline_blame_layout: Option<InlineBlameLayout>,

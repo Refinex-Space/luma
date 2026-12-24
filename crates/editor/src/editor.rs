@@ -10649,7 +10649,14 @@ impl Editor {
             let code_lens_inline =
                 self.enable_code_lens && EditorSettings::get_global(cx).code_lens.inline();
             let was_inline = self.code_lens.is_some();
-            if code_lens_inline != was_inline {
+            let usages_only =
+                EditorSettings::get_global(cx).code_lens == settings::CodeLens::Usages;
+            if code_lens_inline != was_inline
+                || self
+                    .code_lens
+                    .as_ref()
+                    .is_some_and(|state| state.usages_only != usages_only)
+            {
                 self.toggle_code_lens(code_lens_inline, window, cx);
             }
 
@@ -12981,6 +12988,7 @@ impl Render for Editor {
             .addons
             .values()
             .filter_map(|addon| addon.render_document_overlay(cx))
+            .chain(self.usage_popup())
             .peekable();
         if overlays.peek().is_some() {
             div()
