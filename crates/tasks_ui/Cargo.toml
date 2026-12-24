@@ -23,6 +23,7 @@ gpui.workspace = true
 menu.workspace = true
 picker.workspace = true
 project.workspace = true
+settings.workspace = true
 task.workspace = true
 tree-sitter.workspace = true
 tree-sitter-json.workspace = true

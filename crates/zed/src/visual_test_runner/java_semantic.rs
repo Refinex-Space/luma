@@ -272,6 +272,17 @@ pub(super) fn preview(
     cx: &mut VisualTestAppContext,
 ) -> Result<()> {
     let source = class(root, SOURCE)?;
+    let text = fs::read_to_string(root.join(PACKAGE).join(SOURCE))?;
+    let counts = [
+        (source.selection_range, CHILDREN.len() * 2),
+        (symbol_range(&text, "private String name;", "name")?, 2),
+        (
+            symbol_range(&text, "public String getName()", "getName")?,
+            1,
+        ),
+        (symbol_range(&text, "public void setName(", "setName")?, 0),
+    ];
+    let source_uri = source.uri.clone();
     cx.update(call_hierarchy::init);
     app_state.languages.add(Arc::new(Language::new(
         LanguageConfig {
@@ -290,9 +301,36 @@ pub(super) fn preview(
             name: "jdtls",
             capabilities: lsp::ServerCapabilities {
                 references_provider: Some(lsp::OneOf::Left(true)),
+                code_lens_provider: Some(lsp::CodeLensOptions {
+                    resolve_provider: None,
+                }),
                 ..Default::default()
             },
-            initializer: Some(Box::new(|server| {
+            initializer: Some(Box::new(move |server| {
+                let source_uri = source_uri.clone();
+                server.set_request_handler::<request::CodeLensRequest, _, _>(move |params, _| {
+                    let current = params.text_document.uri == source_uri;
+                    async move {
+                        Ok(current.then(|| {
+                            counts
+                                .into_iter()
+                                .map(|(range, count)| lsp::CodeLens {
+                                    range,
+                                    command: Some(lsp::Command {
+                                        command: "java.show.references".into(),
+                                        title: if count == 1 {
+                                            "1 reference".into()
+                                        } else {
+                                            format!("{count} references")
+                                        },
+                                        arguments: None,
+                                    }),
+                                    data: None,
+                                })
+                                .collect()
+                        }))
+                    }
+                });
                 server.set_request_handler::<request::ExecuteCommand, _, _>(|_, _| async {
                     Ok(Some(json!([])))
                 });
@@ -410,6 +448,40 @@ pub(super) fn preview(
                     .is_some_and(|file| file.file_name(cx) == name)
             })
     };
+    cx.advance_clock(Duration::from_secs(1));
+    capture("00-inline-usages", cx)?;
+    let count_position = cx.update_window(handle.into(), |_, window, cx| {
+        let editor = workspace
+            .read(cx)
+            .active_item_as::<Editor>(cx)
+            .context("Missing source editor")?;
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let row = editor.selections.newest_display(&snapshot).head().row();
+            let end = editor::DisplayPoint::new(row, snapshot.line_len(row));
+            let offset = editor
+                .display_to_pixel_point(end, &snapshot, window, cx)
+                .context("Declaration outside viewport")?;
+            let origin = editor
+                .last_bounds()
+                .context("Missing editor bounds")?
+                .origin;
+            let style = editor.style(cx);
+            let font = cx.text_system().resolve_font(&style.text.font());
+            let font_size = style.text.font_size.to_pixels(window.rem_size());
+            let gutter = snapshot.gutter_dimensions(font, font_size, style, window, cx);
+            let height = style.text.line_height_in_pixels(window.rem_size());
+            anyhow::Ok(
+                origin + offset + point(gutter.width + gutter.margin + px(28.), height * 0.5),
+            )
+        })
+    })??;
+    cx.simulate_mouse_move(handle.into(), count_position, None, gpui::Modifiers::none());
+    cx.simulate_click(handle.into(), count_position, gpui::Modifiers::none());
+    expect_response("usages", cx)?;
+    cx.simulate_keystrokes(handle.into(), "down");
+    capture("00-usage-popup", cx)?;
+    cx.simulate_keystrokes(handle.into(), "escape");
     cx.dispatch_action(handle.into(), ShowSupertypes);
     expect_response("supertypes", cx)?;
     ensure!(has_modal(cx)?, "Supertype picker did not open");

@@ -182,7 +182,6 @@ impl VsCodeSettings {
     pub fn settings_content(&self) -> SettingsContent {
         SettingsContent {
             database_panel: None,
-            maven: None,
             gradle_installations: None,
             jdk: None,
             agent: self.agent_settings_content(),
@@ -550,6 +549,7 @@ impl VsCodeSettings {
             },
             worktree: self.worktree_settings_content(),
             code_quality: None,
+            maven: None,
             lsp: Default::default(),
             terminal: None,
             dap: Default::default(),
@@ -1061,6 +1061,7 @@ impl VsCodeSettings {
                 "onWindowChange" => Some(AutosaveSetting::OnWindowChange),
                 _ => None,
             }),
+            tool_windows: None,
             bottom_dock_layout: None,
             centered_layout: None,
             cli_default_open_behavior: None,

@@ -14,13 +14,16 @@ use gpui::{
     Subscription, WeakEntity, Window, deferred, div, px,
 };
 use serde::{Deserialize, Serialize};
-use settings::{Settings, SettingsStore, TerminalDockPosition};
+use settings::{
+    Settings, SettingsStore, TerminalDockPosition, ToolWindowButton, ToolWindowPosition,
+};
 use std::sync::Arc;
 use ui::{ContextMenu, CountBadge, Divider, DividerColor, Tooltip, prelude::*, right_click_menu};
 use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
 pub(super) const DOCK_GAP: Pixels = px(2.);
+pub(super) const SIDE_GAP: Pixels = px(3.);
 const RESIZE_HITBOX: Pixels = px(10.);
 
 #[derive(Clone, Copy)]
@@ -396,7 +399,8 @@ struct PanelEntry {
 }
 
 pub struct PanelButtons {
-    dock: Entity<Dock>,
+    docks: Vec<Entity<Dock>>,
+    position: Option<ToolWindowPosition>,
     _settings_subscription: Subscription,
 }
 
@@ -1360,7 +1364,16 @@ impl Render for Dock {
             let position = self.position;
             let create_resize_handle = || {
                 let accent = cx.theme().colors().icon_accent.opacity(0.72);
-                let offset = -(RESIZE_HITBOX + DOCK_GAP) / 2.;
+                let gap = if WorkspaceSettings::get_global(cx)
+                    .tool_windows
+                    .sidebars
+                    .unwrap_or(true)
+                {
+                    SIDE_GAP
+                } else {
+                    DOCK_GAP
+                };
+                let offset = -(RESIZE_HITBOX + gap) / 2.;
                 let marker = div()
                     .rounded_full()
                     .group_hover("dock-resize", move |style| style.bg(accent))
@@ -1471,12 +1484,215 @@ impl Render for Dock {
     }
 }
 
+pub(super) fn tool_drop_zone(slot: ToolWindowPosition) -> impl IntoElement {
+    div()
+        .id(("tool-window-drop", slot as usize))
+        .w_full()
+        .flex_1()
+        .min_h(px(10.))
+        .rounded_md()
+        .map(|zone| tool_drop_target(zone, slot))
+}
+
+pub(super) fn tool_drop_target<T: InteractiveElement>(element: T, slot: ToolWindowPosition) -> T {
+    element
+        .drag_over::<DraggedTool>(|style, _, _, cx| {
+            style.bg(cx.theme().colors().drop_target_background)
+        })
+        .on_drop(move |drag: &DraggedTool, window, cx| {
+            cx.stop_propagation();
+            move_button(
+                drag.workspace.clone(),
+                drag.name,
+                Some(slot),
+                Arc::default(),
+                None,
+                window,
+                cx,
+            );
+        })
+}
+
+#[derive(Clone)]
+struct DraggedTool {
+    name: &'static str,
+    icon: IconName,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl Render for DraggedTool {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p_1()
+            .rounded_md()
+            .bg(cx.theme().colors().elevated_surface_background)
+            .child(Icon::new(self.icon).color(Color::Accent))
+    }
+}
+
+fn button_location(
+    name: &str,
+    dock: DockPosition,
+    buttons: &[ToolWindowButton],
+) -> (ToolWindowPosition, usize) {
+    use ToolWindowPosition::*;
+    if let Some((index, button)) = buttons
+        .iter()
+        .enumerate()
+        .find(|(_, button)| button.panel == name)
+    {
+        return (button.position, index);
+    }
+    let position = match dock {
+        DockPosition::Left => LeftTop,
+        DockPosition::Bottom => LeftBottom,
+        DockPosition::Right => RightTop,
+    };
+    (position, usize::MAX)
+}
+
+fn place_button(
+    buttons: &mut Vec<ToolWindowButton>,
+    name: &str,
+    position: ToolWindowPosition,
+    visible: &[&str],
+    before: Option<&str>,
+) {
+    if before == Some(name) {
+        return;
+    }
+    // Record the target sequence only. Temporarily unavailable tools (such as
+    // Maven in a non-Java project) must not lose their saved positions.
+    buttons.retain(|item| item.panel != name);
+    for &other in visible {
+        if other != name && !buttons.iter().any(|item| item.panel == other) {
+            buttons.push(ToolWindowButton {
+                panel: other.into(),
+                position,
+            });
+        }
+    }
+    let index = before
+        .and_then(|other| buttons.iter().position(|item| item.panel == other))
+        .unwrap_or(buttons.len());
+    buttons.insert(
+        index,
+        ToolWindowButton {
+            panel: name.into(),
+            position,
+        },
+    );
+}
+
+fn move_button(
+    workspace: WeakEntity<Workspace>,
+    name: &'static str,
+    position: Option<ToolWindowPosition>,
+    visible: Arc<[&'static str]>,
+    before: Option<&'static str>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use crate::notifications::NotifyTaskExt as _;
+    let Some(handle) = workspace.upgrade() else {
+        return;
+    };
+    let fs = handle.read(cx).app_state().fs.clone();
+    let result = settings::update_settings_file_with_completion(fs, cx, move |content, _| {
+        let tools = content.workspace.tool_windows.get_or_insert_default();
+        let buttons = tools.buttons.get_or_insert_default();
+        if let Some(position) = position {
+            place_button(buttons, name, position, &visible, before);
+        } else {
+            buttons.retain(|item| item.panel != name);
+        }
+        if buttons.is_empty() {
+            tools.buttons = None;
+        }
+    });
+    cx.spawn(async move |_| -> anyhow::Result<()> { result.await? })
+        .detach_and_notify_err(workspace, window, cx);
+}
+
+fn button_menu(
+    mut menu: ContextMenu,
+    workspace: WeakEntity<Workspace>,
+    name: &'static str,
+    current: ToolWindowPosition,
+) -> ContextMenu {
+    use ToolWindowPosition::*;
+    menu = menu.submenu(ui::t("Move Button"), move |mut menu, _, _| {
+        for (position, label) in [
+            (LeftTop, ui::t("Upper Left")),
+            (LeftBottom, ui::t("Lower Left")),
+            (RightTop, ui::t("Upper Right")),
+            (RightBottom, ui::t("Lower Right")),
+            (Top, ui::t("Top Row")),
+            (Bottom, ui::t("Bottom Row")),
+        ] {
+            let workspace = workspace.clone();
+            menu = menu.toggleable_entry(
+                label,
+                position == current,
+                IconPosition::Start,
+                None,
+                move |window, cx| {
+                    if position != current {
+                        move_button(
+                            workspace.clone(),
+                            name,
+                            Some(position),
+                            Arc::default(),
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            );
+        }
+        let workspace = workspace.clone();
+        menu.separator()
+            .entry(ui::t("Use Default Position"), None, move |window, cx| {
+                move_button(
+                    workspace.clone(),
+                    name,
+                    None,
+                    Arc::default(),
+                    None,
+                    window,
+                    cx,
+                );
+            })
+    });
+    menu
+}
+
 impl PanelButtons {
     pub fn new(dock: Entity<Dock>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&dock, |_, _, cx| cx.notify()).detach();
+        Self::build(vec![dock], None, cx)
+    }
+
+    pub(super) fn group(
+        docks: &[Entity<Dock>; 3],
+        position: ToolWindowPosition,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(docks.to_vec(), Some(position), cx)
+    }
+
+    fn build(
+        docks: Vec<Entity<Dock>>,
+        position: Option<ToolWindowPosition>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        for dock in &docks {
+            cx.observe(dock, |_, _, cx| cx.notify()).detach();
+        }
         let settings_subscription = cx.observe_global::<SettingsStore>(|_, cx| cx.notify());
         Self {
-            dock,
+            docks,
+            position,
             _settings_subscription: settings_subscription,
         }
     }
@@ -1484,25 +1700,64 @@ impl PanelButtons {
 
 impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dock = self.dock.read(cx);
-        let active_index = dock.active_panel_index;
-        let is_open = dock.is_visible();
-        let dock_position = dock.position;
-
-        let (menu_anchor, menu_attach) = match dock.position {
-            DockPosition::Left => (Anchor::TopLeft, Anchor::TopRight),
-            DockPosition::Bottom | DockPosition::Right => (Anchor::BottomRight, Anchor::TopRight),
+        use ToolWindowPosition::*;
+        let settings = &WorkspaceSettings::get_global(cx).tool_windows;
+        let slot = self.position;
+        if settings.sidebars.unwrap_or(true) != slot.is_some() {
+            return div().hidden().into_any_element();
+        }
+        let preferences = settings.buttons.as_deref().unwrap_or_default();
+        let mut entries = Vec::new();
+        for dock in &self.docks {
+            let state = dock.read(cx);
+            for (index, entry) in state.panel_entries.iter().enumerate() {
+                let name = entry.panel.persistent_name();
+                let (position, order) = button_location(name, state.position, preferences);
+                if slot.is_some_and(|slot| slot != position) {
+                    continue;
+                }
+                if let Some(icon) = entry.panel.icon(window, cx) {
+                    entries.push((order, dock, index, entry, icon));
+                }
+            }
+        }
+        let Some(primary) = self.docks.first() else {
+            return div().into_any_element();
         };
-
-        let rail = dock_position == DockPosition::Left;
-        let dock_entity = self.dock.clone();
-        let workspace = dock.workspace.clone();
-        let mut buttons: Vec<_> = dock
-            .panel_entries
+        let primary_position = primary.read(cx).position;
+        if slot.is_some() {
+            entries.sort_by_key(|(order, _, _, _, _)| *order);
+        } else if primary_position == DockPosition::Right {
+            entries.reverse();
+        }
+        let visible: Arc<[_]> = entries
             .iter()
-            .enumerate()
-            .filter_map(|(i, entry)| {
-                let icon = entry.panel.icon(window, cx)?;
+            .map(|(_, _, _, entry, _)| entry.panel.persistent_name())
+            .collect();
+        let rail = match slot {
+            Some(Top | Bottom) => false,
+            Some(_) => true,
+            None => primary_position == DockPosition::Left,
+        };
+        let (menu_anchor, menu_attach) = match slot {
+            Some(LeftTop) => (Anchor::TopLeft, Anchor::TopRight),
+            Some(LeftBottom) => (Anchor::BottomLeft, Anchor::BottomRight),
+            Some(RightTop) => (Anchor::TopRight, Anchor::TopLeft),
+            Some(RightBottom) => (Anchor::BottomRight, Anchor::BottomLeft),
+            Some(Top) => (Anchor::TopLeft, Anchor::BottomLeft),
+            Some(Bottom) => (Anchor::BottomLeft, Anchor::TopLeft),
+            None if rail => (Anchor::TopLeft, Anchor::TopRight),
+            None => (Anchor::BottomRight, Anchor::TopRight),
+        };
+        let buttons: Vec<_> = entries
+            .into_iter()
+            .filter_map(|(_, dock_entity, i, entry, icon)| {
+                let dock = dock_entity.read(cx);
+                let active_index = dock.active_panel_index;
+                let is_open = dock.is_visible();
+                let dock_position = dock.position;
+                let workspace = dock.workspace.clone();
+                let order = visible.clone();
                 let icon_tooltip = entry
                     .panel
                     .icon_tooltip(window, cx)
@@ -1516,6 +1771,11 @@ impl Render for PanelButtons {
                 let currently_flexible = panel.has_flexible_size(window, cx);
                 let dock_for_menu = dock_entity.clone();
                 let workspace_for_menu = workspace.clone();
+                let drag = DraggedTool {
+                    name,
+                    icon,
+                    workspace: workspace.clone(),
+                };
 
                 let is_active_button = Some(i) == active_index && is_open;
                 let (action, tooltip) = if is_active_button {
@@ -1549,6 +1809,10 @@ impl Render for PanelButtons {
 
                             let panel_hide = panel.hide_button_setting(cx);
                             ContextMenu::build(window, cx, |mut menu, _, cx| {
+                                if let Some(slot) = slot {
+                                    menu = button_menu(menu, workspace.clone(), name, slot)
+                                        .separator();
+                                }
                                 let mut has_position_entries = false;
                                 for position in POSITIONS {
                                     if panel.position_is_valid(position, cx) {
@@ -1635,7 +1899,9 @@ impl Render for PanelButtons {
                         .anchor(menu_anchor)
                         .attach(menu_attach)
                         .trigger(move |is_active, window, cx| {
-                            let icon_size = if rail {
+                            let icon_size = if slot.is_some() {
+                                IconSize::Custom(rems_from_px(17_f32))
+                            } else if rail {
                                 IconSize::Custom(rems_from_px(19_f32))
                             } else {
                                 IconSize::Small
@@ -1660,20 +1926,57 @@ impl Render for PanelButtons {
                                     })
                                 })
                                 .render(window, cx)
-                                .when(rail, |button| {
+                                .when(slot.is_some(), |button| {
+                                    button
+                                        .width(crate::workbench::stripe_button_size())
+                                        .height(crate::workbench::stripe_button_size().into())
+                                })
+                                .when(rail && slot.is_none(), |button| {
                                     button
                                         .width(crate::workbench::tool_button_size())
                                         .height(crate::workbench::tool_button_size().into())
                                 });
 
                             div()
+                                .id(name)
+                                .debug_selector(|| format!("tool-button-{name}"))
                                 .relative()
+                                .flex_none()
+                                .when_some(slot, |this, slot| {
+                                    let order = order.clone();
+                                    this.on_drag(drag.clone(), |drag, _, _, cx| {
+                                        cx.new(|_| drag.clone())
+                                    })
+                                    .drag_over::<DraggedTool>(move |style, _, _, cx| {
+                                        let style = style
+                                            .border_color(cx.theme().colors().drop_target_border);
+                                        if rail {
+                                            style.border_t_2()
+                                        } else {
+                                            style.border_l_2()
+                                        }
+                                    })
+                                    .on_drop(
+                                        move |drag: &DraggedTool, window, cx| {
+                                            cx.stop_propagation();
+                                            move_button(
+                                                drag.workspace.clone(),
+                                                drag.name,
+                                                Some(slot),
+                                                order.clone(),
+                                                Some(name),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )
+                                })
                                 .when(is_active_button, |this| {
-                                    this.rounded_md()
+                                    this.rounded(px(5.))
                                         .bg(cx.theme().colors().ghost_element_selected)
                                 })
                                 .child(button)
-                                .when(is_active_button && rail, |this| {
+                                .when(is_active_button && rail && slot.is_none(), |this| {
                                     let marker = div()
                                         .absolute()
                                         .left_0()
@@ -1709,10 +2012,39 @@ impl Render for PanelButtons {
             })
             .collect();
 
-        if dock_position == DockPosition::Right {
-            buttons.reverse();
+        if let Some(slot) = slot {
+            let horizontal = !rail;
+            let empty = buttons.is_empty();
+            let row = if horizontal { h_flex() } else { v_flex() };
+            let group = row
+                .id("tool-window-group")
+                .debug_selector(|| format!("tool-window-{slot:?}"))
+                .flex_none()
+                .gap(px(4.))
+                .when(rail, |group| group.items_center())
+                .when(horizontal && !empty, |group| {
+                    group.w_full().px_1().py(px(2.)).overflow_x_scroll()
+                })
+                .children(buttons)
+                .drag_over::<DraggedTool>(|style, _, _, cx| {
+                    style.bg(cx.theme().colors().drop_target_background)
+                })
+                .on_drop(move |drag: &DraggedTool, window, cx| {
+                    cx.stop_propagation();
+                    move_button(
+                        drag.workspace.clone(),
+                        drag.name,
+                        Some(slot),
+                        visible.clone(),
+                        None,
+                        window,
+                        cx,
+                    );
+                });
+            return group.into_any_element();
         }
 
+        let dock_position = primary_position;
         let has_buttons = !buttons.is_empty();
         if rail {
             return v_flex()
@@ -1759,10 +2091,52 @@ pub mod test {
     use super::*;
     use gpui::{App, Context, Window, actions, div};
 
+    #[cfg(test)]
+    #[test]
+    fn moving_buttons_preserves_hidden_tools_and_sibling_order() {
+        use ToolWindowPosition::*;
+        let mut buttons = Vec::new();
+        place_button(&mut buttons, "MavenPanel", RightTop, &[], None);
+        place_button(
+            &mut buttons,
+            "GitPanel",
+            LeftTop,
+            &["Project Panel", "Outline Panel"],
+            Some("Outline Panel"),
+        );
+        assert_eq!(
+            button_location("MavenPanel", DockPosition::Bottom, &buttons),
+            (RightTop, 0)
+        );
+        assert_eq!(
+            button_location("GitPanel", DockPosition::Left, &buttons),
+            (LeftTop, 2)
+        );
+        place_button(&mut buttons, "GitPanel", Bottom, &[], None);
+        assert_eq!(buttons.len(), 4);
+        assert_eq!(
+            button_location("GitPanel", DockPosition::Left, &buttons),
+            (Bottom, 3)
+        );
+        assert_eq!(
+            button_location("Outline Panel", DockPosition::Left, &buttons),
+            (LeftTop, 2)
+        );
+    }
+
     #[cfg(all(test, debug_assertions))]
     #[gpui::test]
     async fn agent_workspace_status_buttons_follow_layout(cx: &mut gpui::TestAppContext) {
         crate::tests::init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .workspace
+                    .tool_windows
+                    .get_or_insert_default()
+                    .sidebars = Some(false);
+            });
+        });
         let fs = fs::FakeFs::new(cx.executor());
         let project = project::Project::test(fs, [], cx).await;
         let (workspace, cx) =

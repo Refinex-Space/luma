@@ -12,6 +12,34 @@ use crate::{
 
 #[with_fallible_options]
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct ToolWindowSettings {
+    /// Show tool buttons on both sides of the editor. Defaults to true.
+    pub sidebars: Option<bool>,
+    /// Panel names and their preferred button locations, in display order.
+    pub buttons: Option<Vec<ToolWindowButton>>,
+    /// Where Maven opens. Defaults to right with sidebars, bottom without.
+    pub maven_dock: Option<DockPosition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolWindowButton {
+    pub panel: String,
+    pub position: ToolWindowPosition,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolWindowPosition {
+    LeftTop,
+    LeftBottom,
+    RightTop,
+    RightBottom,
+    Top,
+    Bottom,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct WorkspaceSettingsContent {
     /// Active pane styling settings.
     pub active_pane_modifiers: Option<ActivePaneModifiers>,
@@ -23,6 +51,8 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: false
     pub use_display_p3: Option<bool>,
+    /// Toolbar layout and individual tool window preferences.
+    pub tool_windows: Option<ToolWindowSettings>,
     /// Layout mode for the bottom dock
     ///
     /// Default: contained
@@ -565,9 +595,9 @@ pub struct StatusBarSettingsContent {
     /// Default: true
     #[serde(rename = "experimental.show")]
     pub show: Option<bool>,
-    /// Whether to show the name of the active file in the status bar.
+    /// Whether to show the clickable path of the active file in the status bar.
     ///
-    /// Default: false
+    /// Default: true
     pub show_active_file: Option<bool>,
     /// Whether to display the active language button in the status bar.
     ///

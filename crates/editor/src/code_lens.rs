@@ -2,23 +2,30 @@ use std::sync::Arc;
 
 use collections::{HashMap, HashSet};
 use futures::{StreamExt as _, stream::FuturesUnordered};
-use gpui::{MouseButton, SharedString, Task, TaskExt, WeakEntity};
+use gpui::{Entity, MouseButton, SharedString, Task, TaskExt, WeakEntity};
 use itertools::Itertools;
 use language::{BufferId, ClientCommand};
 use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
-use project::{CodeAction, TaskSourceKind, lsp_store::code_lens::CodeLensActions};
+use project::{
+    CodeAction, TaskSourceKind,
+    lsp_store::code_lens::{CodeLensActionId, CodeLensActions},
+};
+use settings::Settings as _;
 use task::TaskContext;
 use text::ToOffset as _;
 
 use ui::{Context, Window, div, prelude::*};
 
 use crate::{
-    Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT, LspDataKind, SelectionEffects,
+    DisplayRow, Editor, EditorSettings, EditorSnapshot, LSP_REQUEST_DEBOUNCE_TIMEOUT, LspDataKind,
+    SelectionEffects,
     actions::ToggleCodeLens,
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId, RenderBlock},
     hover_links::HoverLink,
     runnables::RunnableTaskStatus,
 };
+
+mod usage_popup;
 
 static EMPTY_LENS_FALLBACK_TITLE: SharedString = SharedString::new_static("0 references");
 const CODE_LENS_SEPARATOR: &str = " | ";
@@ -44,6 +51,9 @@ pub(super) struct CodeLensBlock {
 
 pub(super) struct CodeLensState {
     pub(super) blocks: HashMap<BufferId, Vec<CodeLensBlock>>,
+    usages: HashMap<BufferId, Vec<UsageLens>>,
+    pub(super) usages_only: bool,
+    popup: Option<Entity<usage_popup::UsagePopup>>,
     actions: HashMap<BufferId, CodeLensActions>,
     resolve_task: Task<()>,
 }
@@ -52,9 +62,43 @@ impl Default for CodeLensState {
     fn default() -> Self {
         Self {
             blocks: HashMap::default(),
+            usages: HashMap::default(),
+            usages_only: false,
+            popup: None,
             actions: HashMap::default(),
             resolve_task: Task::ready(()),
         }
+    }
+}
+
+struct UsageLens {
+    position: Anchor,
+    id: CodeLensActionId,
+    count: usize,
+}
+
+fn usage_count(command: &lsp::Command) -> Option<usize> {
+    let (number, kind) = command.title.trim().split_once(' ')?;
+    match command.command.as_str() {
+        "java.show.references"
+        | "editor.action.showReferences"
+        | "rust-analyzer.showReferences"
+        | "editor.action.peekLocations"
+        | "editor.action.goToLocations"
+        | "" if matches!(kind, "reference" | "references" | "usage" | "usages") => {
+            number.parse().ok()
+        }
+        _ => None,
+    }
+}
+
+fn usage_label(count: usize) -> SharedString {
+    if count == 1 {
+        ui::t("1 usage").into()
+    } else {
+        ui::t("{count} usages")
+            .replace("{count}", &count.to_string())
+            .into()
     }
 }
 
@@ -241,6 +285,108 @@ fn try_show_references(
 }
 
 impl Editor {
+    pub(super) fn usage_popup(&self) -> Option<AnyElement> {
+        let popup = self.code_lens.as_ref()?.popup.clone()?;
+        Some(gpui::deferred(popup).with_priority(1).into_any_element())
+    }
+
+    pub(super) fn usage_lenses(
+        &self,
+        snapshot: &EditorSnapshot,
+        rows: std::ops::Range<DisplayRow>,
+        line_height: gpui::Pixels,
+        font_size: gpui::Pixels,
+        editor: WeakEntity<Self>,
+        cx: &ui::App,
+    ) -> HashMap<DisplayRow, AnyElement> {
+        let mut elements = HashMap::default();
+        let Some(state) = &self.code_lens else {
+            return elements;
+        };
+        if state.usages.is_empty() || rows.is_empty() {
+            return elements;
+        }
+        let colors = cx.theme().colors();
+        let buffer = snapshot.buffer_snapshot();
+        let first = snapshot
+            .prev_line_boundary(crate::DisplayPoint::new(rows.start, 0).to_point(snapshot))
+            .0;
+        let mut grouped = HashMap::default();
+        for (&buffer_id, lenses) in &state.usages {
+            let start = lenses.partition_point(|lens| lens.position.to_point(buffer) < first);
+            for lens in lenses.iter().skip(start) {
+                let position = lens.position.to_point(buffer);
+                let row = snapshot.next_line_boundary(position).1.row();
+                if row >= rows.end {
+                    break;
+                }
+                if row < rows.start
+                    || !lens.position.is_valid(buffer)
+                    || snapshot.intersects_fold(lens.position)
+                {
+                    continue;
+                }
+                grouped
+                    .entry(row)
+                    .or_insert_with(Vec::new)
+                    .push((buffer_id, lens));
+            }
+        }
+        for (row, lenses) in grouped {
+            let multiple = lenses.len() > 1;
+            let mut line = h_flex()
+                .id(("usage-lenses", row.0))
+                .gap_3()
+                .h(line_height)
+                .text_size(font_size)
+                .text_color(
+                    colors
+                        .editor_code_lens_foreground
+                        .unwrap_or(colors.text_muted),
+                );
+            for (index, (buffer_id, lens)) in lenses.into_iter().enumerate() {
+                let id = lens.id;
+                let editor = editor.clone();
+                let mut label = usage_label(lens.count);
+                if multiple {
+                    let (word, _) = buffer.surrounding_word(lens.position, None);
+                    let name = buffer.text_for_range(word).collect::<String>();
+                    label = format!("{name}: {label}").into();
+                }
+                line = line.child(
+                    div()
+                        .id(index)
+                        .cursor_pointer()
+                        .role(gpui::Role::Button)
+                        .aria_label(label.clone())
+                        .debug_selector(move || format!("usage-lens-{}-{index}", row.0))
+                        .hover(|style| style.text_color(colors.text_accent).underline())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |event, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(editor) = editor.upgrade() {
+                                editor.update(cx, |editor, cx| {
+                                    let Some(action) = editor
+                                        .code_lens
+                                        .as_ref()
+                                        .and_then(|state| state.actions.get(&buffer_id))
+                                        .and_then(|actions| actions.get(&id))
+                                        .cloned()
+                                    else {
+                                        return;
+                                    };
+                                    editor.show_usage_popup(action, event.position(), window, cx);
+                                });
+                            }
+                        })
+                        .child(label),
+                );
+            }
+            elements.insert(row, line.into_any_element());
+        }
+        elements
+    }
+
     pub(super) fn refresh_code_lenses(
         &mut self,
         for_buffer: Option<BufferId>,
@@ -253,6 +399,10 @@ impl Editor {
         let Some(project) = self.project.clone() else {
             return;
         };
+        if let Some(state) = &mut self.code_lens {
+            state.usages_only =
+                EditorSettings::get_global(cx).code_lens == settings::CodeLens::Usages;
+        }
 
         let buffers_to_query = self.lsp_data_buffers(for_buffer, cx);
         if buffers_to_query.is_empty() {
@@ -320,11 +470,27 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let mut all_lenses = Vec::new();
-        for (_, action) in actions.iter().sorted_by_key(|(id, _)| **id) {
+        let mut usages = Vec::new();
+        let usages_only = self
+            .code_lens
+            .as_ref()
+            .is_some_and(|state| state.usages_only);
+        for (&id, action) in actions.iter().sorted_by_key(|(id, _)| **id) {
             let Some(position) = snapshot.anchor_in_excerpt(action.range.start) else {
                 continue;
             };
             if let project::LspAction::CodeLens(lens) = &action.lsp_action {
+                if let Some(count) = lens.command.as_ref().and_then(usage_count) {
+                    usages.push(UsageLens {
+                        position,
+                        id,
+                        count,
+                    });
+                    continue;
+                }
+                if usages_only {
+                    continue;
+                }
                 let title = lens
                     .command
                     .as_ref()
@@ -346,6 +512,12 @@ impl Editor {
 
         let editor_handle = cx.entity().downgrade();
         let code_lens = self.code_lens.get_or_insert_with(CodeLensState::default);
+        if usages.is_empty() {
+            code_lens.usages.remove(&buffer_id);
+        } else {
+            usages.sort_by_key(|lens| lens.position.to_point(snapshot));
+            code_lens.usages.insert(buffer_id, usages);
+        }
         let old_blocks = code_lens.blocks.remove(&buffer_id).unwrap_or_default();
 
         let mut kept_blocks = Vec::new();
@@ -544,17 +716,46 @@ impl Editor {
                 editor
                     .update(cx, |editor, cx| {
                         let snapshot = editor.buffer().read(cx).snapshot(cx);
-                        let Some(mut actions) = editor
-                            .code_lens
-                            .as_ref()
-                            .and_then(|state| state.actions.get(&buffer_id))
-                            .cloned()
+                        let Some(state) = editor.code_lens.as_mut() else {
+                            return;
+                        };
+                        let Some(slot) = state
+                            .actions
+                            .get_mut(&buffer_id)
+                            .and_then(|actions| actions.get_mut(&resolved_id))
                         else {
                             return;
                         };
-                        if let Some(slot) = actions.get_mut(&resolved_id) {
-                            *slot = resolved;
+                        if slot.resolved {
+                            return;
                         }
+                        *slot = resolved;
+                        // Resolved commands may each contain thousands of locations. Avoid
+                        // cloning every previous response for each visible declaration.
+                        if state.usages_only {
+                            if let Some(count) = slot.lsp_action.command().and_then(usage_count)
+                                && let Some(position) = snapshot.anchor_in_excerpt(slot.range.start)
+                            {
+                                let usages = state.usages.entry(buffer_id).or_default();
+                                let key = (position.to_point(&snapshot), resolved_id);
+                                let index = usages.partition_point(|lens| {
+                                    (lens.position.to_point(&snapshot), lens.id) < key
+                                });
+                                usages.insert(
+                                    index,
+                                    UsageLens {
+                                        position,
+                                        id: resolved_id,
+                                        count,
+                                    },
+                                );
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let Some(actions) = state.actions.remove(&buffer_id) else {
+                            return;
+                        };
                         editor.apply_lens_actions_for_buffer(buffer_id, actions, &snapshot, cx);
                     })
                     .ok();
@@ -574,6 +775,11 @@ impl Editor {
         };
         let mut blocks_to_remove = HashSet::default();
         for buffer_id in buffer_ids {
+            if buffers_removed {
+                code_lens.usages.remove(buffer_id);
+            } else if let Some(usages) = code_lens.usages.get_mut(buffer_id) {
+                usages.retain(|lens| lens.position.is_valid(snapshot));
+            }
             if snapshot.buffer_for_id(*buffer_id).is_none() {
                 code_lens.actions.remove(buffer_id);
             }
@@ -1622,8 +1828,11 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_code_lens_disabled_by_default(cx: &mut TestAppContext) {
+    async fn test_code_lens_disabled_when_off(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| {
+            settings.code_lens = Some(CodeLens::Off);
+        });
 
         let mut cx = EditorLspTestContext::new_typescript(
             lsp::ServerCapabilities {

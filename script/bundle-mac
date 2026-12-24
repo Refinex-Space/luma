@@ -392,6 +392,7 @@ cp target/${target_triple}/${target_dir}/zed "${app_path}/Contents/MacOS/zed"
 cp target/${target_triple}/${target_dir}/cli "${app_path}/Contents/MacOS/cli"
 python3 script/prepare-code-quality --target "$target_triple" --output "$app_path/Contents/Resources/code-quality"
 python3 script/prepare-code-quality --jdtls-jdk --target "$target_triple" --output "$app_path/Contents/Resources/jdtls-jdk"
+python3 script/prepare-maven "$app_path/Contents/Resources/maven"
 sign_app_binaries
 
 sign_binary "target/$target_triple/release/remote-server"

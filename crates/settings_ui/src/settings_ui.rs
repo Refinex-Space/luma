@@ -1,5 +1,6 @@
 mod components;
 mod jdk_manager;
+mod maven_settings;
 mod page_data;
 pub mod pages;
 
@@ -225,6 +226,25 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
             return None;
         }
         let this = *self;
+        if matches!(current_file, SettingsUiFile::Project(_))
+            && this
+                .json_path
+                .is_some_and(|path| path.starts_with("maven."))
+        {
+            let file = current_file.clone();
+            return Some(Box::new(move |window, cx| {
+                update_settings_file(
+                    file.clone(),
+                    this.json_path,
+                    window,
+                    cx,
+                    move |settings, app| {
+                        (this.write)(settings, None, app);
+                    },
+                )
+                .log_err();
+            }));
+        }
         let store = SettingsStore::global(cx);
         let default_value = (this.pick)(store.raw_default_settings());
         let is_default = store
@@ -455,7 +475,10 @@ pub fn init(cx: &mut App) {
     cx.set_global(queue);
 
     cx.on_action(|_: &OpenSettings, cx| {
-        open_settings_editor(None, None, None, cx);
+        let workspace = cx
+            .active_window()
+            .and_then(|window| window.downcast::<MultiWorkspace>());
+        open_settings_editor_at_target(None, Some(SettingsFileTarget::User), workspace, cx);
     });
     cx.on_action(|_: &client::SignIn, cx| {
         let origin = cx.active_window();
@@ -484,10 +507,11 @@ pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
         workspace
             .register_action(jdk_manager::open)
+            .register_action(jdk_manager::open_structure)
             .register_action(|_, action: &OpenSettingsAt, window, cx| {
                 let window_handle = window.window_handle().downcast::<MultiWorkspace>();
                 open_settings_editor_at_target(
-                    Some(&action.path),
+                    (!action.path.is_empty()).then_some(action.path.as_str()),
                     action.target.as_ref().map(SettingsFileTarget::from),
                     window_handle,
                     cx,
@@ -504,21 +528,28 @@ pub fn init(cx: &mut App) {
             })
             .register_action(|_, _: &OpenSettings, window, cx| {
                 let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-                open_settings_editor(None, None, window_handle, cx);
+                open_settings_editor_at_target(
+                    None,
+                    Some(SettingsFileTarget::User),
+                    window_handle,
+                    cx,
+                );
             })
             .register_action(|workspace, _: &OpenProjectSettings, window, cx| {
-                let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-                let target_worktree_id = workspace
-                    .project()
-                    .read(cx)
-                    .visible_worktrees(cx)
-                    .find_map(|tree| {
-                        tree.read(cx)
-                            .root_entry()?
-                            .is_dir()
-                            .then_some(tree.read(cx).id())
-                    });
-                open_settings_editor(None, target_worktree_id, window_handle, cx);
+                workspace.with_project_directory(window, cx, |_, tree, window, cx| {
+                    let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+                    if let Some(tree) = tree {
+                        open_settings_editor(None, Some(tree.read(cx).id()), window_handle, cx);
+                    } else {
+                        drop(window.prompt(
+                            gpui::PromptLevel::Info,
+                            ui::t("This project has no folders open."),
+                            None,
+                            &[gpui::PromptButton::new(ui::t("OK"))],
+                            cx,
+                        ));
+                    }
+                });
             })
             .register_action(
                 |_, _: &zed_actions::assistant::OpenSkillCreator, window, cx| {
@@ -567,8 +598,19 @@ fn init_renderers(cx: &mut App) {
                 )
             },
         )
-        .add_basic_renderer::<bool>(render_toggle_button)
+        .add_basic_renderer::<bool>(|field, file, metadata, title, description, window, cx| {
+            if field.json_path == Some("maven.trim_test_stack_trace") {
+                maven_settings::test_option(field, file, title, &[false, true], &["Inherit", "Off", "On"], cx)
+            } else {
+                render_toggle_button(field, file, metadata, title, description, window, cx)
+            }
+        })
         .add_basic_renderer::<page_data::MarkdownWidth>(render_markdown_width)
+        .add_basic_renderer::<page_data::MavenReload>(render_dropdown)
+        .add_basic_renderer::<settings::MavenOutput>(render_dropdown)
+        .add_basic_renderer::<settings::MavenChecksums>(render_dropdown)
+        .add_basic_renderer::<settings::MavenFailure>(render_dropdown)
+        .add_renderer::<Vec<PathBuf>>(maven_settings::render_list)
         .add_basic_renderer::<String>(|field, file, metadata, title, description, window, cx| {
             if field.json_path == Some("markdown_preview.image_asset_directory") {
                 render_image_location(field, file, title, description, window, cx)
@@ -642,7 +684,13 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::EditPredictionDataCollectionChoice>(render_dropdown)
         .add_basic_renderer::<f32>(render_editable_number_field)
         .add_basic_renderer::<settings::AutoCompactThreshold>(render_text_field)
-        .add_basic_renderer::<u32>(render_editable_number_field)
+        .add_basic_renderer::<u32>(|field, file, metadata, title, description, window, cx| {
+            if field.json_path == Some("maven.test_reruns") {
+                maven_settings::test_option(field, file, title, &[0,1,2,3,4,5,6,7,8,9,10], &["Inherit","0","1","2","3","4","5","6","7","8","9","10"], cx)
+            } else {
+                render_editable_number_field(field, file, metadata, title, description, window, cx)
+            }
+        })
         .add_basic_renderer::<u64>(render_editable_number_field)
         .add_basic_renderer::<usize>(render_editable_number_field)
         .add_basic_renderer::<NonZero<usize>>(render_editable_number_field)
@@ -755,7 +803,9 @@ fn select_settings_file_target(
         .iter()
         .position(|(file, _)| match target_file {
             SettingsFileTarget::User => matches!(file, SettingsUiFile::User),
-            SettingsFileTarget::Project(worktree_id) => file.worktree_id() == Some(worktree_id),
+            SettingsFileTarget::Project(worktree_id) => matches!(
+                file, SettingsUiFile::Project((id, path)) if *id == worktree_id && path.is_empty()
+            ),
         });
     if let Some(file_index) = file_index {
         settings_window.change_file(file_index, window, cx);
@@ -911,14 +961,16 @@ fn open_settings_editor_with(
         .find_map(|window| window.downcast::<SettingsWindow>());
 
     if let Some(existing_window) = existing_window {
-        existing_window
-            .update(cx, |settings_window, window, cx| {
-                settings_window.original_window = workspace_handle;
-
-                window.activate_window();
-                callback(settings_window, window, cx);
-            })
-            .ok();
+        // Both the workspace and the settings window can dispatch this action.
+        // Wait for GPUI to release the caller before refreshing the tabs.
+        cx.defer(move |cx| {
+            existing_window
+                .update(cx, |settings_window, window, cx| {
+                    settings_window.activate_from(workspace_handle, window, cx);
+                    callback(settings_window, window, cx);
+                })
+                .log_err();
+        });
         return;
     }
 
@@ -994,8 +1046,7 @@ fn open_settings_editor_with(
                     }
                     for (workspace_handle, callback) in requests {
                         settings_window.update(cx, |settings_window, window, cx| {
-                            settings_window.original_window = workspace_handle;
-                            window.activate_window();
+                            settings_window.activate_from(workspace_handle, window, cx);
                             callback(settings_window, window, cx);
                         })?;
                     }
@@ -1033,6 +1084,7 @@ fn active_language_mut() -> Option<std::sync::RwLockWriteGuard<'static, Option<S
 }
 
 pub struct SettingsWindow {
+    maven: maven_settings::State,
     title_bar: Option<Entity<PlatformTitleBar>>,
     original_window: Option<WindowHandle<MultiWorkspace>>,
     files: Vec<(SettingsUiFile, FocusHandle)>,
@@ -1260,6 +1312,9 @@ impl SettingsPageItem {
                     });
 
                 let field = match field_renderer_or_warning {
+                    Ok(_) if maven_settings::is_path(setting_item) => {
+                        settings_window.render_maven_path(setting_item, window, cx)
+                    }
                     Ok(field_renderer) => window.with_id(item_index, |window| {
                         field_renderer(
                             settings_window,
@@ -1287,7 +1342,14 @@ impl SettingsPageItem {
                     ),
                 };
 
-                let field = if padding {
+                let field = if padding
+                    && setting_item
+                        .field
+                        .json_path()
+                        .is_some_and(|key| key.starts_with("maven."))
+                {
+                    field.py_2()
+                } else if padding {
                     field.map(apply_padding)
                 } else {
                     field
@@ -1297,6 +1359,11 @@ impl SettingsPageItem {
             };
 
         match self {
+            SettingsPageItem::SectionHeader("Advanced Maven paths")
+                if !settings_window.has_query =>
+            {
+                settings_window.render_maven_disclosure(cx)
+            }
             SettingsPageItem::SectionHeader(header) => {
                 SettingsSectionHeader::new(SharedString::new_static(ui::t(header)))
                     .into_any_element()
@@ -1576,11 +1643,17 @@ fn render_settings_item_layout(
                             )
                         }),
                 )
-                .child(
-                    Label::new(SharedString::new_static(ui::t(description)))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .render_code_spans(),
+                .when(
+                    !description.is_empty()
+                        || !json_path.is_some_and(|path| path.starts_with("maven.")),
+                    |column| {
+                        column.child(
+                            Label::new(SharedString::new_static(ui::t(description)))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .render_code_spans(),
+                        )
+                    },
                 ),
         )
         .child(control)
@@ -2154,6 +2227,7 @@ impl SettingsWindow {
 
             current_file: current_file,
             project_setting_file_buffers: HashMap::default(),
+            maven: Default::default(),
             pages: vec![],
             sub_page_stack: vec![],
             opening_link: false,
@@ -2758,12 +2832,27 @@ impl SettingsWindow {
         self.build_search_index();
     }
 
+    fn activate_from(
+        &mut self,
+        workspace: Option<WindowHandle<MultiWorkspace>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if workspace.is_some() && self.original_window != workspace {
+            self.original_window = workspace;
+            self.fetch_files(window, cx);
+            cx.notify();
+        }
+        window.activate_window();
+    }
+
     #[track_caller]
     fn fetch_files(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.worktree_root_dirs.clear();
         let prev_files = self.files.clone();
         let settings_store = cx.global::<SettingsStore>();
         let mut ui_files = vec![];
+        let mut project_roots = HashSet::new();
         let mut all_files = settings_store.get_all_files();
         if !all_files.contains(&settings::SettingsFile::User) {
             all_files.push(settings::SettingsFile::User);
@@ -2791,6 +2880,10 @@ impl SettingsWindow {
 
                 self.worktree_root_dirs
                     .insert(worktree_id, directory_name.as_unix_str().to_string());
+                if matches!(&settings_ui_file, SettingsUiFile::Project((_, path)) if path.is_empty())
+                {
+                    project_roots.insert(worktree_id);
+                }
             }
 
             let focus_handle = prev_files
@@ -2809,7 +2902,7 @@ impl SettingsWindow {
 
             for worktree in all_projects(self.original_window.as_ref(), cx)
                 .flat_map(|project| project.read(cx).visible_worktrees(cx))
-                .filter(|tree| !self.worktree_root_dirs.contains_key(&tree.read(cx).id()))
+                .filter(|tree| project_roots.insert(tree.read(cx).id()))
             {
                 let worktree = worktree.read(cx);
                 let worktree_id = worktree.id();
@@ -3041,8 +3134,17 @@ impl SettingsWindow {
                     self.display_name(&file)
                         .expect("Files should always have a name"),
                 )
+                .start_icon(
+                    Icon::new(match file {
+                        SettingsUiFile::User => IconName::Person,
+                        SettingsUiFile::Project(_) => IconName::Folder,
+                        SettingsUiFile::Server(_) => IconName::Server,
+                    })
+                    .size(IconSize::Small),
+                )
                 .toggle_state(file == &self.current_file)
-                .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                .selected_style(ButtonStyle::Filled)
+                .selected_label_color(Color::Accent)
                 .track_focus(focus_handle)
                 .on_click(cx.listener({
                     let focus_handle = focus_handle.clone();
@@ -3659,6 +3761,9 @@ impl SettingsWindow {
             .iter()
             .enumerate()
             .filter(move |&(item_index, _)| self.filter_table[page_idx][item_index])
+            .filter(move |(_, item)| {
+                self.has_query || self.maven.advanced || !maven_settings::is_advanced(item)
+            })
     }
 
     fn render_sub_page_breadcrumbs(
@@ -4117,6 +4222,11 @@ impl SettingsWindow {
                 (active_page_render_fn)(self, &current_sub_page.scroll_handle, window, cx);
         } else {
             page_header = self.render_files_header(window, cx).into_any_element();
+            if self.current_page().title == "Maven" && self.current_file == SettingsUiFile::User {
+                self.refresh_maven_preview(cx);
+            } else {
+                self.maven.clear_preview();
+            }
 
             page_content = self
                 .render_current_page_items(window, cx)
@@ -5398,9 +5508,13 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
 
     // The JSON path uniquely identifies the setting this field edits, making
     // it a stable, collision-free element ID within the page.
-    SettingsInputField::new(field.json_path.unwrap_or("settings-text-field"))
+    let is_maven_threads = field.json_path == Some("maven.threads");
+    let input = SettingsInputField::new(field.json_path.unwrap_or("settings-text-field"))
         .tab_index(0)
         .aria_label(title)
+        .when(is_maven_threads, |editor| {
+            editor.fill_width().with_placeholder("4, 1C, 1.5C")
+        })
         .when(!description.is_empty(), |editor| {
             editor.aria_description(description)
         })
@@ -5422,7 +5536,25 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
             |editor| editor.confirm_on_focus_out(),
         )
         .on_confirm({
-            move |new_text, window, cx| {
+            move |mut new_text, window, cx| {
+                if is_maven_threads {
+                    new_text = new_text
+                        .map(|value| value.trim().to_owned())
+                        .filter(|value| !value.is_empty());
+                    if new_text
+                        .as_deref()
+                        .is_some_and(|value| !project::maven::environment::valid_threads(value))
+                    {
+                        drop(window.prompt(
+                            gpui::PromptLevel::Warning,
+                            ui::t("Use a thread count such as 4, 1C or 1.5C."),
+                            None,
+                            &["OK"],
+                            cx,
+                        ));
+                        return;
+                    }
+                }
                 update_settings_file(
                     file.clone(),
                     field.json_path,
@@ -5434,8 +5566,16 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
                 )
                 .log_err(); // todo(settings_ui) don't log err
             }
-        })
-        .into_any_element()
+        });
+    if is_maven_threads {
+        div()
+            .w(rems_from_px(144_f32))
+            .flex_none()
+            .child(input)
+            .into_any_element()
+    } else {
+        input.into_any_element()
+    }
 }
 
 fn render_toggle_button<B: Into<bool> + From<bool> + Copy>(
@@ -5973,6 +6113,7 @@ pub mod test {
                 files: Vec::default(),
                 current_file: SettingsUiFile::User,
                 project_setting_file_buffers: HashMap::default(),
+                maven: Default::default(),
                 pages: vec![dummy_page],
                 search_bar,
                 navbar_entry: 0,
@@ -6375,6 +6516,7 @@ pub mod test {
             files: Vec::default(),
             current_file: crate::SettingsUiFile::User,
             project_setting_file_buffers: HashMap::default(),
+            maven: Default::default(),
             pages,
             search_bar: cx.new(|cx| Editor::single_line(window, cx)),
             navbar_entry: selected_idx.expect("Must have a selected navbar entry"),
@@ -7376,6 +7518,102 @@ pub mod test {
                 cx,
             ));
         });
+    }
+
+    #[gpui::test]
+    async fn settings_actions_select_user_and_project_root_in_one_window(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let app_state = cx.update(|cx| {
+            register_settings(cx);
+            release_channel::init("0.0.0".parse().expect("test version"), cx);
+            crate::init(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state.clone(), cx);
+            app_state
+        });
+        let root = std::path::Path::new(util::path!("/example"));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(root, serde_json::json!({"api": {}}))
+            .await;
+        let project = Project::test(app_state.fs.clone(), [root], cx).await;
+        let tree_id = project.read_with(cx, |project, cx| {
+            project
+                .visible_worktrees(cx)
+                .next()
+                .expect("test project")
+                .read(cx)
+                .id()
+        });
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(None, project, app_state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let open = |action: Box<dyn Action>, cx: &mut gpui::VisualTestContext| {
+            multi.update_in(cx, |multi, window, cx| {
+                window.activate_window();
+                window.focus(&multi.workspace().focus_handle(cx), cx);
+            });
+            cx.run_until_parked();
+            multi.update_in(cx, |_, window, cx| window.dispatch_action(action, cx));
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let mut windows = cx
+                    .windows()
+                    .into_iter()
+                    .filter_map(|window| window.downcast::<SettingsWindow>());
+                let settings = windows.next().expect("settings window");
+                assert!(windows.next().is_none());
+                settings
+            })
+        };
+        let project_file = SettingsUiFile::Project((tree_id, RelPath::empty().into()));
+        cx.cx
+            .update(|cx| open_settings_editor(None, None, None, cx));
+        cx.run_until_parked();
+        let settings = open(Box::new(OpenProjectSettings), cx);
+        settings
+            .read_with(cx, |window, _| {
+                assert_eq!(window.current_file, project_file)
+            })
+            .expect("project settings");
+        let user = open(Box::new(OpenSettings), cx);
+        assert_eq!(user.window_id(), settings.window_id());
+        user.read_with(cx, |window, _| {
+            assert_eq!(window.current_file, SettingsUiFile::User)
+        })
+        .expect("user settings");
+
+        let nested = RelPath::from_unix_str("api")
+            .expect("module path")
+            .to_owned()
+            .into_arc();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_local_settings(
+                    tree_id,
+                    settings::LocalSettingsPath::InWorktree(nested.clone()),
+                    settings::LocalSettingsKind::Settings,
+                    Some(r#"{"tab_size": 2}"#),
+                    cx,
+                )
+                .expect("nested settings");
+        });
+        cx.run_until_parked();
+        let reopened = open(Box::new(OpenProjectSettings), cx);
+        assert_eq!(reopened.window_id(), settings.window_id());
+        reopened
+            .read_with(cx, |window, _| {
+                assert_eq!(window.current_file, project_file);
+                assert!(
+                    window.files.iter().any(
+                        |(file, _)| *file == SettingsUiFile::Project((tree_id, nested.clone()))
+                    )
+                );
+            })
+            .expect("reopened project settings");
     }
 
     #[gpui::test]

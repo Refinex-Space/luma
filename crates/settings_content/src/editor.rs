@@ -235,7 +235,7 @@ pub struct EditorSettingsContent {
 
     /// Whether and how to display code lenses from language servers.
     ///
-    /// Default: "off"
+    /// Default: "usages"
     pub code_lens: Option<CodeLens>,
 
     /// How to render LSP `textDocument/documentColor` colors in the editor.
@@ -574,9 +574,11 @@ pub struct GutterContent {
 #[serde(rename_all = "snake_case")]
 pub enum CodeLens {
     /// Do not query and display code lenses.
-    #[default]
     Off,
-    /// Display code lenses from language servers above code elements.
+    /// Display usage counts at the end of declaration lines.
+    #[default]
+    Usages,
+    /// Display usage counts inline and other code lenses above code elements.
     On,
     /// Display code lenses in the code action menu.
     Menu,
@@ -588,7 +590,7 @@ impl CodeLens {
     }
 
     pub fn inline(&self) -> bool {
-        *self == Self::On
+        matches!(self, Self::On | Self::Usages)
     }
 
     pub fn show_in_menu(&self) -> bool {

@@ -386,6 +386,12 @@ impl TestRequest {
             ]);
         if let Some(port) = self.debug_port {
             command.arg(format!("-Dmaven.{plugin}.debug={}", jdwp_option(port)));
+        } else if let Some(count) = maven.config.test_reruns {
+            ensure!(count <= 10, "Maven test reruns must be between 0 and 10");
+            command.arg(format!("-D{plugin}.rerunFailingTestsCount={count}"));
+        }
+        if let Some(trim) = maven.config.trim_test_stack_trace {
+            command.arg(format!("-DtrimStackTrace={trim}"));
         }
         Ok(reports)
     }
@@ -1096,7 +1102,7 @@ mod tests {
         fs::write(tests.module.join("pom.xml"), "<project/>")?;
         let home = crate::java_runtime::tests::jdk(&temp.path().join("jdk with spaces"), "21")?;
         tests.java = home.join(format!("bin/java{}", env::consts::EXE_SUFFIX));
-        let maven = Request {
+        let mut maven = Request {
             worktree: root.clone().into(),
             directory: root.clone(),
             config: Default::default(),
@@ -1107,6 +1113,8 @@ mod tests {
             operation: Operation::Import,
         };
         let mut previous = None;
+        maven.config.test_reruns = Some(2);
+        maven.config.trim_test_stack_trace = Some(false);
         for (integration, property, plugin) in
             [(false, "test", "surefire"), (true, "it.test", "failsafe")]
         {
@@ -1133,8 +1141,18 @@ mod tests {
             assert_eq!(args.iter().any(|arg| arg == "failsafe:verify"), integration);
             assert_eq!(args.iter().any(|arg| arg == "surefire:test"), !integration);
             assert!(!args.iter().any(|arg| arg == "verify" || arg == "test"));
+            let retry = format!("-D{plugin}.rerunFailingTestsCount=2");
+            assert_eq!(args.contains(&retry), tests.debug_port.is_none());
+            assert!(args.iter().any(|arg| arg == "-DtrimStackTrace=false"));
+            tests.debug_port = None;
+            let mut command = Command::new("mvn");
+            tests.prepare(&mut command, "g:app", &maven)?;
+            assert!(command.get_args().any(|arg| arg == retry.as_str()));
         }
         let mut command = Command::new("mvn");
+        maven.config.test_reruns = Some(11);
+        assert!(tests.prepare(&mut command, "g:app", &maven).is_err());
+        maven.config.test_reruns = None;
         assert!(tests.prepare(&mut command, "g:app,other", &maven).is_err());
         let local = crate::java_runtime::tests::jdk(&root.join("sdk"), "21")?;
         tests.java = local.join(format!("bin/java{}", env::consts::EXE_SUFFIX));

@@ -50,8 +50,36 @@ pub(super) fn module() -> MavenModule {
         annotation_processing: Vec::new(),
         source_directory: None,
         test_source_directory: None,
+        test_output_directory: None,
+        resources: Vec::new(),
+        test_resources: Vec::new(),
         output_directory: None,
     }
+}
+
+#[test]
+fn collapsing_one_project_keeps_its_siblings_and_their_modules_visible() {
+    let model = MavenModel {
+        modules: vec![module()],
+        graph: None,
+        profiles: Vec::new(),
+    };
+    let mut rows = Vec::new();
+    ProjectRow::append_project(&mut rows, Path::new("first"), Some(&model), 1, true);
+    ProjectRow::append_project(&mut rows, Path::new("second"), Some(&model), 2, false);
+    ProjectRow::append_project(&mut rows, Path::new("discovered"), None, 0, false);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second", "app", "discovered"]
+    );
+    let child = rows
+        .iter()
+        .find(|row| row.module.is_some())
+        .expect("expanded module");
+    assert_eq!(child.module.as_deref(), Some("org.example:app"));
+    assert_eq!(child.directory, Path::new("second"));
 }
 
 #[test]
@@ -159,6 +187,72 @@ async fn non_maven_workspace_has_no_maven_status_icon(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn pom_reload_button_tracks_discovery_and_exclusions(cx: &mut TestAppContext) {
+    crate::tests::init_test(cx);
+    let root = Path::new(util::path!("/repo"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, serde_json::json!({"pom.xml": "<project/>"}))
+        .await;
+    let project = Project::test(fs, [root], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+    let path = project.read_with(&*cx, |project, cx| {
+        project
+            .find_project_path(root.join("pom.xml"), cx)
+            .expect("POM")
+    });
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_path(path, None, true, window, cx)
+        })
+        .await
+        .expect("open POM");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("maven-reload-pom").is_some());
+    cx.dispatch_action(ToggleFocus);
+    cx.run_until_parked();
+    for ignored in [true, false] {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .project
+                    .maven
+                    .get_or_insert_default()
+                    .ignored_projects = ignored.then(|| vec![root.to_owned()]);
+            });
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("maven-reload-pom").is_some(), !ignored);
+        let row = cx.debug_bounds("maven-tree-0").expect("root POM").center();
+        cx.simulate_mouse_down(row, gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(row, gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("MENU_ITEM-Unignore project").is_some()
+                || cx.debug_bounds("MENU_ITEM-取消忽略项目").is_some(),
+            ignored
+        );
+        assert_eq!(
+            cx.debug_bounds("MENU_ITEM-Sync project").is_some()
+                || cx.debug_bounds("MENU_ITEM-同步项目").is_some(),
+            !ignored
+        );
+        cx.simulate_click(gpui::point(px(90.), px(230.)), gpui::Modifiers::none());
+        cx.run_until_parked();
+        project.read_with(&*cx, |project, cx| {
+            let store = project.maven_store().expect("store").read(cx);
+            assert!(store.running().is_none());
+            assert!(store.roots().all(|root| root.build.is_none()));
+        });
+    }
+}
+
+#[gpui::test]
 async fn restoring_selecting_and_filling_a_goal_never_executes_maven(cx: &mut TestAppContext) {
     crate::tests::init_test(cx);
     let fs = FakeFs::new(cx.executor());
@@ -178,6 +272,25 @@ async fn restoring_selecting_and_filling_a_goal_never_executes_maven(cx: &mut Te
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
+    let maven = cx.debug_bounds("ICON-Maven").expect("Maven tool").center();
+    assert!(maven.x > px(1400.) && maven.y < px(420.));
+    cx.simulate_click(maven, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("maven-sidebar-header").is_some());
+    let lifecycle = cx
+        .debug_bounds("ICON-ListTodo")
+        .expect("Lifecycle")
+        .center();
+    cx.simulate_click(lifecycle, gpui::Modifiers::none());
+    cx.run_until_parked();
+    workspace.read_with(&*cx, |workspace, cx| {
+        let panel = workspace.panel::<MavenPanel>(cx).expect("panel");
+        assert!(panel.read(cx).view == View::Lifecycle);
+        assert!(!panel.read(cx).busy(cx));
+    });
+    cx.simulate_click(maven, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("maven-sidebar-header").is_none());
     cx.dispatch_action(OpenDependencyAnalyzer);
     cx.run_until_parked();
     let panel = workspace
@@ -198,7 +311,15 @@ async fn restoring_selecting_and_filling_a_goal_never_executes_maven(cx: &mut Te
         .expect("Maven panel");
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.active);
-        assert_eq!(panel.icon(window, cx), Some(IconName::Box));
+        assert_eq!(panel.position(window, cx), DockPosition::Right);
+        for position in [
+            DockPosition::Left,
+            DockPosition::Right,
+            DockPosition::Bottom,
+        ] {
+            assert!(panel.position_is_valid(position));
+        }
+        assert_eq!(panel.icon(window, cx), Some(IconName::Maven));
         assert_eq!(panel.projects.len(), 2);
         let target = panel.projects.last().expect("second project").clone();
         panel.select_project(&target, window, cx);
@@ -211,7 +332,51 @@ async fn restoring_selecting_and_filling_a_goal_never_executes_maven(cx: &mut Te
         );
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("maven-project-column").is_some());
+    assert!(cx.debug_bounds("maven-sidebar-header").is_some());
+    assert!(cx.debug_bounds("maven-project-tree").is_some());
+    assert!(
+        cx.debug_bounds("maven-goals")
+            .expect("goal field")
+            .size
+            .width
+            > px(100.)
+    );
+    for (sidebars, dock, expected) in [
+        (false, None, DockPosition::Bottom),
+        (
+            false,
+            Some(settings::DockPosition::Left),
+            DockPosition::Left,
+        ),
+        (
+            true,
+            Some(settings::DockPosition::Bottom),
+            DockPosition::Bottom,
+        ),
+        (true, None, DockPosition::Right),
+    ] {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let tools = settings.workspace.tool_windows.get_or_insert_default();
+                tools.sidebars = Some(sidebars);
+                tools.maven_dock = dock;
+            });
+        });
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            assert_eq!(panel.position(window, cx), expected);
+            assert!(panel.active);
+            assert!(panel.store.read(cx).running().is_none());
+            assert_eq!(
+                panel.goals.as_ref().expect("goal editor").read(cx).text(cx),
+                "clean"
+            );
+        });
+        assert_eq!(
+            cx.debug_bounds("maven-project-column").is_some(),
+            expected == DockPosition::Bottom
+        );
+    }
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.close_panel::<MavenPanel>(window, cx)
     });

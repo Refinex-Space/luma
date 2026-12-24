@@ -75,7 +75,7 @@ impl MavenStore {
         Ok(BootRequest(Request {
             worktree: root,
             directory: reactor.directory.clone(),
-            config: self.config.clone(),
+            config: reactor.execution_config(&self.config),
             java: self.java.clone(),
             excluded_roots,
             offline: reactor.offline,
@@ -96,6 +96,7 @@ impl BootRequest {
         environment: &HashMap<String, String>,
     ) -> Result<(Command, Option<TempDir>)> {
         let request = &mut self.0;
+        request.apply_project_offline();
         let directory = archive::module_directory(&request.directory, module)?;
         ensure!(
             directory.regular_file("pom.xml")?.is_some(),
@@ -142,24 +143,6 @@ impl BootRequest {
                 "The Maven installation must be outside all worktrees"
             );
         }
-        // Maven normally walks up to the filesystem root to load .mvn/jvm.config.
-        let mut base = request.directory.as_path();
-        for parent in request
-            .directory
-            .ancestors()
-            .take_while(|directory| directory.starts_with(&request.worktree))
-        {
-            match parent.join(".mvn").symlink_metadata() {
-                Ok(metadata) => {
-                    ensure!(metadata.is_dir(), "Linked Maven configuration directory");
-                    base = parent;
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        command.env("MAVEN_BASEDIR", base);
         ensure!(
             command
                 .get_envs()

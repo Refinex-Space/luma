@@ -31,9 +31,9 @@ use client::{Client, UserStore};
 use command_palette_hooks::CommandPaletteFilter;
 
 use gpui::{
-    Action, Anchor, AnyElement, AnyView, App, Context, Element, Entity, Focusable,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity, Window, actions, div,
+    Anchor, AnyElement, AnyView, App, Context, Element, Entity, Focusable, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, TaskExt, WeakEntity, Window, actions, div,
 };
 use onboarding_banner::OnboardingBanner;
 use project::{
@@ -410,12 +410,8 @@ impl Render for TitleBar {
                         .child(self.render_call_controls(window, cx))
                         .children(self.render_connection_status(status, cx))
                         .child(self.update_version.clone())
-                        .when(
-                            title_bar_settings.show_sign_in || self.github.read(cx).signed_in(),
-                            |row| row.child(self.github_button(width, cx)),
-                        )
-                        .when(TitleBarSettings::get_global(cx).show_user_menu, |this| {
-                            this.child(self.render_user_menu_button(cx))
+                        .when(title_bar_settings.show_user_menu, |this| {
+                            this.child(self.render_settings_menu())
                         }),
                 )
                 .into_any_element(),
@@ -1281,58 +1277,69 @@ impl TitleBar {
         }
     }
 
-    pub fn render_user_menu_button(&mut self, cx: &mut Context<Self>) -> impl Element {
-        let show_update_button = self.update_version.read(cx).show_update_in_menu_bar();
-
-        let trigger = ButtonLike::new("user-menu")
-            .aria_label(ui::t("User menu"))
-            .tab_index(0isize)
-            .child(Icon::new(IconName::ChevronDown).size(IconSize::Small));
-
-        PopoverMenu::new("user-menu")
-            .trigger(trigger)
+    fn render_settings_menu(&self) -> impl Element + use<> {
+        let github = self.github.clone();
+        let workspace = self.workspace.clone();
+        let update = self.update_version.clone();
+        let label = ui::t("Project and IDE settings");
+        PopoverMenu::new("titlebar-settings")
+            .trigger_with_tooltip(
+                IconButton::new("titlebar-settings", IconName::Gear)
+                    .aria_label(label)
+                    .tab_index(0isize)
+                    .icon_color(Color::Muted),
+                Tooltip::text(label),
+            )
             .menu(move |window, cx| {
-                ContextMenu::build(window, cx, |menu, _, _cx| {
-                    menu.when(show_update_button, |this| {
-                        this.custom_entry(
-                            move |_window, _cx| {
-                                h_flex()
-                                    .w_full()
-                                    .gap_1()
-                                    .justify_between()
-                                    .child(
-                                        Label::new(ui::t("Restart to update Luma"))
-                                            .color(Color::Accent),
-                                    )
-                                    .child(
-                                        Icon::new(IconName::Download)
-                                            .size(IconSize::Small)
-                                            .color(Color::Accent),
-                                    )
-                                    .into_any_element()
-                            },
-                            move |_, cx| {
-                                workspace::reload(cx);
-                            },
-                        )
-                        .separator()
-                    })
-                    .action(ui::t("Settings"), zed_actions::OpenSettings.boxed_clone())
-                    .action(ui::t("Keymap"), Box::new(zed_actions::OpenKeymap))
-                    .action(
-                        ui::t("Themes…"),
-                        zed_actions::theme_selector::Toggle::default().boxed_clone(),
+                Some(ContextMenu::build(window, cx, |menu, _, cx| {
+                    let account = github::GitHub::menu_entry(github.clone(), workspace.clone(), cx);
+                    menu.action_with_icon(
+                        ui::t("Project Structure…"),
+                        IconName::FileTree,
+                        Box::new(workspace::OpenProjectStructure::default()),
                     )
-                    .action(
-                        ui::t("Icon Themes…"),
-                        zed_actions::icon_theme_selector::Toggle::default().boxed_clone(),
+                    .action_with_icon(
+                        ui::t("Project Settings…"),
+                        IconName::Folder,
+                        Box::new(zed_actions::OpenProjectSettings),
                     )
-                    .action(
+                    .separator()
+                    .action_with_icon(
+                        ui::t("Settings"),
+                        IconName::Settings,
+                        Box::new(zed_actions::OpenSettings),
+                    )
+                    .action_with_icon(
+                        ui::t("Keymap"),
+                        IconName::Keyboard,
+                        Box::new(zed_actions::OpenKeymap),
+                    )
+                    .action_with_icon(
                         ui::t("Extensions"),
-                        zed_actions::Extensions::default().boxed_clone(),
+                        IconName::Blocks,
+                        Box::new(zed_actions::Extensions::default()),
                     )
-                })
-                .into()
+                    .separator()
+                    .action_with_icon(
+                        ui::t("Themes…"),
+                        IconName::Image,
+                        Box::new(zed_actions::theme_selector::Toggle::default()),
+                    )
+                    .action_with_icon(
+                        ui::t("Icon Themes…"),
+                        IconName::FileCode,
+                        Box::new(zed_actions::icon_theme_selector::Toggle::default()),
+                    )
+                    .when_some(account, |menu, account| menu.separator().item(account))
+                    .when(update.read(cx).show_update_in_menu_bar(), |menu| {
+                        menu.separator().item(
+                            ui::ContextMenuEntry::new(ui::t("Restart to update Luma"))
+                                .icon(IconName::Download)
+                                .icon_color(Color::Accent)
+                                .handler(|_, cx| workspace::reload(cx)),
+                        )
+                    })
+                }))
             })
             .anchor(Anchor::TopRight)
     }
@@ -1412,7 +1419,10 @@ mod tests {
         assert!(cx.debug_bounds("titlebar-workspace-modes").is_none());
         open_layout_menu(cx);
         assert!(cx.debug_bounds("MENU_ITEM-Left dock").is_none());
-        assert!(cx.debug_bounds("MENU_ITEM-Focus on Editor").is_none());
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Focus on Editor").is_some()
+                || cx.debug_bounds("MENU_ITEM-Restore Panels").is_some()
+        );
         select_layout_mode("MENU_ITEM-Agentic", cx);
         assert!(workspace.read_with(cx, |workspace, _| workspace.is_agent_mode()));
         assert!(cx.debug_bounds("agent-tool-controls").is_none());
@@ -1440,12 +1450,12 @@ mod tests {
             assert!(cx.debug_bounds("agent-tool-controls").is_none());
             let tools = cx.debug_bounds("agent-editor-tools").expect("tool windows");
             let area = cx.debug_bounds("agent-editor-region").expect("editor area");
-            let account = cx.debug_bounds("github-button").expect("account");
+            let settings = cx.debug_bounds("ICON-Gear").expect("settings");
             assert!(search.right() <= layout.left());
-            assert!(layout.right() <= editor.left() && editor.right() <= account.left());
+            assert!(layout.right() <= editor.left() && editor.right() <= settings.left());
             assert!(tools.top() >= editor.bottom());
             assert!(area.left() <= tools.left() && tools.right() <= area.right());
-            assert!(account.right() <= width);
+            assert!(settings.right() <= width);
         }
 
         open_layout_menu(cx);
@@ -1476,6 +1486,27 @@ mod tests {
         cx.dispatch_action(UseAgenticLayout);
         cx.run_until_parked();
         assert!(!workspace.read_with(cx, |workspace, _| workspace.is_agent_mode()));
+    }
+
+    #[gpui::test]
+    async fn layout_menu_switches_toolbars_without_opening_docks(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        cx.simulate_resize(gpui::size(px(1240.), px(800.)));
+        cx.run_until_parked();
+        for enabled in [true, false] {
+            assert_eq!(cx.debug_bounds("right-tool-windows").is_some(), enabled);
+            open_layout_menu(cx);
+            select_layout_mode("MENU_ITEM-Side Toolbars", cx);
+            assert_eq!(cx.debug_bounds("right-tool-windows").is_some(), !enabled);
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(
+                    workspace
+                        .all_docks()
+                        .iter()
+                        .all(|dock| !dock.read(cx).is_open())
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -1559,18 +1590,77 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn gear_contains_project_settings_appearance_and_github(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        cx.update(|window, cx| {
+            window.replace_root(cx, |window, cx| MultiWorkspace::new(workspace, window, cx));
+        });
+        cx.simulate_resize(gpui::size(px(1440.), px(800.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("github-button").is_none());
+        assert!(cx.debug_bounds("ICON-Maximize").is_none());
+        assert!(cx.debug_bounds("ICON-Blocks").is_none());
+        let gear = cx.debug_bounds("ICON-Gear").expect("settings gear");
+        assert!(gear.bottom() < px(60.));
+        cx.simulate_click(gear.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        for (label, icon) in [
+            ("MENU_ITEM-Project Structure…", "MENU_ICON-FileTree"),
+            ("MENU_ITEM-Project Settings…", "MENU_ICON-Folder"),
+            ("MENU_ITEM-Settings", "MENU_ICON-Settings"),
+            ("MENU_ITEM-Keymap", "MENU_ICON-Keyboard"),
+            ("MENU_ITEM-Extensions", "MENU_ICON-Blocks"),
+            ("MENU_ITEM-Themes…", "MENU_ICON-Image"),
+            ("MENU_ITEM-Icon Themes…", "MENU_ICON-FileCode"),
+            ("MENU_ITEM-Sign In with GitHub", "MENU_ICON-Github"),
+        ] {
+            let row = cx.debug_bounds(label).expect(label);
+            let glyph = cx.debug_bounds(icon).expect(icon);
+            assert!(
+                row.top() <= glyph.center().y && glyph.center().y <= row.bottom(),
+                "{icon}"
+            );
+        }
+        let sign_in = cx
+            .debug_bounds("MENU_ITEM-Sign In with GitHub")
+            .expect("sign in");
+        cx.simulate_click(sign_in.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("github-dialog").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Project Structure…").is_none());
+    }
+
+    #[gpui::test]
     async fn github_repositories_open_on_github_without_signing_in_to_zed(cx: &mut TestAppContext) {
         let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.title_bar.get_or_insert_default().show_sign_in = Some(false);
+            });
+        });
         cx.update(|window, cx| {
             window.replace_root(cx, |window, cx| {
                 MultiWorkspace::new(workspace.clone(), window, cx)
             });
         });
         cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+        cx.run_until_parked();
+        let gear = cx.debug_bounds("ICON-Gear").expect("settings gear");
+        cx.simulate_click(gear.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Settings").is_some());
+        assert!(cx.debug_bounds("MENU_ITEM-Sign In with GitHub").is_none());
+        cx.simulate_click(gear.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
         let github = cx.update(|_, cx| github::GitHub::shared(cx));
         github.update(cx, |github, cx| github.set_test_account(cx));
         cx.run_until_parked();
-        let button = cx.debug_bounds("github-button").expect("GitHub account");
+        let gear = cx.debug_bounds("ICON-Gear").expect("settings gear");
+        cx.simulate_click(gear.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let button = cx
+            .debug_bounds("MENU_ITEM-GitHub Repositories")
+            .expect("GitHub account");
         cx.simulate_click(button.center(), gpui::Modifiers::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("github-dialog").is_some());

@@ -590,7 +590,7 @@ fn agent_surface(
             .overflow_hidden()
             .bg(background)
             .child(content)
-            .child(workbench::frame(cx)),
+            .child(workbench::frame(false, cx)),
     )
 }
 

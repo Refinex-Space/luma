@@ -69,6 +69,9 @@ Name: "{app}"; AfterInstall: DisableAppDirInheritance
 Source: "{#ResourcesDir}\{#AppExeName}.exe"; DestDir: "{code:GetInstallDir}"; Flags: ignoreversion
 Source: "{#ResourcesDir}\code-quality\*"; DestDir: "{code:GetInstallDir}\code-quality"; Flags: ignoreversion recursesubdirs
 Source: "{#ResourcesDir}\jdtls-jdk\*"; DestDir: "{code:GetInstallDir}\jdtls-jdk"; Flags: ignoreversion recursesubdirs
+#ifexist ResourcesDir + "\maven\bin\mvn.cmd"
+Source: "{#ResourcesDir}\maven\*"; DestDir: "{code:GetInstallDir}\maven"; Flags: ignoreversion recursesubdirs
+#endif
 Source: "{#ResourcesDir}\bin\*"; DestDir: "{code:GetInstallDir}\bin"; Flags: ignoreversion
 Source: "{#ResourcesDir}\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#ResourcesDir}\appx\*"; DestDir: "{app}\appx";  BeforeInstall: RemoveAppxPackage; AfterInstall: AddAppxPackage; Flags: ignoreversion; Check: IsWindows11OrLater

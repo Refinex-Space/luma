@@ -34,8 +34,10 @@
 //!
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
+//!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, or compact directory.
 //!   LUMA_JDK_VISUAL - Capture the isolated JDK manager in this absolute directory.
 //!   LUMA_JDK_17, LUMA_JDK_21, LUMA_JDK_25 - Optional absolute homes for sample metadata.
+//!   LUMA_MAVEN_NAVIGATOR_HOME - Use an installed Maven home with the isolated inventory tree fixture.
 //!   LUMA_MAVEN_VISUAL - Capture the Maven dock in this directory. Requires the isolated
 //!   LUMA_MAVEN_FIXTURE, LUMA_MAVEN_IMPORTER and LUMA_MAVEN_RUNNER absolute paths.
 //!   LUMA_JAVA_DEBUG_VISUAL - Capture Java test discovery, an offline Surefire run
@@ -68,6 +70,7 @@
 //!   (target/java-integration/complete), LUMA_TEST_SPRING_JAR, LUMA_TEST_SPRING_JDK,
 //!   JAVA_8_HOME and MAVEN_REPO_LOCAL to absolute paths, as in the integration test.
 //!   LUMA_NATIVE_VISUAL - Capture the isolated native runtime scenario into this directory.
+//!   LUMA_NATIVE_HISTORY - With LUMA_NATIVE_VISUAL, capture Classic chat and thread history.
 //!   LUMA_NATIVE_GALLERY - Check inline images, turn boundaries, menus and permissions.
 //!   LUMA_NATIVE_DETAILS - Exercise the session inspector and native runtime settings.
 //!   LUMA_NATIVE_LIGHT - Use the bundled Luma Light theme in the native fixture.
@@ -225,6 +228,58 @@ fn main() {
     let canonical_temp = temp_path
         .canonicalize()
         .expect("Failed to canonicalize temp directory");
+    if std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some() {
+        let project_path = canonical_temp.join("inventory");
+        let home = canonical_temp.join("home");
+        std::fs::create_dir_all(home.join("bin")).expect("isolated home");
+        // SAFETY: before GPUI starts. Never load the developer's Maven or database configuration.
+        unsafe {
+            for key in ["HOME", "CFFIXED_USER_HOME"] {
+                std::env::set_var(key, &home);
+            }
+            std::env::set_var("PATH", home.join("bin"));
+        }
+        ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+        assert!(paths::settings_file().starts_with(&home) && paths::data_dir().starts_with(&home));
+        let config = project_path
+            .join("inventory-service/src/main/resources/config/warehouse/stock/reservations");
+        std::fs::create_dir_all(&config).expect("sample resources");
+        std::fs::write(
+            config.join("application-inventory.properties"),
+            "spring.application.name=inventory\n",
+        )
+        .expect("sample configuration");
+        for module in ["inventory-api", "inventory-service", "inventory-store"] {
+            std::fs::create_dir_all(project_path.join(module).join("src/main")).expect("module");
+        }
+        std::fs::write(
+            project_path.join("pom.xml"),
+            r#"<project>
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>org.example</groupId>
+    <artifactId>inventory</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+
+    <modules>
+        <module>inventory-api</module>
+        <module>inventory-service</module>
+        <module>inventory-store</module>
+    </modules>
+
+    <properties>
+        <maven.compiler.release>21</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    </properties>
+</project>"#,
+        )
+        .expect("sample POM");
+        if let Err(error) = run_visual_tests(project_path, false) {
+            eprintln!("Tool windows preview failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let project_path = canonical_temp.join("project");
     if std::env::var_os("LUMA_NATIVE_VISUAL").is_some() {
         // The native launcher resolves only the synthetic server. Do not inherit
@@ -344,6 +399,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     );
 
     if std::env::var_os("LUMA_ORM_PROBE").is_some()
+        || std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some()
         || std::env::var_os("LUMA_JAVA_CONTEXT_VISUAL").is_some()
     {
         cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
@@ -448,6 +504,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     cx.run_until_parked();
     if let Some(output) = std::env::var_os("LUMA_JDK_VISUAL") {
         return run_jdk_preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL") {
+        return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_GRADLE_VISUAL") {
         return gradle::preview(&project_path, Path::new(&output), app_state, &mut cx);
@@ -2474,7 +2533,24 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
     let root = base.join("store");
     let tmp = base.join("tmp");
     fs::create_dir_all(home.join("bin"))?;
-    fs::create_dir_all(root.join("api"))?;
+    for module in ["api", "common", "persistence", "runtime", "test-support"] {
+        for directory in [
+            "src/main/java",
+            "src/main/resources",
+            "src/test/java",
+            "src/test/resources",
+        ] {
+            fs::create_dir_all(root.join(module).join(directory))?;
+        }
+        fs::write(
+            root.join(module).join("pom.xml"),
+            format!("<project><artifactId>{module}</artifactId></project>"),
+        )?;
+    }
+    fs::write(
+        root.join("api/src/main/java/Example.java"),
+        "class Example {}",
+    )?;
     fs::create_dir(&tmp)?;
     let keys = std::env::vars_os().map(|(key, _)| key).collect::<Vec<_>>();
     // SAFETY: main has not started GPUI or its executors. Keep shell settings, account
@@ -2693,6 +2769,104 @@ fn run_jdk_preview(
         window.focus(&multi.workspace().focus_handle(cx), cx);
     })?;
     cx.capture_screenshot(handle.into())?;
+    let before = cx.read(|cx| cx.windows());
+    let open_gear = |cx: &mut VisualTestAppContext| -> Result<()> {
+        cx.simulate_click(
+            handle.into(),
+            point(px(1264.), px(17.)),
+            gpui::Modifiers::none(),
+        );
+        for _ in 0..2 {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })?;
+            cx.run_until_parked();
+        }
+        Ok(())
+    };
+    open_gear(cx)?;
+    capture("structure-menu", cx)?;
+    cx.dispatch_action(handle.into(), menu::SelectFirst);
+    cx.dispatch_action(handle.into(), menu::Confirm);
+    cx.run_until_parked();
+    let structure = cx
+        .read(|cx| {
+            cx.windows()
+                .into_iter()
+                .find(|window| !before.contains(window))
+        })
+        .context("Project Structure did not open a separate window")?;
+    let capture_window =
+        |window: gpui::AnyWindowHandle, name: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+            cx.update_window(window, |_, window, _| window.refresh())?;
+            cx.run_until_parked();
+            let mut screenshot = tempfile::NamedTempFile::new_in(output)?;
+            cx.capture_screenshot(window)?
+                .write_to(&mut screenshot, image::ImageFormat::Png)?;
+            screenshot.persist(output.join(format!("{name}.png")))?;
+            Ok(())
+        };
+    capture_window(structure, "structure-project", cx)?;
+    let target = handle
+        .update(cx, |multi, _, cx| {
+            multi
+                .workspace()
+                .read(cx)
+                .project()
+                .read(cx)
+                .find_project_path(root.join("api/src/main/java"), cx)
+        })?
+        .context("Missing Java project directory")?;
+    cx.dispatch_action(
+        handle.into(),
+        workspace::OpenProjectStructure {
+            target: Some(target),
+            ..Default::default()
+        },
+    );
+    cx.run_until_parked();
+    capture_window(structure, "structure-module", cx)?;
+    anyhow::ensure!(cx.read(|cx| cx.windows().len()) == before.len() + 1);
+    anyhow::ensure!(cx.read(jdk_settings) == initial);
+    cx.update_window(structure, |_, window, _| window.remove_window())?;
+    cx.run_until_parked();
+    let mut settings_handle = None;
+    for (name, offset) in [
+        ("project-settings", 1),
+        ("user-settings", 2),
+        ("project-settings-reopened", 1),
+    ] {
+        handle.update(cx, |multi, window, cx| {
+            window.activate_window();
+            window.focus(&multi.workspace().focus_handle(cx), cx)
+        })?;
+        cx.run_until_parked();
+        open_gear(cx)?;
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        for _ in 0..offset {
+            cx.dispatch_action(handle.into(), menu::SelectNext);
+        }
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        cx.run_until_parked();
+        let settings = cx
+            .read(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<SettingsWindow>())
+            })
+            .context("Settings did not open from the gear menu")?;
+        anyhow::ensure!(
+            settings_handle.get_or_insert(settings).window_id() == settings.window_id()
+        );
+        capture_window(settings.into(), name, cx)?;
+    }
+    if let Some(settings) = settings_handle {
+        settings.update(cx, |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+    }
+    handle.update(cx, |multi, window, cx| {
+        window.focus(&multi.workspace().focus_handle(cx), cx)
+    })?;
     let action = cx.read(|cx| cx.build_action("jdk::OpenManager", None))?;
     cx.update_window(handle.into(), |_, window, cx| {
         window.dispatch_action(action, cx)
@@ -2932,6 +3106,9 @@ fn run_isolated_maven_visual(output: &Path) -> Result<()> {
     }
 
     let fixture = fixture_path("LUMA_MAVEN_FIXTURE")?;
+    let navigator_home = std::env::var_os("LUMA_MAVEN_NAVIGATOR_HOME")
+        .map(|_| fixture_path("LUMA_MAVEN_NAVIGATOR_HOME"))
+        .transpose()?;
     let importer = fixture_path("LUMA_MAVEN_IMPORTER")?;
     let runner = fixture_path("LUMA_MAVEN_RUNNER")?;
     let bundles = if std::env::var_os("LUMA_JAVA_DEBUG_VISUAL").is_some() {
@@ -3022,6 +3199,12 @@ fn run_isolated_maven_visual(output: &Path) -> Result<()> {
             std::env::set_var("LUMA_JAVA_TEST_RECORDING", recording);
             std::env::set_var("LUMA_JAVA_DEBUG_VISUAL", &output);
         }
+        if let Some(maven) = navigator_home {
+            std::env::set_var("MAVEN_HOME", &maven);
+            std::env::set_var("JAVA_HOME", &importer);
+            std::env::set_var("LUMA_MAVEN_NAVIGATOR_HOME", maven);
+            ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+        }
         std::env::set_var("LUMA_MAVEN_IMPORTER", importer);
         std::env::set_var("LUMA_MAVEN_RUNNER", runner);
     }
@@ -3051,6 +3234,270 @@ fn run_isolated_maven_visual(output: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+fn run_tool_window_preview(
+    root: &Path,
+    output: &Path,
+    app_state: Arc<AppState>,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    use terminal_view::terminal_panel::TerminalPanel;
+    use theme::ActiveTheme as _;
+
+    let compact = output.ends_with("compact");
+    let width = if compact { 760. } else { 1480. };
+    let height = if compact { 476. } else { 866. };
+    let theme_name = if output.ends_with("dark") {
+        "Luma Dark"
+    } else {
+        "Luma Light"
+    };
+    std::fs::create_dir_all(output)?;
+    let settings = serde_json::json!({
+        "theme": theme_name, "ui_language":"zh-CN",
+        "maven": {"auto_import":false, "offline":true},
+        "code_quality": {"automatic":false},
+        "title_bar": {"show_sign_in":false}
+    });
+    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+        store.set_user_settings(&settings.to_string(), cx).result()
+    })?;
+    cx.update(|cx| -> Result<()> {
+        let registry = theme::ThemeRegistry::global(cx);
+        theme_settings::load_user_theme(
+            &registry,
+            include_bytes!("../../../assets/themes/luma/luma.json"),
+        )?;
+        theme::GlobalTheme::update_theme(cx, registry.get(theme_name)?);
+        tasks_ui::init(cx);
+        diagnostics::init(cx);
+        trusted_worktrees::init(Default::default(), cx);
+        Ok(())
+    })?;
+    let project = create_project_with_worktree(root, &app_state, cx)?;
+    let (path, store) = spring::wait_for(cx, 10, "POM", |cx| {
+        let project = project.read(cx);
+        Ok(project
+            .find_project_path(root.join("pom.xml"), cx)
+            .filter(|path| project.entry_for_path(path, cx).is_some())
+            .map(|path| (path, project.worktree_store())))
+    })?;
+    let maven = cx.update(|cx| -> Result<_> {
+        trusted_worktrees::track_worktree_trust(store.clone(), None, None, None, cx);
+        let trust = TrustedWorktrees::try_get_global(cx).context("Missing test trust store")?;
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &store,
+                [PathTrust::Worktree(path.worktree_id)]
+                    .into_iter()
+                    .collect(),
+                cx,
+            )
+        });
+        Ok(project.update(cx, |project, cx| project.maven(cx)))
+    })?;
+    let handle = open_visual_window(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(width), px(height)),
+            })),
+            focus: false,
+            show: false,
+            ..Default::default()
+        },
+        move |window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(None, project, app_state, window, cx));
+            cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+        },
+    )?;
+    let (workspace, context) = handle.update(cx, |multi, window, cx| {
+        (multi.workspace().clone(), window.to_async(cx))
+    })?;
+    cx.background_executor.allow_parking();
+    let panel = cx
+        .foreground_executor
+        .block_test(ProjectPanel::load(workspace.downgrade(), context.clone()))?;
+    let outline = cx
+        .foreground_executor
+        .block_test(outline_panel::OutlinePanel::load(
+            workspace.downgrade(),
+            context.clone(),
+        ))?;
+    let git = cx
+        .foreground_executor
+        .block_test(git_ui::git_panel::GitPanel::load(
+            workspace.downgrade(),
+            context,
+        ))?;
+    let task = cx.update_window(handle.into(), |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let search = cx.new(|_| search::search_status_button::SearchButton::new());
+            let file = cx.new(|_| workspace::active_file_name::ActiveFileName::new(workspace));
+            let diagnostics =
+                cx.new(|cx| diagnostics::items::DiagnosticIndicator::new(workspace, cx));
+            let lsp = cx.new(|cx| {
+                language_tools::lsp_button::LspButton::new(
+                    workspace,
+                    Default::default(),
+                    window,
+                    cx,
+                )
+            });
+            let cursor = cx.new(|_| go_to_line::cursor_position::CursorPosition::new(workspace));
+            let language = cx.new(|_| language_selector::ActiveBufferLanguage::new(workspace));
+            workspace.status_bar().update(cx, |bar, cx| {
+                bar.add_navigation_item(search, window, cx);
+                bar.add_left_item(file, window, cx);
+                bar.add_right_item(language, window, cx);
+                bar.add_right_item(cursor, window, cx);
+                bar.add_right_item(diagnostics, window, cx);
+                bar.add_right_item(lsp, window, cx);
+            });
+            workspace.add_panel(panel, window, cx);
+            workspace.add_panel(outline, window, cx);
+            workspace.add_panel(git, window, cx);
+            let terminal = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+            workspace.add_panel(terminal, window, cx);
+            database_ui::add_to_workspace(workspace, window, cx);
+            git_ui::add_git_log_panel(workspace, window, cx);
+            workspace.open_panel::<ProjectPanel>(window, cx);
+            workspace.open_path(path, None, true, window, cx)
+        })
+    })?;
+    cx.foreground_executor.block_test(task)?;
+    cx.background_executor.forbid_parking();
+    spring::wait_for(cx, 10, "Maven discovery", |cx| {
+        Ok(maven.read(cx).roots().next().map(|_| ()))
+    })?;
+    let capture = |name: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, _| window.refresh())?;
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| cx.theme().name.as_ref() == theme_name),
+            "Unexpected theme"
+        );
+        let mut file = tempfile::NamedTempFile::new_in(output)?;
+        cx.capture_screenshot(handle.into())?
+            .write_to(&mut file, image::ImageFormat::Png)?;
+        file.persist(output.join(format!("{name}.png")))?;
+        Ok(())
+    };
+    capture("01-project", cx)?;
+    let button = point(px(width - 17.), px(53.));
+    cx.simulate_mouse_move(handle.into(), button, None, Modifiers::none());
+    capture("01-hover", cx)?;
+    cx.simulate_mouse_move(
+        handle.into(),
+        point(px(0.), px(0.)),
+        None,
+        Modifiers::none(),
+    );
+    let dispatch = |name, cx: &mut VisualTestAppContext| -> Result<()> {
+        let action = cx.read(|cx| cx.build_action(name, None))?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_action(action, cx)
+        })?;
+        cx.run_until_parked();
+        Ok(())
+    };
+    dispatch("Maven::ToggleFocus", cx)?;
+    capture("02-maven", cx)?;
+    cx.read(|cx| -> Result<()> {
+        let workspace = workspace.read(cx);
+        anyhow::ensure!(
+            workspace
+                .right_dock()
+                .read(cx)
+                .visible_panel()
+                .is_some_and(|panel| panel.persistent_name() == "MavenPanel"),
+            "Missing Maven"
+        );
+        anyhow::ensure!(
+            workspace.left_dock().read(cx).visible_panel().is_some() != compact,
+            "Unexpected project visibility"
+        );
+        Ok(())
+    })?;
+    dispatch("code_quality::ToggleFocus", cx)?;
+    capture("03-output", cx)?;
+    anyhow::ensure!(
+        cx.read(|cx| workspace
+            .read(cx)
+            .bottom_dock()
+            .read(cx)
+            .visible_panel()
+            .is_some()
+            && workspace
+                .read(cx)
+                .right_dock()
+                .read(cx)
+                .visible_panel()
+                .is_some()
+            && maven.read(cx).running().is_none()),
+        "Unexpected dock or Maven execution"
+    );
+    cx.simulate_mouse_down(
+        handle.into(),
+        button,
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        handle.into(),
+        button,
+        gpui::MouseButton::Right,
+        Modifiers::none(),
+    );
+    capture("04-menu", cx)?;
+    cx.simulate_click(handle.into(), point(px(310.), px(140.)), Modifiers::none());
+    cx.run_until_parked();
+    let root_button = point(px(68.), px(height - 15.));
+    cx.simulate_click(handle.into(), root_button, Modifiers::none());
+    capture("05-directory", cx)?;
+    cx.simulate_click(handle.into(), point(px(310.), px(140.)), Modifiers::none());
+    cx.run_until_parked();
+    let nested = root.join("inventory-service/src/main/resources/config/warehouse/stock/reservations/application-inventory.properties");
+    let path = cx
+        .read(|cx| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .find_project_path(&nested, cx)
+        })
+        .context("Missing test configuration")?;
+    let tree = path.worktree_id;
+    let task = cx.update_window(handle.into(), |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_path(path, None, true, window, cx)
+        })
+    })?;
+    cx.background_executor.allow_parking();
+    let opened = cx.foreground_executor.block_test(task);
+    cx.background_executor.forbid_parking();
+    opened?;
+    capture("06-path", cx)?;
+    cx.update(|cx| -> Result<()> {
+        let trust = TrustedWorktrees::try_get_global(cx).context("Missing test trust store")?;
+        trust.update(cx, |trust, cx| {
+            trust.restrict(
+                store.downgrade(),
+                [PathTrust::Worktree(tree)].into_iter().collect(),
+                cx,
+            )
+        });
+        Ok(())
+    })?;
+    capture("07-restricted", cx)?;
+    cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
+    cx.run_until_parked();
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn run_maven_preview(
     root: &Path,
     output: &Path,
@@ -3075,6 +3522,30 @@ fn run_maven_preview(
             "runner_java_home": std::env::var("LUMA_MAVEN_RUNNER")?,
         }
     });
+    let navigator = std::env::var_os("LUMA_MAVEN_NAVIGATOR_HOME").is_some();
+    if navigator {
+        settings["maven"]["home"] = std::env::var("LUMA_MAVEN_NAVIGATOR_HOME")?.into();
+        settings["maven"]["use_wrapper"] = false.into();
+        settings["maven"]["auto_reload_external"] = true.into();
+        settings["ui_language"] = "zh-CN".into();
+        settings["theme"] = if output.ends_with("light") {
+            "Luma Light"
+        } else {
+            "Luma Dark"
+        }
+        .into();
+        cx.update(|cx| -> Result<()> {
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/luma/luma.json"),
+            )?;
+            Ok(())
+        })?;
+    } else {
+        // The original scenario exercises the wide bottom dock at fixed coordinates.
+        settings["tool_windows"] = serde_json::json!({"sidebars":false});
+    }
     let java_debug = std::env::var_os("LUMA_JAVA_DEBUG_VISUAL").is_some();
     if java_debug {
         settings["code_quality"] = serde_json::json!({"automatic": false});
@@ -3175,6 +3646,471 @@ fn run_maven_preview(
         cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
         cx.run_until_parked();
         return result;
+    }
+    if navigator {
+        let focus = |cx: &mut VisualTestAppContext| -> Result<()> {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.focus(&workspace.focus_handle(cx), cx)
+            })?;
+            cx.capture_screenshot(handle.into())?;
+            Ok(())
+        };
+        focus(cx)?;
+        let toggle = cx.read(|cx| cx.build_action("Maven::ToggleFocus", None))?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_action(toggle, cx)
+        })?;
+        capture("01-discovered", cx)?;
+        let panel = cx
+            .read(|cx| {
+                workspace
+                    .read(cx)
+                    .right_dock()
+                    .read(cx)
+                    .visible_panel()
+                    .cloned()
+            })
+            .filter(|panel| panel.persistent_name() == "MavenPanel")
+            .context("Right Maven dock missing")?;
+        let keys = |input: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.focus(&panel.panel_focus_handle(cx), cx)
+            })?;
+            cx.run_until_parked();
+            cx.simulate_keystrokes(handle.into(), input);
+            cx.run_until_parked();
+            Ok(())
+        };
+        let right_click = |x, y, cx: &mut VisualTestAppContext| {
+            let position = point(px(x), px(y));
+            cx.simulate_mouse_down(
+                handle.into(),
+                position,
+                gpui::MouseButton::Right,
+                Modifiers::none(),
+            );
+            cx.simulate_mouse_up(
+                handle.into(),
+                position,
+                gpui::MouseButton::Right,
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+        };
+        let hover = |x, y, cx: &mut VisualTestAppContext| {
+            cx.simulate_mouse_move(handle.into(), point(px(x), px(y)), None, Modifiers::none());
+            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(400));
+        };
+        cx.update(|cx| service.update(cx, |store, cx| store.sync(root, cx)));
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).roots().count() == 1
+                && service
+                    .read(cx)
+                    .get(root)
+                    .and_then(|project| project.model.as_ref())
+                    .is_some_and(|model| model.modules.len() == 4
+                        && model
+                            .root_index(root)
+                            .and_then(|i| model.modules.get(i))
+                            .is_some_and(|module| module.artifact_id == "inventory"))),
+            "Expected the isolated inventory reactor with api, services and services/web"
+        );
+        capture("02-reactor", cx)?;
+        anyhow::ensure!(
+            cx.read(|cx| workspace
+                .read(cx)
+                .bottom_dock()
+                .read(cx)
+                .visible_panel()
+                .is_some_and(|panel| panel.persistent_name() == "MavenBuildPanel")),
+            "Missing Maven build output"
+        );
+        let pom = cx
+            .read(|cx| {
+                workspace
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .find_project_path(root.join("pom.xml"), cx)
+            })
+            .context("Missing root POM")?;
+        let task = cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_path(pom, None, true, window, cx)
+            })
+        })?;
+        cx.background_executor.allow_parking();
+        let item = cx.foreground_executor.block_test(task);
+        cx.background_executor.forbid_parking();
+        let editor = item?
+            .downcast::<editor::Editor>()
+            .context("Expected a POM editor")?;
+        let buffer = cx
+            .read(|cx| editor.read(cx).buffer().read(cx).as_singleton())
+            .context("Missing POM buffer")?;
+        cx.update(|cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "<!-- local edit -->\n")], None, cx)
+            })
+        });
+        capture("02a-reload", cx)?;
+        let revision = cx
+            .read(|cx| service.read(cx).get(root).map(|root| root.revision))
+            .context("Missing Maven revision")?;
+        cx.simulate_click(handle.into(), point(px(908.), px(95.)), Modifiers::none());
+        spring::wait_for(cx, 10, "POM save and reload", |cx| {
+            Ok((!buffer.read(cx).is_dirty()
+                && service.read(cx).get(root).is_some_and(|root| {
+                    root.revision > revision || root.status == MavenStatus::Syncing
+                }))
+            .then_some(()))
+        })?;
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| service
+                .read(cx)
+                .get(root)
+                .is_some_and(|root| root.revision == revision + 1
+                    && root.status == MavenStatus::Ready
+                    && !root.stale)),
+            "Save and reload did not produce exactly one fresh Maven model"
+        );
+        let pom = root.join("pom.xml");
+        let saved = std::fs::read_to_string(&pom)?;
+        let original = saved
+            .strip_prefix("<!-- local edit -->\n")
+            .context("POM change was not saved")?;
+        std::fs::write(&pom, original)?;
+        spring::wait_for(cx, 10, "external POM change", |cx| {
+            Ok(service
+                .read(cx)
+                .get(root)
+                .filter(|root| root.revision > revision + 1 || root.status == MavenStatus::Syncing)
+                .map(|_| ()))
+        })?;
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        capture("02a-external-sync", cx)?;
+        right_click(172., 105., cx);
+        capture("02a-editor-menu", cx)?;
+        hover(244., 286., cx);
+        capture("02a-editor-maven", cx)?;
+        cx.simulate_click(handle.into(), point(px(445.), px(290.)), Modifiers::none());
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).running() == Some(root)),
+            "Editor Maven submenu did not sync the root POM"
+        );
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        right_click(1056., 140., cx);
+        capture("02b-project-menu", cx)?;
+        cx.simulate_click(handle.into(), point(px(112.), px(88.)), Modifiers::none());
+        cx.run_until_parked();
+        keys("home right", cx)?;
+        capture("03-profiles", cx)?;
+        keys("down space", cx)?;
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        anyhow::ensure!(
+            cx.read(|cx| service
+                .read(cx)
+                .get(root)
+                .is_some_and(|project| project.profiles.get("integration") == Some(&true))),
+            "Profile switch failed"
+        );
+        capture("04-profile-active", cx)?;
+        keys("home left down down right", cx)?;
+        capture("05-lifecycle", cx)?;
+        let validate = point(px(1056.), px(212.));
+        right_click(1056., 212., cx);
+        capture("05a-actions", cx)?;
+        cx.simulate_click(handle.into(), point(px(112.), px(88.)), Modifiers::none());
+        cx.run_until_parked();
+        keys("left down right right right", cx)?;
+        capture("06-plugins", cx)?;
+        keys("down enter", cx)?;
+        wait(cx, |status| matches!(status, MavenStatus::Ready))?;
+        anyhow::ensure!(
+            cx.read(|cx| service
+                .read(cx)
+                .get(root)
+                .and_then(|project| project.model.as_ref())
+                .is_some_and(|model| model
+                    .modules
+                    .iter()
+                    .flat_map(|module| &module.plugins)
+                    .any(|plugin| plugin.goals.iter().any(|goal| goal == "effective-pom")))),
+            "Maven did not load plugin goals"
+        );
+        capture("06a-goals", cx)?;
+        keys("home down down down left down down right", cx)?;
+        capture("07-repositories", cx)?;
+        keys("left end right end right", cx)?;
+        capture("08-modules", cx)?;
+        keys("end up right right right", cx)?;
+        capture("09-dependencies", cx)?;
+        keys("down enter", cx)?;
+        capture("09a-analyzer", cx)?;
+        keys(
+            "escape left left left left up up right right down space",
+            cx,
+        )?;
+        capture("10-selected", cx)?;
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).running().is_none()),
+            "Selection executed Maven"
+        );
+        keys("enter", cx)?;
+        wait(cx, |status| matches!(status, MavenStatus::Succeeded))?;
+        capture("11-console", cx)?;
+        let before_drag = cx.capture_screenshot(handle.into())?;
+        let left = gpui::MouseButton::Left;
+        let divider = |x| point(px(x), px(520.));
+        cx.simulate_mouse_down(handle.into(), divider(288.), left, Modifiers::none());
+        for x in [302., 350., 410.] {
+            cx.simulate_mouse_move(handle.into(), divider(x), Some(left), Modifiers::none());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(handle.into(), divider(410.), left, Modifiers::none());
+        capture("11a-resized", cx)?;
+        let after_drag = cx.capture_screenshot(handle.into())?;
+        let scale = before_drag.width() / 1280;
+        anyhow::ensure!(
+            before_drag.get_pixel(360 * scale, 640 * scale)
+                != after_drag.get_pixel(360 * scale, 640 * scale),
+            "Maven build divider did not resize the tree"
+        );
+        let double_click = |position, cx: &mut VisualTestAppContext| {
+            cx.simulate_event(
+                handle.into(),
+                gpui::MouseDownEvent {
+                    button: left,
+                    position,
+                    click_count: 2,
+                    ..Default::default()
+                },
+            );
+            cx.simulate_event(
+                handle.into(),
+                gpui::MouseUpEvent {
+                    button: left,
+                    position,
+                    click_count: 2,
+                    ..Default::default()
+                },
+            );
+            cx.run_until_parked();
+        };
+        double_click(divider(410.), cx);
+        capture("11b-reset", cx)?;
+        let after_reset = cx.capture_screenshot(handle.into())?;
+        anyhow::ensure!(
+            before_drag.get_pixel(360 * scale, 640 * scale)
+                == after_reset.get_pixel(360 * scale, 640 * scale),
+            "Double-click did not restore the Maven build divider"
+        );
+        anyhow::ensure!(
+            cx.read(
+                |cx| service.read(cx).get(root).is_some_and(|project| project
+                    .console
+                    .iter()
+                    .any(|line| line.contains("Building inventory-web"))
+                    && !project
+                        .console
+                        .iter()
+                        .any(|line| line.contains("Building inventory-api")))
+            ),
+            "Expected a module-scoped validate run"
+        );
+        keys("escape home down down right", cx)?;
+        capture("12-restored", cx)?;
+        cx.simulate_click(handle.into(), validate, Modifiers::none());
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).running().is_none()),
+            "Single click started Maven"
+        );
+        double_click(validate, cx);
+        anyhow::ensure!(
+            cx.read(|cx| service.read(cx).get(root).is_some_and(
+                |project| matches!(&project.status,MavenStatus::Running(goal) if goal=="validate")
+            )),
+            "Double click did not launch validate"
+        );
+        wait(cx, |status| matches!(status, MavenStatus::Succeeded))?;
+        capture("13-reactor-console", cx)?;
+        let context = handle.update(cx, |_, window, cx| window.to_async(cx))?;
+        cx.background_executor.allow_parking();
+        let files = cx
+            .foreground_executor
+            .block_test(ProjectPanel::load(workspace.downgrade(), context));
+        cx.background_executor.forbid_parking();
+        let files = files?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_panel(files, window, cx);
+                workspace.open_panel::<ProjectPanel>(window, cx);
+            });
+        })?;
+        capture("13a-files", cx)?;
+        right_click(128., 154., cx);
+        capture("13b-pom-menu", cx)?;
+        hover(192., 376., cx);
+        capture("13c-pom-maven", cx)?;
+        cx.simulate_click(handle.into(), point(px(830.), px(340.)), Modifiers::none());
+        cx.run_until_parked();
+        let open_preferences = |width,
+                                height,
+                                cx: &mut VisualTestAppContext|
+         -> Result<WindowHandle<SettingsWindow>> {
+            let preferences = open_visual_window(
+                cx,
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    cx.new(|cx| SettingsWindow::test_with_workspace(Some(handle), window, cx))
+                },
+            )?;
+            focus(cx)?;
+            cx.simulate_click(handle.into(), point(px(1187.), px(53.)), Modifiers::none());
+            cx.run_until_parked();
+            cx.update_window(preferences.into(), |_, window, _| window.refresh())?;
+            cx.run_until_parked();
+            Ok(preferences)
+        };
+        let save_preferences = |preferences: WindowHandle<SettingsWindow>,
+                                name: &str,
+                                cx: &mut VisualTestAppContext|
+         -> Result<()> {
+            cx.run_until_parked();
+            cx.update_window(preferences.into(), |_, window, _| window.refresh())?;
+            cx.run_until_parked();
+            let path = output.join(format!("{name}.png"));
+            anyhow::ensure!(!path.is_symlink(), "Unexpected screenshot link");
+            let image = cx.capture_screenshot(preferences.into())?;
+            if name == "20-narrow" {
+                anyhow::ensure!(
+                    image.width() == 626 * image.height() / 710,
+                    "Unexpected narrow viewport"
+                );
+            }
+            image.save(path)?;
+            Ok(())
+        };
+        let preferences = open_preferences(960., 820., cx)?;
+        let capture_settings =
+            |name: &str, cx: &mut VisualTestAppContext| save_preferences(preferences, name, cx);
+        capture_settings("14-settings", cx)?;
+        settings
+            .as_object_mut()
+            .context("Expected visual settings")?
+            .remove("maven");
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.set_user_settings(&settings.to_string(), cx).result()
+        })?;
+        capture_settings("15-automatic", cx)?;
+        preferences.update(cx, |settings, _, _| {
+            anyhow::ensure!(
+                settings.test_maven_home() == std::env::var_os("MAVEN_HOME").map(PathBuf::from),
+                "Automatic Maven detection failed"
+            );
+            Ok::<_, anyhow::Error>(())
+        })??;
+        cx.simulate_click(
+            preferences.into(),
+            point(px(806.), px(154.)),
+            Modifiers::none(),
+        );
+        capture_settings("16-installations", cx)?;
+        let controls = |cx: &mut VisualTestAppContext| {
+            preferences.update(cx, |settings, _, _| settings.test_maven_controls())
+        };
+        anyhow::ensure!(controls(cx)?.0, "Maven installation picker did not open");
+        // PopoverMenu defers focus for two frames; offscreen windows have no display link.
+        for _ in 0..2 {
+            cx.update_window(preferences.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })?;
+            cx.run_until_parked();
+        }
+        cx.dispatch_action(preferences.into(), menu::SelectNext);
+        capture_settings("16a-keyboard", cx)?;
+        cx.dispatch_action(preferences.into(), menu::SelectNext);
+        cx.dispatch_action(preferences.into(), menu::SelectNext);
+        capture_settings("16b-home-detail", cx)?;
+        cx.dispatch_action(preferences.into(), menu::Cancel);
+        cx.run_until_parked();
+        anyhow::ensure!(
+            !controls(cx)?.0,
+            "Maven installation picker did not dismiss"
+        );
+        cx.simulate_click(
+            preferences.into(),
+            point(px(330.), px(399.)),
+            Modifiers::none(),
+        );
+        capture_settings("17-advanced", cx)?;
+        anyhow::ensure!(controls(cx)?.1, "Advanced Maven paths did not expand");
+        cx.simulate_click(
+            preferences.into(),
+            point(px(910.), px(220.)),
+            Modifiers::none(),
+        );
+        capture_settings("18-override", cx)?;
+        anyhow::ensure!(
+            controls(cx)?.2,
+            "Maven settings override did not start editing"
+        );
+        cx.simulate_input(preferences.into(), "unsaved");
+        capture_settings("18a-editing", cx)?;
+        cx.dispatch_action(preferences.into(), menu::Cancel);
+        cx.run_until_parked();
+        anyhow::ensure!(!controls(cx)?.2, "Maven settings edit did not cancel");
+        cx.simulate_click(
+            preferences.into(),
+            point(px(320.), px(35.)),
+            Modifiers::none(),
+        );
+        capture_settings("19-project", cx)?;
+        anyhow::ensure!(
+            preferences.update(cx, |settings, _, _| settings.test_maven_project_scope())?,
+            "Unexpected Maven project scope"
+        );
+        cx.update_window(preferences.into(), |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+        let preferences = open_preferences(626., 710., cx)?;
+        save_preferences(preferences, "20-narrow", cx)?;
+        anyhow::ensure!(
+            preferences
+                .update(cx, |settings, _, _| settings.test_maven_home())?
+                .is_some(),
+            "Missing narrow Maven settings"
+        );
+        for (name, offset) in [("21-import", -625.), ("22-runner", -650.)] {
+            cx.simulate_event(
+                preferences.into(),
+                gpui::ScrollEvent {
+                    position: point(px(444.), px(405.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(offset))),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    ..Default::default()
+                },
+            );
+            save_preferences(preferences, name, cx)?;
+        }
+        cx.update_window(preferences.into(), |_, window, _| window.remove_window())?;
+        cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+        return Ok(());
     }
     // The hidden Metal window has no display link. Paint the workspace once so
     // action dispatch sees the same focused pane as an interactive window.
@@ -4588,6 +5524,20 @@ fn run_native_runtime_preview(
     })?;
     if logged_out {
         capture("sign-in", cx)?;
+        return cleanup_sidebar_test_window(handle, cx);
+    }
+    if std::env::var_os("LUMA_NATIVE_HISTORY").is_some() {
+        cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_agent_mode(false, window, cx);
+                workspace.focus_panel::<AgentPanel>(window, cx);
+            });
+        })?;
+        capture("classic-chat", cx)?;
+        handle.update(cx, |multi, window, cx| multi.toggle_sidebar(window, cx))?;
+        capture("classic-history", cx)?;
+        handle.update(cx, |multi, window, cx| multi.toggle_sidebar(window, cx))?;
+        capture("classic-back", cx)?;
         return cleanup_sidebar_test_window(handle, cx);
     }
     if gallery {

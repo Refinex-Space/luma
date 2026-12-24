@@ -97,7 +97,7 @@ use terminal_view::TerminalView;
 use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, ContextMenuEntry, GradientFade, IconButton, KeyBinding, PopoverMenu,
+    ContextMenu, ContextMenuEntry, GradientFade, IconButton, Indicator, KeyBinding, PopoverMenu,
     PopoverMenuHandle, ProjectEmptyState, Tab, Tooltip, prelude::*, utils::WithRemSize,
 };
 use util::ResultExt as _;
@@ -1559,6 +1559,7 @@ pub struct AgentPanel {
 
     is_active: bool,
     agent_workspace_active: bool,
+    showing_history: bool,
 }
 
 impl AgentPanel {
@@ -1873,6 +1874,13 @@ impl AgentPanel {
         let language_registry = project.read(cx).languages().clone();
         let client = workspace.client().clone();
         let workspace_id = workspace.database_id();
+        if let Some(multi) = workspace.multi_workspace().and_then(WeakEntity::upgrade) {
+            cx.observe_in(&multi, window, Self::sync_thread_history)
+                .detach();
+            cx.defer_in(window, move |panel, window, cx| {
+                panel.sync_thread_history(multi, window, cx);
+            });
+        }
         let workspace = workspace.weak_handle();
 
         let context_server_registry =
@@ -1992,6 +2000,7 @@ impl AgentPanel {
             last_context_source: None,
             is_active: false,
             agent_workspace_active: false,
+            showing_history: false,
         };
 
         panel.ensure_native_agent_connection(cx);
@@ -5823,8 +5832,21 @@ impl Panel for AgentPanel {
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.is_active = active;
-        if active && !self.agent_workspace_active {
+        if active && !self.agent_workspace_active && !self.showing_history {
             self.ensure_thread_initialized(window, cx);
+        } else if !active && self.showing_history {
+            let workspace = self.workspace.clone();
+            window.defer(cx, move |window, cx| {
+                if let Some(workspace) = workspace.upgrade()
+                    && !workspace.read(cx).is_agent_mode()
+                    && !Self::is_visible(&workspace, cx)
+                    && let Some(multi) = window.root::<MultiWorkspace>().flatten()
+                    && multi.read(cx).workspace() == &workspace
+                    && multi.read(cx).sidebar_open()
+                {
+                    multi.update(cx, |multi, cx| multi.close_sidebar(window, cx));
+                }
+            });
         }
     }
 
@@ -5883,6 +5905,43 @@ impl Panel for AgentPanel {
 }
 
 impl AgentPanel {
+    fn sync_thread_history(
+        &mut self,
+        multi: Entity<MultiWorkspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let multi = multi.read(cx);
+        let workspace = multi.workspace();
+        let open = multi.sidebar_open();
+        let showing = open
+            && multi.sidebar().is_some()
+            && !self.agent_workspace_active
+            && workspace.entity_id() == self.workspace.entity_id();
+        if showing == self.showing_history {
+            return;
+        }
+        self.showing_history = showing;
+        cx.notify();
+        if showing {
+            // Opening the dock activates this panel. Mark history visible first so
+            // browsing saved threads cannot start a new draft or terminal.
+            let workspace = self.workspace.clone();
+            window.defer(cx, move |window, cx| {
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.reveal_panel::<Self>(window, cx);
+                    });
+                }
+            });
+        } else if self.is_active && !self.agent_workspace_active && !open {
+            self.ensure_thread_initialized(window, cx);
+            if self.focus_handle.is_focused(window) {
+                self.activation_focus_handle(cx).focus(window, cx);
+            }
+        }
+    }
+
     fn ensure_agent_workspace_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.base_view, BaseView::Uninitialized)
             && self.pending_terminal_spawn.is_none()
@@ -6781,6 +6840,7 @@ impl AgentPanel {
 
         let workspace = self.workspace.clone();
 
+        let agent_workspace = self.agent_workspace_active;
         PopoverMenu::new("agent-options-menu")
             .trigger_with_tooltip(
                 IconButton::new("agent-options-menu", IconName::Ellipsis)
@@ -6991,12 +7051,13 @@ impl AgentPanel {
                                 IconName::Settings,
                                 Box::new(OpenSettings),
                             )
-                            .separator()
-                            .action_with_icon(
-                                ui::t("Toggle Threads Sidebar"),
-                                IconName::ThreadsSidebarLeftOpen,
-                                Box::new(ToggleWorkspaceSidebar),
-                            );
+                            .when(agent_workspace, |menu| {
+                                menu.separator().action_with_icon(
+                                    ui::t("Toggle Threads Sidebar"),
+                                    IconName::ThreadsSidebarLeftOpen,
+                                    Box::new(ToggleWorkspaceSidebar),
+                                )
+                            });
 
                         let auth_status = conversation_view
                             .as_ref()
@@ -7102,6 +7163,31 @@ impl AgentPanel {
                         }),
                 )
                 .into_any_element(),
+        )
+    }
+
+    fn render_thread_history_button(&self, window: &Window, cx: &App) -> Option<Div> {
+        let multi = window.root::<MultiWorkspace>().flatten()?;
+        let sidebar = multi.read(cx).sidebar()?;
+        let label = ui::t("Show Thread History");
+        let button = IconButton::new("agent-thread-history", IconName::HistoryRerun)
+            .aria_label(label)
+            .tab_index(0isize)
+            .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .when(sidebar.has_notifications(cx), |button| {
+                button
+                    .indicator(Indicator::dot().color(Color::Accent))
+                    .indicator_border_color(Some(cx.theme().colors().panel_background))
+            })
+            .tooltip(Tooltip::for_action_title(label, &ToggleWorkspaceSidebar))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(ToggleWorkspaceSidebar.boxed_clone(), cx);
+            });
+        Some(
+            div()
+                .debug_selector(|| "agent-thread-history".into())
+                .child(button),
         )
     }
 
@@ -7317,7 +7403,10 @@ impl AgentPanel {
                                 this.child(new_thread_menu)
                             }
                         })
-                        .when(!agent_workspace, |this| this.child(full_screen_button))
+                        .when(!agent_workspace, |this| {
+                            this.children(self.render_thread_history_button(window, cx))
+                                .child(full_screen_button)
+                        })
                         .child(self.render_panel_options_menu(window, cx)),
                 )
                 .into_any_element()
@@ -7325,6 +7414,7 @@ impl AgentPanel {
 
         h_flex()
             .id("agent-panel-toolbar")
+            .debug_selector(|| "agent-chat-toolbar".into())
             .h(Tab::container_height(cx))
             .flex_shrink_0()
             .max_w_full()
@@ -7687,6 +7777,17 @@ impl AgentPanel {
 
 impl Render for AgentPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.showing_history
+            && !self.agent_workspace_active
+            && let Some(multi) = window.root::<MultiWorkspace>().flatten()
+            && let Some(sidebar) = multi.read(cx).sidebar()
+        {
+            return div()
+                .size_full()
+                .track_focus(&self.focus_handle)
+                .child(sidebar.to_any())
+                .into_any_element();
+        }
         // WARNING: Changes to this element hierarchy can have
         // non-obvious implications to the layout of children.
         //

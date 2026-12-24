@@ -466,11 +466,12 @@
   //
   // 1. Do not display code lenses.
   //      "code_lens": "off",
-  // 2. Display code lenses from language servers above code elements.
+  // 2. Display usage counts inline and other code lenses above code elements.
   //      "code_lens": "on",
   // 3. Display code lenses in the code action menu.
   //      "code_lens": "menu",
-  "code_lens": "off",
+  // 4. Display only usage counts at the end of declaration lines.
+  "code_lens": "usages",
   // What to do when go to definition yields no results.
   //
   // 1. Do nothing: `none`
@@ -649,11 +650,11 @@
     "show_project_items": true,
     // Whether to show onboarding banners in the titlebar.
     "show_onboarding_banner": true,
-    // Whether to show your GitHub avatar in the title bar.
+    // Whether to show your avatar in the GitHub repositories dialog.
     "show_user_picture": true,
-    // Whether to show the user menu in the titlebar.
+    // Whether to show the settings gear in the title bar.
     "show_user_menu": true,
-    // Whether to show the GitHub sign-in button in the title bar.
+    // Whether to show GitHub sign-in in the title bar settings menu.
     "show_sign_in": true,
     // Whether to show the menus in the titlebar.
     "show_menus": false,
@@ -1112,7 +1113,7 @@
   },
   "database_panel": {
     "button": true,
-    "dock": "left",
+    // By default, open on the right with side toolbars and on the left without them.
     "default_width": 310,
   },
   "git_panel": {
@@ -1817,6 +1818,24 @@
   //
   // Default: true
   "lsp_document_links": true,
+  // Maven is configured in user settings. Only external changes reload imported projects by default.
+  "maven": {
+    "auto_import": false,
+    "auto_reload_external": true,
+    "use_wrapper": true,
+    "use_maven_config": true,
+    "recursive": true,
+    "print_errors": false,
+    "update_snapshots": false,
+    "output_level": "info",
+    "checksum_policy": "default",
+    "failure_mode": "default",
+    "download_sources": false,
+    "download_documentation": false,
+    "download_annotations": false,
+    "offline": false,
+    "skip_tests": false,
+  },
   // Offline Code Quality analysis for trusted local workspaces.
   "code_quality": {
     "enabled": true,
@@ -2141,8 +2160,8 @@
   "status_bar": {
     // Whether to show the status bar.
     "experimental.show": true,
-    // Whether to show the name of the active file in the status bar.
-    "show_active_file": false,
+    // Whether to show the clickable path of the active file in the status bar.
+    "show_active_file": true,
     // Whether to show the active language button in the status bar.
     "active_language_button": true,
     // Whether to show the cursor position button in the status bar.

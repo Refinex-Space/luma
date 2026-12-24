@@ -172,7 +172,7 @@ fn dock_button(position: DockPosition, workspace: &Workspace, cx: &App) -> Butto
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
 }
 
-fn focus_entry(workspace: &Workspace, cx: &App) -> (&'static str, bool, bool) {
+fn focus_entry(workspace: &Workspace, cx: &App) -> (&'static str, bool) {
     let collapsed = workspace
         .all_docks()
         .iter()
@@ -183,7 +183,7 @@ fn focus_entry(workspace: &Workspace, cx: &App) -> (&'static str, bool, bool) {
     } else {
         ui::t("Focus on Editor")
     };
-    (label, collapsed, available)
+    (label, available)
 }
 
 fn layout_toggle(label: &'static str, action: Box<dyn Action>, checked: bool) -> ContextMenuEntry {
@@ -216,11 +216,60 @@ fn layout_menu(
                 ))
                 .separator();
         }
-        if !show_dock_buttons {
-            if !agent_mode {
-                let (label, _, available) = focus_entry(state, cx);
-                menu = menu.action_disabled_when(!available, label, ToggleAllDocks.boxed_clone());
+        if !agent_mode {
+            use settings::Settings as _;
+            let tools = &workspace::WorkspaceSettings::get_global(cx).tool_windows;
+            let enabled = tools.sidebars.unwrap_or(true);
+            let handle = workspace.downgrade();
+            let fs = state.app_state().fs.clone();
+            menu = menu.toggleable_entry(
+                ui::t("Side Toolbars"),
+                enabled,
+                IconPosition::End,
+                None,
+                move |window, cx| {
+                    let fs = fs.clone();
+                    let result = settings::update_settings_file_with_completion(
+                        fs,
+                        cx,
+                        move |content, _| {
+                            content
+                                .workspace
+                                .tool_windows
+                                .get_or_insert_default()
+                                .sidebars = Some(!enabled);
+                        },
+                    );
+                    cx.spawn(async move |_| -> anyhow::Result<()> { result.await? })
+                        .detach_and_notify_err(handle.clone(), window, cx);
+                },
+            );
+            if enabled && (tools.buttons.is_some() || tools.maven_dock.is_some()) {
+                let handle = workspace.downgrade();
+                let fs = state.app_state().fs.clone();
+                menu = menu.entry(
+                    ui::t("Reset Tool Buttons and Maven Dock"),
+                    None,
+                    move |window, cx| {
+                        let fs = fs.clone();
+                        let result =
+                            settings::update_settings_file_with_completion(fs, cx, |content, _| {
+                                let settings =
+                                    content.workspace.tool_windows.get_or_insert_default();
+                                settings.buttons = None;
+                                settings.maven_dock = None;
+                            });
+                        cx.spawn(async move |_| -> anyhow::Result<()> { result.await? })
+                            .detach_and_notify_err(handle.clone(), window, cx);
+                    },
+                );
             }
+            let (label, available) = focus_entry(state, cx);
+            menu = menu
+                .action_disabled_when(!available, label, ToggleAllDocks.boxed_clone())
+                .separator();
+        }
+        if !show_dock_buttons {
             for dock in state.all_docks() {
                 let dock = dock.read(cx);
                 let (label, checked, disabled) = match dock.position() {
@@ -389,7 +438,6 @@ impl TitleBar {
         let workspace = self.workspace.upgrade()?;
         let state = workspace.read(cx);
         let show_dock_buttons = width >= TitleBarWidth::Medium && !state.is_agent_mode();
-        let (focus_label, collapsed, available) = focus_entry(state, cx);
         let label = ui::t("Layout");
         let handle = workspace.downgrade();
         let trigger = ButtonLike::new("titlebar-layout-trigger")
@@ -434,24 +482,6 @@ impl TitleBar {
                         state
                             .all_docks()
                             .map(|dock| dock_button(dock.read(cx).position(), state, cx)),
-                    )
-                    .child(
-                        IconButton::new(
-                            "titlebar-focus-editor",
-                            if collapsed && available {
-                                IconName::Minimize
-                            } else {
-                                IconName::Maximize
-                            },
-                        )
-                        .tab_index(0isize)
-                        .aria_label(focus_label)
-                        .icon_color(Color::Muted)
-                        .disabled(!available)
-                        .tooltip(Tooltip::for_action_title(focus_label, &ToggleAllDocks))
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(ToggleAllDocks.boxed_clone(), cx)
-                        }),
                     )
                 })
                 .child(ui::Divider::vertical().color(ui::DividerColor::Border)),

@@ -1,0 +1,63 @@
+"""Stage an optional, checksum-pinned Apache Maven binary ZIP for desktop bundles."""
+
+import hashlib
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import sys
+import tempfile
+import zipfile
+
+
+def stage(output):
+    source = os.environ.get("LUMA_MAVEN_BUNDLE_ZIP")
+    expected = os.environ.get("LUMA_MAVEN_BUNDLE_SHA512")
+    if not source and not expected:
+        if output.exists():
+            raise SystemExit("Unexpected Maven staging folder; use a fresh build directory")
+        return
+    if not source or not expected or not re.fullmatch("[0-9a-fA-F]{128}", expected):
+        raise SystemExit("Set both LUMA_MAVEN_BUNDLE_ZIP and LUMA_MAVEN_BUNDLE_SHA512")
+    with open(source, "rb") as archive:
+        digest = hashlib.sha512()
+        for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+            digest.update(chunk)
+        if digest.hexdigest() != expected.lower():
+            raise SystemExit("Maven binary ZIP checksum mismatch")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(archive) as package, tempfile.TemporaryDirectory(dir=output.parent) as staging:
+            files = package.infolist()
+            if len(files) > 4096 or sum(item.file_size for item in files) > 128 * 1024 * 1024:
+                raise SystemExit("Unexpected Maven distribution size")
+            roots = set()
+            for item in files:
+                path = PurePosixPath(item.filename)
+                if (not path.parts or not re.fullmatch(r"apache-maven-\d[\w.-]*", path.parts[0])
+                        or ".." in path.parts or "\\" in item.filename or ":" in item.filename
+                        or stat.S_ISLNK(item.external_attr >> 16)):
+                    raise SystemExit("Invalid Maven archive entry")
+                roots.add(path.parts[0])
+                if item.is_dir():
+                    continue
+                target = Path(staging).joinpath(*path.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with package.open(item) as content, target.open("xb") as destination:
+                    shutil.copyfileobj(content, destination)
+            if len(roots) != 1:
+                raise SystemExit("Expected one Apache Maven distribution")
+            home = Path(staging) / roots.pop()
+            for name in ("bin/mvn", "bin/mvn.cmd", "conf/settings.xml", "LICENSE", "NOTICE"):
+                if not (home / name).is_file():
+                    raise SystemExit(f"Missing Maven distribution file: {name}")
+            if not list((home / "lib").glob("maven-core-*.jar")):
+                raise SystemExit("Missing Maven core")
+            (home / "bin/mvn").chmod(0o755)
+            if output.exists() or output.is_symlink():
+                raise SystemExit("Maven staging folder already exists; use a fresh build directory")
+            home.rename(output)
+
+
+if __name__ == "__main__":
+    stage(Path(sys.argv[1]))

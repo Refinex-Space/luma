@@ -45,6 +45,10 @@ Choose **Layout → Agentic** in the title bar to start with a [conversation](./
 
 Choose **Layout → Classic** to return to your editor. You can also use {#action workspace::UseAgenticLayout} and {#action workspace::UseClassicLayout} in the command palette.
 
+In Classic, use the upper left toolbar for the project tree and the lower left for the terminal and debugger. Database and Maven open on the right by default. Click an active tool again to hide it.
+
+Drag a panel button to a different corner, the title bar, or the status bar. Right-click it and choose **Move Button** to pick a position from a menu. The **Dock** options change where the panel opens. Turn off **Layout → Side Toolbars** to return to the single toolbar.
+
 ### 3. Configure Your Editor
 
 Open the Settings Editor with {#kb zed::OpenSettings}. Search for any setting and change it directly.

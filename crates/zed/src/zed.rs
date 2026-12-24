@@ -598,7 +598,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let search_button = cx.new(|_| search::search_status_button::SearchButton::new());
         let diagnostic_summary =
             cx.new(|cx| diagnostics::items::DiagnosticIndicator::new(workspace, cx));
-        let active_file_name = cx.new(|_| workspace::active_file_name::ActiveFileName::new());
+        let active_file_name =
+            cx.new(|_| workspace::active_file_name::ActiveFileName::new(workspace));
         let activity_indicator = activity_indicator::ActivityIndicator::new(workspace, window, cx);
         let active_buffer_encoding =
             cx.new(|_| encoding_selector::ActiveBufferEncoding::new(workspace));
@@ -629,12 +630,9 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             cx.new(|cx| git_ui::MergeConflictIndicator::new(workspace, cx));
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_navigation_item(search_button, window, cx);
-            status_bar.add_left_item(lsp_button, window, cx);
-            status_bar.add_left_item(diagnostic_summary, window, cx);
             status_bar.add_left_item(active_file_name, window, cx);
-            status_bar.add_left_item(git_blame_status, window, cx);
-            status_bar.add_left_item(merge_conflict_indicator, window, cx);
-            status_bar.add_left_item(activity_indicator, window, cx);
+            status_bar.add_right_item(git_blame_status, window, cx);
+            status_bar.add_right_item(merge_conflict_indicator, window, cx);
             status_bar.add_right_item(edit_prediction_ui, window, cx);
             status_bar.add_right_item(active_buffer_encoding, window, cx);
             status_bar.add_right_item(active_buffer_language, window, cx);
@@ -642,6 +640,9 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             status_bar.add_right_item(line_ending_indicator, window, cx);
             status_bar.add_right_item(cursor_position, window, cx);
             status_bar.add_right_item(image_info, window, cx);
+            status_bar.add_right_item(activity_indicator, window, cx);
+            status_bar.add_right_item(diagnostic_summary, window, cx);
+            status_bar.add_right_item(lsp_button, window, cx);
             // Keep these last so they stay leftmost and can change without moving the other items.
             status_bar.add_right_item(vim_mode_indicator, window, cx);
             status_bar.add_right_item(pending_keystrokes_indicator, window, cx);
@@ -2557,15 +2558,18 @@ fn open_project_settings_file(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if let Some(task) = open_local_file(
-        workspace,
-        local_settings_file_relative_path(),
-        initial_project_settings_content(),
-        window,
-        cx,
-    ) {
-        task.detach_and_log_err(cx);
-    }
+    workspace.with_project_directory(window, cx, |workspace, tree, window, cx| {
+        if let Some(task) = open_local_file_in(
+            workspace,
+            tree,
+            local_settings_file_relative_path(),
+            initial_project_settings_content(),
+            window,
+            cx,
+        ) {
+            task.detach_and_log_err(cx);
+        }
+    });
 }
 
 fn open_project_tasks_file(
@@ -2663,6 +2667,25 @@ fn open_local_file(
         .read(cx)
         .visible_worktrees(cx)
         .find_map(|tree| tree.read(cx).root_entry()?.is_dir().then_some(tree));
+    open_local_file_in(
+        workspace,
+        worktree,
+        settings_relative_path,
+        initial_contents,
+        window,
+        cx,
+    )
+}
+
+fn open_local_file_in(
+    workspace: &mut Workspace,
+    worktree: Option<Entity<project::Worktree>>,
+    settings_relative_path: &'static RelPath,
+    initial_contents: Cow<'static, str>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<gpui::Task<anyhow::Result<Entity<Editor>>>> {
+    let project = workspace.project().clone();
     if let Some(worktree) = worktree {
         let tree_id = worktree.read(cx).id();
         Some(cx.spawn_in(window, async move |workspace, cx| {
@@ -3018,6 +3041,117 @@ mod tests {
             .unwrap();
 
         futures::future::join_all(all_tasks).await;
+    }
+
+    #[gpui::test]
+    async fn status_bar_path_navigates_files_and_keeps_diagnostics_on_right(
+        cx: &mut TestAppContext,
+    ) {
+        let app = init_test(cx);
+        let root = path!("/orders");
+        app.fs
+            .as_fake()
+            .insert_tree(
+                root,
+                json!({
+                    "src":{"service":{"Cart.txt":"cart","Order.txt":"order"}}
+                }),
+            )
+            .await;
+        let project = Project::test(app.fs.clone(), [root.as_ref()], cx).await;
+        let tree = project.read_with(cx, |project, cx| {
+            project
+                .visible_worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id()
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(
+                    (tree, rel_path("src/service/Cart.txt")),
+                    None,
+                    true,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("open active file");
+        cx.run_until_parked();
+        let folder = cx
+            .debug_bounds("status-path-service")
+            .expect("directory segment");
+        let current = cx
+            .debug_bounds("status-path-Cart.txt")
+            .expect("file segment");
+        let diagnostics = cx
+            .debug_bounds("status-project-diagnostics")
+            .expect("project diagnostics");
+        assert!(folder.right() < current.left() && current.right() < diagnostics.left());
+        assert!(diagnostics.left() > px(700.));
+        cx.simulate_click(folder.center(), Modifiers::none());
+        cx.run_until_parked();
+        let sibling = cx
+            .debug_bounds("MENU_ITEM-Order.txt")
+            .expect("sibling file");
+        cx.simulate_click(sibling.center(), Modifiers::none());
+        cx.run_until_parked();
+        let leaf = cx.debug_bounds("status-path-Order.txt").expect("new path");
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace
+                    .active_item(cx)
+                    .and_then(|item| item.project_path(cx)),
+                Some((tree, rel_path("src/service/Order.txt")).into())
+            );
+        });
+        cx.simulate_mouse_down(leaf.center(), gpui::MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(leaf.center(), gpui::MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        let copy = cx
+            .debug_bounds("MENU_ITEM-Copy Relative Path")
+            .expect("copy menu");
+        cx.simulate_click(copy.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(path!("src/service/Order.txt"))
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<ProjectPanel>(window, cx)
+        });
+        cx.run_until_parked();
+        let leaf = cx.debug_bounds("status-path-Order.txt").expect("file");
+        cx.simulate_click(leaf.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .left_dock()
+                .read(cx)
+                .visible_panel()
+                .is_some_and(|panel| panel.persistent_name() == "Project Panel")
+        }));
+        cx.simulate_resize(gpui::size(px(480.), px(480.)));
+        cx.run_until_parked();
+        let leaf = cx
+            .debug_bounds("status-path-Order.txt")
+            .expect("filename on a narrow window");
+        let diagnostics = cx
+            .debug_bounds("status-project-diagnostics")
+            .expect("diagnostics on a narrow window");
+        assert!(
+            leaf.size.width > px(20.)
+                && leaf.right() <= diagnostics.left()
+                && diagnostics.right() <= px(480.)
+        );
     }
 
     #[gpui::test]

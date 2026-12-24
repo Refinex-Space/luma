@@ -854,15 +854,15 @@ impl ThreadsArchiveView {
 
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_query = !self.filter_editor.read(cx).text(cx).is_empty();
-        let agent_workspace = self
+        let embedded = self
             .workspace
             .upgrade()
-            .is_some_and(|workspace| workspace.read(cx).is_agent_mode());
+            .is_some_and(|workspace| workspace.read(cx).agent_mode_available(cx));
         let SidebarWindowControls {
             traffic_lights,
             left: left_window_controls,
             right: right_window_controls,
-        } = if agent_workspace {
+        } = if embedded {
             SidebarWindowControls {
                 traffic_lights: false,
                 left: false,
@@ -871,8 +871,7 @@ impl ThreadsArchiveView {
         } else {
             SidebarWindowControls::new(AgentSettings::get_global(cx).sidebar_side(), window, cx)
         };
-        let title_bar_visible =
-            !agent_workspace && TitleBarSettings::is_title_bar_visible(window, cx);
+        let title_bar_visible = !embedded && TitleBarSettings::is_title_bar_visible(window, cx);
         let header_height = if title_bar_visible {
             platform_title_bar_height(window)
         } else {

@@ -608,6 +608,7 @@ OpenProjectAgentsMdRules	打开项目 AGENTS.md 规则
 OpenProjectDebugTasks	打开项目调试任务
 OpenProjectSettings	打开项目设置
 OpenProjectSettingsFile	打开项目设置文件
+OpenProjectStructure	打开项目结构
 OpenProjectTasks	打开项目任务
 OpenRecent	打开最近使用的项目
 OpenRecentProject	打开最近的项目
@@ -966,6 +967,7 @@ ToggleFilterMenu	切换筛选菜单
 ToggleFilters	切换筛选条件
 ToggleDevTools	切换开发者工具
 ToggleFocus	切换焦点
+ToggleBuildPanel	切换构建面板
 ToggleFocusNav	切换导航焦点
 ToggleFold	切换折叠
 ToggleFoldAll	切换全部折叠

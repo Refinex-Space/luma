@@ -396,8 +396,6 @@ pub struct SettingsContent {
     pub call_hierarchy: Option<CallHierarchySettingsContent>,
 
     pub database_panel: Option<PanelSettingsContent>,
-    /// Maven settings for local imports and builds. Read only from user settings.
-    pub maven: Option<MavenSettingsContent>,
     /// Absolute build root to local Gradle installation. User settings only, when no wrapper is present.
     pub gradle_installations: Option<HashMap<String, String>>,
     /// Local Java SDKs and per-worktree bindings. Used only from this machine's user settings.
@@ -616,7 +614,7 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        ui_language, call_hierarchy, command_palette, file_finder, database_panel, maven, gradle_installations, jdk, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
+        ui_language, call_hierarchy, command_palette, file_finder, database_panel, gradle_installations, jdk, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, enable_collaboration, collaboration_panel, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,

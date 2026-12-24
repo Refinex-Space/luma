@@ -1180,6 +1180,54 @@ impl ProjectPanel {
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
+            let structure_target = project::ProjectPath {
+                worktree_id,
+                path: entry.path.clone(),
+            };
+            let can_mark = is_dir
+                && !is_root
+                && !entry.is_private
+                && !entry.is_external
+                && !entry.is_ignored
+                && !entry.is_hidden
+                && entry.canonical_path.is_none()
+                && project.is_local()
+                && !project.is_shared()
+                && project::maven::directory_edit::module_pom(worktree, &entry.path).is_some();
+            let show_structure = is_root
+                || (!entry.is_external
+                    && !entry.is_private
+                    && ((is_dir
+                        && (project.java_project_hint(&structure_target, cx).is_some()
+                            || project
+                                .java_projects_for_worktree(worktree_id)
+                                .next()
+                                .is_some()))
+                        || file_name
+                            .extension()
+                            .is_some_and(|extension| extension == "java")
+                        || matches!(
+                            entry.path.file_name(),
+                            Some("pom.xml" | "build.gradle" | "build.gradle.kts")
+                        )));
+            let module_root = is_dir
+                && !is_root
+                && project
+                    .java_projects_for_worktree(worktree_id)
+                    .filter_map(|(_, state)| state.snapshot())
+                    .any(|model| {
+                        model
+                            .module(&worktree.abs_path().join(entry.path.as_std_path()))
+                            .is_some()
+                    });
+            let pom = (!is_dir
+                && !entry.is_external
+                && !entry.is_ignored
+                && !entry.is_private
+                && project.is_local()
+                && !project.is_shared()
+                && file_name == Path::new("pom.xml"))
+            .then(|| worktree.abs_path().join(entry.path.as_std_path()));
 
             let settings = ProjectPanelSettings::get_global(cx);
             let visible_worktrees_count = project.visible_worktrees(cx).count();
@@ -1234,6 +1282,58 @@ impl ProjectPanel {
                 }
 
                 Self::new_entry_menu(menu)
+                    .when(show_structure, |menu| {
+                        menu.separator().action_with_icon(
+                            if is_root {
+                                ui::t("Project Structure…")
+                            } else if module_root {
+                                ui::t("Open Module Settings…")
+                            } else {
+                                ui::t("Show in Project Structure")
+                            },
+                            IconName::FileTree,
+                            Box::new(workspace::OpenProjectStructure {
+                                target: Some(structure_target.clone()),
+                                ..Default::default()
+                            }),
+                        )
+                    })
+                    .when(can_mark, |menu| {
+                        menu.submenu_with_icon(
+                            ui::t("Mark directory as…"),
+                            IconName::Folder,
+                            move |mut menu, _, _| {
+                                use project::maven::directory_edit::Role;
+                                for role in [
+                                    Role::Sources,
+                                    Role::Tests,
+                                    Role::Resources,
+                                    Role::TestResources,
+                                ] {
+                                    menu = menu.action(
+                                        role.label(),
+                                        Box::new(workspace::OpenProjectStructure {
+                                            target: Some(structure_target.clone()),
+                                            directory_role: Some(role),
+                                        }),
+                                    );
+                                }
+                                menu
+                            },
+                        )
+                    })
+                    .when(is_root, |menu| {
+                        menu.action_with_icon(
+                            ui::t("Project Settings…"),
+                            IconName::Settings,
+                            Box::new(zed_actions::OpenSettingsAt {
+                                path: String::new(),
+                                target: Some(zed_actions::OpenSettingsAtTarget::Project {
+                                    worktree_id: worktree_id.to_usize(),
+                                }),
+                            }),
+                        )
+                    })
                     .separator()
                     .when(is_local, |menu| {
                         menu.action_with_icon(
@@ -1260,6 +1360,7 @@ impl ProjectPanel {
                         Box::new(OpenInTerminal),
                     )
                     .map(previews)
+                    .when_some(pom, |menu, pom| editor::MavenMenu::append(menu, pom, cx))
                     .when(is_dir, |menu| {
                         menu.separator()
                             .action_with_icon(
@@ -6405,7 +6506,47 @@ impl ProjectPanel {
         } else {
             details.filename_text_color
         };
-        let icon_color = if kind.is_dir() && details.is_expanded && !details.is_ignored {
+        let java_folder = if kind.is_dir() && !details.is_ignored && !details.is_private {
+            let project = self.project.read(cx);
+            project
+                .java_projects_for_worktree(details.worktree_id)
+                .find_map(|(_, state)| {
+                    use project::java_project::JavaRootKind;
+                    let snapshot = state.snapshot()?;
+                    let directory = project
+                        .worktree_for_id(details.worktree_id, cx)?
+                        .read(cx)
+                        .abs_path()
+                        .join(details.path.as_std_path());
+                    let root = snapshot.owners(&directory).iter().find_map(|owner| {
+                        snapshot
+                            .module(&owner.module)?
+                            .roots
+                            .iter()
+                            .find(|root| root.path == directory)
+                    })?;
+                    match (root.kind, root.test) {
+                        (JavaRootKind::Source, false) => {
+                            Some((ui::t("Source directory"), Color::Accent))
+                        }
+                        (JavaRootKind::Source, true) => {
+                            Some((ui::t("Test source directory"), Color::Success))
+                        }
+                        (JavaRootKind::Resource, false) => {
+                            Some((ui::t("Resources"), Color::Modified))
+                        }
+                        (JavaRootKind::Resource, true) => {
+                            Some((ui::t("Test resources"), Color::Success))
+                        }
+                        (JavaRootKind::Unknown, _) => None,
+                    }
+                })
+        } else {
+            None
+        };
+        let icon_color = if let Some((_, color)) = java_folder {
+            color
+        } else if kind.is_dir() && details.is_expanded && !details.is_ignored {
             Color::Accent
         } else {
             Color::Muted
@@ -7099,6 +7240,13 @@ impl ProjectPanel {
                                         )
                                         .into_any_element(),
                                 ),
+                            })
+                            .when_some(java_folder, |this, (label, color)| {
+                                this.child(
+                                    div().ml_2().child(
+                                        Label::new(label).size(LabelSize::XSmall).color(color),
+                                    ),
+                                )
                             })
                     })
                     .on_secondary_mouse_down(cx.listener(

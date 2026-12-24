@@ -148,9 +148,9 @@ To disable this behavior use:
     "show_worktree_name": true,       // Show/hide worktree name
     "show_project_items": true,       // Show/hide project host and name
     "show_onboarding_banner": true,   // Show/hide onboarding banners
-    "show_user_picture": true,        // Show/hide GitHub avatar
-    "show_user_menu": true,           // Show/hide app user button
-    "show_sign_in": true,             // Show/hide GitHub sign-in button
+    "show_user_picture": true,        // Show avatar in GitHub Repositories
+    "show_user_menu": true,           // Show the title bar settings gear
+    "show_sign_in": true,             // Show GitHub sign-in in the gear menu
     "show_menus": false,              // Show/hide menus
     "open_menus_on_hover": false      // Automatically open menus on hover
   },

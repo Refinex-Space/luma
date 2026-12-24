@@ -5,6 +5,8 @@ description: "Configure Java language support in Luma, including language server
 
 # Java
 
+[Java 开发操作手册（中文）](./java-guide.zh-CN.md)按使用场景列出 20 项功能的入口、操作步骤和排查方法。
+
 Luma uses these components for Java.
 
 - Zed Java: [zed-extensions/java](https://github.com/zed-extensions/java)
@@ -808,14 +810,42 @@ after changing external build logic, user Gradle properties or local caches.
 
 Open a local folder containing a `pom.xml`. In the command palette, search
 for **Maven** and choose **Maven: Toggle Focus**. You can also click the
-box icon in the bottom dock. Select the top-level project and click
+**m** icon on the right toolbar. Click it again to hide Maven. Right-click
+the icon to move the button or dock the panel on the left, right, or bottom.
+To restore the single toolbar, turn off **Layout → Side Toolbars**.
+Select the top-level project and click
 **Import Maven project**. Importing can execute the project's Wrapper,
 extensions, and Maven plugins. Only import projects you trust.
 
 Luma discovers candidate POMs in the worktree. After import, a reactor
-groups its modules under one entry. Select the reactor to build everything,
-or select a module to include it and its required projects (`-pl` and
-`-am`). Use the view menu in a narrow window.
+groups modules by aggregation. Expand a project or module to see
+**Lifecycle**, **Plugins**, **Dependencies**, and **Repositories**.
+The top-level **Maven Profiles** group controls profile activation for its
+reactor. Right-click the group to reset all profile overrides for that reactor.
+A profile change starts a sync. Right-click a module to open its
+POM or inspect its effective model.
+
+Right-click `pom.xml` in the Project Panel or editor and choose **Maven**.
+**Sync project** reloads the owning reactor. **Generate sources and update
+folders** runs `generate-sources` and reloads the model on success. Download
+sources or Javadoc while online. **Ignore project** pauses a root and keeps
+it visible. **Unlink Maven project** hides it. Right-click its POM again
+to reverse either choice. Both choices apply to the folder and its children.
+
+With Maven docked on the side, the bottom **Build** panel shows the latest
+sync or goal, elapsed time, and filtered output. Choose **Errors and warnings**
+to narrow the log. Use {#action Maven::ToggleBuildPanel} to reopen the panel.
+
+Use the arrow keys to navigate. Click a goal once or press Space to fill
+the goal field. Double-click a goal or press Enter to run it directly.
+A root goal runs on the whole reactor. A module goal includes its required
+projects (`-pl` and `-am`). Press `/` to enter a custom goal.
+
+Expand a dependency to see its resolved children. Double-click it to
+inspect the corresponding path in Dependency Analyzer when available.
+Repositories shows IDs from the effective model and the local repository
+if explicitly configured. Use **…** to open detailed views and the back
+arrow to return to the tree.
 
 | View                | What you can do                                                                                             |
 | ------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -887,8 +917,47 @@ Browsing the cache never downloads an artifact or edits a POM.
 
 ### Maven settings {#maven-settings}
 
-Open **user settings** with the gear in the Maven toolbar. The following
-example keeps imports manual and uses the project's Wrapper when present.
+Click the gear in Maven to open **Settings → Maven**. **Automatic** prefers
+the trusted project's Wrapper, then a configured home, `M2_HOME`, `MAVEN_HOME`,
+`PATH`, and a bundled distribution if available. **Use Maven Wrapper** requires
+a Wrapper. Select an installation to pin its version. **Detect again** refreshes
+the list without running Maven or downloading anything. Detection uses the cached
+project environment or the app environment until the project shell has loaded.
+
+Select **Override** to edit a path. Clear it to return to automatic detection.
+Luma checks `maven.repo.local` in `.mvn/maven.config`, then `localRepository`
+in user and global settings, then `~/.m2/repository`. Use an explicit repository
+for custom launchers, shell properties or unresolved XML variables. The preview
+recognizes Maven 3.9's one-argument-per-line format. To disable project options
+with an installed Maven 3 launcher, turn off **Use .mvn/maven.config**. This
+changes Maven's multi-module base folder. Keep the option on for Wrappers,
+JVM configuration or core extensions.
+
+Choose when to reload:
+
+- **External changes** (default): import once, then reload on external changes
+  to POMs and Maven build configuration. After editing a POM, click the Maven
+  icon in the editor’s upper-right corner to save and load its changes.
+- **All changes**: also import trusted roots and reload after editor saves.
+- **Manual**: use **Sync project** or the sync menu in the Maven toolbar.
+
+**Skip tests** passes `-DskipTests` to Maven goals. You can still run Java
+tests explicitly. **Open or create settings.xml** and **Open or create
+toolchains.xml** use the configured paths or the files under `~/.m2`.
+
+Use the project tab for build and test options in `.zed/settings.json`. For
+example, set **Build threads (-T)** to `4`, `1C`, or `1.5C`. Thread count,
+failure mode and recursive execution apply to goals. Imports still read the
+full reactor, and explicit module runs retain their upstream dependencies.
+Console privacy filters apply at every output level. Test reruns apply to
+explicit runs outside the debugger. Reset test settings to inherit the POM.
+
+In the user tab, enable optional source, Javadoc or `annotations` classifier
+downloads for online imports. Missing attachments do not invalidate the model.
+Use **Maven projects** to restore ignored or unlinked roots and manage local
+installations. Removing an installation from the list leaves its files in place.
+
+Or add this to your user settings to keep imports manual:
 
 ```json [settings]
 {
@@ -901,8 +970,9 @@ example keeps imports manual and uses the project's Wrapper when present.
 }
 ```
 
-Set `auto_import` to `true` to import trusted reactor roots and resync
-after build configuration changes. Restoring a dock alone does not grant
+Set `auto_import` to `true` for all changes, or set `auto_import` to `false`
+and `auto_reload_external` to `true` for external changes only.
+Restoring a dock alone does not grant
 permission to run Maven. Maven execution is disabled in shared and remote
 workspaces. After sharing ends, sync each reactor manually before automatic
 imports resume.
@@ -910,14 +980,14 @@ imports resume.
 These optional paths accept absolute paths or `~/`. They apply only to
 Maven processes launched by Luma.
 
-| Setting                           | Purpose                                                                                                               |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `home`                            | Maven distribution directory. Set `use_wrapper` to `false` to prefer it. Without a Wrapper or home, Luma uses `PATH`. |
-| `importer_java_home`              | JDK for imports and plugin descriptions.                                                                              |
-| `runner_java_home`                | JDK for running phases and goals.                                                                                     |
-| `settings`, `global_settings`     | Maven user and global settings files. Keep mirrors, server authentication, and proxy credentials in Maven settings.   |
-| `local_repository`                | Override Maven's local repository directory.                                                                          |
-| `toolchains`, `global_toolchains` | Maven toolchain files. Maven plugins select the compiler or other toolchain JDK.                                      |
+| Setting                           | Purpose                                                                                                             |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `home`                            | Maven distribution folder. Set `use_wrapper` to `false` to prefer it.                                               |
+| `importer_java_home`              | JDK for imports and plugin descriptions.                                                                            |
+| `runner_java_home`                | JDK for running phases and goals.                                                                                   |
+| `settings`, `global_settings`     | Maven user and global settings files. Keep mirrors, server authentication, and proxy credentials in Maven settings. |
+| `local_repository`                | Override Maven's local repository directory.                                                                        |
+| `toolchains`, `global_toolchains` | Maven toolchain files. Maven plugins select the compiler or other toolchain JDK.                                    |
 
 Project-specific JDK Manager choices take precedence over these Maven
 defaults. The importer and runner inherit the shell's Java environment when
@@ -935,6 +1005,30 @@ click the sync icon. Luma keeps the last successful model marked as
 outdated until a new import succeeds. Maven tests and builds run on saved
 files. Changing a Maven profile does not select a Spring profile or change
 JDT LS synchronization settings.
+
+## Project Structure {#project-structure}
+
+Choose **Project Structure…** from the title bar gear or the **File** menu.
+Luma selects the folder containing the active file. With several folders
+open, check the path at the top. Right-click a folder in the Project Panel
+and choose **Show in Project Structure** to inspect its module.
+
+Open a Java file to start the JDT LS import. Under **Modules**, filter by
+name or path and inspect **Sources**, **Paths**, **Dependencies**, and **SDK**.
+Check inferred directory roles against the build file. **Libraries** shows
+the imported Java classpath and source attachments. **Problems** lists
+import issues, unresolved dependencies, cycles, and SDK conflicts.
+
+For a trusted local Maven module, open a directory from the Project Panel
+and select **Mark directory as…** under **Sources** or **Paths**. Review the
+preview before choosing **Edit POM**. Source and output paths replace the
+corresponding module setting. Resource directories are added to the list.
+Review the change in the editor, save the POM, and sync Maven. For Gradle,
+open the module's build script and change the source set there.
+
+Use **Apply** to save JDK changes locally. Changing the language level in
+Luma leaves the build file intact. Check the imported Java model after
+syncing the project.
 
 ## JDK Manager {#jdk-manager}
 

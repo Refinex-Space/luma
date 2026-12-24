@@ -758,13 +758,16 @@ When enabled, this setting will automatically close tabs for files that have bee
 
 - Description: Whether and how to display code lenses from language servers. Code lenses show contextual information such as reference counts, implementations, and other metadata provided by the language server.
 - Setting: `code_lens`
-- Default: `off`
+- Default: `usages`
+
+Search for **Code Lens** in the Settings Editor. By default, supported language servers show reference counts at the end of declaration lines. Click a count to jump to a single usage or choose from multiple results. Use the arrow keys and Enter to open a result, or Escape to dismiss the list. Symbols covered depend on the language server.
 
 **Options**
 
 1. `off`: Do not query and display code lenses.
-2. `on`: Display code lenses from language servers above code elements.
+2. `on`: Display usage counts inline and other code lenses above code elements.
 3. `menu`: Display code lenses in the code action menu.
+4. `usages`: Display only inline usage counts.
 
 ```json [settings]
 {
@@ -2484,7 +2487,7 @@ Like `extend_list_on_newline`, this can be set per language under `languages`.
 ```json [settings]
 {
   "status_bar": {
-    "show_active_file": false,
+    "show_active_file": true,
     "active_language_button": true,
     "cursor_position_button": true,
     "line_endings_button": false,
@@ -2496,7 +2499,7 @@ Like `extend_list_on_newline`, this can be set per language under `languages`.
 
 **Options**
 
-- `show_active_file`: Whether to show the name of the active file in the status bar
+- `show_active_file`: Show the active file path on the left. Click a folder to browse its contents, or click the file to reveal it in the project panel. Right-click a segment to copy its path.
 - `active_language_button`: Whether to show the active language button (clicking it opens the language selector)
 - `cursor_position_button`: Whether to show the cursor position button (clicking it opens the go-to-line/column input)
 - `line_endings_button`: Whether to show the active line endings button (clicking it opens the line-ending selector)
@@ -6468,9 +6471,9 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 - `show_worktree_name`: Whether to show the worktree name button in the titlebar
 - `show_project_items`: Whether to show the project host and name in the titlebar
 - `show_onboarding_banner`: Whether to show onboarding banners in the titlebar
-- `show_user_picture`: Whether to show your GitHub avatar in the title bar
-- `show_user_menu`: Whether to show the user menu button in the titlebar (the one that displays your avatar by default and contains options like Settings, Keymap, Themes, etc.)
-- `show_sign_in`: Whether to show the GitHub sign-in button in the title bar
+- `show_user_picture`: Whether to show your avatar in the GitHub repositories dialog
+- `show_user_menu`: Whether to show the settings gear in the title bar
+- `show_sign_in`: Whether to show **Sign In with GitHub** in the gear menu when signed out
 - `show_menus`: Whether to show the menus in the titlebar
 - `open_menus_on_hover`: Whether to open title-bar menus on hover. Once a menu is open, hovering always switches between menus.
 - `button_layout`: The layout of window control buttons in the title bar (Linux only). Can be set to `"platform_default"` to follow the system setting, `"standard"` to use Zed's built-in layout, or a custom format like `"close:minimize,maximize"`

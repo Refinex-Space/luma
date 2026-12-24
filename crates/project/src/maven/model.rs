@@ -36,9 +36,50 @@ pub struct MavenModule {
     pub source_directory: Option<PathBuf>,
     pub test_source_directory: Option<PathBuf>,
     pub output_directory: Option<PathBuf>,
+    pub test_output_directory: Option<PathBuf>,
+    pub resources: Vec<PathBuf>,
+    pub test_resources: Vec<PathBuf>,
+}
+
+impl MavenModel {
+    /// Maven may list the aggregator after its children in build order.
+    pub fn root_index(&self, directory: &Path) -> Option<usize> {
+        if self.modules.len() == 1 {
+            return Some(0);
+        }
+        let mut matches = self
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, module)| module.directory() == Some(directory));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
 }
 
 impl MavenModule {
+    /// Resolve only the paths Maven reported, without probing the filesystem.
+    pub fn aggregated_directories<'a>(
+        &'a self,
+        base: &'a Path,
+    ) -> impl Iterator<Item = PathBuf> + 'a {
+        self.modules.iter().filter_map(move |relative| {
+            let mut path = base.to_owned();
+            for part in Path::new(relative).components() {
+                match part {
+                    Component::Normal(segment) => path.push(segment),
+                    Component::CurDir => {}
+                    Component::ParentDir if path.pop() => {}
+                    _ => return None,
+                }
+            }
+            if path.ends_with("pom.xml") {
+                path.pop();
+            }
+            Some(path)
+        })
+    }
+
     /// A custom output or source root need not be relative to the project at all.
     pub fn directory(&self) -> Option<&Path> {
         let candidates = [
@@ -339,7 +380,13 @@ fn allowed_children(name: &str) -> &'static [&'static str] {
             "sourceDirectory",
             "testSourceDirectory",
             "outputDirectory",
+            "testOutputDirectory",
+            "resources",
+            "testResources",
         ],
+        "resources" => &["resource"],
+        "testResources" => &["testResource"],
+        "resource" | "testResource" => &["directory"],
         "plugins" => &["plugin"],
         "plugin" => &[
             "groupId",
@@ -470,6 +517,8 @@ pub(super) fn parse_effective(report: &str) -> Result<Vec<MavenModule>> {
                         if !matches!(
                             name,
                             "module"
+                                | "resource"
+                                | "testResource"
                                 | "repository"
                                 | "dependency"
                                 | "exclusion"
@@ -606,6 +655,13 @@ impl Field {
                 .transpose()
                 .map(|path| path.map(PathBuf::from))
         };
+        let resources = |name| {
+            self.list(&["build", name])
+                .iter()
+                .filter_map(|resource| directory(resource.value("directory")?).ok())
+                .map(PathBuf::from)
+                .collect()
+        };
         let dependencies = |path: &[&str]| {
             self.list(path)
                 .iter()
@@ -649,6 +705,9 @@ impl Field {
             source_directory: build_path("sourceDirectory")?,
             test_source_directory: build_path("testSourceDirectory")?,
             output_directory: build_path("outputDirectory")?,
+            test_output_directory: build_path("testOutputDirectory")?,
+            resources: resources("resources"),
+            test_resources: resources("testResources"),
         };
         module.annotation_processing = self.annotation_processing(&module);
         Ok(module)
@@ -1320,6 +1379,12 @@ mod tests {
                 <sourceDirectory>/app/A &amp; B/src</sourceDirectory>
                 <testSourceDirectory><![CDATA[/app/src/test]]></testSourceDirectory>
                 <outputDirectory>C:\work\target\class&#101;s</outputDirectory>
+                <testOutputDirectory>/app/out/tests</testOutputDirectory>
+                <resources>
+                    <resource><directory>/app/conf</directory><targetPath>private-value</targetPath></resource>
+                    <resource><directory>/app/assets</directory></resource>
+                </resources>
+                <testResources><testResource><directory>/app/fixtures</directory></testResource></testResources>
                 <pluginManagement><plugins><plugin/></plugins></pluginManagement>
                 <plugins><plugin>
                     <artifactId>maven-compiler-plugin</artifactId><version>3.10.1</version>
@@ -1345,6 +1410,15 @@ mod tests {
             module.output_directory,
             Some(PathBuf::from(r"C:\work\target\classes"))
         );
+        assert_eq!(
+            module.test_output_directory.as_deref(),
+            Some(Path::new("/app/out/tests"))
+        );
+        assert_eq!(
+            module.resources,
+            [PathBuf::from("/app/conf"), PathBuf::from("/app/assets")]
+        );
+        assert_eq!(module.test_resources, [PathBuf::from("/app/fixtures")]);
         let plugin = module.plugins.first().context("Missing plugin")?;
         assert_eq!(
             plugin.coordinate,

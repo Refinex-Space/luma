@@ -166,7 +166,7 @@ impl Job {
 #[cfg(not(test))]
 pub(crate) use self::INSTALL_JOBS as JOBS;
 
-pub(crate) static INSTALL_JOBS: LazyLock<[Job; 26]> = LazyLock::new(|| {
+pub(crate) static INSTALL_JOBS: LazyLock<[Job; 28]> = LazyLock::new(|| {
     fn p(value: &str) -> &Path {
         Path::new(value)
     }
@@ -192,6 +192,7 @@ pub(crate) static INSTALL_JOBS: LazyLock<[Job; 26]> = LazyLock::new(|| {
         Job::move_file(p("conpty.dll"), p("old\\conpty.dll")),
         Job::move_if_exists(p("code-quality"), p("old\\code-quality")),
         Job::move_if_exists(p("jdtls-jdk"), p("old\\jdtls-jdk")),
+        Job::move_if_exists(p("maven"), p("old\\maven")),
         // Copy new files
         Job::move_file(p("install\\Luma.exe"), p("Luma.exe")),
         Job::move_file(p("install\\bin\\Luma.exe"), p("bin\\Luma.exe")),
@@ -211,6 +212,7 @@ pub(crate) static INSTALL_JOBS: LazyLock<[Job; 26]> = LazyLock::new(|| {
         Job::move_file(p("install\\conpty.dll"), p("conpty.dll")),
         Job::move_file(p("install\\code-quality"), p("code-quality")),
         Job::move_file(p("install\\jdtls-jdk"), p("jdtls-jdk")),
+        Job::move_if_exists(p("install\\maven"), p("maven")),
         // Cleanup installer and updates folder
         Job::rmdir_nofail(p("updates")),
         Job::rmdir_nofail(p("install")),
@@ -462,6 +464,17 @@ mod test {
 
     #[test]
     fn test_update_jdtls_jdk() -> anyhow::Result<()> {
+        check_update(false, false)
+    }
+
+    #[test]
+    fn test_update_optional_maven() -> anyhow::Result<()> {
+        check_update(true, true)?;
+        check_update(true, false)?;
+        check_update(false, true)
+    }
+
+    fn check_update(existing_maven: bool, bundled_maven: bool) -> anyhow::Result<()> {
         for existing_jdk in [false, true] {
             for complete_update in [false, true] {
                 let temporary = tempfile::tempdir()?;
@@ -474,6 +487,15 @@ mod test {
                     }
                 }
                 let release = root.join("jdtls-jdk/release");
+                let maven = root.join("maven/bin/mvn.cmd");
+                if existing_maven {
+                    std::fs::create_dir_all(root.join("maven/bin"))?;
+                    std::fs::write(&maven, "previous")?;
+                }
+                if bundled_maven {
+                    std::fs::create_dir_all(root.join("install/maven/bin"))?;
+                    std::fs::write(root.join("install/maven/bin/mvn.cmd"), "next")?;
+                }
                 if existing_jdk {
                     std::fs::create_dir(root.join("jdtls-jdk"))?;
                     std::fs::write(&release, "previous")?;
@@ -497,6 +519,13 @@ mod test {
                     }
                 }
                 assert_eq!(installed, complete_update);
+                if complete_update && bundled_maven {
+                    assert_eq!(std::fs::read_to_string(maven)?, "next");
+                } else if !complete_update && existing_maven {
+                    assert_eq!(std::fs::read_to_string(maven)?, "previous");
+                } else {
+                    assert!(!maven.exists());
+                }
                 if complete_update {
                     assert_eq!(std::fs::read_to_string(release)?, "next");
                 } else if existing_jdk {

@@ -31,8 +31,10 @@ use ui_input::InputField;
 use util::ResultExt as _;
 use workspace::{DismissDecision, ModalView, Workspace};
 
+mod structure;
 #[cfg(test)]
 mod tests;
+pub(super) use structure::open_structure;
 
 actions!(
     jdk,
@@ -49,8 +51,16 @@ pub(super) fn open(
     cx: &mut Context<Workspace>,
 ) {
     let project = workspace.project().clone();
+    let active = workspace.active_project_path(cx).and_then(|path| {
+        let tree = project.read(cx).worktree_for_id(path.worktree_id, cx)?;
+        let tree = tree.read(cx);
+        (tree.is_visible() && tree.is_local() && !tree.is_single_file())
+            .then(|| tree.abs_path().to_path_buf())
+    });
     workspace.toggle_modal(window, cx, |window, cx| {
-        JdkManager::new(project, window, cx)
+        let mut manager = JdkManager::new(project, window, cx);
+        manager.root = active;
+        manager
     });
 }
 
@@ -62,6 +72,7 @@ enum Page {
 }
 
 struct JdkManager {
+    structure: Option<structure::Structure>,
     project: Entity<Project>,
     focus: FocusHandle,
     scroll: ScrollHandle,
@@ -153,6 +164,12 @@ impl JdkManager {
         let run = field(ui::t("Java task"), ui::t("Exact task label"));
         cx.observe_global::<SettingsStore>(|this, cx| {
             let settings = jdk_settings(cx);
+            if let Some(structure) = &mut this.structure {
+                if this.settings != structure.saved || this.saving {
+                    return;
+                }
+                structure.saved = settings.clone();
+            }
             if settings != this.settings {
                 this.settings = settings;
                 this.refresh(cx);
@@ -168,6 +185,7 @@ impl JdkManager {
         })
         .detach();
         let mut this = Self {
+            structure: None,
             project,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -222,6 +240,27 @@ impl JdkManager {
         if self.saving {
             return;
         }
+        if self.structure.is_some() {
+            let mut draft = self.settings.clone();
+            match edit(&mut draft) {
+                Ok(()) => {
+                    self.settings = draft;
+                    self.status = notice.map(|message| (message.into(), Color::Muted));
+                    self.refresh(cx);
+                }
+                Err(error) => self.error(ui::t("Could not save JDK settings."), error, cx),
+            }
+            return;
+        }
+        self.write_settings(cx, notice, edit);
+    }
+
+    fn write_settings(
+        &mut self,
+        cx: &mut Context<Self>,
+        notice: Option<&'static str>,
+        edit: impl FnOnce(&mut JdkSettingsContent) -> Result<()> + Send + 'static,
+    ) {
         self.saving = true;
         self.status = None;
         cx.notify();
@@ -253,6 +292,9 @@ impl JdkManager {
                 this.saving = false;
                 match result {
                     Ok(changed) => {
+                        if let Some(structure) = &mut this.structure {
+                            structure.saved = this.settings.clone();
+                        }
                         if changed && let Some(message) = notice {
                             this.status = Some((message.into(), Color::Muted));
                         }
@@ -1330,6 +1372,9 @@ impl JdkManager {
 
 impl Render for JdkManager {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.structure.is_some() {
+            return self.render_structure(window, cx).into_any_element();
+        }
         let body = match self.page {
             Page::Installed => self.render_installed(window, cx),
             Page::Project => self.render_project(window, cx),
@@ -1448,5 +1493,6 @@ impl Render for JdkManager {
                         )
                     }),
             )
+            .into_any_element()
     }
 }

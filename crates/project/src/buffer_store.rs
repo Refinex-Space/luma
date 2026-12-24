@@ -976,6 +976,10 @@ impl BufferStore {
         }
     }
 
+    pub(crate) fn is_saving(&self, path: &ProjectPath) -> bool {
+        matches!(&self.state, BufferStoreState::Local(local) if local.pending_saves.lock().contains_key(path))
+    }
+
     fn as_local_mut(&mut self) -> Option<&mut LocalBufferStore> {
         match &mut self.state {
             BufferStoreState::Local(state) => Some(state),

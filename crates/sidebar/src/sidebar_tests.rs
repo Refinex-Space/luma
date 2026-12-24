@@ -3549,7 +3549,7 @@ async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
 
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn test_headers_follow_title_bar_visibility(cx: &mut TestAppContext) {
+async fn test_panel_headers_ignore_title_bar_visibility(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
     cx.update_global::<SettingsStore, _>(|store, cx| {
@@ -3566,13 +3566,13 @@ async fn test_headers_follow_title_bar_visibility(cx: &mut TestAppContext) {
 
     let thread_list = header_search_offsets("sidebar-header-search", cx);
     assert_eq!(thread_list.hidden, thread_list.fullscreen);
-    assert_ne!(thread_list.hidden, thread_list.shown);
+    assert_eq!(thread_list.hidden, thread_list.shown);
 
     sidebar.update_in(cx, |sidebar, window, cx| sidebar.show_archive(window, cx));
     cx.run_until_parked();
     let archive = header_search_offsets("threads-archive-header-search", cx);
     assert_eq!(archive.hidden, archive.fullscreen);
-    assert_ne!(archive.hidden, archive.shown);
+    assert_eq!(archive.hidden, archive.shown);
 }
 
 #[gpui::test]
@@ -3682,21 +3682,9 @@ async fn test_header_alignment_with_title_bar_and_tabs(cx: &mut TestAppContext) 
                 let search = cx
                     .debug_bounds(search_selector)
                     .expect("search is rendered");
-                let center = if title_bar_visible {
-                    assert_eq!(
-                        header.bottom(),
-                        tab.top(),
-                        "{header_selector}, {visibility:?}, {font_size}px, {scale_factor}x {decorations:?} {position:?}"
-                    );
-                    match decorations {
-                        Decorations::Client { .. } => header.center().y,
-                        Decorations::Server => header.center().y - px(1.),
-                    }
-                } else {
-                    assert_eq!(header.top(), tab.top());
-                    assert_eq!(header.bottom(), tab.bottom());
-                    tab.center().y - px(0.5)
-                };
+                assert_eq!(header.top(), tab.top());
+                assert_eq!(header.bottom(), tab.bottom());
+                let center = tab.center().y - px(0.5);
                 let expected_top =
                     ((center - search.size.height / 2.) * scale_factor).floor() / scale_factor;
                 assert_eq!(
@@ -3994,9 +3982,9 @@ fn setup_sidebar_with_agent_panel(
     multi_workspace: &Entity<MultiWorkspace>,
     cx: &mut gpui::VisualTestContext,
 ) -> (Entity<Sidebar>, Entity<AgentPanel>) {
-    let sidebar = setup_sidebar(multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
     let panel = add_agent_panel(&workspace, cx);
+    let sidebar = setup_sidebar(multi_workspace, cx);
     (sidebar, panel)
 }
 
@@ -4644,6 +4632,90 @@ async fn agent_workspace_restores_active_session_without_import_banners(cx: &mut
     multi_workspace.update_in(cx, |multi, window, cx| multi.toggle_sidebar(window, cx));
     cx.run_until_parked();
     assert!(cx.debug_bounds("sidebar-import-onboarding").is_some());
+}
+
+#[gpui::test]
+async fn classic_thread_history_reuses_agent_panel(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let panel = add_agent_panel(&workspace, cx);
+    let sidebar = setup_sidebar_closed(&multi, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<AgentPanel>(window, cx);
+    });
+    cx.run_until_parked();
+    agent_ui::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+    agent_ui::test_support::type_draft_prompt(&panel, "Keep this draft", cx);
+    let draft = active_thread_id(&panel, cx);
+    let toolbar = cx.debug_bounds("agent-chat-toolbar").expect("chat toolbar");
+    let history = cx
+        .debug_bounds("agent-thread-history")
+        .expect("history button");
+    cx.simulate_click(history.center(), Modifiers::none());
+    cx.run_until_parked();
+    let header = cx.debug_bounds("sidebar-header").expect("thread list");
+    assert_eq!(header.left(), toolbar.left());
+    assert_eq!(header.right(), toolbar.right());
+    assert!(cx.debug_bounds("agent-chat-toolbar").is_none());
+    assert!(!multi.read_with(cx, |multi, cx| multi.sidebar_render_state(cx).open));
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert!(sidebar.filter_editor.focus_handle(cx).is_focused(window));
+    });
+    let back = cx.debug_bounds("agent-history-back").expect("back button");
+    cx.simulate_click(back.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("agent-chat-toolbar"), Some(toolbar));
+    assert!(cx.debug_bounds("sidebar-header").is_none());
+    assert_eq!(active_thread_id(&panel, cx), draft);
+    assert_eq!(
+        panel
+            .read_with(cx, |panel, cx| panel.editor_text(draft, cx))
+            .as_deref(),
+        Some("Keep this draft")
+    );
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.close_panel::<AgentPanel>(window, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(ToggleWorkspaceSidebar);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header").is_some());
+    cx.simulate_input("missing");
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert!(!sidebar.read_with(cx, |sidebar, cx| sidebar.has_filter_query(cx)));
+    assert!(cx.debug_bounds("sidebar-header").is_some());
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("agent-chat-toolbar").is_some());
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.new_thread(&NewThread, window, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(ToggleWorkspaceSidebar);
+    cx.run_until_parked();
+    type_in_search(&sidebar, "Keep this draft", cx);
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    assert_eq!(active_thread_id(&panel, cx), draft);
+    assert!(cx.debug_bounds("agent-chat-toolbar").is_some());
+    assert!(!multi.read_with(cx, |multi, _| multi.sidebar_open()));
+
+    cx.dispatch_action(ToggleWorkspaceSidebar);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header").is_some());
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.close_panel::<AgentPanel>(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(!multi.read_with(cx, |multi, _| multi.sidebar_open()));
+    assert!(cx.debug_bounds("sidebar-header").is_none());
+    assert!(cx.debug_bounds("agent-chat-toolbar").is_none());
 }
 
 #[gpui::test]
@@ -8782,6 +8854,11 @@ async fn test_clicking_different_thread_clears_sidebar_selection(cx: &mut TestAp
     fixture.select_and_focus(thread_a_index, cx);
     cx.dispatch_action(Confirm);
     cx.run_until_parked();
+    assert!(cx.debug_bounds("agent-chat-toolbar").is_some());
+    assert!(cx.debug_bounds("sidebar-header").is_none());
+    cx.dispatch_action(ToggleWorkspaceSidebar);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-header").is_some());
     fixture.select_and_focus(thread_a_index, cx);
 
     fixture.sidebar.update_in(cx, |sidebar, window, _cx| {
@@ -8796,6 +8873,7 @@ async fn test_clicking_different_thread_clears_sidebar_selection(cx: &mut TestAp
 
     // Clicking a different thread clears keyboard selection and activates that thread.
     fixture.click(thread_b_index, cx);
+    assert!(!multi_workspace.read_with(cx, |multi, _| multi.sidebar_open()));
 
     fixture.sidebar.read_with(cx, |sidebar, _cx| {
         assert_eq!(sidebar.selection, None);

@@ -102,6 +102,7 @@ pub fn insert_task_json_into_editor(
 }
 
 pub fn init(cx: &mut App) {
+    maven_panel::init(cx);
     cx.observe_new(maven_panel::register).detach();
     cx.observe_new(
         |workspace: &mut Workspace, _: Option<&mut Window>, _: &mut Context<Workspace>| {

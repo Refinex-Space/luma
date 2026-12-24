@@ -4127,6 +4127,18 @@ impl Sidebar {
             return;
         }
 
+        if self.in_agent_panel(cx) {
+            if matches!(self.view, SidebarView::Archive(_)) {
+                self.show_thread_list(window, cx);
+            } else if self.reset_filter_editor_text(window, cx) {
+                self.selection = None;
+                self.update_entries(cx);
+            } else {
+                window.dispatch_action(workspace::CloseWorkspaceSidebar.boxed_clone(), cx);
+            }
+            return;
+        }
+
         if self.filter_editor.read(cx).is_focused(window) {
             if self.reset_filter_editor_text(window, cx) {
                 self.selection = None;
@@ -8302,6 +8314,34 @@ impl Sidebar {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.in_agent_panel(cx) {
+            let back = IconButton::new("back-to-conversation", IconName::ArrowLeft)
+                .aria_label(ui::t("Back to Conversation"))
+                .tab_index(0isize)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .tooltip(Tooltip::for_action_title(
+                    ui::t("Back to Conversation"),
+                    &ToggleWorkspaceSidebar,
+                ))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(workspace::CloseWorkspaceSidebar.boxed_clone(), cx);
+                });
+            return h_flex()
+                .debug_selector(|| "sidebar-header".into())
+                .h(Tab::container_height(cx))
+                .flex_none()
+                .px_1p5()
+                .gap_1()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    div()
+                        .debug_selector(|| "agent-history-back".into())
+                        .child(back),
+                )
+                .map(|row| self.with_sidebar_search(row, false, window, cx));
+        }
         let SidebarWindowControls {
             traffic_lights,
             left: left_window_controls,
@@ -8651,6 +8691,13 @@ impl Sidebar {
     fn in_agent_workspace(&self, cx: &App) -> bool {
         self.active_workspace(cx)
             .is_some_and(|workspace| workspace.read(cx).is_agent_mode())
+    }
+
+    fn in_agent_panel(&self, cx: &App) -> bool {
+        self.active_workspace(cx).is_some_and(|workspace| {
+            let workspace = workspace.read(cx);
+            !workspace.is_agent_mode() && workspace.agent_mode_available(cx)
+        })
     }
 
     fn active_workspace(&self, cx: &App) -> Option<Entity<Workspace>> {
@@ -9136,6 +9183,7 @@ impl Render for Sidebar {
             .active_workspace(cx)
             .filter(|workspace| workspace.read(cx).is_agent_mode());
         let embedded = agent_workspace.is_some();
+        let in_panel = self.in_agent_panel(cx);
         // The same list survives mode switches, even at identical sidebar widths.
         if self.compact_rows != embedded {
             self.compact_rows = embedded;
@@ -9152,6 +9200,8 @@ impl Render for Sidebar {
         let color = cx.theme().colors();
         let bg = if embedded {
             color.editor_background
+        } else if in_panel {
+            color.panel_background
         } else {
             color.background.blend(color.panel_background)
         };
@@ -9192,7 +9242,7 @@ impl Render for Sidebar {
             }))
             .font(ui_font)
             .map(|el| {
-                if embedded {
+                if embedded || in_panel {
                     return el.size_full().min_w_0().min_h_0();
                 }
                 let on_left = self.side(cx) == SidebarSide::Left;
@@ -9237,12 +9287,14 @@ impl Render for Sidebar {
                 }
             })
             .bg(bg)
-            .when(!embedded && self.side(cx) == SidebarSide::Left, |el| {
-                el.border_r_1()
-            })
-            .when(!embedded && self.side(cx) == SidebarSide::Right, |el| {
-                el.border_l_1()
-            })
+            .when(
+                !embedded && !in_panel && self.side(cx) == SidebarSide::Left,
+                |el| el.border_r_1(),
+            )
+            .when(
+                !embedded && !in_panel && self.side(cx) == SidebarSide::Right,
+                |el| el.border_l_1(),
+            )
             .border_color(color.border)
             .map(|this| match &self.view {
                 SidebarView::ThreadList => this
@@ -9311,7 +9363,7 @@ impl Render for Sidebar {
             })
             .when(
                 !embedded || matches!(self.view, SidebarView::Archive(..)),
-                |this| this.child(self.render_sidebar_footer(embedded, cx)),
+                |this| this.child(self.render_sidebar_footer(embedded || in_panel, cx)),
             )
     }
 }

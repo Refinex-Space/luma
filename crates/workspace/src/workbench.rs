@@ -188,28 +188,98 @@ impl Workspace {
     }
 }
 
+pub(super) fn stripe_button_size() -> Rems {
+    rems_from_px(28_f32)
+}
+
+pub(super) struct ToolBars {
+    left_top: gpui::Entity<PanelButtons>,
+    left_bottom: gpui::Entity<PanelButtons>,
+    right_top: gpui::Entity<PanelButtons>,
+    right_bottom: gpui::Entity<PanelButtons>,
+    pub top: gpui::Entity<PanelButtons>,
+    pub bottom: gpui::Entity<PanelButtons>,
+}
+
+impl ToolBars {
+    pub fn new(docks: [gpui::Entity<crate::dock::Dock>; 3], cx: &mut App) -> Self {
+        use settings::ToolWindowPosition::*;
+        let mut group = |slot| cx.new(|cx| PanelButtons::group(&docks, slot, cx));
+        Self {
+            left_top: group(LeftTop),
+            left_bottom: group(LeftBottom),
+            right_top: group(RightTop),
+            right_bottom: group(RightBottom),
+            top: group(Top),
+            bottom: group(Bottom),
+        }
+    }
+
+    pub fn sidebar(&self, left: bool, navigation: Vec<AnyElement>) -> impl IntoElement + use<> {
+        let (id, top, bottom) = if left {
+            ("left-tool-windows", &self.left_top, &self.left_bottom)
+        } else {
+            ("right-tool-windows", &self.right_top, &self.right_bottom)
+        };
+        v_flex()
+            .id(id)
+            .debug_selector(|| id.into())
+            .role(gpui::Role::Toolbar)
+            .aria_label(if left {
+                ui::t("Left Tools")
+            } else {
+                ui::t("Right Tools")
+            })
+            .tab_group()
+            .flex_none()
+            .w(stripe_button_size())
+            .h_full()
+            .py(px(2.))
+            .overflow_y_scroll()
+            .when(left, |bar| bar.mr(crate::dock::SIDE_GAP))
+            .when(!left, |bar| bar.ml(crate::dock::SIDE_GAP))
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .child(top.clone())
+                    .children(navigation)
+                    .child(crate::dock::tool_drop_zone(if left {
+                        settings::ToolWindowPosition::LeftTop
+                    } else {
+                        settings::ToolWindowPosition::RightTop
+                    })),
+            )
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .child(crate::dock::tool_drop_zone(if left {
+                        settings::ToolWindowPosition::LeftBottom
+                    } else {
+                        settings::ToolWindowPosition::RightBottom
+                    }))
+                    .child(bottom.clone()),
+            )
+    }
+}
+
 pub(super) fn tool_bar(
     panels: gpui::Entity<PanelButtons>,
     navigation: Vec<AnyElement>,
-    cx: &App,
 ) -> impl IntoElement + use<> {
-    let command = |id: &'static str, icon, label: &'static str, action: Box<dyn gpui::Action>| {
-        IconButton::new(id, icon)
-            .icon_size(IconSize::Custom(rems_from_px(19_f32)))
-            .icon_color(Color::Muted)
-            .width(tool_button_size())
-            .size(ButtonSize::Large)
-            .aria_label(label)
-            .tab_index(0isize)
-            .tooltip(ui::Tooltip::for_action_title(label, action.as_ref()))
-            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-    };
     v_flex()
         .id("tool-window-bar")
+        .debug_selector(|| "tool-window-bar".into())
         .role(gpui::Role::Toolbar)
         .aria_label(ui::t("Tool Windows"))
         .tab_group()
         .flex_none()
+        .w(tool_button_size())
         .h_full()
         .mr(crate::dock::DOCK_GAP)
         .pt(px(1.))
@@ -224,31 +294,18 @@ pub(super) fn tool_bar(
                 .child(panels)
                 .children(navigation),
         )
-        .child(div().mx_1p5().h_px().bg(cx.theme().colors().border))
-        .child(command(
-            "rail-extensions",
-            IconName::Blocks,
-            ui::t("Extensions"),
-            Box::new(zed_actions::Extensions::default()),
-        ))
-        .child(command(
-            "rail-settings",
-            IconName::Settings,
-            ui::t("Open Settings"),
-            Box::new(zed_actions::OpenSettings),
-        ))
 }
 
 // GPUI clips child views to a rectangular content mask. Paint only the four
 // outside corners so cached editors and panels keep their own backgrounds.
-pub(super) fn frame(cx: &App) -> impl IntoElement {
+pub(super) fn frame(sidebars: bool, cx: &App) -> impl IntoElement {
     let colors = cx.theme().colors();
     let background = colors.background;
-    let border = colors.border.opacity(0.75);
+    let border = colors.border.opacity(if sidebars { 0.32 } else { 0.75 });
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let radius = px(9.)
+            let radius = px(if sidebars { 10. } else { 9. })
                 .min(bounds.size.width * 0.5)
                 .min(bounds.size.height * 0.5);
             if radius < px(1.) {

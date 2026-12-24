@@ -457,6 +457,45 @@ impl MavenPanel {
         cx.notify();
     }
 
+    pub(super) fn analyze_path(
+        &mut self,
+        path: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.model.upgrade() else {
+            return;
+        };
+        let index = self
+            .module
+            .as_ref()
+            .and_then(|module| {
+                model
+                    .modules
+                    .iter()
+                    .position(|candidate| module_id(candidate) == *module)
+            })
+            .or_else(|| model.root_index(self.directory.as_deref()?));
+        let occurrence = model.graph.as_ref().and_then(|graph| {
+            let mut current = graph.root(index?)?;
+            for coordinate in path {
+                current = graph.node(current)?.children.iter().copied().find(|id| {
+                    graph.node(*id).is_some_and(|node| {
+                        node.resolution == MavenResolution::Selected
+                            && &node.coordinate == coordinate
+                    })
+                })?;
+            }
+            Some(current)
+        });
+        if let Some(id) = occurrence {
+            self.show(View::Analyzer, cx);
+            self.reveal_node(id, window, cx);
+        } else {
+            self.show(View::Dependencies, cx);
+        }
+    }
+
     fn reveal_node(&mut self, id: MavenNodeId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.model.upgrade() else {
             return;
@@ -608,7 +647,13 @@ impl MavenPanel {
         let coordinate = node.coordinate.clone();
         let references = matches!(link, Link::References(_));
         let cached_pom = matches!(link, Link::CachedPom);
-        let cache = if self.store.read(cx).settings().local_repository.is_some() {
+        let cache = if self
+            .store
+            .read(cx)
+            .get(&directory)
+            .is_some_and(|project| project.repository.is_some())
+            || self.store.read(cx).settings().local_repository.is_some()
+        {
             ui::t("Configured cache")
         } else {
             ui::t("Default cache only · Maven settings may differ")
@@ -1029,7 +1074,7 @@ impl MavenPanel {
     ) -> Vec<Detail> {
         let mut rows = Vec::new();
         let store = self.store.read(cx);
-        let cache = if store.settings().local_repository.is_some() {
+        let cache = if project.repository.is_some() || store.settings().local_repository.is_some() {
             ui::t("Configured cache")
         } else {
             ui::t("Default cache only · Maven settings may differ")
@@ -1531,6 +1576,7 @@ impl MavenPanel {
         &self,
         project: &MavenProject,
         model: &MavenModel,
+        sidebar: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
         let Some(graph) = &model.graph else {
@@ -1542,7 +1588,11 @@ impl MavenPanel {
                 .child(
                     Button::new(
                         "maven-fallback-tree",
-                        ui::t("Check the selected tree in Dependencies"),
+                        if sidebar {
+                            View::Dependencies.label()
+                        } else {
+                            ui::t("Check the selected tree in Dependencies")
+                        },
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.show(View::Dependencies, cx))),
                 )
@@ -1562,32 +1612,74 @@ impl MavenPanel {
         )
         .size_full()
         .track_scroll(&self.scroll);
-        let toolbar = h_flex().w_full().px_2().gap_1().h_8().flex_shrink_0()
-            .border_b_1().border_color(cx.theme().colors().border_variant)
-            .child(h_flex().min_w_0().flex_1().h_6().px_1p5().gap_1().rounded_md().bg(cx.theme().colors().editor_background)
-                .child(Icon::new(IconName::MagnifyingGlass).size(IconSize::Small).color(Color::Muted))
-                .children(self.analyzer.search.clone()))
-            .child(Label::new(count.to_string()).size(LabelSize::Small).color(Color::Muted))
-            .child(self.filter_menu(cx))
-            .child(Button::new("maven-analyze",ui::t("Compile and analyze"))
-                .tab_index(0_isize).label_size(LabelSize::Small)
-                .style(ButtonStyle::Filled)
-                .disabled(!self.can_execute(cx))
-                .tooltip(Tooltip::text(ui::t("Run test-compile and dependency:analyze-only for this reactor using the Maven runner")))
-                .on_click(cx.listener(|this,_,_,cx|this.analyze_bytecode(cx))));
+        let analyze = ui::t("Compile and analyze");
+        let explanation = ui::t(
+            "Run test-compile and dependency:analyze-only for this reactor using the Maven runner",
+        );
+        let toolbar = h_flex()
+            .w_full()
+            .px_2()
+            .gap_1()
+            .h_8()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .h_6()
+                    .px_1p5()
+                    .gap_1()
+                    .rounded_md()
+                    .bg(cx.theme().colors().editor_background)
+                    .child(
+                        Icon::new(IconName::MagnifyingGlass)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .children(self.analyzer.search.clone()),
+            )
+            .child(
+                Label::new(count.to_string())
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(self.filter_menu(sidebar, cx))
+            .map(|bar| {
+                if sidebar {
+                    bar.child(
+                        IconButton::new("maven-analyze", IconName::PlayOutlined)
+                            .aria_label(analyze)
+                            .tab_index(0_isize)
+                            .disabled(!self.can_execute(cx))
+                            .tooltip(Tooltip::text(explanation))
+                            .on_click(cx.listener(|this, _, _, cx| this.analyze_bytecode(cx))),
+                    )
+                } else {
+                    bar.child(
+                        Button::new("maven-analyze", analyze)
+                            .tab_index(0_isize)
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Filled)
+                            .disabled(!self.can_execute(cx))
+                            .tooltip(Tooltip::text(explanation))
+                            .on_click(cx.listener(|this, _, _, cx| this.analyze_bytecode(cx))),
+                    )
+                }
+            });
         v_flex()
             .size_full()
             .child(toolbar)
             .child(
-                h_flex()
+                (if sidebar { v_flex() } else { h_flex() })
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(
                         div()
-                            .w(relative(0.40))
-                            .h_full()
-                            .border_r_1()
+                            .when(sidebar, |pane| pane.h(relative(0.4)).w_full().border_b_1())
+                            .when(!sidebar, |pane| pane.w(relative(0.4)).h_full().border_r_1())
                             .border_color(cx.theme().colors().border_variant)
                             .child(dependencies),
                     )
@@ -1595,7 +1687,9 @@ impl MavenPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h_full()
+                            .min_h_0()
+                            .when(sidebar, |pane| pane.w_full())
+                            .when(!sidebar, |pane| pane.h_full())
                             .overflow_hidden()
                             .child(self.detail_view(project, model, graph, cx)),
                     ),
@@ -1603,15 +1697,30 @@ impl MavenPanel {
             .into_any_element()
     }
 
-    fn filter_menu(&self, cx: &Context<Self>) -> AnyElement {
+    fn filter_menu(&self, sidebar: bool, cx: &Context<Self>) -> AnyElement {
         let filter = self.analyzer.tree.filter;
         let panel = cx.weak_entity();
-        let trigger = Button::new("maven-filter-button", filter.title())
-            .label_size(LabelSize::Small)
-            .tab_index(0_isize)
-            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall));
         PopoverMenu::new("maven-filter")
-            .trigger(trigger)
+            .map(|menu| {
+                if sidebar {
+                    menu.trigger_with_tooltip(
+                        IconButton::new("maven-filter-button", IconName::Filter)
+                            .tab_index(0_isize)
+                            .aria_label(filter.title())
+                            .when(filter != Filter::Tree, |button| {
+                                button.icon_color(Color::Accent)
+                            }),
+                        Tooltip::text(filter.title()),
+                    )
+                } else {
+                    menu.trigger(
+                        Button::new("maven-filter-button", filter.title())
+                            .label_size(LabelSize::Small)
+                            .tab_index(0_isize)
+                            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+                    )
+                }
+            })
             .menu(move |window, cx| {
                 Some(ContextMenu::build(window, cx, |mut menu, _, _| {
                     for candidate in [

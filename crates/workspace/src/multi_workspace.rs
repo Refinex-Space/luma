@@ -372,11 +372,16 @@ impl MultiWorkspace {
 
     pub fn sidebar_render_state(&self, cx: &App) -> SidebarRenderState {
         SidebarRenderState {
-            open: self.sidebar_open()
-                && self.multi_workspace_enabled(cx)
-                && !self.workspace().read(cx).is_agent_mode(),
+            open: self.sidebar_open() && self.uses_standalone_sidebar(cx),
             side: self.sidebar_side(cx),
         }
+    }
+
+    pub(super) fn uses_standalone_sidebar(&self, cx: &App) -> bool {
+        let workspace = self.workspace().read(cx);
+        self.multi_workspace_enabled(cx)
+            && !workspace.is_agent_mode()
+            && !workspace.agent_mode_available(cx)
     }
 
     pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -438,6 +443,7 @@ impl MultiWorkspace {
                 }
             }));
         self.sidebar = Some(Box::new(sidebar));
+        cx.notify();
     }
 
     pub fn sidebar(&self) -> Option<&dyn SidebarHandle> {
@@ -551,12 +557,7 @@ impl MultiWorkspace {
                 }
             }
         } else {
-            self.previous_focus_handle = window.focused(cx);
-            self.open_sidebar(cx);
-            if let Some(sidebar) = &self.sidebar {
-                sidebar.prepare_for_focus(window, cx);
-                sidebar.focus(window, cx);
-            }
+            self.toggle_sidebar(window, cx);
         }
     }
 
@@ -608,11 +609,21 @@ impl MultiWorkspace {
                 workspace.set_sidebar_focus_handle(None);
             });
         }
-        let sidebar_has_focus = self
+        let workspace = self.workspace().read(cx);
+        if let Some(panel) = workspace.agent_panel(cx) {
+            self.previous_focus_handle.take();
+            if workspace.all_docks().iter().any(|dock| {
+                dock.read(cx)
+                    .visible_panel()
+                    .is_some_and(|visible| visible.panel_id() == panel.panel_id())
+            }) {
+                panel.activation_focus_handle(cx).focus(window, cx);
+            }
+        } else if self
             .sidebar
             .as_ref()
-            .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx));
-        if sidebar_has_focus {
+            .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx))
+        {
             self.restore_previous_focus(true, window, cx);
         } else {
             self.previous_focus_handle.take();
