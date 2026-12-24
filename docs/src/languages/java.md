@@ -1006,6 +1006,30 @@ outdated until a new import succeeds. Maven tests and builds run on saved
 files. Changing a Maven profile does not select a Spring profile or change
 JDT LS synchronization settings.
 
+## Project Structure {#project-structure}
+
+Choose **Project Structure…** from the title bar gear or the **File** menu.
+Luma selects the folder containing the active file. With several folders
+open, check the path at the top. Right-click a folder in the Project Panel
+and choose **Show in Project Structure** to inspect its module.
+
+Open a Java file to start the JDT LS import. Under **Modules**, filter by
+name or path and inspect **Sources**, **Paths**, **Dependencies**, and **SDK**.
+Check inferred directory roles against the build file. **Libraries** shows
+the imported Java classpath and source attachments. **Problems** lists
+import issues, unresolved dependencies, cycles, and SDK conflicts.
+
+For a trusted local Maven module, open a directory from the Project Panel
+and select **Mark directory as…** under **Sources** or **Paths**. Review the
+preview before choosing **Edit POM**. Source and output paths replace the
+corresponding module setting. Resource directories are added to the list.
+Review the change in the editor, save the POM, and sync Maven. For Gradle,
+open the module's build script and change the source set there.
+
+Use **Apply** to save JDK changes locally. Changing the language level in
+Luma leaves the build file intact. Check the imported Java model after
+syncing the project.
+
 ## JDK Manager {#jdk-manager}
 
 Open the command palette and search for **JDK**. Choose **JDK: Open Manager**.

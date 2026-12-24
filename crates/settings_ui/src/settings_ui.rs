@@ -504,10 +504,11 @@ pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
         workspace
             .register_action(jdk_manager::open)
+            .register_action(jdk_manager::open_structure)
             .register_action(|_, action: &OpenSettingsAt, window, cx| {
                 let window_handle = window.window_handle().downcast::<MultiWorkspace>();
                 open_settings_editor_at_target(
-                    Some(&action.path),
+                    (!action.path.is_empty()).then_some(action.path.as_str()),
                     action.target.as_ref().map(SettingsFileTarget::from),
                     window_handle,
                     cx,
@@ -527,18 +528,20 @@ pub fn init(cx: &mut App) {
                 open_settings_editor(None, None, window_handle, cx);
             })
             .register_action(|workspace, _: &OpenProjectSettings, window, cx| {
-                let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-                let target_worktree_id = workspace
-                    .project()
-                    .read(cx)
-                    .visible_worktrees(cx)
-                    .find_map(|tree| {
-                        tree.read(cx)
-                            .root_entry()?
-                            .is_dir()
-                            .then_some(tree.read(cx).id())
-                    });
-                open_settings_editor(None, target_worktree_id, window_handle, cx);
+                workspace.with_project_directory(window, cx, |_, tree, window, cx| {
+                    let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+                    if let Some(tree) = tree {
+                        open_settings_editor(None, Some(tree.read(cx).id()), window_handle, cx);
+                    } else {
+                        drop(window.prompt(
+                            gpui::PromptLevel::Info,
+                            ui::t("This project has no folders open."),
+                            None,
+                            &[gpui::PromptButton::new(ui::t("OK"))],
+                            cx,
+                        ));
+                    }
+                });
             })
             .register_action(
                 |_, _: &zed_actions::assistant::OpenSkillCreator, window, cx| {

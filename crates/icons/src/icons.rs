@@ -179,6 +179,7 @@ pub enum IconName {
     Forgejo,
     ForwardArrow,
     ForwardArrowUp,
+    Gear,
     GenericClose,
     GenericMaximize,
     GenericMinimize,

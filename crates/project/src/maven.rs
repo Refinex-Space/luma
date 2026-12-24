@@ -1,5 +1,6 @@
 pub mod archive;
 mod boot;
+pub mod directory_edit;
 pub mod environment;
 pub mod graph;
 mod model;

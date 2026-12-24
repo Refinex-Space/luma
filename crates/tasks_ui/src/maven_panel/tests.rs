@@ -50,6 +50,9 @@ pub(super) fn module() -> MavenModule {
         annotation_processing: Vec::new(),
         source_directory: None,
         test_source_directory: None,
+        test_output_directory: None,
+        resources: Vec::new(),
+        test_resources: Vec::new(),
         output_directory: None,
     }
 }

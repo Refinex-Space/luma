@@ -530,7 +530,7 @@ async fn supervise<T: Send + 'static>(
 }
 
 impl Project {
-    pub(crate) fn current_gradle_projects(&self, cx: &App) -> Vec<Arc<GradleProject>> {
+    pub fn current_gradle_projects(&self, cx: &App) -> Vec<Arc<GradleProject>> {
         self.gradle
             .projects
             .values()

@@ -322,8 +322,20 @@ impl Rows {
                             &module.test_source_directory,
                         ),
                         (ui::t("Output directory"), &module.output_directory),
+                        (
+                            ui::t("Test output directory"),
+                            &module.test_output_directory,
+                        ),
                     ] {
                         if let Some(path) = path {
+                            rows.add(label, path.display().to_string(), 0, RowAction::None);
+                        }
+                    }
+                    for (label, paths) in [
+                        (ui::t("Resources"), &module.resources),
+                        (ui::t("Test resources"), &module.test_resources),
+                    ] {
+                        for path in paths {
                             rows.add(label, path.display().to_string(), 0, RowAction::None);
                         }
                     }

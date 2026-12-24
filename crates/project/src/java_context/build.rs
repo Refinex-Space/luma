@@ -846,6 +846,9 @@ mod tests {
             annotation_processing: Vec::new(),
             source_directory: Some(root.join(name).join("src/main/java")),
             test_source_directory: None,
+            test_output_directory: None,
+            resources: Vec::new(),
+            test_resources: Vec::new(),
             output_directory: None,
         }
     }

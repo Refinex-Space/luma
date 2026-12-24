@@ -2709,6 +2709,60 @@ Open Project	打开项目
 Open Project Rules	打开项目规则
 Open Project Settings	打开项目设置
 Open Project Settings File	打开项目设置文件
+Project Structure…	项目结构…
+Project Settings…	项目设置…
+Project Structure	项目结构
+Project and IDE settings	项目与 IDE 设置
+Choose a project folder	选择项目文件夹
+Open Module Settings…	打开模块设置…
+Show in Project Structure	在项目结构中显示
+Test resources	测试资源
+Inferred from path	按路径推断
+Build model	构建模型
+Generated	自动生成
+Waiting for build synchronization.	正在等待构建工具同步。
+Unresolved classpath entries	未解析的类路径条目
+Unresolved module	未解析的模块
+Circular dependency	循环依赖
+Maven model needs synchronization.	Maven 项目需要重新同步。
+Unresolved dependency	未解析的依赖
+Open a Java file or sync the build to load the project model.	打开 Java 文件或同步构建项目以加载工程模型。
+Filter modules or libraries	筛选模块或依赖库
+Paths	路径
+No source directories	未找到源码目录
+Test output directory	测试输出目录
+No imported output paths	尚未导入输出路径
+No matching libraries in the Java classpath.	Java 类路径中没有匹配的依赖库。
+Project Settings	项目设置
+Platform Settings	平台设置
+Build tools	构建工具
+Download JDK	下载 JDK
+Loading project structure	正在加载项目结构
+This project has no folders open.	当前项目尚未打开文件夹。
+Project structure requires a local, unshared project.	请在未共享的本地项目中查看项目结构。
+Project name	项目名称
+Project root	项目根目录
+Build system	构建系统
+Current module	当前模块
+No matching modules	没有匹配的模块
+No project structure problems found.	未发现项目结构问题。
+JDK settings are stored on this computer.	JDK 设置保存在本机。
+Apply or discard changes before switching projects.	切换项目前，请先应用或放弃更改。
+Discard project structure changes?	放弃尚未应用的项目结构更改？
+Saved locally. Resync build tools or restart affected language servers.	已保存到本机。请重新同步构建项目或重启受影响的语言服务器。
+JDK settings changed in another window. Discard changes and try again.	其他窗口已修改 JDK 设置。请放弃当前更改后重试。
+Could not open build file.	无法打开构建文件。
+Choose a writable, trusted local Maven project and a folder inside its module.	请选择受信任、可写的本地 Maven 项目和模块内的目录。
+Mark directory as…	标记目录为…
+Choose module directory…	选择模块内的目录…
+Choose a folder inside the selected module.	请选择当前模块内的文件夹。
+Cannot edit this directory.	无法修改此目录的用途。
+Save the POM and resolve any conflicts before editing.	请先解决冲突并保存 POM。
+This changes the Maven build for the module. Review the edit in the POM and resync after saving.	此操作将修改模块的 Maven 构建配置。请在 POM 中核对更改，保存后重新同步。
+Edit Maven build directory?	修改 Maven 构建目录配置？
+Edit POM	编辑 POM
+The POM changed. Request another preview.	POM 已更改，请重新预览。
+Cannot safely edit this Maven directory. Check the POM for existing or inherited paths.	无法安全修改此 Maven 目录。请检查 POM 中已有或继承的路径。
 Open Project in New Window	在新窗口中打开项目
 Open Project in This Window	在当前窗口打开项目
 Open Project to Choose Thread Type…	打开项目以选择会话类型…

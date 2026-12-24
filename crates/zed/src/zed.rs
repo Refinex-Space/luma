@@ -2558,15 +2558,18 @@ fn open_project_settings_file(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if let Some(task) = open_local_file(
-        workspace,
-        local_settings_file_relative_path(),
-        initial_project_settings_content(),
-        window,
-        cx,
-    ) {
-        task.detach_and_log_err(cx);
-    }
+    workspace.with_project_directory(window, cx, |workspace, tree, window, cx| {
+        if let Some(task) = open_local_file_in(
+            workspace,
+            tree,
+            local_settings_file_relative_path(),
+            initial_project_settings_content(),
+            window,
+            cx,
+        ) {
+            task.detach_and_log_err(cx);
+        }
+    });
 }
 
 fn open_project_tasks_file(
@@ -2664,6 +2667,25 @@ fn open_local_file(
         .read(cx)
         .visible_worktrees(cx)
         .find_map(|tree| tree.read(cx).root_entry()?.is_dir().then_some(tree));
+    open_local_file_in(
+        workspace,
+        worktree,
+        settings_relative_path,
+        initial_contents,
+        window,
+        cx,
+    )
+}
+
+fn open_local_file_in(
+    workspace: &mut Workspace,
+    worktree: Option<Entity<project::Worktree>>,
+    settings_relative_path: &'static RelPath,
+    initial_contents: Cow<'static, str>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Option<gpui::Task<anyhow::Result<Entity<Editor>>>> {
+    let project = workspace.project().clone();
     if let Some(worktree) = worktree {
         let tree_id = worktree.read(cx).id();
         Some(cx.spawn_in(window, async move |workspace, cx| {

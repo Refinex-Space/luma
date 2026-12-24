@@ -161,6 +161,12 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action(ui::t("Open Remote…"), zed_actions::OpenRemote::default()),
                 MenuItem::separator(),
                 MenuItem::action(
+                    ui::t("Project Structure…"),
+                    workspace::OpenProjectStructure::default(),
+                ),
+                MenuItem::action(ui::t("Project Settings…"), zed_actions::OpenProjectSettings),
+                MenuItem::separator(),
+                MenuItem::action(
                     ui::t("Add Folder to Project…"),
                     workspace::AddFolderToProject,
                 ),

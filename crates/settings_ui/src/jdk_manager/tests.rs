@@ -20,6 +20,180 @@ async fn project(cx: &mut TestAppContext) -> (Entity<Project>, Arc<FakeFs>) {
 }
 
 #[gpui::test]
+async fn project_structure_targets_context_and_stages_sdk_changes(cx: &mut TestAppContext) {
+    let (project, fs) = project(cx).await;
+    fs.insert_tree(paths::config_dir(), json!({"settings.json":"{}"}))
+        .await;
+    let (workspace, cx) =
+        cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+    let open = |target, cx: &mut gpui::VisualTestContext| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            open_structure(
+                workspace,
+                &workspace::OpenProjectStructure {
+                    target,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            cx.windows()
+                .into_iter()
+                .find_map(|window| window.downcast::<JdkManager>())
+        })
+        .expect("project structure window")
+    };
+    let handle = open(None, cx);
+    handle
+        .update(cx, |manager, _, _| assert!(manager.root.is_none()))
+        .expect("no implicit first folder");
+    let target = project.read_with(cx, |project, cx| {
+        project.find_project_path(Path::new("/tools/App.java"), cx)
+    });
+    let again = open(Some(target.expect("project path")), cx);
+    assert_eq!(handle.window_id(), again.window_id());
+    let home = std::env::temp_dir().join("test-jdk");
+    handle
+        .update(cx, |manager, _, cx| {
+            let root = manager.root.clone().expect("target project");
+            assert!(root.ends_with("tools"));
+            manager.assign(
+                Some((
+                    Scope {
+                        root,
+                        module: None,
+                        run: None,
+                    },
+                    JdkRole::Project,
+                )),
+                Some(home.clone()),
+                cx,
+            );
+            assert!(!manager.saving);
+            assert_ne!(manager.settings, jdk_settings(cx));
+            manager.apply(cx);
+        })
+        .expect("stage and apply");
+    cx.run_until_parked();
+    handle
+        .update(cx, |manager, _, cx| {
+            assert_eq!(manager.settings, jdk_settings(cx));
+            assert_eq!(
+                resolve_jdk(
+                    &manager.settings,
+                    manager.root.as_deref().expect("selected root"),
+                    None,
+                    JdkRole::Project,
+                    None
+                )
+                .home,
+                Some(home)
+            );
+        })
+        .expect("stored settings");
+}
+
+#[gpui::test]
+async fn maven_directory_preview_requires_trust_and_confirmation(cx: &mut TestAppContext) {
+    use project::maven::directory_edit;
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+
+    cx.update(|cx| {
+        let settings = SettingsStore::test(cx);
+        cx.set_global(settings);
+        trusted_worktrees::init(Default::default(), cx);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        editor::init(cx);
+        menu::init();
+    });
+    let fs = FakeFs::new(cx.executor());
+    let root = Path::new(util::path!("/reactor"));
+    let pom = "<project><artifactId>api</artifactId></project>";
+    fs.insert_tree(
+        root,
+        json!({"pom.xml":"<project/>", "api":{"pom.xml":pom,"fixtures":{"Example.java":""}}}),
+    )
+    .await;
+    let project = Project::test_with_worktree_trust(fs.clone(), [root], cx).await;
+    let (target, store, trust) = project.read_with(cx, |project, cx| {
+        (
+            project
+                .find_project_path(root.join("api/fixtures"), cx)
+                .expect("test folder"),
+            project.worktree_store(),
+            TrustedWorktrees::try_get_global(cx).expect("trust store"),
+        )
+    });
+    let (workspace, cx) =
+        cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+    let preview = |cx: &mut gpui::VisualTestContext| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            open_structure(
+                workspace,
+                &workspace::OpenProjectStructure {
+                    target: Some(target.clone()),
+                    directory_role: Some(directory_edit::Role::Tests),
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    };
+    preview(cx);
+    let handle = cx
+        .update(|_, cx| {
+            cx.windows()
+                .into_iter()
+                .find_map(|window| window.downcast::<JdkManager>())
+        })
+        .expect("window");
+    handle
+        .update(cx, |manager, _, _| {
+            assert!(matches!(manager.status, Some((_, Color::Error))))
+        })
+        .expect("blocked before trust");
+    trust.update(cx, |trust, cx| {
+        trust.trust(
+            &store,
+            collections::HashSet::from_iter([PathTrust::Worktree(target.worktree_id)]),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    preview(cx);
+    cx.cx.simulate_prompt_answer(ui::t("Cancel"));
+    cx.run_until_parked();
+    assert_eq!(fs.load(&root.join("api/pom.xml")).await.expect("POM"), pom);
+    preview(cx);
+    cx.cx.simulate_prompt_answer(ui::t("Edit POM"));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        let editor = workspace
+            .active_item(cx)
+            .and_then(|item| item.downcast::<editor::Editor>())
+            .expect("opened module POM");
+        let buffer = editor
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("POM buffer");
+        assert!(
+            buffer
+                .read(cx)
+                .text()
+                .contains("<testSourceDirectory>fixtures</testSourceDirectory>")
+        );
+        assert!(buffer.read(cx).is_dirty());
+    });
+    assert_eq!(fs.load(&root.join("api/pom.xml")).await.expect("POM"), pom);
+}
+
+#[gpui::test]
 async fn opening_and_navigating_the_manager_is_read_only(cx: &mut TestAppContext) {
     let (project, fs) = project(cx).await;
     let (manager, cx) = cx.add_window_view(|window, cx| {

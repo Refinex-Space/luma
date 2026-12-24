@@ -410,6 +410,11 @@ impl Render for TitleBar {
                         .child(self.render_call_controls(window, cx))
                         .children(self.render_connection_status(status, cx))
                         .child(self.update_version.clone())
+                        .child(workspace::settings_menu(
+                            "titlebar-settings",
+                            Anchor::TopRight,
+                            false,
+                        ))
                         .when(
                             title_bar_settings.show_sign_in || self.github.read(cx).signed_in(),
                             |row| row.child(self.github_button(width, cx)),

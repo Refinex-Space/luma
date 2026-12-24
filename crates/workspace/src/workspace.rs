@@ -31,7 +31,7 @@ pub mod welcome;
 mod workbench;
 pub mod workspace_error;
 mod workspace_settings;
-pub use workbench::WorkbenchLayout;
+pub use workbench::{WorkbenchLayout, settings_menu};
 
 pub use dock::Panel;
 pub use multi_workspace::{
@@ -388,6 +388,16 @@ impl Default for Open {
     fn default() -> Self {
         Self::DEFAULT
     }
+}
+
+/// Shows the current project's modules, dependencies and development tools.
+#[derive(Clone, Default, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = workspace)]
+pub struct OpenProjectStructure {
+    #[serde(skip)]
+    pub target: Option<ProjectPath>,
+    #[serde(skip)]
+    pub directory_role: Option<project::maven::directory_edit::Role>,
 }
 
 actions!(
@@ -4644,8 +4654,63 @@ impl Workspace {
             .or_else(|| item.act_as::<I>(cx))
     }
 
-    fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {
+    pub fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {
         self.active_item(cx).and_then(|item| item.project_path(cx))
+    }
+
+    pub fn with_project_directory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        select: impl FnOnce(&mut Self, Option<Entity<Worktree>>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        let folders: Vec<_> = self
+            .visible_worktrees(cx)
+            .filter(|tree| !tree.read(cx).is_single_file())
+            .collect();
+        let active = self.active_project_path(cx).and_then(|path| {
+            folders
+                .iter()
+                .find(|tree| tree.read(cx).id() == path.worktree_id)
+                .cloned()
+        });
+        if active.is_some() || folders.len() <= 1 {
+            select(
+                self,
+                active.or_else(|| folders.into_iter().next()),
+                window,
+                cx,
+            );
+            return;
+        }
+        let names: Vec<_> = folders
+            .iter()
+            .map(|tree| tree.read(cx).abs_path().display().to_string())
+            .collect();
+        let mut choices: Vec<_> = names
+            .iter()
+            .map(|name| gpui::PromptButton::new(name.as_str()))
+            .collect();
+        choices.push(gpui::PromptButton::cancel(ui::t("Cancel")));
+        let answer = window.prompt(
+            PromptLevel::Info,
+            ui::t("Choose a project folder"),
+            None,
+            &choices,
+            cx,
+        );
+        cx.spawn_in(window, async move |workspace, cx| {
+            if let Some(folder) = folders.get(answer.await?) {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    if workspace.visible_worktrees(cx).any(|tree| &tree == folder) {
+                        select(workspace, Some(folder.clone()), window, cx);
+                    }
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn most_recent_active_path(&self, cx: &App) -> Option<PathBuf> {
@@ -21228,7 +21293,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        let settings = cx.debug_bounds("ICON-Settings").expect("tool window bar");
+        let settings = cx.debug_bounds("ICON-Gear").expect("tool window bar");
         let terminal = cx.debug_bounds("ICON-Terminal").expect("terminal button");
         let padding =
             cx.update(|window, cx| DynamicSpacing::Base04.rems(cx).to_pixels(window.rem_size()));

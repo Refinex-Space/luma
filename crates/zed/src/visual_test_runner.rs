@@ -2533,7 +2533,24 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
     let root = base.join("store");
     let tmp = base.join("tmp");
     fs::create_dir_all(home.join("bin"))?;
-    fs::create_dir_all(root.join("api"))?;
+    for module in ["api", "common", "persistence", "runtime", "test-support"] {
+        for directory in [
+            "src/main/java",
+            "src/main/resources",
+            "src/test/java",
+            "src/test/resources",
+        ] {
+            fs::create_dir_all(root.join(module).join(directory))?;
+        }
+        fs::write(
+            root.join(module).join("pom.xml"),
+            format!("<project><artifactId>{module}</artifactId></project>"),
+        )?;
+    }
+    fs::write(
+        root.join("api/src/main/java/Example.java"),
+        "class Example {}",
+    )?;
     fs::create_dir(&tmp)?;
     let keys = std::env::vars_os().map(|(key, _)| key).collect::<Vec<_>>();
     // SAFETY: main has not started GPUI or its executors. Keep shell settings, account
@@ -2752,6 +2769,65 @@ fn run_jdk_preview(
         window.focus(&multi.workspace().focus_handle(cx), cx);
     })?;
     cx.capture_screenshot(handle.into())?;
+    let before = cx.read(|cx| cx.windows());
+    cx.simulate_click(
+        handle.into(),
+        point(px(1212.), px(17.)),
+        gpui::Modifiers::none(),
+    );
+    for _ in 0..2 {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })?;
+        cx.run_until_parked();
+    }
+    capture("structure-menu", cx)?;
+    cx.dispatch_action(handle.into(), menu::SelectFirst);
+    cx.dispatch_action(handle.into(), menu::Confirm);
+    cx.run_until_parked();
+    let structure = cx
+        .read(|cx| {
+            cx.windows()
+                .into_iter()
+                .find(|window| !before.contains(window))
+        })
+        .context("Project Structure did not open a separate window")?;
+    let capture_structure = |name: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+        cx.update_window(structure, |_, window, _| window.refresh())?;
+        cx.run_until_parked();
+        let mut screenshot = tempfile::NamedTempFile::new_in(output)?;
+        cx.capture_screenshot(structure)?
+            .write_to(&mut screenshot, image::ImageFormat::Png)?;
+        screenshot.persist(output.join(format!("{name}.png")))?;
+        Ok(())
+    };
+    capture_structure("structure-project", cx)?;
+    let target = handle
+        .update(cx, |multi, _, cx| {
+            multi
+                .workspace()
+                .read(cx)
+                .project()
+                .read(cx)
+                .find_project_path(root.join("api/src/main/java"), cx)
+        })?
+        .context("Missing Java project directory")?;
+    cx.dispatch_action(
+        handle.into(),
+        workspace::OpenProjectStructure {
+            target: Some(target),
+            ..Default::default()
+        },
+    );
+    cx.run_until_parked();
+    capture_structure("structure-module", cx)?;
+    anyhow::ensure!(cx.read(|cx| cx.windows().len()) == before.len() + 1);
+    anyhow::ensure!(cx.read(jdk_settings) == initial);
+    cx.update_window(structure, |_, window, _| window.remove_window())?;
+    cx.run_until_parked();
+    handle.update(cx, |multi, window, cx| {
+        window.focus(&multi.workspace().focus_handle(cx), cx)
+    })?;
     let action = cx.read(|cx| cx.build_action("jdk::OpenManager", None))?;
     cx.update_window(handle.into(), |_, window, cx| {
         window.dispatch_action(action, cx)
