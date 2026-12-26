@@ -356,6 +356,7 @@ pub struct EditorElement {
     editor: Entity<Editor>,
     style: EditorStyle,
     split_side: Option<SplitSide>,
+    git_comparison: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,11 +373,20 @@ impl EditorElement {
             editor: editor.clone(),
             style,
             split_side: None,
+            git_comparison: false,
         }
     }
 
     pub fn set_split_side(&mut self, side: SplitSide) {
         self.split_side = Some(side);
+    }
+
+    pub(crate) fn set_git_comparison(&mut self, enabled: bool) {
+        self.git_comparison = enabled;
+    }
+
+    fn git_comparison_side(&self) -> Option<SplitSide> {
+        self.split_side.filter(|_| self.git_comparison)
     }
 
     fn register_actions(&self, window: &mut Window, cx: &mut App) {
@@ -1909,20 +1919,15 @@ impl EditorElement {
         &self,
         line_height: Pixels,
         gutter_hitbox: &Hitbox,
-        display_rows: Range<DisplayRow>,
+        display_hunks: &mut [(DisplayDiffHunk, Option<Hitbox>)],
         snapshot: &EditorSnapshot,
         scroll_position: gpui::Point<ScrollOffset>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Vec<(DisplayDiffHunk, Option<Hitbox>)> {
-        let folded_buffers = self.editor.read(cx).folded_buffers(cx);
-        let mut display_hunks = snapshot
-            .display_diff_hunks_for_rows(display_rows, folded_buffers)
-            .map(|hunk| (hunk, None))
-            .collect::<Vec<_>>();
+    ) {
         let git_gutter_setting = ProjectSettings::get_global(cx).git.git_gutter;
         if let GitGutterSetting::TrackedFiles = git_gutter_setting {
-            for (hunk, hitbox) in &mut display_hunks {
+            for (hunk, hitbox) in display_hunks {
                 if matches!(hunk, DisplayDiffHunk::Unfolded { .. }) {
                     let hunk_bounds = Self::diff_hunk_bounds(
                         scroll_position,
@@ -1936,8 +1941,6 @@ impl EditorElement {
                 }
             }
         }
-
-        display_hunks
     }
 
     fn layout_inline_diagnostics(
@@ -4835,6 +4838,7 @@ impl EditorElement {
     }
 
     fn layout_word_diff_highlights(
+        &self,
         display_hunks: &[(DisplayDiffHunk, Option<Hitbox>)],
         row_infos: &[RowInfo],
         start_row: DisplayRow,
@@ -4887,6 +4891,9 @@ impl EditorElement {
                 };
 
                 let background_color = match diff_status.kind {
+                    _ if self.git_comparison_side().is_some() => {
+                        colors.version_control_modified.opacity(0.35)
+                    }
                     DiffHunkStatusKind::Added => colors.version_control_word_added,
                     DiffHunkStatusKind::Deleted => colors.version_control_word_deleted,
                     DiffHunkStatusKind::Modified => {
@@ -4986,6 +4993,36 @@ impl EditorElement {
                     continue;
                 }
 
+                if self.git_comparison {
+                    let row = display_row_range.start;
+                    let top = row.0 as f64;
+                    if !visible_rows.contains(&top) || !self.editor.read(cx).show_gutter {
+                        continue;
+                    }
+                    if let Some(mut element) =
+                        crate::split_editor_view::comparison_gutter::change_action(
+                            &editor,
+                            row,
+                            *status,
+                            multi_buffer_range.clone(),
+                            *is_created_file,
+                            line_height,
+                            window,
+                            cx,
+                        )
+                    {
+                        let y: Pixels = (top * pixels_per_row
+                            + ScrollPixelOffset::from(text_hitbox.bounds.top())
+                            - scroll_pixel_position.y)
+                            .into();
+                        let origin = point(text_hitbox.bounds.left() - px(19.), y);
+                        let bounds = Bounds::new(origin, size(px(19.), line_height));
+                        element.prepaint_as_root(origin, bounds.size.into(), window, cx);
+                        control_bounds.push((row, bounds));
+                        controls.push(element);
+                    }
+                    continue;
+                }
                 if active_rows
                     .iter()
                     .any(|row| row.is_some_and(|row| display_row_range.contains(&row)))
@@ -5799,7 +5836,7 @@ impl EditorElement {
                     GitGutterSetting::TrackedFiles
                 )
             });
-        if show_git_gutter {
+        if show_git_gutter && self.git_comparison_side().is_none() {
             self.paint_gutter_diff_hunks(layout, self.split_side, window, cx)
         }
 
@@ -6086,7 +6123,9 @@ impl EditorElement {
                 self.paint_inline_diagnostics(layout, window, cx);
                 self.paint_inline_blame(layout, window, cx);
                 self.paint_inline_code_actions(layout, window, cx);
-                self.paint_diff_hunk_controls(layout, window, cx);
+                if !self.git_comparison {
+                    self.paint_diff_hunk_controls(layout, window, cx);
+                }
                 window.with_element_namespace("crease_trailers", |window| {
                     for trailer in layout.crease_trailers.iter_mut().flatten() {
                         trailer.element.paint(window, cx);
@@ -7092,7 +7131,7 @@ impl EditorElement {
         )
     }
 
-    fn diff_hunk_hollow(&self, status: DiffHunkStatus, cx: &mut App) -> bool {
+    fn diff_hunk_hollow(&self, status: DiffHunkStatus, cx: &App) -> bool {
         let unstaged = !self
             .editor
             .read(cx)
@@ -9165,10 +9204,55 @@ impl Element for EditorElement {
                     let drag_highlight_color = colors.editor_active_line_background;
                     let drag_border_color = colors.border_focused;
 
+                    let mut display_hunks = snapshot
+                        .display_diff_hunks_for_rows(
+                            start_row..end_row,
+                            self.editor.read(cx).folded_buffers(cx),
+                        )
+                        .map(|hunk| (hunk, None))
+                        .collect::<Vec<_>>();
+                    let git_side = self.git_comparison_side();
+                    // RowInfo reports replacements as a deletion on the left and an addition
+                    // on the right. The ordered display hunks retain the paired status.
+                    let mut replacements = display_hunks
+                        .iter()
+                        .filter_map(|(hunk, _)| match hunk {
+                            DisplayDiffHunk::Unfolded {
+                                display_row_range,
+                                status,
+                                ..
+                            } if status.is_modified() => Some(display_row_range),
+                            _ => None,
+                        })
+                        .peekable();
                     for (ix, row_info) in row_infos.iter().enumerate() {
                         let Some(diff_status) = row_info.diff_status else {
                             continue;
                         };
+                        let row = start_row + DisplayRow(ix as u32);
+                        if let Some(side) = git_side {
+                            while replacements.peek().is_some_and(|range| range.end <= row) {
+                                replacements.next();
+                            }
+                            let color = if replacements
+                                .peek()
+                                .is_some_and(|range| range.contains(&row))
+                            {
+                                colors.version_control_modified.opacity(0.14)
+                            } else {
+                                match side {
+                                    SplitSide::Left => colors.text_muted.opacity(0.22),
+                                    SplitSide::Right => colors.version_control_added.opacity(0.16),
+                                }
+                            };
+                            highlighted_rows.entry(row).or_insert(LineHighlight {
+                                background: solid_background(color),
+                                border: None,
+                                include_gutter: true,
+                                type_id: None,
+                            });
+                            continue;
+                        }
 
                         let diff_hunk_colors = match diff_status.kind {
                             DiffHunkStatusKind::Added => &added_diff_hunk_colors,
@@ -9199,12 +9283,7 @@ impl Element for EditorElement {
                             filled_highlight
                         };
 
-                        let base_display_point =
-                            DisplayPoint::new(start_row + DisplayRow(ix as u32), 0);
-
-                        highlighted_rows
-                            .entry(base_display_point.row())
-                            .or_insert(background);
+                        highlighted_rows.entry(row).or_insert(background);
                     }
 
                     // Add diff review drag selection highlight to text area
@@ -9444,17 +9523,19 @@ impl Element for EditorElement {
                             )
                         });
 
-                    let display_hunks = self.layout_gutter_diff_hunks(
-                        line_height,
-                        &gutter_hitbox,
-                        start_row..end_row,
-                        &snapshot,
-                        scroll_position,
-                        window,
-                        cx,
-                    );
+                    if git_side.is_none() {
+                        self.layout_gutter_diff_hunks(
+                            line_height,
+                            &gutter_hitbox,
+                            &mut display_hunks,
+                            &snapshot,
+                            scroll_position,
+                            window,
+                            cx,
+                        );
+                    }
 
-                    Self::layout_word_diff_highlights(
+                    self.layout_word_diff_highlights(
                         &display_hunks,
                         &row_infos,
                         start_row,
@@ -10347,29 +10428,30 @@ impl Element for EditorElement {
                         .and_then(|scrollbars_layout| scrollbars_layout.horizontal.as_ref())
                         .map(|scrollbar| scrollbar.hitbox.size.height);
 
-                    let (diff_hunk_controls, diff_hunk_control_bounds) =
-                        if is_read_only && self.editor.read(cx).diff_hunk_renderer.is_none() {
-                            (vec![], vec![])
-                        } else {
-                            self.layout_diff_hunk_controls(
-                                &snapshot,
-                                start_row..end_row,
-                                &row_infos,
-                                &text_hitbox,
-                                current_selection_head,
-                                &own_cursor_bounds,
-                                line_height,
-                                right_margin,
-                                scroll_pixel_position,
-                                sticky_header_height,
-                                horizontal_scrollbar_height.unwrap_or_default(),
-                                &display_hunks,
-                                &highlighted_rows,
-                                self.editor.clone(),
-                                window,
-                                cx,
-                            )
-                        };
+                    let (diff_hunk_controls, diff_hunk_control_bounds) = if git_side.is_some()
+                        || (is_read_only && self.editor.read(cx).diff_hunk_renderer.is_none())
+                    {
+                        (vec![], vec![])
+                    } else {
+                        self.layout_diff_hunk_controls(
+                            &snapshot,
+                            start_row..end_row,
+                            &row_infos,
+                            &text_hitbox,
+                            current_selection_head,
+                            &own_cursor_bounds,
+                            line_height,
+                            right_margin,
+                            scroll_pixel_position,
+                            sticky_header_height,
+                            horizontal_scrollbar_height.unwrap_or_default(),
+                            &display_hunks,
+                            &highlighted_rows,
+                            self.editor.clone(),
+                            window,
+                            cx,
+                        )
+                    };
 
                     self.populate_point_diagnostics(
                         &snapshot,
@@ -10530,6 +10612,9 @@ impl Element for EditorElement {
                         }
 
                         self.paint_text(layout, window, cx);
+                        if self.git_comparison {
+                            self.paint_diff_hunk_controls(layout, window, cx);
+                        }
 
                         if !layout.spacer_blocks.is_empty() {
                             window.with_element_namespace("blocks", |window| {
@@ -11879,6 +11964,90 @@ mod tests {
     use std::num::NonZeroU32;
     use text::PointUtf16;
     use util::test::sample_text;
+
+    #[gpui::test]
+    fn git_comparison_highlights_both_sides_without_a_gutter(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let buffer =
+            cx.new(|cx| Buffer::local("first\nlimit = 20\nkept\nnext\ninserted\nlast\n", cx));
+        let diff = cx.new(|cx| {
+            BufferDiff::new_with_base_text(
+                "first\nlimit = 10\nkept\ndeleted\nnext\nlast\n",
+                &buffer.read(cx).text_snapshot(),
+                cx,
+            )
+        });
+        let base = diff.read_with(cx, |diff, _| diff.base_text_buffer().clone());
+        for side in [SplitSide::Left, SplitSide::Right] {
+            let text = if side == SplitSide::Left {
+                base.clone()
+            } else {
+                buffer.clone()
+            };
+            let multibuffer = cx.new(|cx| MultiBuffer::singleton(text, cx));
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.set_all_diff_hunks_expanded(cx);
+                if side == SplitSide::Left {
+                    multibuffer.add_inverted_diff(diff.clone(), buffer.clone(), cx);
+                } else {
+                    multibuffer.set_show_deleted_hunks(false, cx);
+                    multibuffer.add_diff(diff.clone(), cx);
+                }
+            });
+            cx.run_until_parked();
+            let window = cx.add_window(|window, cx| {
+                let mut editor = Editor::new(EditorMode::full(), multibuffer, None, window, cx);
+                editor.set_show_gutter(false, cx);
+                editor
+            });
+            let cx = &mut VisualTestContext::from_window(*window, cx);
+            let editor = window.root(cx).expect("comparison editor");
+            let style = editor.update(cx, |editor, cx| editor.style(cx).clone());
+            let draw = |cx: &mut VisualTestContext, split, git| {
+                cx.draw(Default::default(), size(px(500.), px(400.)), |_, _| {
+                    let mut element = EditorElement::new(&editor, style.clone());
+                    if split {
+                        element.set_split_side(side);
+                    }
+                    element.set_git_comparison(git);
+                    element
+                })
+                .1
+            };
+            let ordinary = draw(cx, false, false);
+            assert_eq!(
+                ordinary.highlighted_rows,
+                draw(cx, false, true).highlighted_rows
+            );
+            assert_eq!(
+                ordinary.highlighted_rows,
+                draw(cx, true, false).highlighted_rows
+            );
+            let comparison = draw(cx, true, true);
+            let colors = cx.update(|_, cx| cx.theme().colors().clone());
+            let (row, color) = match side {
+                SplitSide::Left => (3, colors.text_muted.opacity(0.22)),
+                SplitSide::Right => (4, colors.version_control_added.opacity(0.16)),
+            };
+            for (row, color) in [
+                (1, colors.version_control_modified.opacity(0.14)),
+                (row, color),
+            ] {
+                let highlight = comparison
+                    .highlighted_rows
+                    .get(&DisplayRow(row))
+                    .expect("changed line");
+                assert_eq!(highlight.background, solid_background(color));
+                assert!(highlight.border.is_none());
+            }
+            assert!(!comparison.highlighted_rows.contains_key(&DisplayRow(2)));
+            assert!(comparison.highlighted_ranges.iter().any(|(range, color)| {
+                range.start.row() == DisplayRow(1)
+                    && *color == colors.version_control_modified.opacity(0.35)
+            }));
+            assert!(comparison.position_map.diff_hunk_control_bounds.is_empty());
+        }
+    }
 
     #[test]
     fn test_diff_hunk_controls_placement() {

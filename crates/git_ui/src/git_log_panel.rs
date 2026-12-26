@@ -1,17 +1,24 @@
+mod branch_toolbar;
+mod timeline;
+mod tool_window;
+
 use crate::{git_graph::GitGraph, git_panel_settings::GitPanelSettings};
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use editor::{Editor, EditorEvent};
 use git::{
     Oid,
     repository::{Branch, LogOrder, LogSource, UpstreamTrackingStatus},
 };
 use gpui::{
-    Action, Entity, EventEmitter, FocusHandle, Focusable, ScrollStrategy, UniformListScrollHandle,
-    WeakEntity, actions, container_query, uniform_list,
+    Action, Entity, EventEmitter, FocusHandle, Focusable, ScrollStrategy, Subscription, Task,
+    UniformListScrollHandle, WeakEntity, actions, container_query, uniform_list,
 };
-use project::git_store::{GitGraphEvent, GitStore, GitStoreEvent, Repository, RepositoryEvent};
+use project::git_store::{
+    GitGraphEvent, GitStore, GitStoreEvent, Repository, RepositoryEvent, RepositoryId,
+};
 use settings::Settings;
-use ui::{ListItem, ListItemSpacing, Tooltip, prelude::*};
+use tool_window::GitTab;
+use ui::{ListItem, Tooltip, prelude::*};
 use workspace::{
     Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -46,6 +53,16 @@ pub fn add_to_workspace(
             focus_handle: cx.focus_handle(),
             active: false,
             graph: None,
+            extra_logs: Vec::new(),
+            active_tab: GitTab::Log(0),
+            timeline: Default::default(),
+            show_console: true,
+            show_worktrees: true,
+            console_timer: None,
+            console_observer: None,
+            console_scroll: UniformListScrollHandle::new(),
+            worktree_scroll: UniformListScrollHandle::new(),
+            saved_favorites: HashMap::default(),
             branch_search: None,
             branch_scroll: UniformListScrollHandle::new(),
             show_branches: None,
@@ -70,9 +87,14 @@ pub(super) fn open(
         workspace.focus_panel::<GitLogPanel>(window, cx)
     });
     // Showing a cached commit can synchronously read the workspace for Markdown languages.
-    if let (Some(panel), Some(sha)) = (panel, sha) {
+    if let Some(panel) = panel {
         panel.update(cx, |panel, cx| {
-            if let Some((_, graph)) = &panel.graph {
+            if !matches!(panel.active_tab, GitTab::Log(_)) {
+                panel.select_tab(GitTab::Log(0), window, cx);
+            }
+            if let Some(sha) = sha
+                && let Some(graph) = panel.active_graph()
+            {
                 graph.update(cx, |graph, cx| graph.reveal_log_commit(sha, window, cx));
                 cx.notify();
             }
@@ -95,6 +117,7 @@ struct ReferenceTree {
     current: Option<SharedString>,
     expanded: HashSet<SharedString>,
     search_collapsed: HashSet<SharedString>,
+    favorites: HashSet<SharedString>,
     query: String,
 }
 
@@ -132,6 +155,70 @@ impl ReferenceTree {
         }
     }
 
+    fn expand_all(&mut self, expand: bool) {
+        let searching = !self.query.is_empty();
+        let folders = if searching {
+            &mut self.search_collapsed
+        } else {
+            &mut self.expanded
+        };
+        folders.clear();
+        if expand != searching {
+            for (reference, _) in &self.sorted_refs {
+                for (offset, _) in reference.match_indices('/').skip(1) {
+                    let folder = &reference[..offset];
+                    if !folders.contains(folder) {
+                        folders.insert(folder.to_owned().into());
+                    }
+                }
+            }
+        }
+        self.rebuild();
+    }
+
+    fn reveal(&mut self, reference: &str) -> Option<usize> {
+        self.query.clear();
+        self.search_collapsed.clear();
+        for (offset, _) in reference.match_indices('/').skip(1) {
+            self.expanded.insert(reference[..offset].to_owned().into());
+        }
+        self.rebuild();
+        self.rows.iter().position(|row| row.key == reference)
+    }
+
+    fn toggle_favorite(&mut self, reference: SharedString) {
+        if !self.favorites.remove(&reference) {
+            self.favorites.insert(reference);
+        }
+        self.sort_refs();
+        self.rebuild();
+    }
+
+    fn sort_refs(&mut self) {
+        if self.favorites.is_empty() {
+            self.sorted_refs
+                .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            return;
+        }
+        // Keep entire directories together when a nested favorite moves ahead of its siblings.
+        fn prefixes(reference: &str) -> impl Iterator<Item = &str> {
+            reference
+                .match_indices('/')
+                .skip(1)
+                .map(|(offset, _)| &reference[..offset])
+                .chain(std::iter::once(reference))
+        }
+        let pinned = self
+            .favorites
+            .iter()
+            .flat_map(|reference| prefixes(reference).skip(1))
+            .collect::<HashSet<_>>();
+        self.sorted_refs.sort_unstable_by(|(left, _), (right, _)| {
+            let rank = |prefix| (!pinned.contains(prefix), prefix);
+            prefixes(left).map(rank).cmp(prefixes(right).map(rank))
+        });
+    }
+
     fn update_refs(&mut self, branches: &[Branch]) {
         let current = branches
             .iter()
@@ -158,8 +245,7 @@ impl ReferenceTree {
             })
             .chain(self.tags.iter().map(|reference| (reference.clone(), None)))
             .collect::<Vec<_>>();
-        self.sorted_refs
-            .sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        self.sort_refs();
         self.rebuild();
     }
 
@@ -253,6 +339,16 @@ struct GitLogPanel {
     focus_handle: FocusHandle,
     active: bool,
     graph: Option<(Entity<Repository>, Entity<GitGraph>)>,
+    extra_logs: Vec<Entity<GitGraph>>,
+    active_tab: GitTab,
+    timeline: timeline::Timeline,
+    show_console: bool,
+    show_worktrees: bool,
+    console_timer: Option<Task<()>>,
+    console_observer: Option<Subscription>,
+    console_scroll: UniformListScrollHandle,
+    worktree_scroll: UniformListScrollHandle,
+    saved_favorites: HashMap<RepositoryId, HashSet<SharedString>>,
     branch_search: Option<Entity<Editor>>,
     branch_scroll: UniformListScrollHandle,
     show_branches: Option<bool>,
@@ -261,6 +357,45 @@ struct GitLogPanel {
 }
 
 impl GitLogPanel {
+    fn active_graph(&self) -> Option<&Entity<GitGraph>> {
+        match self.active_tab {
+            GitTab::Log(0) => self.graph.as_ref().map(|(_, graph)| graph),
+            GitTab::Log(index) => self.extra_logs.get(index - 1),
+            _ => None,
+        }
+    }
+
+    fn graphs(&self) -> impl Iterator<Item = &Entity<GitGraph>> {
+        self.graph
+            .iter()
+            .map(|(_, graph)| graph)
+            .chain(&self.extra_logs)
+    }
+
+    fn new_graph(
+        &self,
+        repository: RepositoryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<GitGraph> {
+        let graph = cx.new(|cx| {
+            GitGraph::new_for_log_panel(
+                repository,
+                self.git_store.clone(),
+                self.workspace.clone(),
+                window,
+                cx,
+            )
+        });
+        cx.subscribe(&graph, |_, _, event, cx| {
+            if matches!(event, workspace::item::ItemEvent::Edit) {
+                cx.notify();
+            }
+        })
+        .detach();
+        graph
+    }
+
     fn on_git_event(
         &mut self,
         _: &Entity<GitStore>,
@@ -268,6 +403,28 @@ impl GitLogPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            event,
+            GitStoreEvent::RepositoryAdded
+                | GitStoreEvent::RepositoryRemoved(_)
+                | GitStoreEvent::RepositoryUpdated(
+                    _,
+                    RepositoryEvent::HeadChanged
+                        | RepositoryEvent::BranchListChanged
+                        | RepositoryEvent::TagsChanged,
+                    _
+                )
+        ) {
+            if !self.has_timeline(cx) {
+                self.timeline = Default::default();
+                if self.active_tab == GitTab::Timeline {
+                    self.select_tab(GitTab::Log(0), window, cx);
+                }
+            } else if self.active && self.active_tab == GitTab::Timeline {
+                self.reload_timeline(true, cx);
+            }
+            cx.notify();
+        }
         match event {
             GitStoreEvent::RepositoryUpdated(
                 _,
@@ -282,19 +439,26 @@ impl GitLogPanel {
             }
             GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::TagsChanged, true) => {
                 self.references.tags.clear();
-                if let Some((repository, graph)) = &self.graph {
+                for graph in self.graphs() {
                     graph.update(cx, |graph, _| graph.set_log_tags(&[]));
                     let selected_tag = matches!(graph.read(cx).log_filter(), LogSource::Branch(name) if name.starts_with("refs/tags/"));
                     if selected_tag {
                         graph.update(cx, |graph, cx| graph.set_log_filter(LogSource::All, cx));
                     }
-                    if self.active {
-                        repository.update(cx, |repo, cx| {
-                            repo.graph_data(LogSource::All, LogOrder::DateOrder, 0..0, cx);
-                        });
-                    }
+                }
+                if self.active
+                    && let Some((repository, _)) = &self.graph
+                {
+                    repository.update(cx, |repo, cx| {
+                        repo.graph_data(LogSource::All, LogOrder::DateOrder, 0..0, cx);
+                    });
                 }
                 self.rebuild_references(cx);
+            }
+            GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::GitWorktreeListChanged, true)
+                if self.active_tab == GitTab::Worktrees =>
+            {
+                cx.notify()
             }
             GitStoreEvent::RepositoryAdded
             | GitStoreEvent::RepositoryRemoved(_)
@@ -309,17 +473,36 @@ impl GitLogPanel {
     }
 
     fn sync_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let repository = self.git_store.read(cx).active_repository();
-        if !self.active {
-            if self.graph.as_ref().map(|(repo, _)| repo) != repository.as_ref() {
-                self.graph = None;
-                self.branch_search = None;
+        let store = self.git_store.read(cx);
+        let repository = store.active_repository();
+        let changed = self.graph.as_ref().map(|(repo, _)| repo) != repository.as_ref();
+        let focused = changed && self.focus_handle.contains_focused(window, cx);
+        if changed {
+            if let Some((previous, _)) = self.graph.take()
+                && !self.references.favorites.is_empty()
+            {
+                self.saved_favorites.insert(
+                    previous.read(cx).id,
+                    std::mem::take(&mut self.references.favorites),
+                );
             }
+            self.saved_favorites
+                .retain(|id, _| store.repositories().contains_key(id));
+            self.references.reset();
+            self.branch_search = None;
+            self.extra_logs.clear();
+            if matches!(self.active_tab, GitTab::Log(_)) {
+                self.active_tab = GitTab::Log(0);
+            }
+            self.console_timer = None;
+            self.console_observer = None;
+            self.console_scroll = UniformListScrollHandle::new();
+            self.worktree_scroll = UniformListScrollHandle::new();
+        }
+        if !self.active {
             return;
         }
-        if self.graph.as_ref().map(|(repo, _)| repo) != repository.as_ref() {
-            let focused = self.focus_handle.contains_focused(window, cx);
-            self.references.reset();
+        if changed {
             self.branch_search = repository.as_ref().map(|_| {
                 let search = cx.new(|cx| {
                     let mut editor = Editor::single_line(window, cx);
@@ -327,8 +510,14 @@ impl GitLogPanel {
                     editor
                 });
                 cx.subscribe(&search, |this, editor, event, cx| {
-                    if let EditorEvent::BufferEdited = event {
-                        this.references.query = editor.read(cx).text(cx).trim().to_lowercase();
+                    if let EditorEvent::BufferEdited = event
+                        && this.branch_search.as_ref() == Some(&editor)
+                    {
+                        let query = editor.read(cx).text(cx).trim().to_lowercase();
+                        if query == this.references.query {
+                            return;
+                        }
+                        this.references.query = query;
                         this.references.search_collapsed.clear();
                         this.branch_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         this.references.rebuild();
@@ -340,43 +529,36 @@ impl GitLogPanel {
             });
             self.branch_scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.graph = repository.map(|repo| {
-                let graph = cx.new(|cx| {
-                    GitGraph::new_for_log_panel(
-                        repo.read(cx).id,
-                        self.git_store.clone(),
-                        self.workspace.clone(),
-                        window,
-                        cx,
-                    )
-                });
-                cx.subscribe(&graph, |_, _, event, cx| {
-                    if matches!(event, workspace::item::ItemEvent::Edit) {
+                let id = repo.read(cx).id;
+                self.references.favorites = self.saved_favorites.remove(&id).unwrap_or_default();
+                let graph = self.new_graph(id, window, cx);
+                self.console_observer = Some(cx.observe(&repo, |this, _, cx| {
+                    if this.active && this.active_tab == GitTab::Console {
                         cx.notify();
                     }
-                })
-                .detach();
+                }));
                 (repo, graph)
             });
             self.refresh_tags(cx);
             if focused {
                 window.focus(&self.activation_focus_handle(cx), cx);
             }
-        } else if let Some((repository, graph)) = &self.graph {
-            let repo = repository.read(cx);
-            if let LogSource::Branch(reference) = graph.read(cx).log_filter() {
-                let replacement = if reference.as_ref() == "HEAD" {
-                    repo.head_commit.is_none().then_some(LogSource::All)
-                } else if reference.starts_with("refs/tags/") {
-                    None
-                } else {
-                    (!repo
-                        .branch_list
-                        .iter()
-                        .any(|branch| &branch.ref_name == reference))
-                    .then_some(LogSource::All)
-                };
-                if let Some(source) = replacement {
-                    graph.update(cx, |graph, cx| graph.set_log_filter(source, cx));
+        } else if let Some((repository, _)) = &self.graph {
+            for graph in self.graphs() {
+                let repo = repository.read(cx);
+                if let LogSource::Branch(reference) = graph.read(cx).log_filter() {
+                    let missing = if reference.as_ref() == "HEAD" {
+                        repo.head_commit.is_none()
+                    } else {
+                        !reference.starts_with("refs/tags/")
+                            && !repo
+                                .branch_list
+                                .iter()
+                                .any(|branch| &branch.ref_name == reference)
+                    };
+                    if missing {
+                        graph.update(cx, |graph, cx| graph.set_log_filter(LogSource::All, cx));
+                    }
                 }
             }
         }
@@ -384,7 +566,7 @@ impl GitLogPanel {
     }
 
     fn refresh_tags(&mut self, cx: &mut App) {
-        let Some((repository, graph)) = &self.graph else {
+        let Some((repository, _)) = &self.graph else {
             return;
         };
         if let Some(data) = repository
@@ -398,7 +580,9 @@ impl GitLogPanel {
                 .flat_map(|commit| commit.tag_names())
                 .map(|name| format!("refs/tags/{name}").into())
                 .collect();
-            graph.update(cx, |graph, _| graph.set_log_tags(&self.references.tags));
+            for graph in self.graphs() {
+                graph.update(cx, |graph, _| graph.set_log_tags(&self.references.tags));
+            }
         }
     }
 
@@ -421,7 +605,10 @@ impl GitLogPanel {
                     IconName::ChevronRight
                 };
                 ListItem::new(("git-log-folder", index))
-                    .spacing(ListItemSpacing::Sparse)
+                    .height(rems(1.5))
+                    .aria_role(gpui::Role::TreeItem)
+                    .aria_label(row.label.clone())
+                    .aria_checked(expanded)
                     .start_slot(Icon::new(arrow).size(IconSize::XSmall).color(Color::Muted))
                     .when(row.depth > 0, |item| {
                         item.child(
@@ -471,7 +658,7 @@ impl GitLogPanel {
             }
         };
         let indent = row.depth + usize::from(!matches!(row.kind, ReferenceKind::Folder { .. }));
-        let item = item.indent_level(indent).indent_step_size(px(16.));
+        let item = item.indent_level(indent.min(6)).indent_step_size(px(12.));
         if matches!(row.kind, ReferenceKind::Branch { .. }) {
             Some(self.with_branch_menu(item, row.key.clone()))
         } else {
@@ -515,21 +702,26 @@ impl GitLogPanel {
         cx: &Context<Self>,
     ) -> ListItem {
         let selected = self
-            .graph
-            .as_ref()
-            .is_some_and(|(_, graph)| graph.read(cx).log_filter() == &source);
+            .active_graph()
+            .is_some_and(|graph| graph.read(cx).log_filter() == &source);
         let current_branch = matches!(&source, LogSource::Branch(name) if self.references.current.as_ref() == Some(name));
+        let favorite =
+            matches!(&source, LogSource::Branch(name) if self.references.favorites.contains(name));
         ListItem::new(("git-log-filter", index))
-            .spacing(ListItemSpacing::Sparse)
+            .height(rems(1.5))
+            .aria_role(gpui::Role::TreeItem)
+            .aria_label(label.clone())
             .toggle_state(selected)
             .start_slot(
-                Icon::new(if current_branch {
-                    IconName::Check
+                Icon::new(if favorite {
+                    IconName::StarFilled
+                } else if current_branch {
+                    IconName::Bookmark
                 } else {
                     icon
                 })
                 .size(IconSize::Small)
-                .color(if current_branch {
+                .color(if current_branch || favorite {
                     Color::Warning
                 } else if selected {
                     Color::Accent
@@ -549,7 +741,7 @@ impl GitLogPanel {
                     .truncate(),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                if let Some((_, graph)) = &this.graph {
+                if let Some(graph) = this.active_graph() {
                     graph.update(cx, |graph, cx| graph.set_log_filter(source.clone(), cx));
                     window.focus(&graph.focus_handle(cx), cx);
                     cx.notify();
@@ -586,79 +778,68 @@ impl GitLogPanel {
             .on_drag(DraggedBranchDivider, |_, _, _, cx| cx.new(|_| gpui::Empty))
     }
 
-    fn render_branches(&self, width: Option<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
-        let expanded = width.is_some();
+    fn render_branches(
+        &self,
+        width: Pixels,
+        expanded: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let colors = cx.theme().colors();
-        let mut header = h_flex().h_8().min_w_0().gap_1().child(
-            IconButton::new("git-log-branches", IconName::GitBranch)
-                .toggle_state(expanded)
-                .tooltip(move |_, cx| {
-                    Tooltip::simple(
-                        if expanded {
-                            ui::t("Hide Branches")
-                        } else {
-                            ui::t("Show Branches")
-                        },
-                        cx,
-                    )
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.show_branches = Some(!expanded);
-                    if expanded {
-                        window.focus(&this.activation_focus_handle(cx), cx);
-                    } else if let Some(search) = &this.branch_search {
-                        window.focus(&search.focus_handle(cx), cx);
-                    }
-                    cx.notify();
-                })),
-        );
+        let header_height = window.rem_size() * 2.25 + px(1.);
+        let mut sidebar = v_flex().h_full().flex_1().min_w_0().overflow_hidden();
         if expanded && let Some(search) = &self.branch_search {
-            let query = search.read(cx).text(cx);
-            header = header.flex_1().child(
-                h_flex()
-                    .h_8()
-                    .flex_1()
-                    .min_w_0()
-                    .px_1p5()
-                    .border_1()
-                    .border_color(colors.border_variant)
-                    .rounded_md()
-                    .bg(colors.toolbar_background)
-                    .child(search.clone())
-                    .when(!query.is_empty(), |field| {
-                        field.child(
-                            IconButton::new("clear-branch-filter", IconName::Close)
-                                .icon_size(IconSize::Small)
-                                .tooltip(Tooltip::text(ui::t("Clear Branch Filter")))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(search) = &this.branch_search {
-                                        search.update(cx, |editor, cx| {
-                                            editor.set_text("", window, cx)
-                                        });
-                                        window.focus(&search.focus_handle(cx), cx);
-                                    }
-                                })),
+            let header = h_flex()
+                .h(header_height)
+                .flex_shrink_0()
+                .px_1()
+                .border_b_1()
+                .border_color(colors.border_variant)
+                .child(
+                    h_flex()
+                        .h(rems(1.75))
+                        .flex_1()
+                        .min_w_0()
+                        .px_1p5()
+                        .gap_1()
+                        .border_1()
+                        .border_color(colors.border_variant)
+                        .rounded_sm()
+                        .bg(colors.toolbar_background)
+                        .child(
+                            Icon::new(IconName::MagnifyingGlass)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
                         )
-                    }),
-            );
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(search.clone()),
+                        )
+                        .when(!search.read(cx).text(cx).is_empty(), |field| {
+                            field.child(
+                                IconButton::new("clear-branch-filter", IconName::Close)
+                                    .icon_size(IconSize::XSmall)
+                                    .aria_label(ui::t("Clear Branch Filter"))
+                                    .tooltip(Tooltip::text(ui::t("Clear Branch Filter")))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Some(search) = &this.branch_search {
+                                            search
+                                                .update(cx, |editor, cx| editor.clear(window, cx));
+                                            window.focus(&search.focus_handle(cx), cx);
+                                        }
+                                    })),
+                            )
+                        }),
+                );
+            sidebar = sidebar.child(header);
         }
-
-        let mut sidebar = v_flex()
-            .h_full()
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(colors.border_variant)
-            .bg(Workspace::agent_surface_background(&self.workspace, cx)
-                .unwrap_or(colors.panel_background))
-            .when_some(width, |sidebar, width| sidebar.w(width).overflow_hidden())
-            .child(
-                h_flex()
-                    .p_1p5()
-                    .border_b_1()
-                    .border_color(colors.border_variant)
-                    .child(header),
-            );
-        if expanded && let Some((repository, graph)) = &self.graph {
+        if expanded
+            && let Some((repository, _)) = &self.graph
+            && let Some(graph) = self.active_graph()
+        {
             let repository = repository.read(cx);
             let count = self.references.rows.len();
             let current = repository
@@ -743,7 +924,17 @@ impl GitLogPanel {
                     .min_h_0(),
                 );
         }
-        sidebar
+        h_flex()
+            .w(width)
+            .h_full()
+            .overflow_hidden()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(colors.border_variant)
+            .bg(Workspace::agent_surface_background(&self.workspace, cx)
+                .unwrap_or(colors.panel_background))
+            .child(self.render_branch_toolbar(expanded, header_height, cx))
+            .when(expanded, |branches| branches.child(sidebar))
     }
 }
 
@@ -752,6 +943,9 @@ impl Render for GitLogPanel {
         let panel = cx.entity();
         div()
             .key_context("GitLogPanel")
+            .when(self.active_tab == GitTab::Timeline, |view| {
+                self.bind_timeline_actions(view, cx)
+            })
             .track_focus(&self.focus_handle)
             .size_full()
             .overflow_hidden()
@@ -769,35 +963,59 @@ impl Render for GitLogPanel {
             .on_drop::<DraggedBranchDivider>(|_, _, _| {})
             .child(container_query(move |size, window, cx| {
                 panel.update(cx, |panel, cx| {
-                    let expanded = panel.show_branches.unwrap_or(size.width >= px(840.));
-                    let mut content = h_flex().size_full();
-                    if let Some((_, graph)) = &panel.graph {
-                        let width = expanded.then(|| {
-                            let desired = panel
-                                .branch_width_ratio
-                                .map_or(window.rem_size() * 13., |ratio| size.width * ratio);
-                            branch_width(size.width, desired)
-                        });
-                        content = content
-                            .relative()
-                            .child(panel.render_branches(width, cx))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(graph.clone()),
-                            )
-                            .when_some(width, |content, width| {
-                                content.child(Self::branch_divider(width, cx))
+                    let mut content = h_flex()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden();
+                    if let Some((repository, _)) = &panel.graph {
+                        let repository = repository.clone();
+                        if let Some(graph) = panel.active_graph() {
+                            let expanded = panel.show_branches.unwrap_or(size.width >= px(840.));
+                            let width = if expanded {
+                                let desired = panel.branch_width_ratio.map_or_else(
+                                    || (size.width * 0.20).clamp(px(230.), px(255.)),
+                                    |ratio| size.width * ratio,
+                                );
+                                branch_width(size.width, desired).round()
+                            } else {
+                                (window.rem_size() * 2.25 + px(1.)).min(size.width)
+                            };
+                            graph.update(cx, |graph, cx| {
+                                graph.set_log_panel_width((size.width - width).max(px(0.)), cx)
                             });
+                            content = content
+                                .child(panel.render_branches(width, expanded, window, cx))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(graph.clone()),
+                                )
+                                .when(expanded, |content| {
+                                    content.child(Self::branch_divider(width, cx))
+                                });
+                        } else if panel.active_tab == GitTab::Timeline {
+                            content = content.child(panel.render_timeline(size.width, cx));
+                        } else if panel.active_tab == GitTab::Console {
+                            content =
+                                content.child(panel.render_console(&repository, size.width, cx));
+                        } else {
+                            content =
+                                content.child(panel.render_worktrees(&repository, size.width, cx));
+                        }
                     } else {
                         content = content.justify_center().child(
                             Label::new(ui::t("No active Git repository")).color(Color::Muted),
                         );
                     }
-                    content
+                    v_flex()
+                        .size_full()
+                        .child(panel.render_title_bar(size.width, window, cx))
+                        .child(content)
                 })
             }))
     }
@@ -842,9 +1060,8 @@ impl Panel for GitLogPanel {
     }
 
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
-        self.graph
-            .as_ref()
-            .map(|(_, graph)| graph.focus_handle(cx))
+        self.active_graph()
+            .map(|graph| graph.focus_handle(cx))
             .unwrap_or_else(|| self.focus_handle.clone())
     }
 
@@ -866,6 +1083,12 @@ impl Panel for GitLogPanel {
         self.active = active;
         if active {
             self.sync_repository(window, cx);
+            if self.active_tab == GitTab::Timeline {
+                self.enter_timeline(window, cx);
+            }
+        } else {
+            self.timeline.cancel();
+            self.console_timer = None;
         }
     }
 }
@@ -956,6 +1179,67 @@ mod tests {
     }
 
     #[test]
+    fn favorites_keep_nested_folders_contiguous_across_search_and_collapse() {
+        let branches = [
+            "refs/heads/alpha",
+            "refs/heads/feature/alpha",
+            "refs/heads/feature/zeta",
+            "refs/remotes/origin/zeta",
+        ]
+        .map(|reference| Branch {
+            ref_name: reference.into(),
+            is_head: false,
+            upstream: None,
+            most_recent_commit: None,
+        });
+        let mut tree = ReferenceTree::default();
+        tree.reset();
+        tree.update_refs(&branches);
+        tree.toggle_favorite("refs/heads/feature/zeta".into());
+        tree.toggle_favorite("refs/remotes/origin/zeta".into());
+        tree.expand_all(true);
+        let keys = |tree: &ReferenceTree| {
+            tree.rows
+                .iter()
+                .map(|row| row.key.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(&tree),
+            [
+                "refs/heads",
+                "refs/heads/feature",
+                "refs/heads/feature/zeta",
+                "refs/heads/feature/alpha",
+                "refs/heads/alpha",
+                "refs/remotes",
+                "refs/remotes/origin",
+                "refs/remotes/origin/zeta"
+            ]
+            .map(SharedString::from)
+        );
+        tree.expand_all(false);
+        assert_eq!(
+            keys(&tree),
+            ["refs/heads", "refs/remotes"].map(SharedString::from)
+        );
+        tree.query = "zeta".into();
+        tree.expand_all(true);
+        assert_eq!(tree.rows.len(), 6);
+        tree.expand_all(false);
+        assert_eq!(tree.rows.len(), 2);
+        assert_eq!(tree.reveal("refs/heads/feature/zeta"), Some(2));
+        assert!(tree.query.is_empty());
+        tree.toggle_favorite("refs/heads/feature/zeta".into());
+        assert_eq!(
+            keys(&tree).get(1).map(SharedString::as_str),
+            Some("refs/heads/alpha")
+        );
+        tree.reset();
+        assert!(tree.favorites.is_empty());
+    }
+
+    #[test]
     fn sidebar_preserves_room_for_the_log() {
         assert_eq!(branch_width(px(1000.), px(-20.)), px(144.));
         assert_eq!(branch_width(px(1000.), px(800.)), px(600.));
@@ -998,6 +1282,7 @@ mod tests {
         for root in roots {
             fs.insert_tree(root, json!({".git": {}, "file.txt": "text"}))
                 .await;
+            fs.set_branch_name(&root.join(".git"), Some("main"));
         }
         let project = Project::test(fs, roots, cx).await;
         cx.run_until_parked();
@@ -1066,10 +1351,83 @@ mod tests {
         cx.run_until_parked();
         assert!((divider(cx).x - end.x).abs() <= px(1.));
 
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = cx.debug_bounds(selector).expect("visible Git control");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        click(cx, "ICON-Star");
+        panel.read_with(&*cx, |panel, cx| {
+            assert!(panel.references.favorites.contains("refs/heads/main"));
+            assert_eq!(graph.read(cx).log_filter(), &LogSource::All);
+        });
+        click(cx, "ICON-ChevronDownUp");
+        panel.read_with(&*cx, |panel, _| {
+            assert!(panel.references.expanded.is_empty());
+        });
+        click(cx, "ICON-Crosshair");
+        panel.read_with(&*cx, |panel, cx| {
+            assert!(panel.references.expanded.contains("refs/heads"));
+            assert_eq!(
+                graph.read(cx).log_filter(),
+                &LogSource::Branch("refs/heads/main".into())
+            );
+        });
+        graph.update(cx, |graph, cx| graph.set_log_filter(LogSource::All, cx));
+        click(cx, "git-timeline-tab");
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_tab, GitTab::Timeline);
+            assert_eq!(
+                panel.git_store.read(cx).active_repository().as_ref(),
+                Some(&first)
+            );
+        });
+        click(cx, "git-console-tab");
+        panel.read_with(&*cx, |panel, _| {
+            assert_eq!(panel.active_tab, GitTab::Console);
+            assert!(panel.active_graph().is_none());
+        });
+        let console = cx.debug_bounds("git-console-tab").expect("console tab");
+        cx.simulate_click(
+            gpui::point(console.right() - px(12.), console.center().y),
+            modifiers,
+        );
+        cx.run_until_parked();
+        panel.read_with(&*cx, |panel, _| {
+            assert!(!panel.show_console);
+            assert_eq!(panel.active_tab, GitTab::Log(0));
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.select_tab(GitTab::Console, window, cx)
+        });
+        panel.read_with(&*cx, |panel, _| assert!(panel.show_console));
+        click(cx, "git-worktrees-tab");
+        panel.read_with(&*cx, |panel, _| {
+            assert_eq!(panel.active_tab, GitTab::Worktrees)
+        });
+        cx.update(|window, cx| open(&workspace.downgrade(), None, window, cx));
+        cx.run_until_parked();
+        panel.read_with(&*cx, |panel, _| {
+            assert_eq!(panel.active_graph(), Some(&graph))
+        });
+        click(cx, "git-log-new-tab");
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.active_tab, GitTab::Log(1));
+            let additional = panel.active_graph().expect("new log");
+            assert_ne!(additional, &graph);
+            additional.update(cx, |graph, cx| {
+                graph.set_log_filter(LogSource::Branch("HEAD".into()), cx)
+            });
+            assert_eq!(graph.read(cx).log_filter(), &LogSource::All);
+        });
         second.update(cx, |repo, cx| repo.set_as_active_repository(cx));
         cx.run_until_parked();
         panel.read_with(&*cx, |panel, _| {
             assert_eq!(panel.graph.as_ref().map(|(repo, _)| repo), Some(&second));
+            assert!(panel.references.favorites.is_empty());
+            assert!(panel.extra_logs.is_empty());
+            assert_eq!(panel.active_tab, GitTab::Log(0));
         });
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.close_panel::<GitLogPanel>(window, cx);
@@ -1077,5 +1435,11 @@ mod tests {
         first.update(cx, |repo, cx| repo.set_as_active_repository(cx));
         cx.run_until_parked();
         panel.read_with(&*cx, |panel, _| assert!(panel.graph.is_none()));
+        cx.update(|window, cx| open(&workspace.downgrade(), None, window, cx));
+        cx.run_until_parked();
+        panel.read_with(&*cx, |panel, _| {
+            assert!(panel.references.favorites.contains("refs/heads/main"));
+            assert_ne!(panel.active_graph(), Some(&graph));
+        });
     }
 }

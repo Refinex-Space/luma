@@ -1,46 +1,53 @@
 use crate::{
-    git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings, git_status_icon,
-    staged_diff::StagedDiffHunkRenderer, unstaged_diff::UnstagedDiffHunkRenderer,
+    diff_header::{self, NextDiffFile, OpenDiffSource, PreviousDiffFile},
+    git_panel::GitStatusEntry,
+    git_panel_settings::GitPanelSettings,
+    staged_diff::StagedDiffHunkRenderer,
+    unstaged_diff::UnstagedDiffHunkRenderer,
 };
 use anyhow::{Context as _, Result};
-use buffer_diff::DiffHunkSecondaryStatus;
+use buffer_diff::{BufferDiff, BufferDiffEvent, DiffHunkSecondaryStatus, WhitespacePolicy};
 use editor::{
-    DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
-    EditorSettings, SplittableEditor, ToggleSplitDiff,
+    DefaultDiffHunkRenderer, DiffHunkRenderer, Direction, Editor, EditorEvent, EditorSettings,
+    HiddenDiffHunkRenderer, SelectionEffects, SplittableEditor, ToggleSplitDiff,
     actions::{GoToHunk, GoToPreviousHunk},
     file_status_label_color,
+    scroll::Autoscroll,
 };
 use git::{
-    Commit, Restore, StageAndNext, StageFile, ToggleStaged, UnstageAndNext, UnstageFile,
-    repository::RepoPath, status::StageStatus,
+    Commit, Restore, StageAndNext, ToggleStaged, UnstageAndNext,
+    repository::RepoPath,
+    status::{FileStatus, StatusCode},
 };
 use gpui::{
-    Action, App, AppContext as _, AsyncApp, Context, Empty, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
+    Action, App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
-use language::{Anchor, Buffer, HighlightedText, OffsetRangeExt as _, Point};
+use language::{
+    Anchor, Buffer, BufferEvent, Capability, HighlightedText, OffsetRangeExt as _, Point,
+};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
 use project::{
     Project, ProjectPath,
     git_store::{
-        Repository, RepositoryId,
+        Repository, RepositoryEvent, RepositoryId,
         diff_buffer_list::{DiffBase, LoadedDiffBuffer},
     },
 };
 use settings::{Settings, SettingsStore, StatusStyle};
 use std::{
     any::{Any, TypeId},
+    cell::OnceCell,
     ops::Range,
     sync::Arc,
 };
-use ui::{ContextMenu, DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, ContextMenuEntry, Divider, PopoverMenu, Tooltip, prelude::*};
 use util::{
     ResultExt as _,
     paths::{PathExt as _, PathStyle},
 };
 use workspace::{
-    Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
-    Workspace,
+    Item, ItemHandle, ItemNavHistory, ToolbarItemLocation, Workspace,
     item::{ItemEvent, SaveOptions},
     notifications::{NotifyResultExt, NotifyTaskExt},
     searchable::SearchableItemHandle,
@@ -56,15 +63,37 @@ struct LoadDiffTask {
     _task: Task<()>,
 }
 
+#[derive(Default)]
+struct FileNavigation {
+    previous: Option<GitStatusEntry>,
+    next: Option<GitStatusEntry>,
+    index: usize,
+    count: usize,
+}
+
+#[derive(Default)]
+struct WhitespaceComparison {
+    policy: WhitespacePolicy,
+    preview: Option<(Entity<Buffer>, Entity<BufferDiff>)>,
+    pending: Option<Task<()>>,
+    generation: u64,
+    subscriptions: Vec<Subscription>,
+}
+
 pub struct SoloDiffView {
     repository: Entity<Repository>,
     repository_id: RepositoryId,
     repo_path: RepoPath,
     diff_base: DiffBase,
     loaded_diff_buffer: LoadedDiffBuffer,
+    whitespace: WhitespaceComparison,
     editor: Entity<SplittableEditor>,
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
+    editing_locked: bool,
+    binary: bool,
+    navigation: OnceCell<FileNavigation>,
+    navigation_task: Option<Task<()>>,
     load_diff_base_task: Option<LoadDiffTask>,
     _settings_subscription: Subscription,
 }
@@ -75,6 +104,34 @@ impl SoloDiffView {
         repository: Entity<Repository>,
         diff_base: DiffBase,
         workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        Self::open(
+            entry, repository, diff_base, workspace, false, None, window, cx,
+        )
+    }
+
+    pub(crate) fn open_preview(
+        entry: GitStatusEntry,
+        repository: Entity<Repository>,
+        diff_base: DiffBase,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        Self::open(
+            entry, repository, diff_base, workspace, true, None, window, cx,
+        )
+    }
+
+    fn open(
+        entry: GitStatusEntry,
+        repository: Entity<Repository>,
+        diff_base: DiffBase,
+        workspace: WeakEntity<Workspace>,
+        preview: bool,
+        whitespace: Option<WhitespacePolicy>,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Entity<Self>>> {
@@ -91,6 +148,11 @@ impl SoloDiffView {
         );
 
         if let Some(existing) = existing {
+            if let Some(policy) = whitespace {
+                existing.update(cx, |view, cx| {
+                    view.set_whitespace_policy(policy, window, cx)
+                });
+            }
             workspace.update(cx, |workspace, cx| {
                 workspace.activate_item(&existing, true, true, window, cx);
             });
@@ -110,15 +172,68 @@ impl SoloDiffView {
         let project = workspace.read(cx).project().clone();
         let repo_path = entry.repo_path;
         window.spawn(cx, async move |cx| {
-            let buffer = project
-                .update(cx, |project, cx| {
-                    project.open_buffer(project_path.clone(), cx)
-                })
-                .await?;
-            let loaded_diff_buffer =
-                Self::buffer_diff_for_diff_base(&project, buffer, &diff_base, cx).await?;
+            let loaded = async {
+                let buffer = project
+                    .update(cx, |project, cx| {
+                        project.open_buffer(project_path.clone(), cx)
+                    })
+                    .await?;
+                Self::buffer_diff_for_diff_base(&project, buffer, &diff_base, cx).await
+            }
+            .await;
 
             workspace.update_in(cx, |workspace, window, cx| {
+                anyhow::ensure!(
+                    Self::owns_path(&repository, &repo_path, &project_path, cx),
+                    ui::t("Repository closed")
+                );
+                if let Some(existing) =
+                    Self::find_existing(workspace, &repository, &repo_path, &diff_base, cx)
+                {
+                    if let Some(policy) = whitespace {
+                        existing.update(cx, |view, cx| {
+                            view.set_whitespace_policy(policy, window, cx)
+                        });
+                    }
+                    workspace.activate_item(&existing, true, true, window, cx);
+                    return Ok(existing);
+                }
+                let (loaded_diff_buffer, binary) = match loaded {
+                    Ok(buffer) => (buffer, false),
+                    Err(error)
+                        if error.chain().any(|cause| {
+                            let message = cause.to_string();
+                            message.contains("Binary files are not supported")
+                                || message.contains("Binary files cannot be decoded into text")
+                        }) =>
+                    {
+                        // Both the worktree and the selected Git revision can be binary.
+                        // Keep navigation available without creating an editable file.
+                        let placeholder = cx.new(|cx| {
+                            let mut buffer = Buffer::local("", cx);
+                            buffer.set_capability(language::Capability::ReadOnly, cx);
+                            buffer
+                        });
+                        let diff = cx.new(|cx| {
+                            buffer_diff::BufferDiff::new_unchanged(
+                                &placeholder.read(cx).text_snapshot(),
+                                None,
+                                None,
+                                cx,
+                            )
+                        });
+                        (
+                            LoadedDiffBuffer {
+                                main_buffer: placeholder.clone(),
+                                display_buffer: placeholder,
+                                diff,
+                                conflict_set: None,
+                            },
+                            true,
+                        )
+                    }
+                    Err(error) => return Err(error),
+                };
                 let workspace_handle = cx.entity();
                 let view = cx.new(|cx| {
                     Self::new(
@@ -127,16 +242,35 @@ impl SoloDiffView {
                         repo_path,
                         diff_base,
                         loaded_diff_buffer,
+                        binary,
                         workspace_handle,
                         window,
                         cx,
                     )
                 });
 
-                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+                // Activating the next tab deactivates the current one and cancels
+                // its pending navigation task. Configure the new view first.
+                if let Some(policy) = whitespace {
+                    view.update(cx, |view, cx| {
+                        view.set_whitespace_policy(policy, window, cx)
+                    });
+                }
+                let index =
+                    if preview && workspace::item::PreviewTabsSettings::get_global(cx).enabled {
+                        workspace.active_pane().update(cx, |pane, cx| {
+                            if pane.preview_item().is_some_and(|item| item.is_dirty(cx)) {
+                                return None;
+                            }
+                            pane.replace_preview_item_id(view.entity_id(), window, cx)
+                        })
+                    } else {
+                        None
+                    };
+                workspace.add_item_to_active_pane(Box::new(view.clone()), index, true, window, cx);
 
-                view
-            })
+                Ok(view)
+            })?
         })
     }
 
@@ -194,6 +328,7 @@ impl SoloDiffView {
         repo_path: RepoPath,
         diff_base: DiffBase,
         loaded_diff_buffer: LoadedDiffBuffer,
+        binary: bool,
         workspace: Entity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -209,7 +344,7 @@ impl SoloDiffView {
                 cx,
             )
         });
-        let is_read_only = diff_base == DiffBase::Staged;
+        let is_read_only = binary || diff_base == DiffBase::Staged;
         let renderer = Self::diff_hunk_renderer_for_diff_base(&diff_base);
         let editor = cx.new(|cx| {
             let editor = SplittableEditor::new(
@@ -219,7 +354,8 @@ impl SoloDiffView {
                 workspace.clone(),
                 window,
                 cx,
-            );
+            )
+            .with_git_comparison();
             editor.set_diff_hunk_renderer(Some(renderer), cx);
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_read_only(is_read_only);
@@ -241,6 +377,8 @@ impl SoloDiffView {
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
+                this.navigation.take();
+                cx.notify();
                 let diff_view_style = EditorSettings::get_global(cx).diff_view_style;
                 if diff_view_style != previous_diff_view_style {
                     this.editor.update(cx, |editor, cx| {
@@ -253,15 +391,42 @@ impl SoloDiffView {
                 }
             });
 
+        cx.subscribe(&repository, |view, _, event, cx| {
+            if matches!(
+                event,
+                RepositoryEvent::StatusesChanged | RepositoryEvent::HeadChanged
+            ) {
+                view.navigation.take();
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&editor, |_, _, event: &EditorEvent, cx| {
+            cx.emit(event.clone());
+            if matches!(
+                event,
+                EditorEvent::SelectionsChanged { .. } | EditorEvent::BufferEdited
+            ) {
+                cx.notify();
+            }
+        })
+        .detach();
+
         Self {
             repository,
             repository_id,
             repo_path,
             diff_base,
             loaded_diff_buffer,
+            whitespace: WhitespaceComparison::default(),
             editor,
             workspace: workspace.downgrade(),
             showing_full_file,
+            editing_locked: false,
+            binary,
+            navigation: OnceCell::new(),
+            navigation_task: None,
             load_diff_base_task: None,
             _settings_subscription: settings_subscription,
         }
@@ -296,14 +461,13 @@ impl SoloDiffView {
         showing_full_file: bool,
         cx: &App,
     ) -> (Vec<Range<Point>>, u32) {
-        if showing_full_file {
-            (vec![Point::zero()..buffer.read(cx).max_point()], 0)
-        } else {
-            (
-                Self::hunk_ranges(buffer, diff, cx),
-                excerpt_context_lines(cx),
-            )
+        if !showing_full_file {
+            let ranges = Self::hunk_ranges(buffer, diff, cx);
+            if !ranges.is_empty() {
+                return (ranges, excerpt_context_lines(cx));
+            }
         }
+        (vec![Point::zero()..buffer.read(cx).max_point()], 0)
     }
 
     fn hunk_ranges(
@@ -323,22 +487,193 @@ impl SoloDiffView {
             .collect()
     }
 
-    fn set_showing_full_file(&mut self, showing_full_file: bool, cx: &mut Context<Self>) {
-        if self.showing_full_file == showing_full_file {
+    fn displayed_comparison(&self) -> (Entity<Buffer>, Entity<BufferDiff>) {
+        self.whitespace.preview.clone().unwrap_or_else(|| {
+            (
+                self.loaded_diff_buffer.display_buffer.clone(),
+                self.loaded_diff_buffer.diff.clone(),
+            )
+        })
+    }
+
+    fn set_whitespace_policy(
+        &mut self,
+        policy: WhitespacePolicy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.binary || self.whitespace.policy == policy {
+            return;
+        }
+        self.whitespace.policy = policy;
+        self.observe_comparison_source(window, cx);
+        self.refresh_comparison(window, cx);
+    }
+
+    fn observe_comparison_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.whitespace.subscriptions.clear();
+        if self.whitespace.policy == WhitespacePolicy::Exact {
+            return;
+        }
+        // A preview lives outside the project's diff store. Follow both the current
+        // buffer (including unsaved edits) and changes to its HEAD/index base.
+        self.whitespace.subscriptions.push(cx.subscribe_in(
+            &self.loaded_diff_buffer.display_buffer,
+            window,
+            |view, _, event: &BufferEvent, window, cx| match event {
+                BufferEvent::Edited { .. }
+                | BufferEvent::Reloaded
+                | BufferEvent::LanguageChanged(_) => {
+                    view.refresh_comparison(window, cx);
+                }
+                BufferEvent::DirtyChanged => {
+                    cx.emit(EditorEvent::DirtyChanged);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        self.whitespace.subscriptions.push(cx.subscribe_in(
+            &self.loaded_diff_buffer.diff,
+            window,
+            |view, _, event: &BufferDiffEvent, window, cx| {
+                if matches!(event, BufferDiffEvent::BaseTextChanged) {
+                    view.refresh_comparison(window, cx);
+                }
+            },
+        ));
+    }
+
+    fn refresh_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.whitespace.generation += 1;
+        self.whitespace.pending = None;
+        self.whitespace.preview = None;
+        let generation = self.whitespace.generation;
+        let policy = self.whitespace.policy;
+        let read_only = self.editing_locked
+            || self.diff_base == DiffBase::Staged
+            || policy != WhitespacePolicy::Exact;
+        self.editor.update(cx, |split, cx| {
+            let primary = split.rhs_editor().read(cx);
+            let path = primary
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .buffers_with_paths()
+                .next()
+                .map(|(_, key)| key.clone());
+            if let Some(path) = path {
+                split.remove_excerpts_for_path(path, cx);
+            }
+            let renderer = if policy == WhitespacePolicy::Exact {
+                Self::diff_hunk_renderer_for_diff_base(&self.diff_base)
+            } else {
+                Arc::new(HiddenDiffHunkRenderer)
+            };
+            split.set_diff_hunk_renderer(Some(renderer), cx);
+            split.rhs_editor().update(cx, |editor, cx| {
+                editor.set_read_only(read_only);
+                cx.notify();
+            });
+        });
+
+        if policy == WhitespacePolicy::Exact {
+            self.install_comparison(window, cx);
             return;
         }
 
-        let display_buffer = self.loaded_diff_buffer.display_buffer.clone();
-        let diff = self.loaded_diff_buffer.diff.clone();
+        // Neither side has a project file or a stage/restore handler. Even a stale
+        // keyboard or gutter action cannot treat normalized hunks as Git edits.
+        let source = self.loaded_diff_buffer.display_buffer.read(cx);
+        let text = source.as_rope().clone();
+        let line_ending = source.line_ending();
+        let language = source.language().cloned();
+        let registry = source.language_registry();
+        let buffer = cx.new(|cx| {
+            let mut buffer = Buffer::local_normalized(text, line_ending, cx);
+            buffer.set_capability(Capability::ReadOnly, cx);
+            if let Some(registry) = registry {
+                buffer.set_language_registry(registry);
+            }
+            buffer.set_language_async(language, cx);
+            buffer
+        });
+        let source_diff = self.loaded_diff_buffer.diff.read(cx).snapshot(cx);
+        let base = source_diff
+            .base_text_exists()
+            .then(|| source_diff.base_text().as_rope().clone());
+        let diff = BufferDiff::new_read_only_comparison(&buffer, base, policy, cx);
+        self.whitespace.pending = Some(cx.spawn_in(window, async move |view, cx| {
+            let diff = diff.await;
+            view.update_in(cx, |view, window, cx| {
+                if generation != view.whitespace.generation {
+                    return;
+                }
+                view.whitespace.pending = None;
+                view.whitespace.preview = Some((buffer, diff));
+                view.install_comparison(window, cx);
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn install_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (buffer, diff) = self.displayed_comparison();
+        let (ranges, lines) = Self::excerpt_ranges(&buffer, &diff, self.showing_full_file, cx);
+        self.editor.update(cx, |split, cx| {
+            split.update_excerpts_for_path(
+                PathKey::for_buffer(&buffer, cx),
+                buffer,
+                ranges,
+                lines,
+                diff,
+                cx,
+            );
+            split.rhs_editor().update(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let first = snapshot
+                    .diff_hunks()
+                    .next()
+                    .map(|hunk| Point::new(hunk.row_range.start.0, 0))
+                    .unwrap_or_else(Point::zero);
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::center()).nav_history(false),
+                    window,
+                    cx,
+                    |selections| selections.select_ranges([first..first]),
+                );
+            });
+        });
+        cx.notify();
+    }
+
+    fn set_showing_full_file(
+        &mut self,
+        showing_full_file: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.showing_full_file == showing_full_file || self.whitespace.pending.is_some() {
+            return;
+        }
+
+        let (display_buffer, diff) = self.displayed_comparison();
         let (ranges, context_line_count) =
             Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, cx);
 
         self.editor.update(cx, |editor, cx| {
+            let primary = editor.rhs_editor().read(cx);
+            let cursor = primary.selections.newest_anchor().head();
+            let snapshot = primary.buffer().read(cx).snapshot(cx);
+            let point = snapshot
+                .anchor_to_buffer_anchor(cursor)
+                .map(|(anchor, buffer)| language::ToPoint::to_point(&anchor, buffer));
             let path = PathKey::for_buffer(&display_buffer, cx);
             editor.remove_excerpts_for_path(path.clone(), cx);
             editor.update_excerpts_for_path(
                 path,
-                display_buffer,
+                display_buffer.clone(),
                 ranges,
                 context_line_count,
                 diff,
@@ -346,6 +681,20 @@ impl SoloDiffView {
             );
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
+                if let Some(point) = point
+                    && let Some(anchor) =
+                        editor
+                            .buffer()
+                            .read(cx)
+                            .buffer_point_to_anchor(&display_buffer, point, cx)
+                {
+                    editor.change_selections(
+                        SelectionEffects::scroll(Autoscroll::center()),
+                        window,
+                        cx,
+                        |selections| selections.select_ranges([anchor..anchor]),
+                    );
+                }
             });
         });
 
@@ -387,11 +736,222 @@ impl SoloDiffView {
         })
     }
 
+    fn owns_path(
+        repository: &Entity<Repository>,
+        path: &RepoPath,
+        project_path: &ProjectPath,
+        cx: &App,
+    ) -> bool {
+        repository
+            .read(cx)
+            .git_store()
+            .and_then(|store| {
+                store
+                    .read(cx)
+                    .repository_and_path_for_project_path(project_path, cx)
+            })
+            .is_some_and(|(owner, mapped)| owner == *repository && mapped == *path)
+    }
+
+    fn file_navigation(&self, cx: &App) -> &FileNavigation {
+        self.navigation.get_or_init(|| {
+            let repo = self.repository.read(cx);
+            // Keep the current file as an anchor after staging its last hunk.
+            // The next action must still move to the next path in the same comparison.
+            let mut navigation = FileNavigation {
+                count: 1,
+                ..Default::default()
+            };
+            let key_for = |path: &RepoPath, status| {
+                crate::diff_multibuffer::project_diff_path_key(repo, path, status, cx)
+            };
+            let current = key_for(
+                &self.repo_path,
+                repo.status_for_path(&self.repo_path)
+                    .map(|entry| entry.status)
+                    .unwrap_or(FileStatus::Ignored),
+            );
+            let mut previous_key = None;
+            let mut next_key = None;
+            for entry in repo.cached_status() {
+                if entry.repo_path == self.repo_path || !entry.status.has_changes() {
+                    continue;
+                }
+                let staging = entry.status.staging();
+                if !match self.diff_base {
+                    DiffBase::Head => true,
+                    DiffBase::Staged => staging.has_staged(),
+                    DiffBase::Index => staging.has_unstaged(),
+                    DiffBase::Merge { .. } => false,
+                } {
+                    continue;
+                }
+                let Some(path) = repo.repo_path_to_project_path(&entry.repo_path, cx) else {
+                    continue;
+                };
+                if !Self::owns_path(&self.repository, &entry.repo_path, &path, cx) {
+                    continue;
+                }
+                navigation.count += 1;
+                let key = key_for(&entry.repo_path, entry.status);
+                let slot = if key < current {
+                    navigation.index += 1;
+                    if previous_key
+                        .as_ref()
+                        .is_some_and(|previous| previous >= &key)
+                    {
+                        continue;
+                    }
+                    previous_key = Some(key);
+                    &mut navigation.previous
+                } else {
+                    if next_key.as_ref().is_some_and(|next| next <= &key) {
+                        continue;
+                    }
+                    next_key = Some(key);
+                    &mut navigation.next
+                };
+                *slot = Some(GitStatusEntry {
+                    repo_path: entry.repo_path,
+                    status: entry.status,
+                    staging,
+                    diff_stat: entry.diff_stat,
+                });
+            }
+            navigation
+        })
+    }
+
+    fn navigate_file(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.load_diff_base_task.is_some() {
+            return;
+        }
+        let navigation = self.file_navigation(cx);
+        let entry = match direction {
+            Direction::Prev => navigation.previous.clone(),
+            Direction::Next => navigation.next.clone(),
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        let repository = self.repository.clone();
+        let base = self.diff_base.clone();
+        let whitespace = self.whitespace.policy;
+        let workspace = self.workspace.clone();
+        self.navigation_task = Some(cx.spawn_in(window, async move |view, cx| {
+            // Opening a diff searches the pane for existing views, including this one.
+            // Wait until the action has released the current view before doing so.
+            let result = async {
+                let open = cx.update(|window, cx| {
+                    let workspace = workspace.upgrade()?;
+                    if workspace.read(cx).active_item(cx)?.item_id() != view.entity_id() {
+                        return None;
+                    }
+                    let preview = workspace
+                        .read(cx)
+                        .active_pane()
+                        .read(cx)
+                        .is_active_preview_item(view.entity_id());
+                    Some(Self::open(
+                        entry,
+                        repository,
+                        base,
+                        workspace.downgrade(),
+                        preview,
+                        Some(whitespace),
+                        window,
+                        cx,
+                    ))
+                })?;
+                if let Some(open) = open {
+                    open.await?;
+                }
+                anyhow::Ok(())
+            }
+            .await;
+            result.notify_workspace_async_err(workspace, cx);
+        }));
+    }
+
+    fn source_path(&self, cx: &App) -> Option<ProjectPath> {
+        let main = &self.loaded_diff_buffer.main_buffer;
+        if !main.read(cx).file()?.disk_state().exists() {
+            return None;
+        }
+        let path = Self::buffer_project_path(main, cx)?;
+        Self::owns_path(&self.repository, &self.repo_path, &path, cx).then_some(path)
+    }
+
+    fn jump_to_source(&mut self, _: &OpenDiffSource, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.source_path(cx) else {
+            return;
+        };
+        let editor = self.editor.read(cx).rhs_editor().read(cx);
+        let cursor = editor.selections.newest_anchor().head();
+        let point = editor
+            .buffer()
+            .read(cx)
+            .point_to_buffer_point(cursor, cx)
+            .map(|(_, point)| point);
+        let workspace = self.workspace.clone();
+        self.navigation_task.take();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = async {
+                let open = workspace.update_in(cx, |workspace, window, cx| {
+                    let view = view.upgrade()?;
+                    if view.read(cx).source_path(cx).as_ref() != Some(&path) {
+                        return None;
+                    }
+                    Some(workspace.open_path(path, None, true, window, cx))
+                })?;
+                let Some(open) = open else {
+                    return Ok(());
+                };
+                let item = open.await?;
+                if let Some(point) = point
+                    && let Some(editor) = item.downcast::<Editor>()
+                {
+                    editor.update_in(cx, |editor, window, cx| {
+                        let point = editor
+                            .buffer()
+                            .read(cx)
+                            .snapshot(cx)
+                            .clip_point(point, editor::Bias::Left);
+                        editor.change_selections(
+                            SelectionEffects::scroll(Autoscroll::focused()),
+                            window,
+                            cx,
+                            |selections| {
+                                selections.select_ranges([point..point]);
+                            },
+                        );
+                    })?;
+                }
+                anyhow::Ok(())
+            }
+            .await;
+            result.notify_workspace_async_err(workspace, cx);
+        })
+        .detach();
+    }
+
+    fn can_write(&self, cx: &App) -> bool {
+        self.whitespace.policy == WhitespacePolicy::Exact
+            && !self.binary
+            && !self.loaded_diff_buffer.main_buffer.read(cx).read_only()
+            && self
+                .editor
+                .read(cx)
+                .rhs_editor()
+                .read(cx)
+                .project()
+                .is_some_and(|project| !project.read(cx).is_read_only(cx))
+    }
+
     fn button_states(&self, cx: &App) -> SoloDiffButtonStates {
         let editor = self.editor.read(cx).rhs_editor().read(cx);
         let multibuffer = editor.buffer().read(cx);
         let snapshot = multibuffer.snapshot(cx);
-        let prev_next = snapshot.diff_hunks().next().is_some();
         let mut selection = true;
 
         let mut ranges = editor
@@ -444,27 +1004,24 @@ impl SoloDiffView {
             .repository
             .read(cx)
             .status_for_path(&self.repo_path)
-            .map(|entry| entry.status.staging())
-            .unwrap_or(StageStatus::Unstaged);
+            .map(|entry| entry.status.staging());
+        let has_unstaged = stage_status.is_some_and(|status| status.has_unstaged());
+        let has_staged = stage_status.is_some_and(|status| status.has_staged());
         let (show_stage_file, file_action_enabled) = match self.diff_base {
-            DiffBase::Index => (true, stage_status.has_unstaged()),
-            DiffBase::Staged => (false, stage_status.has_staged()),
-            DiffBase::Head | DiffBase::Merge { .. } => {
-                let has_unstaged = stage_status.has_unstaged();
-
-                (has_unstaged, has_unstaged || stage_status.has_staged())
-            }
+            DiffBase::Index => (true, has_unstaged),
+            DiffBase::Staged => (false, has_staged),
+            DiffBase::Head | DiffBase::Merge { .. } => (has_unstaged, has_unstaged || has_staged),
         };
 
+        let can_write = self.can_write(cx);
         SoloDiffButtonStates {
-            stage,
-            unstage,
+            stage: can_write && stage,
+            unstage: can_write && unstage,
             // The staged view is read-only, so restoring its hunks is a no-op.
-            restore: (stage || unstage) && self.diff_base != DiffBase::Staged,
-            prev_next,
+            restore: can_write && (stage || unstage) && self.diff_base != DiffBase::Staged,
             selection,
             show_stage_file,
-            file_action_enabled,
+            file_action_enabled: can_write && file_action_enabled,
         }
     }
 
@@ -477,6 +1034,9 @@ impl SoloDiffView {
     }
 
     fn change_file_stage(&self, stage: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_write(cx) {
+            return;
+        }
         let repository = self.repository.clone();
         let repo_path = self.repo_path.clone();
         let workspace = self.workspace.clone();
@@ -525,44 +1085,11 @@ impl SoloDiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let previous_path = PathKey::for_buffer(&self.loaded_diff_buffer.display_buffer, cx);
-        let display_buffer = loaded_diff_buffer.display_buffer.clone();
-        let diff = loaded_diff_buffer.diff.clone();
-        let (ranges, context_line_count) =
-            Self::excerpt_ranges(&display_buffer, &diff, self.showing_full_file, cx);
-        let renderer = Self::diff_hunk_renderer_for_diff_base(&diff_base);
-        let is_read_only = diff_base == DiffBase::Staged;
-
-        self.editor.update(cx, |editor, cx| {
-            editor.remove_excerpts_for_path(previous_path, cx);
-            editor.update_excerpts_for_path(
-                PathKey::for_buffer(&display_buffer, cx),
-                display_buffer,
-                ranges,
-                context_line_count,
-                diff,
-                cx,
-            );
-            editor.set_diff_hunk_renderer(Some(renderer), cx);
-            editor.rhs_editor().update(cx, |editor, cx| {
-                let snapshot = editor.snapshot(window, cx);
-
-                editor.set_read_only(is_read_only);
-                editor.go_to_hunk_before_or_after_position(
-                    &snapshot,
-                    Point::new(0, 0),
-                    Direction::Next,
-                    true,
-                    window,
-                    cx,
-                );
-            })
-        });
-
         self.diff_base = diff_base;
         self.loaded_diff_buffer = loaded_diff_buffer;
-
-        cx.notify();
+        self.navigation.take();
+        self.observe_comparison_source(window, cx);
+        self.refresh_comparison(window, cx);
     }
 
     /// Loads the diff for the given [`DiffBase`] and, once ready, applies it to
@@ -618,6 +1145,10 @@ impl SoloDiffView {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if solo_diff_view.read(cx).binary {
+            return;
+        }
+        solo_diff_view.update(cx, |view, _| view.navigation_task.take());
         // If the provided `DiffBase` is already the one being loaded, do
         // nothing, to avoid dropping the existing task and doing duplicate
         // work.
@@ -641,6 +1172,7 @@ impl SoloDiffView {
 
         let repository = view.repository.clone();
         let repo_path = view.repo_path.clone();
+        let whitespace = view.whitespace.policy;
         let workspace = view.workspace.clone();
         let Some(workspace) = workspace.upgrade() else {
             return;
@@ -648,6 +1180,9 @@ impl SoloDiffView {
 
         match Self::find_existing(workspace.read(cx), &repository, &repo_path, &diff_base, cx) {
             Some(existing) => {
+                existing.update(cx, |target, cx| {
+                    target.set_whitespace_policy(whitespace, window, cx)
+                });
                 workspace.update(cx, |workspace, cx| {
                     workspace.activate_item(&existing, true, true, window, cx)
                 });
@@ -728,6 +1263,7 @@ impl Item for SoloDiffView {
     }
 
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigation_task.take();
         self.editor.deactivated(window, cx);
     }
 
@@ -755,7 +1291,12 @@ impl Item for SoloDiffView {
         cx: &App,
         f: &mut dyn FnMut(gpui::EntityId, &dyn project::ProjectItem),
     ) {
-        self.editor.for_each_project_item(cx, f)
+        if self.whitespace.policy != WhitespacePolicy::Exact {
+            let source = &self.loaded_diff_buffer.display_buffer;
+            f(source.entity_id(), source.read(cx));
+        } else {
+            self.editor.for_each_project_item(cx, f);
+        }
     }
 
     fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {
@@ -794,7 +1335,7 @@ impl Item for SoloDiffView {
     }
 
     fn breadcrumb_location(&self, _: &App) -> ToolbarItemLocation {
-        ToolbarItemLocation::PrimaryLeft
+        ToolbarItemLocation::Hidden
     }
 
     fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<gpui::Font>)> {
@@ -844,8 +1385,43 @@ impl Item for SoloDiffView {
         });
     }
 
+    fn is_dirty(&self, cx: &App) -> bool {
+        if self.whitespace.policy != WhitespacePolicy::Exact {
+            self.loaded_diff_buffer.display_buffer.read(cx).is_dirty()
+        } else {
+            self.editor.read(cx).is_dirty(cx)
+        }
+    }
+
+    fn has_conflict(&self, cx: &App) -> bool {
+        if self.whitespace.policy != WhitespacePolicy::Exact {
+            self.loaded_diff_buffer
+                .display_buffer
+                .read(cx)
+                .has_conflict()
+        } else {
+            self.editor.read(cx).has_conflict(cx)
+        }
+    }
+
+    fn capability(&self, cx: &App) -> Capability {
+        if self.whitespace.policy != WhitespacePolicy::Exact {
+            Capability::ReadOnly
+        } else {
+            self.editor.read(cx).capability(cx)
+        }
+    }
+
     fn can_save(&self, cx: &App) -> bool {
-        self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
+        if self.whitespace.policy != WhitespacePolicy::Exact {
+            // Keep the close-with-unsaved-changes prompt for the source editor.
+            self.diff_base != DiffBase::Staged
+                && !self.editing_locked
+                && self.is_dirty(cx)
+                && !self.loaded_diff_buffer.main_buffer.read(cx).read_only()
+        } else {
+            self.editor.read(cx).can_save(cx)
+        }
     }
 
     fn save(
@@ -855,162 +1431,105 @@ impl Item for SoloDiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if self.whitespace.policy != WhitespacePolicy::Exact {
+            if options.autosave || !self.can_save(cx) || project.read(cx).is_read_only(cx) {
+                return Task::ready(Ok(()));
+            }
+            // Only a close/save decision may save the source, never the comparison copy.
+            self.set_whitespace_policy(WhitespacePolicy::Exact, window, cx);
+        }
         self.editor.save(options, project, window, cx)
     }
 }
 
 impl Render for SoloDiffView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.editor.clone()
-    }
-}
-
-pub struct SoloDiffStyleToolbar {
-    solo_diff: Option<WeakEntity<SoloDiffView>>,
-}
-
-pub struct SoloDiffGitToolbar {
-    solo_diff: Option<WeakEntity<SoloDiffView>>,
-}
-
-impl SoloDiffStyleToolbar {
-    pub fn new(_: &mut Context<Self>) -> Self {
-        Self { solo_diff: None }
-    }
-
-    fn solo_diff(&self) -> Option<Entity<SoloDiffView>> {
-        self.solo_diff.as_ref()?.upgrade()
-    }
-
-    fn toggle_showing_full_file(&mut self, cx: &mut Context<Self>) {
-        if let Some(solo_diff) = self.solo_diff() {
-            solo_diff.update(cx, |solo_diff, cx| {
-                solo_diff.set_showing_full_file(!solo_diff.showing_full_file, cx);
-            });
-        }
-    }
-}
-
-impl EventEmitter<ToolbarItemEvent> for SoloDiffStyleToolbar {}
-
-impl ToolbarItemView for SoloDiffStyleToolbar {
-    fn set_active_pane_item(
-        &mut self,
-        active_pane_item: Option<&dyn ItemHandle>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> ToolbarItemLocation {
-        self.solo_diff = active_pane_item
-            .and_then(|item| item.act_as::<SoloDiffView>(cx))
-            .map(|entity| entity.downgrade());
-        if self.solo_diff.is_some() {
-            ToolbarItemLocation::PrimaryLeft
-        } else {
-            ToolbarItemLocation::Hidden
-        }
-    }
-}
-
-impl Render for SoloDiffStyleToolbar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(solo_diff) = self.solo_diff() else {
-            return Empty.into_any_element();
-        };
-
-        let (editor_entity, showing_full_file, status) = {
-            let solo_diff = solo_diff.read(cx);
-            (
-                solo_diff.editor.clone(),
-                solo_diff.showing_full_file,
-                solo_diff
-                    .repository
-                    .read(cx)
-                    .status_for_path(&solo_diff.repo_path)
-                    .map(|entry| entry.status),
-            )
-        };
-
-        let show_status_icon =
-            GitPanelSettings::get_global(cx).status_style != StatusStyle::LabelColor;
-
-        let (expand_icon, expand_tooltip) = if showing_full_file {
-            (IconName::ChevronDownUp, ui::t("Show Changes Only"))
+        let status = self.repository.read(cx).status_for_path(&self.repo_path);
+        let deleted = status.is_some_and(|entry| match (&self.diff_base, entry.status) {
+            (DiffBase::Staged, FileStatus::Tracked(status)) => {
+                status.index_status == StatusCode::Deleted
+            }
+            (_, status) => status.is_deleted(),
+        });
+        let message = if self.binary {
+            Some(ui::t("(binary file not shown)"))
+        } else if deleted {
+            Some(ui::t("Deleted"))
+        } else if self.whitespace.pending.is_some() {
+            Some(ui::t("Loading changes…"))
+        } else if self
+            .displayed_comparison()
+            .1
+            .read(cx)
+            .snapshot(cx)
+            .is_empty()
+        {
+            Some(ui::t("No text differences"))
         } else {
-            (IconName::ChevronUpDown, ui::t("Show Full File"))
+            None
         };
-
-        h_flex()
-            .pl_0p5()
-            .gap_1()
+        v_flex()
+            .size_full()
+            .key_context("SoloGitDiff")
+            .when(self.whitespace.policy != WhitespacePolicy::Exact, |view| {
+                view.capture_action(|_: &ToggleStaged, _, cx| cx.stop_propagation())
+                    .capture_action(|_: &StageAndNext, _, cx| cx.stop_propagation())
+                    .capture_action(|_: &UnstageAndNext, _, cx| cx.stop_propagation())
+                    .capture_action(|_: &Restore, _, cx| cx.stop_propagation())
+                    .capture_action(|_: &git::RestoreAndNext, _, cx| cx.stop_propagation())
+                    .capture_action(|_: &git::RestoreFile, _, cx| cx.stop_propagation())
+                    .capture_action(|_: &git::StageFile, _, cx| cx.stop_propagation())
+                    .capture_action(|_: &git::UnstageFile, _, cx| cx.stop_propagation())
+            })
+            .on_action(cx.listener(|view, _: &PreviousDiffFile, window, cx| {
+                view.navigate_file(Direction::Prev, window, cx)
+            }))
+            .on_action(cx.listener(|view, _: &NextDiffFile, window, cx| {
+                view.navigate_file(Direction::Next, window, cx)
+            }))
+            .on_action(cx.listener(Self::jump_to_source))
             .child(
-                IconButton::new("solo-diff-toggle-excerpts", expand_icon)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text(expand_tooltip))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_showing_full_file(cx);
+                div()
+                    .w_full()
+                    .h_9()
+                    .flex_shrink_0()
+                    .child(gpui::container_query({
+                        let view = cx.entity();
+                        move |size, window, cx| {
+                            view.update(cx, |view, cx| {
+                                view.render_comparison_toolbar(size.width, window, cx)
+                            })
+                        }
                     })),
             )
-            .child(DiffStyleControls::new(editor_entity))
-            .child(Divider::vertical().mr_1())
-            .when_some(
-                show_status_icon.then_some(status).flatten(),
-                |this, status| this.child(git_status_icon(status)),
+            .child(self.render_revisions(cx))
+            .when_some(message, |view, message| {
+                view.child(
+                    h_flex()
+                        .flex_none()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .child(
+                            Label::new(message)
+                                .size(LabelSize::Small)
+                                .color(if deleted {
+                                    Color::VersionControlDeleted
+                                } else {
+                                    Color::Muted
+                                }),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .size_full()
+                    .child(self.editor.clone()),
             )
-            .into_any_element()
-    }
-}
-
-impl SoloDiffGitToolbar {
-    pub fn new(_: &mut Context<Self>) -> Self {
-        Self { solo_diff: None }
-    }
-
-    fn solo_diff(&self) -> Option<Entity<SoloDiffView>> {
-        self.solo_diff.as_ref()?.upgrade()
-    }
-
-    fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(solo_diff) = self.solo_diff() {
-            solo_diff.update(cx, |solo_diff, cx| {
-                solo_diff.dispatch_action(action, window, cx);
-            });
-        }
-    }
-
-    fn stage_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(solo_diff) = self.solo_diff() {
-            solo_diff.update(cx, |solo_diff, cx| {
-                solo_diff.change_file_stage(true, window, cx);
-            });
-        }
-    }
-
-    fn unstage_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(solo_diff) = self.solo_diff() {
-            solo_diff.update(cx, |solo_diff, cx| {
-                solo_diff.change_file_stage(false, window, cx);
-            });
-        }
-    }
-}
-
-impl EventEmitter<ToolbarItemEvent> for SoloDiffGitToolbar {}
-
-impl ToolbarItemView for SoloDiffGitToolbar {
-    fn set_active_pane_item(
-        &mut self,
-        active_pane_item: Option<&dyn ItemHandle>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> ToolbarItemLocation {
-        self.solo_diff = active_pane_item
-            .and_then(|item| item.act_as::<SoloDiffView>(cx))
-            .map(|entity| entity.downgrade());
-        if self.solo_diff.is_some() {
-            ToolbarItemLocation::PrimaryRight
-        } else {
-            ToolbarItemLocation::Hidden
-        }
     }
 }
 
@@ -1018,7 +1537,6 @@ struct SoloDiffButtonStates {
     stage: bool,
     unstage: bool,
     restore: bool,
-    prev_next: bool,
     selection: bool,
     /// Which button to show, "Stage All" when `true` or "Unstage All" when
     /// `false`.
@@ -1077,6 +1595,597 @@ mod tests {
             language_model::init(cx);
             editor::init(cx);
             crate::init(cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_file_navigation_respects_base_and_opens_worktree_source(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {},
+                "a.rs": "staged\n",
+                "b.rs": "working tree\n",
+                "c.rs": "partial\n",
+                "e.bin": "\0\0\0\0\0\0",
+                "f.rs": "same\n"
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            path!("/other"),
+            serde_json::json!({".git": {}, "b.rs": "other\n"}),
+        )
+        .await;
+        let dot_git = Path::new(path!("/project/.git"));
+        fs.set_head_and_index_for_repo(
+            dot_git,
+            &[
+                ("a.rs", "original\n".into()),
+                ("b.rs", "original\n".into()),
+                ("c.rs", "original\n".into()),
+                ("d.rs", "deleted\n".into()),
+                ("f.rs", "same\n".into()),
+            ],
+        );
+        fs.with_git_state(dot_git, true, |state| {
+            state
+                .index_contents
+                .insert(repo_path("a.rs"), b"staged\n".to_vec());
+            state
+                .index_contents
+                .insert(repo_path("c.rs"), b"index\n".to_vec());
+        })
+        .expect("staged entries");
+        let project = Project::test(
+            fs.clone(),
+            [Path::new(path!("/project")), Path::new(path!("/other"))],
+            cx,
+        )
+        .await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .repositories(cx)
+                .values()
+                .find(|repo| {
+                    repo.read(cx).work_directory_abs_path.as_ref() == Path::new(path!("/project"))
+                })
+                .cloned()
+                .expect("project repository")
+        });
+        let open = |path: &str, base: DiffBase, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let path = repo_path(path);
+                let status = repository
+                    .read(cx)
+                    .status_for_path(&path)
+                    .map(|entry| entry.status)
+                    .unwrap_or(FileStatus::Untracked);
+                let entry = GitStatusEntry {
+                    repo_path: path,
+                    staging: status.staging(),
+                    status,
+                    diff_stat: None,
+                };
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    base,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let activate = |view: &Entity<SoloDiffView>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.activate_window();
+                view.focus_handle(cx).focus(window, cx);
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        };
+        let active_view = |cx: &gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_item_as::<SoloDiffView>(cx)
+                    .expect("active diff")
+            })
+        };
+        let staged = open("a.rs", DiffBase::Staged, cx)
+            .await
+            .expect("first staged file");
+        activate(&staged, cx);
+        assert!(cx.debug_bounds("git-diff-revisions").is_some());
+        assert!(cx.debug_bounds("diff-file-navigation").is_some());
+        staged.read_with(cx, |view, cx| {
+            let files = view.file_navigation(cx);
+            assert_eq!((files.index, files.count), (0, 2));
+            assert!(files.previous.is_none());
+        });
+        cx.dispatch_action(NextDiffFile);
+        cx.run_until_parked();
+        let partial = active_view(cx);
+        partial.read_with(cx, |view, cx| {
+            assert_eq!(view.repository, repository);
+            assert_eq!(view.repo_path, repo_path("c.rs"));
+            assert_eq!(view.diff_base, DiffBase::Staged);
+            assert!(view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
+            assert!(view.file_navigation(cx).next.is_none());
+        });
+        activate(&partial, cx);
+        cx.dispatch_action(PreviousDiffFile);
+        cx.run_until_parked();
+        assert_eq!(active_view(cx), staged);
+        activate(&staged, cx);
+        cx.dispatch_action(OpenDiffSource);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let editor = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("source editor");
+            assert_eq!(editor.read(cx).text(cx), "staged\n");
+            assert!(!editor.read(cx).read_only(cx));
+            assert!(workspace.active_item_as::<SoloDiffView>(cx).is_none());
+        });
+
+        let working = open("c.rs", DiffBase::Index, cx)
+            .await
+            .expect("unstaged comparison");
+        working.read_with(cx, |view, cx| {
+            let files = view.file_navigation(cx);
+            assert_eq!((files.index, files.count), (1, 4));
+            assert_eq!(
+                files.previous.as_ref().map(|entry| &entry.repo_path),
+                Some(&repo_path("b.rs"))
+            );
+            assert_eq!(
+                files.next.as_ref().map(|entry| &entry.repo_path),
+                Some(&repo_path("d.rs"))
+            );
+        });
+        activate(&working, cx);
+        cx.dispatch_action(NextDiffFile);
+        cx.run_until_parked();
+        let deleted = active_view(cx);
+        deleted.read_with(cx, |view, cx| {
+            assert_eq!(view.repo_path, repo_path("d.rs"));
+            assert!(view.source_path(cx).is_none());
+            assert!(
+                !view
+                    .loaded_diff_buffer
+                    .diff
+                    .read(cx)
+                    .snapshot(cx)
+                    .is_empty()
+            );
+        });
+        activate(&deleted, cx);
+        cx.dispatch_action(OpenDiffSource);
+        cx.run_until_parked();
+        assert_eq!(active_view(cx), deleted);
+        cx.dispatch_action(NextDiffFile);
+        cx.run_until_parked();
+        let binary = active_view(cx);
+        binary.read_with(cx, |view, cx| {
+            assert_eq!(view.repo_path, repo_path("e.bin"));
+            assert!(view.binary);
+            assert!(!view.can_write(cx));
+            assert!(!view.button_states(cx).file_action_enabled);
+            assert!(view.source_path(cx).is_none());
+        });
+        activate(&binary, cx);
+        cx.dispatch_action(PreviousDiffFile);
+        cx.run_until_parked();
+        assert_eq!(active_view(cx), deleted);
+        let clean = open("f.rs", DiffBase::Head, cx)
+            .await
+            .expect("unchanged file");
+        clean.read_with(cx, |view, cx| {
+            assert!(
+                view.loaded_diff_buffer
+                    .diff
+                    .read(cx)
+                    .snapshot(cx)
+                    .is_empty()
+            );
+            assert!(!view.binary);
+            assert!(!view.button_states(cx).file_action_enabled);
+        });
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(
+                state
+                    .index_contents
+                    .get(&repo_path("c.rs"))
+                    .map(Vec::as_slice),
+                Some(b"index\n".as_slice())
+            );
+            assert!(state.commit_history.is_empty());
+        })
+        .expect("navigation must not change the index");
+    }
+
+    #[gpui::test]
+    async fn test_git_comparison_layout_and_dirty_preview(cx: &mut TestAppContext) {
+        use git::repository::repo_path;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.minimum_split_diff_width = Some(0.);
+                    settings.git_panel.get_or_insert_default().tree_view = Some(true);
+                    settings.editor.diff_view_style = Some(settings::DiffViewStyle::Split);
+                })
+            });
+        });
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {}, "one.txt":"value = 20\nnext\n", "two.txt":"new second\n",
+                "z": { "child.txt":"nested change\n" }
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[
+                ("one.txt", "value = 10\nnext\n".into()),
+                ("two.txt", "old second\n".into()),
+                ("z/child.txt", "old nested\n".into()),
+            ],
+        );
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("active repository")
+        });
+        let open = |name: &str, cx: &mut gpui::VisualTestContext| {
+            let path = repo_path(name);
+            cx.update(|window, cx| {
+                let status = repository
+                    .read(cx)
+                    .status_for_path(&path)
+                    .expect("changed file")
+                    .status;
+                SoloDiffView::open_preview(
+                    GitStatusEntry {
+                        repo_path: path,
+                        staging: status.staging(),
+                        status,
+                        diff_stat: None,
+                    },
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let first = open("one.txt", cx).await.expect("first comparison");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.activate_window();
+            first.focus_handle(cx).focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("git-comparison-gutter").is_some());
+        assert!(cx.debug_bounds("git-file-diff-toolbar").is_some());
+        first.read_with(cx, |view, cx| {
+            let files = view.file_navigation(cx);
+            assert_eq!((files.index, files.count), (1, 3));
+            assert_eq!(
+                files
+                    .previous
+                    .as_ref()
+                    .map(|entry| entry.repo_path.as_unix_str()),
+                Some("z/child.txt")
+            );
+            assert_eq!(
+                files
+                    .next
+                    .as_ref()
+                    .map(|entry| entry.repo_path.as_unix_str()),
+                Some("two.txt")
+            );
+        });
+        let unified = cx
+            .debug_bounds("git-diff-unified")
+            .expect("unified mode")
+            .center();
+        cx.simulate_click(unified, gpui::Modifiers::none());
+        cx.run_until_parked();
+        first.read_with(cx, |view, cx| assert!(!view.editor.read(cx).is_split()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let split = cx
+            .debug_bounds("git-diff-side-by-side")
+            .expect("split mode")
+            .center();
+        cx.simulate_click(split, gpui::Modifiers::none());
+        cx.run_until_parked();
+        first.update(cx, |view, cx| {
+            assert!(view.editor.read(cx).is_split());
+            view.toggle_edit_lock(cx);
+            assert!(view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
+            view.toggle_edit_lock(cx);
+            assert!(!view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
+            view.loaded_diff_buffer
+                .main_buffer
+                .update(cx, |buffer, cx| buffer.edit([(0..0, "draft\n")], None, cx));
+        });
+        cx.run_until_parked();
+        first.read_with(cx, |view, cx| assert!(view.is_dirty(cx)));
+        let second = open("two.txt", cx).await.expect("second comparison");
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_item_as::<SoloDiffView>(cx), Some(second));
+            assert!(
+                workspace
+                    .items_of_type::<SoloDiffView>(cx)
+                    .any(|item| item == first)
+            );
+            assert!(
+                first
+                    .read(cx)
+                    .loaded_diff_buffer
+                    .main_buffer
+                    .read(cx)
+                    .text()
+                    .starts_with("draft")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn whitespace_preview_tracks_dirty_worktree_and_index_without_writing(
+        cx: &mut TestAppContext,
+    ) {
+        use git::repository::repo_path;
+        use std::path::Path;
+        use util::path;
+        use workspace::MultiWorkspace;
+
+        init_test(cx);
+        let fs = project::FakeFs::new(cx.executor());
+        let dot_git = Path::new(path!("/project/.git"));
+        let path = repo_path("a.txt");
+        let head = "foo = 1\nunchanged\nentry = 12\n";
+        let index = "foo=1\nunchanged\nentry = 18\n";
+        let worktree = "  foo=1  \nunchanged\nentry = 20\n";
+        fs.insert_tree(
+            path!("/project"),
+            serde_json::json!({
+                ".git": {}, "a.txt": worktree, "b.txt": "b = 1\n"
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            dot_git,
+            &[("a.txt", head.into()), ("b.txt", "b=1\n".into())],
+        );
+        fs.set_index_for_repo(
+            dot_git,
+            &[("a.txt", index.into()), ("b.txt", "b=1\n".into())],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.run_until_parked();
+        let repository = project.read_with(cx, |project, cx| {
+            project.active_repository(cx).expect("repo")
+        });
+        let view = cx
+            .update(|window, cx| {
+                let status = repository
+                    .read(cx)
+                    .status_for_path(&path)
+                    .expect("status")
+                    .status;
+                SoloDiffView::open_or_focus(
+                    GitStatusEntry {
+                        repo_path: path.clone(),
+                        status,
+                        staging: status.staging(),
+                        diff_stat: None,
+                    },
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("worktree comparison");
+        cx.run_until_parked();
+        let live = view.read_with(cx, |view, _| view.loaded_diff_buffer.main_buffer.clone());
+        live.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "unsaved\n")], None, cx)
+        });
+        cx.run_until_parked();
+        let choose = |policy, cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                view.set_whitespace_policy(policy, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        choose(WhitespacePolicy::IgnoreAll, cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            view.focus_handle(cx).focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("diff-whitespace-policy").is_some());
+        assert!(cx.debug_bounds("diff-filtered-preview").is_some());
+        view.read_with(cx, |view, cx| {
+            let (buffer, diff) = view.displayed_comparison();
+            assert_ne!(buffer, live);
+            assert_eq!(buffer.read(cx).text(), format!("unsaved\n{worktree}"));
+            assert_eq!(diff.read(cx).base_text_string(cx).as_deref(), Some(head));
+            assert!(diff.read(cx).operations().is_none());
+            assert!(view.is_dirty(cx));
+            assert!(!view.can_write(cx));
+            assert!(view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
+            assert!(buffer.read(cx).read_only());
+            assert_eq!(view.capability(cx), Capability::ReadOnly);
+            let controls = view.button_states(cx);
+            assert!(
+                !controls.stage
+                    && !controls.unstage
+                    && !controls.restore
+                    && !controls.file_action_enabled
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.save(
+                SaveOptions {
+                    autosave: true,
+                    format: false,
+                    ..Default::default()
+                },
+                project.clone(),
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("read-only preview");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.whitespace.policy, WhitespacePolicy::IgnoreAll)
+        });
+        cx.dispatch_action(ToggleStaged);
+        cx.dispatch_action(StageAndNext);
+        cx.dispatch_action(Restore);
+        cx.simulate_input("blocked");
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path!("/project/a.txt"))
+                .expect("working tree"),
+            worktree.as_bytes()
+        );
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(
+                state.index_contents.get(&path).map(Vec::as_slice),
+                Some(index.as_bytes())
+            );
+        })
+        .expect("index");
+        live.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "external\n")], None, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.displayed_comparison().0.read(cx).text(),
+                format!("external\nunsaved\n{worktree}")
+            );
+        });
+        cx.update(|window, cx| SoloDiffView::switch_diff_base(&view, DiffBase::Staged, window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.diff_base, DiffBase::Staged);
+            let (buffer, diff) = view.displayed_comparison();
+            assert_eq!(buffer.read(cx).text(), index);
+            assert_eq!(diff.read(cx).snapshot(cx).changed_row_counts(), (1, 1));
+            assert!(diff.read(cx).operations().is_none());
+            assert!(!view.button_states(cx).file_action_enabled);
+        });
+        cx.dispatch_action(UnstageAndNext);
+        cx.run_until_parked();
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(
+                state.index_contents.get(&path).map(Vec::as_slice),
+                Some(index.as_bytes())
+            );
+        })
+        .expect("still staged");
+        cx.update(|window, cx| SoloDiffView::switch_diff_base(&view, DiffBase::Index, window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let (buffer, diff) = view.displayed_comparison();
+            assert_eq!(diff.read(cx).base_text_string(cx).as_deref(), Some(index));
+            assert_eq!(
+                buffer.read(cx).text(),
+                format!("external\nunsaved\n{worktree}")
+            );
+        });
+        let updated_index = "foo=1\nunchanged\nentry = 19\n";
+        fs.set_index_for_repo(
+            dot_git,
+            &[("a.txt", updated_index.into()), ("b.txt", "b=1\n".into())],
+        );
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.displayed_comparison()
+                    .1
+                    .read(cx)
+                    .base_text_string(cx)
+                    .as_deref(),
+                Some(updated_index)
+            );
+        });
+        cx.dispatch_action(NextDiffFile);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let next = workspace
+                .active_item_as::<SoloDiffView>(cx)
+                .expect("next view");
+            let next = next.read(cx);
+            assert_eq!(next.repo_path, repo_path("b.txt"));
+            assert_eq!(next.whitespace.policy, WhitespacePolicy::IgnoreAll);
+            assert!(!next.can_write(cx));
+            assert!(
+                next.displayed_comparison()
+                    .1
+                    .read(cx)
+                    .snapshot(cx)
+                    .is_empty()
+            );
+        });
+        cx.dispatch_action(PreviousDiffFile);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_item_as::<SoloDiffView>(cx),
+                Some(view.clone())
+            )
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.set_whitespace_policy(WhitespacePolicy::TrimEdges, window, cx);
+            view.set_whitespace_policy(WhitespacePolicy::Exact, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let (buffer, diff) = view.displayed_comparison();
+            assert_eq!(buffer, live);
+            assert_eq!(diff, view.loaded_diff_buffer.diff);
+            assert!(!view.editor.read(cx).rhs_editor().read(cx).read_only(cx));
+            assert!(view.is_dirty(cx));
+            assert_eq!(
+                live.read(cx).text(),
+                format!("external\nunsaved\n{worktree}")
+            );
         });
     }
 
@@ -1374,215 +2483,365 @@ mod tests {
 
 fn diff_base_label(diff_base: &DiffBase) -> &'static str {
     match diff_base {
-        DiffBase::Head | DiffBase::Merge { .. } => "Uncommitted",
-        DiffBase::Index => "Unstaged",
-        DiffBase::Staged => "Staged",
+        DiffBase::Head | DiffBase::Merge { .. } => ui::t("Uncommitted"),
+        DiffBase::Index => ui::t("Unstaged"),
+        DiffBase::Staged => ui::t("Staged"),
     }
 }
 
-fn render_diff_base_picker(solo_diff: &Entity<SoloDiffView>, cx: &App) -> impl IntoElement {
-    let selected_diff_base = solo_diff.read(cx).diff_base.clone();
-    let solo_diff = solo_diff.downgrade();
-    PopoverMenu::new("solo-diff-base-picker")
-        .menu(move |window, cx| {
-            let solo_diff = solo_diff.upgrade()?;
-            let (selected_diff_base, stage_status) = {
-                let solo_diff = solo_diff.read(cx);
-                let stage_status = solo_diff
-                    .repository
-                    .read(cx)
-                    .status_for_path(&solo_diff.repo_path)
-                    .map(|entry| entry.status.staging());
-                (solo_diff.diff_base.clone(), stage_status)
-            };
-            Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
-                for diff_base in [DiffBase::Head, DiffBase::Index, DiffBase::Staged] {
-                    let has_changes = stage_status.is_some_and(|stage_status| match diff_base {
-                        DiffBase::Index => stage_status.has_unstaged(),
-                        DiffBase::Staged => stage_status.has_staged(),
-                        DiffBase::Head | DiffBase::Merge { .. } => true,
-                    });
-                    let is_selected = diff_base == selected_diff_base;
-                    let solo_diff = solo_diff.clone();
-                    menu = menu.toggleable_entry_disabled_when(
-                        diff_base_label(&diff_base),
-                        is_selected,
-                        !is_selected && !has_changes,
-                        IconPosition::Start,
-                        None,
-                        move |window, cx| {
-                            SoloDiffView::switch_diff_base(
-                                &solo_diff,
-                                diff_base.clone(),
-                                window,
-                                cx,
-                            );
-                        },
-                    );
-                }
-                menu
-            }))
-        })
-        .trigger_with_tooltip(
-            Button::new("solo-diff-base", diff_base_label(&selected_diff_base)).end_icon(
-                Icon::new(IconName::ChevronDown)
+impl SoloDiffView {
+    fn render_revisions(&self, cx: &App) -> gpui::AnyElement {
+        let split = self.editor.read(cx);
+        let (left, mut right) = diff_header::revision_names(&self.diff_base);
+        if self.diff_base != DiffBase::Staged
+            && let Some(branch) = self.repository.read(cx).branch.as_ref()
+        {
+            right = format!("{} ({})", branch.name(), ui::t("Local")).into();
+        }
+        let path: SharedString = self.repo_path.as_unix_str().to_owned().into();
+        let filtered = self.whitespace.policy != WhitespacePolicy::Exact;
+        let after = diff_header::revision_label(
+            right,
+            filtered || split.rhs_editor().read(cx).read_only(cx),
+            "solo-after",
+        );
+        let mut before = h_flex()
+            .gap_2()
+            .min_w_0()
+            .overflow_hidden()
+            .child(diff_header::revision_label(left, true, "solo-before"))
+            .child(
+                div()
+                    .id("comparison-file")
+                    .min_w_0()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(
+                        Label::new(path.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate_start(),
+                    )
+                    .tooltip(move |_, cx| Tooltip::simple(path.clone(), cx)),
+            );
+        let mut bar = h_flex()
+            .id("git-diff-revisions")
+            .debug_selector(|| "git-diff-revisions".into())
+            .h_7()
+            .flex_shrink_0()
+            .w_full()
+            .px_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .bg(cx.theme().colors().editor_background);
+        if let Some(ratio) = split.split_ratio(cx) {
+            before = before.w(relative(ratio));
+        } else {
+            before = before.flex_1();
+            bar = bar.child(before).child(
+                Icon::new(IconName::ArrowRight)
                     .size(IconSize::XSmall)
                     .color(Color::Muted),
-            ),
-            Tooltip::text("Select Diff Base"),
-        )
-}
+            );
+            return bar.child(after).into_any_element();
+        }
+        bar.child(before).child(after).into_any_element()
+    }
 
-impl Render for SoloDiffGitToolbar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(solo_diff) = self.solo_diff() else {
-            return gpui::Empty.into_any_element();
-        };
-
-        let focus_handle = solo_diff.focus_handle(cx);
-        let diff_base_picker = render_diff_base_picker(&solo_diff, cx);
-        let solo_diff = solo_diff.read(cx);
-        let button_states = solo_diff.button_states(cx);
-        let status_entry = solo_diff
-            .repository
+    fn toggle_edit_lock(&mut self, cx: &mut Context<Self>) {
+        if self.diff_base == DiffBase::Staged || !self.can_write(cx) {
+            return;
+        }
+        self.editing_locked = !self.editing_locked;
+        self.editor
             .read(cx)
-            .status_for_path(&solo_diff.repo_path);
-        let diff_stat = status_entry.and_then(|entry| match solo_diff.diff_base {
-            DiffBase::Staged => entry.staged_diff_stat,
-            DiffBase::Index => entry.unstaged_diff_stat,
-            _ => entry.diff_stat,
-        });
-        h_flex()
-            .my_neg_1()
-            .py_1()
-            .gap_1p5()
-            .flex_wrap()
-            .justify_between()
-            .children(diff_stat.map(|stat| {
-                DiffStat::new("solo-diff-stat", stat.added as usize, stat.deleted as usize)
-            }))
-            .child(Divider::vertical().ml_1())
-            .child(diff_base_picker)
-            .child(Divider::vertical())
-            .child(
-                h_group_sm()
-                    .child(
-                        IconButton::new("up", IconName::ArrowUp)
-                            .icon_size(IconSize::Small)
-                            .disabled(!button_states.prev_next)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Go to Previous Hunk",
-                                &GoToPreviousHunk,
-                                &focus_handle,
+            .rhs_editor()
+            .clone()
+            .update(cx, |editor, cx| {
+                editor.set_read_only(self.editing_locked);
+                cx.notify();
+            });
+        cx.notify();
+    }
+
+    fn comparison_settings(&self, cx: &Context<Self>) -> impl IntoElement {
+        let target = cx.weak_entity();
+        PopoverMenu::new("comparison-settings")
+            .anchor(gpui::Anchor::TopRight)
+            .trigger_with_tooltip(
+                IconButton::new("comparison-gear", IconName::Settings)
+                    .aria_label(ui::t("Comparison Settings"))
+                    .icon_size(IconSize::Small),
+                Tooltip::text(ui::t("Comparison Settings")),
+            )
+            .menu(move |window, cx| {
+                let view = target.upgrade()?;
+                let file = view.read(cx);
+                let state = file.button_states(cx);
+                let base = file.diff_base.clone();
+                let binary = file.binary;
+                let staging = file
+                    .repository
+                    .read(cx)
+                    .status_for_path(&file.repo_path)
+                    .map(|entry| entry.status.staging());
+                let focus = file.focus_handle(cx);
+                let locked = file.editing_locked;
+                let writable = file.can_write(cx);
+                let view = view.downgrade();
+                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    menu = menu.context(focus).header(ui::t("Select Diff Base"));
+                    for comparison in [DiffBase::Head, DiffBase::Index, DiffBase::Staged] {
+                        let has_changes = staging.is_some_and(|status| match comparison {
+                            DiffBase::Index => status.has_unstaged(),
+                            DiffBase::Staged => status.has_staged(),
+                            _ => true,
+                        });
+                        let view = view.clone();
+                        menu = menu.toggleable_entry_disabled_when(
+                            diff_base_label(&comparison),
+                            base == comparison,
+                            binary || (!has_changes && base != comparison),
+                            IconPosition::Start,
+                            None,
+                            move |window, cx| {
+                                if let Some(view) = view.upgrade() {
+                                    SoloDiffView::switch_diff_base(
+                                        &view,
+                                        comparison.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        );
+                    }
+                    let entry = |title: &'static str, action: Box<dyn Action>, enabled: bool| {
+                        let view = view.clone();
+                        ContextMenuEntry::new(title)
+                            .disabled(!enabled)
+                            .action(action.boxed_clone())
+                            .handler(move |window, cx| {
+                                if let Some(view) = view.upgrade() {
+                                    let focus = view.focus_handle(cx);
+                                    focus.focus(window, cx);
+                                    focus.dispatch_action(action.as_ref(), window, cx);
+                                }
+                            })
+                    };
+                    menu = menu
+                        .separator()
+                        .item(entry(
+                            ui::t("Toggle Soft Wrap"),
+                            Box::new(editor::actions::ToggleSoftWrap),
+                            !binary,
+                        ))
+                        .toggleable_entry_disabled_when(
+                            ui::t("Lock Editing"),
+                            locked || base == DiffBase::Staged || !writable,
+                            !writable || base == DiffBase::Staged,
+                            IconPosition::Start,
+                            None,
+                            {
+                                let view = view.clone();
+                                move |_, cx| {
+                                    view.update(cx, |file, cx| file.toggle_edit_lock(cx))
+                                        .log_err();
+                                }
+                            },
+                        )
+                        .item(entry(
+                            ui::t("Show Project Diff"),
+                            Box::new(crate::project_diff::DiffHead),
+                            true,
+                        ))
+                        .separator();
+                    if state.selection {
+                        menu = menu.item(entry(
+                            ui::t("Toggle Staged"),
+                            Box::new(ToggleStaged),
+                            state.stage || state.unstage,
+                        ));
+                    } else {
+                        menu = menu
+                            .item(entry(
+                                ui::t("Stage and Go to Next Hunk"),
+                                Box::new(StageAndNext),
+                                state.stage,
                             ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&GoToPreviousHunk, window, cx)
-                            })),
+                            .item(entry(
+                                ui::t("Unstage and Go to Next Hunk"),
+                                Box::new(UnstageAndNext),
+                                state.unstage,
+                            ));
+                    }
+                    menu.item(entry(
+                        ui::t("Restore Selected Hunks"),
+                        Box::new(Restore),
+                        state.restore && !locked,
+                    ))
+                    .item(
+                        ContextMenuEntry::new(if state.show_stage_file {
+                            ui::t("Stage File")
+                        } else {
+                            ui::t("Unstage File")
+                        })
+                        .disabled(!state.file_action_enabled)
+                        .handler({
+                            let view = view.clone();
+                            move |window, cx| {
+                                view.update(cx, |file, cx| {
+                                    file.change_file_stage(state.show_stage_file, window, cx)
+                                })
+                                .log_err();
+                            }
+                        }),
                     )
-                    .child(
-                        IconButton::new("down", IconName::ArrowDown)
-                            .icon_size(IconSize::Small)
-                            .disabled(!button_states.prev_next)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Go to Next Hunk",
-                                &GoToHunk,
-                                &focus_handle,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&GoToHunk, window, cx)
-                            })),
-                    ),
-            )
-            .child(Divider::vertical())
+                    .item(entry(ui::t("Commit"), Box::new(Commit), writable))
+                }))
+            })
+    }
+
+    fn render_comparison_toolbar(
+        &self,
+        width: gpui::Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let focus = self.focus_handle(cx);
+        let editor = self.editor.read(cx);
+        let compact = width < window.rem_size() * 32.;
+        let (current, total) = diff_header::hunk_position(editor, cx).unwrap_or_default();
+        let files = self.file_navigation(cx);
+        let file_buttons = diff_header::file_navigation(
+            &self.editor,
+            files.index,
+            files.count,
+            self.repo_path.as_unix_str().to_owned().into(),
+            cx,
+        );
+        let expand_title = if self.showing_full_file {
+            ui::t("Collapse Unchanged Fragments")
+        } else {
+            ui::t("Show Full File")
+        };
+        let position = if compact {
+            format!("{current}/{total}")
+        } else if ui::is_chinese() {
+            format!("{total} 处差异")
+        } else if total == 1 {
+            "1 difference".to_owned()
+        } else {
+            format!("{total} differences")
+        };
+        let controls = diff_header::comparison_modes(&self.editor, cx);
+        h_flex()
+            .id("git-file-diff-toolbar")
+            .debug_selector(|| "git-file-diff-toolbar".into())
+            .w_full()
+            .h_full()
+            .px_1()
+            .gap_0p5()
+            .overflow_hidden()
+            .bg(cx.theme().colors().toolbar_background)
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
             .child(
-                h_group_sm()
-                    .when(button_states.selection, |el| {
-                        el.child(
-                            Button::new("stage", "Toggle Staged")
-                                .disabled(!button_states.stage && !button_states.unstage)
-                                .tooltip(Tooltip::for_action_title_in(
-                                    "Toggle Staged",
-                                    &ToggleStaged,
-                                    &focus_handle,
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&ToggleStaged, window, cx)
-                                })),
-                        )
-                    })
-                    .when(!button_states.selection, |el| {
-                        el.child(
-                            Button::new("stage", "Stage")
-                                .disabled(!button_states.stage)
-                                .tooltip(Tooltip::for_action_title_in(
-                                    "Stage and Go to Next Hunk",
-                                    &StageAndNext,
-                                    &focus_handle,
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&StageAndNext, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("unstage", "Unstage")
-                                .disabled(!button_states.unstage)
-                                .tooltip(Tooltip::for_action_title_in(
-                                    "Unstage and Go to Next Hunk",
-                                    &UnstageAndNext,
-                                    &focus_handle,
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&UnstageAndNext, window, cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("restore", "Restore")
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Restore selected hunk",
-                                &Restore,
-                                &focus_handle,
-                            ))
-                            .disabled(!button_states.restore)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&Restore, window, cx)
-                            })),
-                    ),
-            )
-            .child(Divider::vertical())
-            .child(h_group_sm().child(if button_states.show_stage_file {
-                Button::new("stage-file", "Stage All")
-                    .width(rems_from_px(80_f32))
-                    .disabled(!button_states.file_action_enabled)
+                IconButton::new("diff-previous-change", IconName::ArrowUp)
+                    .icon_size(IconSize::Small)
+                    .disabled(total == 0)
+                    .aria_label(ui::t("Go to Previous Hunk"))
                     .tooltip(Tooltip::for_action_title_in(
-                        "Stage All",
-                        &StageFile,
-                        &focus_handle,
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| this.stage_file(window, cx)))
-            } else {
-                Button::new("unstage-file", "Unstage All")
-                    .width(rems_from_px(80_f32))
-                    .disabled(!button_states.file_action_enabled)
-                    .tooltip(Tooltip::for_action_title_in(
-                        "Unstage All",
-                        &UnstageFile,
-                        &focus_handle,
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| this.unstage_file(window, cx)))
-            }))
-            .child(Divider::vertical())
-            .child(
-                Button::new("commit", "Commit")
-                    .tooltip(Tooltip::for_action_title_in(
-                        "Commit",
-                        &Commit,
-                        &focus_handle,
+                        ui::t("Go to Previous Hunk"),
+                        &GoToPreviousHunk,
+                        &focus,
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.dispatch_action(&Commit, window, cx);
+                        this.dispatch_action(&GoToPreviousHunk, window, cx)
                     })),
             )
+            .child(
+                IconButton::new("diff-next-change", IconName::ArrowDown)
+                    .icon_size(IconSize::Small)
+                    .disabled(total == 0)
+                    .aria_label(ui::t("Go to Next Hunk"))
+                    .tooltip(Tooltip::for_action_title_in(
+                        ui::t("Go to Next Hunk"),
+                        &GoToHunk,
+                        &focus,
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dispatch_action(&GoToHunk, window, cx)
+                    })),
+            )
+            .when(!compact, |row| row.child(Divider::vertical().mx_1()))
+            .child(diff_header::jump_to_source(
+                &self.editor,
+                self.source_path(cx).is_some(),
+                cx,
+            ))
+            .child(file_buttons)
+            .when(!compact, |row| row.child(Divider::vertical().mx_1()))
+            .child(
+                IconButton::new(
+                    "solo-diff-toggle-excerpts",
+                    if self.showing_full_file {
+                        IconName::ChevronDownUp
+                    } else {
+                        IconName::ChevronUpDown
+                    },
+                )
+                .disabled(
+                    self.binary
+                        || self.whitespace.pending.is_some()
+                        || total == 0 && self.showing_full_file,
+                )
+                .aria_label(expand_title)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text(expand_title))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.set_showing_full_file(!this.showing_full_file, window, cx)
+                })),
+            )
+            .child(div().flex_1())
+            .when(self.whitespace.policy != WhitespacePolicy::Exact, |bar| {
+                let mode = diff_header::whitespace_name(self.whitespace.policy);
+                let label = if width >= window.rem_size() * 50. {
+                    format!("{mode} · {}", ui::t("Read Only"))
+                } else {
+                    ui::t("Read Only").to_owned()
+                };
+                bar.child(
+                    div()
+                        .debug_selector(|| "diff-filtered-preview".into())
+                        .mr_2()
+                        .overflow_hidden()
+                        .child(
+                            Label::new(label)
+                                .color(Color::Accent)
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        ),
+                )
+            })
+            .when(!self.binary && width > px(395.), |bar| {
+                bar.child(
+                    div()
+                        .id("diff-hunk-count")
+                        .mr_1()
+                        .child(Label::new(position).size(LabelSize::Small).single_line())
+                        .tooltip(Tooltip::text(ui::t("Difference in Current File"))),
+                )
+            })
+            .child(diff_header::whitespace_picker(
+                self.whitespace.policy,
+                self.binary,
+                cx,
+                Self::set_whitespace_policy,
+            ))
+            .child(controls)
+            .child(self.comparison_settings(cx))
             .into_any_element()
     }
 }

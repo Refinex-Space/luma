@@ -1,7 +1,10 @@
+mod path_picker;
+
 use super::date_picker::DatePicker;
 use super::*;
 use collections::HashSet;
-use git::repository::{LogAuthor, LogFilterIndex};
+use git::repository::{LogAuthor, LogFilterIndex, LogFilterQuery};
+use path_picker::PathPicker;
 use project::git_store::RepositoryState;
 use time::Date;
 use ui::PopoverMenu;
@@ -40,6 +43,9 @@ impl AuthorFilter {
 pub(super) struct LogFilters {
     tags: Vec<SharedString>,
     pub(super) index: Option<LogFilterIndex>,
+    unfiltered_index: Option<LogFilterIndex>,
+    query: LogFilterQuery,
+    generation: u64,
     start: Option<Date>,
     end: Option<Date>,
     pub(super) author: Option<AuthorFilter>,
@@ -56,7 +62,46 @@ impl LogFilters {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.author.is_some() || self.start.is_some() || self.end.is_some()
+        !self.query.is_empty()
+            || self.author.is_some()
+            || self.start.is_some()
+            || self.end.is_some()
+    }
+
+    pub(super) fn regex_active(&self) -> bool {
+        self.query.regex && !self.query.text.is_empty()
+    }
+
+    fn cancel_loading(&mut self) {
+        self.generation += 1;
+        self.loading = None;
+        self.failed = false;
+    }
+
+    fn set_query(&mut self, query: LogFilterQuery) {
+        self.cancel_loading();
+        // Author and date changes only need an in-memory intersection. Keep their complete
+        // index around when temporarily narrowing the history with a Git query.
+        if self.query.is_empty() {
+            self.unfiltered_index = self.index.take();
+        }
+        self.index = if query.is_empty() {
+            self.unfiltered_index.take()
+        } else {
+            None
+        };
+        self.query = query;
+    }
+
+    fn finish_loading(&mut self, generation: u64, index: Option<LogFilterIndex>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.loading = None;
+        self.failed = index.is_none();
+        self.index = index;
+        self.update_matches();
+        true
     }
 
     fn update_matches(&mut self) {
@@ -123,6 +168,32 @@ impl GitGraph {
         self.filters.tags = tags.to_vec();
     }
 
+    pub(super) fn set_log_text_filter(
+        &mut self,
+        query: SharedString,
+        case_sensitive: bool,
+        regex: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_log_filter_query(
+            LogFilterQuery {
+                case_sensitive: !query.is_empty() && case_sensitive,
+                regex: !query.is_empty() && regex,
+                text: query,
+                ..self.filters.query.clone()
+            },
+            cx,
+        );
+    }
+
+    fn set_log_filter_query(&mut self, query: LogFilterQuery, cx: &mut Context<Self>) {
+        if self.filters.query == query && !self.filters.failed {
+            return;
+        }
+        self.filters.set_query(query);
+        self.apply_metadata_filters(cx);
+    }
+
     pub(super) fn set_author_filter(
         &mut self,
         author: Option<AuthorFilter>,
@@ -154,12 +225,15 @@ impl GitGraph {
             self.filters.start = None;
             self.filters.end = None;
             self.filters.author = None;
+            self.filters.set_query(LogFilterQuery::default());
             self.apply_metadata_filters(cx);
         }
     }
 
     fn apply_metadata_filters(&mut self, cx: &mut Context<Self>) {
-        if self.filters.active() && self.filters.index.is_none() {
+        if !self.filters.active() {
+            self.filters.cancel_loading();
+        } else if self.filters.index.is_none() {
             self.load_filter_index(cx);
         }
         self.filters.update_matches();
@@ -167,10 +241,12 @@ impl GitGraph {
     }
 
     pub(super) fn refresh_log_filters(&mut self, cx: &mut Context<Self>) {
+        let reload = self.filters.active() || self.filters.loading.is_some();
+        self.filters.cancel_loading();
         self.filters.index = None;
-        self.filters.failed = false;
-        if self.filters.active() || self.filters.loading.is_some() {
-            self.filters.loading = None;
+        self.filters.unfiltered_index = None;
+        self.filters.matching.clear();
+        if reload {
             self.load_filter_index(cx);
         }
         self.invalidate_state(cx);
@@ -181,14 +257,21 @@ impl GitGraph {
             return;
         }
         let Some(repository) = self.get_repository(cx) else {
+            self.filters.failed = true;
             return;
         };
+        let query = self.filters.query.clone();
+        let generation = self.filters.generation;
         let result = repository.update(cx, |repo, _| {
-            repo.send_job("log_filter_index", None, |state, _| async move {
+            repo.send_job("log_filter_index", None, move |state, _| async move {
                 let RepositoryState::Local(local) = state else {
                     anyhow::bail!("requires a local repository");
                 };
-                local.backend.log_filter_index().await
+                if query.is_empty() {
+                    local.backend.log_filter_index().await
+                } else {
+                    local.backend.query_log_filter_index(query).await
+                }
             })
         });
         self.filters.failed = false;
@@ -198,10 +281,9 @@ impl GitGraph {
                 Ok(Err(_)) | Err(_) => None,
             };
             this.update(cx, |this, cx| {
-                this.filters.loading = None;
-                this.filters.failed = index.is_none();
-                this.filters.index = index;
-                this.filters.update_matches();
+                if !this.filters.finish_loading(generation, index) {
+                    return;
+                }
                 if this.filters.active() {
                     this.invalidate_state(cx);
                     this.commit_count_and_loading_state(cx);
@@ -293,8 +375,17 @@ struct LogFilterPicker {
 
 impl LogFilterPicker {
     fn author_rows(graph: &GitGraph) -> Vec<OptionRow> {
-        let Some(authors) = &graph.filters.index else {
-            return Vec::new();
+        let Some(authors) = graph
+            .filters
+            .unfiltered_index
+            .as_ref()
+            .or(graph.filters.index.as_ref())
+        else {
+            return if graph.filters.author.is_some() && graph.filters.loading.is_none() {
+                vec![OptionRow::new(Choice::Author(None))]
+            } else {
+                Vec::new()
+            };
         };
         let mut rows = vec![OptionRow::new(Choice::Author(None))];
         if let Some(email) = &authors.email
@@ -347,7 +438,7 @@ impl LogFilterPicker {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Picker<Self>> {
-        if kind == Kind::Author {
+        if kind == Kind::Author && graph.read(cx).filters.unfiltered_index.is_none() {
             graph.update(cx, |graph, cx| graph.load_filter_index(cx));
         }
         let state = graph.read(cx);
@@ -545,6 +636,8 @@ fn filter_trigger<M: gpui::ManagedView>(
     if compact {
         menu.trigger_with_tooltip(
             IconButton::new((id, 0usize), icon)
+                .width(px(23.))
+                .icon_size(IconSize::Small)
                 .icon_color(color)
                 .aria_label(tooltip.clone()),
             move |_, cx| Tooltip::simple(tooltip.clone(), cx),
@@ -559,7 +652,11 @@ fn filter_trigger<M: gpui::ManagedView>(
                 } else {
                     Color::Default
                 })
-                .start_icon(Icon::new(icon).size(IconSize::Small).color(color))
+                .when_else(
+                    active,
+                    |button| button.width(px(94.)).truncate(true),
+                    |button| button.start_icon(Icon::new(icon).size(IconSize::Small).color(color)),
+                )
                 .end_icon(
                     Icon::new(IconName::ChevronDown)
                         .size(IconSize::XSmall)
@@ -576,12 +673,15 @@ impl GitGraph {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut filters = h_flex().gap_1().flex_shrink_0();
+        let mut filters = h_flex()
+            .debug_selector(|| "git-log-filter-controls".into())
+            .gap_0p5()
+            .flex_shrink_0();
         for kind in [Kind::Reference, Kind::Author] {
             if kind == Kind::Author && !self.git_store.read(cx).is_local() {
                 continue;
             }
-            let (id, label, clear, icon, value, detail) = match kind {
+            let (id, label, icon, value, detail) = match kind {
                 Kind::Reference => {
                     let reference = match &self.log_source {
                         LogSource::Branch(name) => Some(name.clone()),
@@ -590,7 +690,6 @@ impl GitGraph {
                     (
                         "log-branch",
                         ui::t("Branch"),
-                        ui::t("Clear Branch Filter"),
                         IconName::GitBranch,
                         reference
                             .as_ref()
@@ -603,7 +702,6 @@ impl GitGraph {
                     (
                         "log-author",
                         ui::t("Author"),
-                        ui::t("Clear Author Filter"),
                         IconName::Person,
                         selected.map(AuthorFilter::name),
                         selected.map(AuthorFilter::email),
@@ -629,21 +727,26 @@ impl GitGraph {
                 |value| util::truncate_and_trailoff(&value, 15),
             );
             let menu = filter_trigger(menu, id, icon, label, tooltip, active, compact);
-            filters = filters.child(h_flex().child(menu).when(active, |row| {
-                row.child(
-                    IconButton::new((id, 1usize), IconName::Close)
-                        .aria_label(clear)
-                        .icon_size(IconSize::XSmall)
-                        .tooltip(Tooltip::text(clear))
-                        .on_click(cx.listener(move |this, _, _, cx| match kind {
-                            Kind::Author => this.set_author_filter(None, cx),
-                            Kind::Reference => this.set_log_filter(LogSource::All, cx),
-                        })),
-                )
-            }));
+            filters = filters.child(menu);
         }
         if self.git_store.read(cx).is_local() {
-            filters = filters.child(self.render_date_filter(compact, cx));
+            filters = filters
+                .child(self.render_date_filter(compact, cx))
+                .child(self.render_path_filter(compact, cx))
+                .child(
+                    IconButton::new("log-exclude-merges", IconName::GitCommit)
+                        .width(px(23.))
+                        .icon_size(IconSize::Small)
+                        .aria_label(ui::t("Exclude Merge Commits"))
+                        .tooltip(Tooltip::text(ui::t("Exclude Merge Commits")))
+                        .toggle_state(self.filters.query.exclude_merges)
+                        .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                        .on_click(cx.listener(|graph, _, _, cx| {
+                            let mut query = graph.filters.query.clone();
+                            query.exclude_merges = !query.exclude_merges;
+                            graph.set_log_filter_query(query, cx);
+                        })),
+                );
         }
         filters
     }
@@ -674,7 +777,7 @@ impl GitGraph {
             }
             _ => label,
         };
-        let menu = filter_trigger(
+        filter_trigger(
             menu,
             "log-date-filter",
             IconName::Clock,
@@ -682,22 +785,125 @@ impl GitGraph {
             tooltip,
             active,
             compact,
-        );
-        h_flex().child(menu).when(active, |row| {
-            row.child(
-                IconButton::new("clear-log-date", IconName::Close)
-                    .icon_size(IconSize::XSmall)
-                    .aria_label(ui::t("Clear Date Filter"))
-                    .tooltip(Tooltip::text(ui::t("Clear Date Filter")))
-                    .on_click(cx.listener(|graph, _, _, cx| graph.set_date_range(None, None, cx))),
+        )
+    }
+
+    fn render_path_filter(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let paths = &self.filters.query.paths;
+        let label = match paths.as_slice() {
+            [] => ui::t("Path").to_owned(),
+            [path] => path.file_name().unwrap_or(path.as_unix_str()).to_owned(),
+            _ => format!("{} ({})", ui::t("Paths"), paths.len()),
+        };
+        let tooltip = if paths.is_empty() {
+            ui::t("Path").to_owned()
+        } else {
+            format!(
+                "{} · {}",
+                ui::t("Paths"),
+                paths
+                    .iter()
+                    .map(|path| path.as_unix_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
-        })
+        };
+        let graph = cx.weak_entity();
+        let menu = PopoverMenu::new("log-path-filter")
+            .anchor(Anchor::TopRight)
+            .menu(move |window, cx| PathPicker::open(&graph.upgrade()?, window, cx));
+        filter_trigger(
+            menu,
+            "log-path-filter",
+            IconName::Folder,
+            label,
+            tooltip,
+            !paths.is_empty(),
+            compact,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn log_filters_keep_long_values_within_the_toolbar(cx: &mut gpui::TestAppContext) {
+        use crate::git_graph::tests::{init_test, open_git_graph_with_history};
+        init_test(cx);
+        let fs = project::FakeFs::new(cx.executor());
+        let sha = Oid::from_bytes(&[1; 20]).expect("oid");
+        let (_project, graph, cx) = open_git_graph_with_history(&fs, &[sha], cx).await;
+        graph.update(cx, |graph, _| {
+            graph.in_log_panel = true;
+            graph.log_source = LogSource::Branch("refs/heads/feature/long-feature-name".into());
+            graph.filters.author = Some(AuthorFilter::Identity(LogAuthor {
+                name: "A long author name".into(),
+                email: "author@example.test".into(),
+            }));
+            graph
+                .filters
+                .query
+                .paths
+                .push(RepoPath::new("src/a long file name.rs").expect("path"));
+            graph.filters.start = Some(time::macros::date!(2025 - 12 - 01));
+            graph.filters.end = Some(time::macros::date!(2026 - 12 - 01));
+        });
+        for (width, max_width) in [(360., 130.), (1400., 410.)] {
+            graph.update(cx, |graph, cx| graph.set_log_panel_width(px(width), cx));
+            cx.draw(
+                point(px(0.), px(0.)),
+                gpui::size(px(width), px(300.)),
+                |_, _| graph.clone().into_any_element(),
+            );
+            let controls = cx
+                .debug_bounds("git-log-filter-controls")
+                .expect("log filters");
+            assert!(
+                controls.size.width <= px(max_width),
+                "{width}: {controls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_log_queries_discards_stale_results_and_restores_the_author_cache() {
+        let mut filters = LogFilters {
+            index: Some(LogFilterIndex {
+                email: Some("me@example.test".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let query = LogFilterQuery {
+            paths: vec![RepoPath::new("src").expect("path")],
+            text: "fix.*".into(),
+            regex: true,
+            ..Default::default()
+        };
+        filters.set_query(query.clone());
+        assert!(filters.index.is_none());
+        assert!(filters.active() && filters.regex_active());
+        let previous = filters.generation;
+        filters.set_query(LogFilterQuery {
+            exclude_merges: true,
+            ..query
+        });
+        assert!(!filters.finish_loading(previous, Some(LogFilterIndex::default())));
+        assert!(filters.index.is_none());
+        assert!(filters.finish_loading(filters.generation, None));
+        assert!(filters.failed);
+        filters.set_query(LogFilterQuery::default());
+        assert!(!filters.active() && !filters.failed);
+        assert_eq!(
+            filters
+                .index
+                .as_ref()
+                .and_then(|index| index.email.as_deref()),
+            Some("me@example.test")
+        );
+    }
 
     fn picker(rows: Vec<Choice>, kind: Kind) -> LogFilterPicker {
         LogFilterPicker {

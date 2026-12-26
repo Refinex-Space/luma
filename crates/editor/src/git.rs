@@ -1607,6 +1607,9 @@ impl Editor {
             .iter()
             .map(|s| s.range())
             .collect();
+        if !self.can_update_git_comparison(cx) {
+            return;
+        }
         let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
@@ -1658,11 +1661,22 @@ impl Editor {
         self.toggle_resolved_diff_hunks(hunks, cx);
     }
 
+    fn can_update_git_comparison(&self, cx: &App) -> bool {
+        // The staged snapshot itself is read-only even when its project can unstage hunks.
+        !self.git_comparison
+            || self
+                .project()
+                .is_some_and(|project| !project.read(cx).is_read_only(cx))
+    }
+
     fn toggle_resolved_diff_hunks(
         &mut self,
         hunks: Vec<ResolvedDiffHunks>,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_update_git_comparison(cx) {
+            return;
+        }
         for hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
                 continue;
@@ -1718,6 +1732,9 @@ impl Editor {
         hunks: Vec<ResolvedDiffHunks>,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_update_git_comparison(cx) {
+            return;
+        }
         for hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
                 continue;
@@ -1767,7 +1784,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only(cx) {
+        if self.read_only(cx) || !self.can_update_git_comparison(cx) {
             return;
         }
         let mut restorable_hunks = Vec::new();
@@ -2099,6 +2116,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_update_git_comparison(cx) {
+            return;
+        }
         let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;

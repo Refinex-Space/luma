@@ -1143,6 +1143,37 @@
     },
   },
   {
+    "context": "GitMergeEditor > Editor",
+    "bindings": {
+      "f7": "git::NextConflict",
+      "shift-f7": "git::PreviousConflict",
+      "ctrl-alt-left": "git::AcceptLeft",
+      "ctrl-alt-right": "git::AcceptRight",
+      "ctrl-alt-down": "git::AcceptBoth",
+      "ctrl-enter": "git::ApplyMerge",
+    },
+  },
+  {
+    "context": "(GitDiff > Editor) || (SoloGitDiff > Editor)",
+    "bindings": {
+      "f4": "git::OpenDiffSource",
+      "f7": "editor::GoToHunk",
+      "shift-f7": "editor::GoToPreviousHunk",
+      "alt-left": "git::PreviousDiffFile",
+      "alt-right": "git::NextDiffFile",
+    },
+  },
+  {
+    "context": "(CommitDiff > Editor) || (StashDiff > Editor)",
+    "bindings": {
+      "f4": "git::OpenFileAtHead",
+      "f7": "editor::GoToHunk",
+      "shift-f7": "editor::GoToPreviousHunk",
+      "alt-left": "git::PreviousDiffFile",
+      "alt-right": "git::NextDiffFile",
+    },
+  },
+  {
     "context": "GitDiff > Editor",
     "use_key_equivalents": true,
     "bindings": {

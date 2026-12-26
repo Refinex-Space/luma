@@ -1187,6 +1187,7 @@ pub struct Editor {
     language_detection_task: Task<()>,
     load_diff_task: Option<Shared<Task<()>>>,
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
+    git_comparison: bool,
     diff_hunk_action_target: Option<WeakEntity<Editor>>,
     selection_mark_mode: bool,
     toggle_fold_multiple_buffers: Task<()>,
@@ -2635,6 +2636,7 @@ impl Editor {
             text_style_refinement: None,
             load_diff_task: None,
             diff_hunk_renderer: None,
+            git_comparison: false,
             diff_hunk_action_target: None,
             minimap: None,
             change_list: ChangeList::new(),
@@ -12983,7 +12985,8 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editor = EditorElement::new(&cx.entity(), self.create_style(cx));
+        let mut editor = EditorElement::new(&cx.entity(), self.create_style(cx));
+        editor.set_git_comparison(self.git_comparison);
         let mut overlays = self
             .addons
             .values()

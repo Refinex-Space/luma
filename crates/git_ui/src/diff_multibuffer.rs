@@ -1,5 +1,6 @@
 use crate::{
     conflict_view,
+    diff_header::{self, NextDiffFile, OpenDiffSource, PreviousDiffFile},
     git_panel::{GitPanel, GitStatusEntry},
     git_panel_settings::GitPanelSettings,
 };
@@ -7,7 +8,7 @@ use anyhow::Result;
 use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
-    EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
+    Editor, EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
     multibuffer_context_lines, scroll::Autoscroll,
 };
 use futures::{FutureExt as _, StreamExt as _, stream};
@@ -29,7 +30,7 @@ use project::{
 use settings::{GitPanelGroupBy, GitPanelSortBy, Settings, SettingsStore};
 use std::{collections::BTreeMap, sync::Arc};
 use theme::ActiveTheme;
-use ui::{CommonAnimationExt as _, KeyBinding, prelude::*};
+use ui::{CommonAnimationExt as _, KeyBinding, Tooltip, prelude::*};
 use util::{ResultExt as _, rel_path::RelPath};
 use workspace::{
     CloseActiveItem, ItemNavHistory, Workspace,
@@ -42,10 +43,12 @@ use ztracing::instrument;
 const MAX_CONCURRENT_BUFFER_LOADS: usize = 16;
 
 struct BufferSubscriptions {
-    _diff: Entity<BufferDiff>,
+    diff: Entity<BufferDiff>,
+    main_buffer: Entity<Buffer>,
+    status: FileStatus,
     display_buffer: Entity<Buffer>,
     _diff_subscription: Subscription,
-    _conflict_set: Option<Entity<ConflictSet>>,
+    conflict_set: Option<Entity<ConflictSet>>,
     _conflict_set_subscription: Option<Subscription>,
 }
 
@@ -57,6 +60,8 @@ pub struct DiffMultibuffer {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     pending_scroll: Option<PathKey>,
+    full_context: HashSet<RepoPath>,
+    unavailable: Vec<RepoPath>,
     review_comment_count: usize,
     empty_label: SharedString,
     _task: Task<Result<()>>,
@@ -88,7 +93,8 @@ impl DiffMultibuffer {
                 workspace.clone(),
                 window,
                 cx,
-            );
+            )
+            .with_git_comparison();
             configure_editor(&mut diff_display_editor, cx);
             diff_display_editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_show_diff_review_button(true, cx);
@@ -117,6 +123,7 @@ impl DiffMultibuffer {
                     })
                 }
                 BranchDiffEvent::DiffBaseChanged => {
+                    this.full_context.clear();
                     this.pending_scroll.take();
                     this._task = window.spawn(cx, {
                         let this = cx.weak_entity();
@@ -169,6 +176,8 @@ impl DiffMultibuffer {
             multibuffer,
             buffer_subscriptions: Default::default(),
             pending_scroll: None,
+            full_context: Default::default(),
+            unavailable: Vec::new(),
             review_comment_count: 0,
             empty_label: empty_label.into(),
             _task: task,
@@ -192,6 +201,11 @@ impl DiffMultibuffer {
     }
 
     pub(crate) fn set_repo(&mut self, repo: Option<Entity<Repository>>, cx: &mut Context<Self>) {
+        if self.repo(cx) != repo {
+            self.full_context.clear();
+            self.pending_scroll = None;
+            self.unavailable.clear();
+        }
         self.branch_diff.update(cx, |branch_diff, cx| {
             branch_diff.set_repo(repo, cx);
         });
@@ -377,6 +391,7 @@ impl DiffMultibuffer {
     ) {
         match event {
             EditorEvent::SelectionsChanged { local: true } => {
+                cx.notify();
                 // Only follow the git panel selection from the view the user is
                 // actually interacting with. Background (non-active) diff views
                 // refresh on their own and must not hijack the panel selection.
@@ -471,13 +486,16 @@ impl DiffMultibuffer {
                 }
             })
         });
+        let full_context = self.full_context.contains(&repo_path);
         self.buffer_subscriptions.insert(
             repo_path,
             BufferSubscriptions {
-                _diff: diff.clone(),
+                diff: diff.clone(),
+                main_buffer,
+                status: file_status,
                 display_buffer: display_buffer.clone(),
                 _diff_subscription: diff_subscription,
-                _conflict_set: conflict_set.clone(),
+                conflict_set: conflict_set.clone(),
                 _conflict_set_subscription: conflict_set_subscription,
             },
         );
@@ -505,6 +523,11 @@ impl DiffMultibuffer {
             conflict_ranges.unwrap_or_else(|| diff_hunk_ranges.collect())
         };
 
+        let (excerpt_ranges, context_lines) = if full_context && !excerpt_ranges.is_empty() {
+            (vec![language::Point::zero()..snapshot.max_point()], 0)
+        } else {
+            (excerpt_ranges, multibuffer_context_lines(cx))
+        };
         let buffer_id = snapshot.text.remote_id();
         let mut needs_fold = false;
 
@@ -514,7 +537,7 @@ impl DiffMultibuffer {
                 path_key.clone(),
                 display_buffer,
                 excerpt_ranges,
-                multibuffer_context_lines(cx),
+                context_lines,
                 diff,
                 cx,
             );
@@ -659,11 +682,15 @@ impl DiffMultibuffer {
 
             this.buffer_subscriptions
                 .retain(|repo_path, _| live_repo_paths.contains(repo_path));
+            this.full_context
+                .retain(|path| live_repo_paths.contains(path));
+            this.unavailable.clear();
 
             (entries, list_was_loading)
         })?;
 
         let mut buffers_to_fold = Vec::new();
+        let mut unavailable = Vec::new();
 
         // Ordered, so excerpts don't shift under the reader as later files arrive.
         let mut loads = stream::iter(entries.into_iter().map(|(path_key, entry)| {
@@ -699,9 +726,25 @@ impl DiffMultibuffer {
                     })
                     .ok();
                 })?;
+            } else {
+                unavailable.push(repo_path);
             }
         }
         this.update(cx, |this, cx| {
+            for path in &unavailable {
+                // A failed reload must not leave a previous revision under the new title.
+                if let Some(previous) = this.buffer_subscriptions.remove(path) {
+                    let snapshot = this.multibuffer.read(cx).snapshot(cx);
+                    if let Some(key) =
+                        snapshot.path_for_buffer(previous.display_buffer.read(cx).remote_id())
+                    {
+                        this.editor.update(cx, |editor, cx| {
+                            editor.remove_excerpts_for_path(key.clone(), cx)
+                        });
+                    }
+                }
+            }
+            this.unavailable = unavailable;
             if !buffers_to_fold.is_empty() {
                 this.editor.update(cx, |editor, cx| {
                     editor
@@ -718,6 +761,210 @@ impl DiffMultibuffer {
         })?;
 
         Ok(())
+    }
+
+    fn file_position(&self, cx: &App) -> (Vec<(BufferId, PathKey)>, usize) {
+        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let editor = self.editor.read(cx).rhs_editor().read(cx);
+        let active = snapshot
+            .anchor_to_buffer_anchor(editor.selections.newest_anchor().head())
+            .map(|(anchor, _)| anchor.buffer_id);
+        // Excerpts are in the panel's display order, unlike the buffer ID map.
+        let mut files = Vec::new();
+        let mut index = 0;
+        for excerpt in snapshot.excerpts() {
+            let id = excerpt.context.start.buffer_id;
+            if files.last().is_some_and(|(previous, _)| *previous == id) {
+                continue;
+            }
+            if let Some(key) = snapshot.path_for_buffer(id) {
+                if active == Some(id) {
+                    index = files.len();
+                }
+                files.push((id, key.clone()));
+            }
+        }
+        (files, index)
+    }
+
+    fn current_file(&self, cx: &App) -> Option<(&RepoPath, &BufferSubscriptions)> {
+        let editor = self.editor.read(cx).rhs_editor().read(cx);
+        let active = editor.active_buffer(cx)?;
+        self.buffer_subscriptions
+            .iter()
+            .find(|(_, sub)| sub.display_buffer == active)
+    }
+
+    fn navigate_file(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let (files, index) = self.file_position(cx);
+        let Some((id, key)) = index
+            .checked_add_signed(direction)
+            .and_then(|target| files.get(target))
+        else {
+            return;
+        };
+        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let hunk = snapshot.range_for_buffer(*id).and_then(|range| {
+            snapshot
+                .diff_hunks_in_range(range)
+                .find(|hunk| hunk.buffer_id == *id)
+        });
+        let primary = self.editor.read(cx).rhs_editor().clone();
+        primary.update(cx, |editor, cx| {
+            editor.unfold_buffer(*id, cx);
+            window.focus(&editor.focus_handle(cx), cx);
+        });
+        if let Some(hunk) = hunk {
+            let start = hunk.multi_buffer_range.start;
+            primary.update(cx, |editor, cx| {
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::focused()),
+                    window,
+                    cx,
+                    |selections| selections.select_ranges([start..start]),
+                );
+            });
+        } else {
+            self.move_to_path(key.clone(), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn jump_to_source(&mut self, _: &OpenDiffSource, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, current)) = self.current_file(cx) else {
+            return;
+        };
+        let source = current.main_buffer.clone();
+        if source
+            .read(cx)
+            .file()
+            .is_none_or(|file| file.disk_state().is_deleted())
+        {
+            return;
+        }
+        let editor = self.editor.read(cx).rhs_editor().read(cx);
+        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let Some((anchor, buffer)) =
+            snapshot.anchor_to_buffer_anchor(editor.selections.newest_anchor().head())
+        else {
+            return;
+        };
+        let point = language::ToPoint::to_point(&anchor, buffer);
+        // The staged snapshot and the working tree can have different lengths.
+        let point = source
+            .read(cx)
+            .snapshot()
+            .clip_point(point, language::Bias::Left);
+        let workspace = self.workspace.clone();
+        // Switching pane items deactivates this same view, which cannot be
+        // borrowed again until this action handler has returned.
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    let editor = workspace.open_project_item::<Editor>(
+                        None, source, true, true, false, false, window, cx,
+                    );
+                    editor.update(cx, |editor, cx| {
+                        editor.change_selections(
+                            SelectionEffects::scroll(Autoscroll::focused()),
+                            window,
+                            cx,
+                            |selections| selections.select_ranges([point..point]),
+                        );
+                    });
+                })
+                .log_err();
+        });
+    }
+
+    fn toggle_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, subscription)) = self.current_file(cx) else {
+            return;
+        };
+        let path = path.clone();
+        let display = subscription.display_buffer.clone();
+        let main = subscription.main_buffer.clone();
+        let diff = subscription.diff.clone();
+        let status = subscription.status;
+        let conflict = subscription.conflict_set.clone();
+        let id = display.read(cx).remote_id();
+        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let Some(key) = snapshot.path_for_buffer(id).cloned() else {
+            return;
+        };
+        if !self.full_context.remove(&path) {
+            self.full_context.insert(path.clone());
+        }
+        let editor = self.editor.read(cx).rhs_editor().clone();
+        let caret = editor.read(cx).selections.newest_anchor().head();
+        let point = self.multibuffer.read(cx).point_to_buffer_point(caret, cx);
+        // Updating excerpts merges existing context. Remove only this file to shrink it again.
+        self.editor.update(cx, |editor, cx| {
+            editor.remove_excerpts_for_path(key.clone(), cx)
+        });
+        self.register_buffer(path, key, status, display, main, diff, conflict, window, cx);
+        if let Some((buffer, point)) = point
+            && let Some(anchor) = self
+                .multibuffer
+                .read(cx)
+                .buffer_point_to_anchor(&buffer, point, cx)
+        {
+            editor.update(cx, |editor, cx| {
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::fit()),
+                    window,
+                    cx,
+                    |selections| selections.select_ranges([anchor..anchor]),
+                )
+            });
+        }
+        cx.notify();
+    }
+
+    fn revision_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (files, index) = self.file_position(cx);
+        let current = self.current_file(cx);
+        let path = current
+            .map(|(path, _)| path.as_unix_str())
+            .unwrap_or_default();
+        let expanded = current.is_some_and(|(path, _)| self.full_context.contains(path));
+        let available = current.is_some_and(|(_, sub)| {
+            sub.main_buffer
+                .read(cx)
+                .file()
+                .is_some_and(|file| !file.disk_state().is_deleted())
+        });
+        let title = if expanded {
+            ui::t("Collapse Unchanged Fragments")
+        } else {
+            ui::t("Show Full File")
+        };
+        let navigation = diff_header::file_navigation(
+            &self.editor,
+            index,
+            files.len(),
+            path.to_owned().into(),
+            cx,
+        );
+        let controls = h_flex()
+            .child(diff_header::jump_to_source(&self.editor, available, cx))
+            .child(
+                div()
+                    .debug_selector(|| "diff-toggle-file-context".into())
+                    .child(
+                        IconButton::new("diff-toggle-file-context", IconName::FoldVertical)
+                            .aria_label(title)
+                            .toggle_state(expanded)
+                            .disabled(current.is_none())
+                            .tooltip(Tooltip::text(title))
+                            .icon_size(IconSize::Small)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_context(window, cx)),
+                            ),
+                    ),
+            )
+            .into_any_element();
+        diff_header::comparison_bar(&self.editor, self.diff_base(cx), navigation, controls, cx)
     }
 
     pub(crate) fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {
@@ -890,8 +1137,9 @@ impl Render for DiffMultibuffer {
         let is_empty = self.multibuffer.read(cx).is_empty();
         let is_loading = self.branch_diff.read(cx).is_tree_base_loading() || !self._task.is_ready();
         let empty_label = self.empty_label.clone();
-
-        div()
+        let failed =
+            !self.unavailable.is_empty() || self.branch_diff.read(cx).tree_diff_error().is_some();
+        v_flex()
             .track_focus(&self.focus_handle)
             .key_context(if is_empty { "EmptyPane" } else { "GitDiff" })
             .bg(cx.theme().colors().editor_background)
@@ -909,7 +1157,35 @@ impl Render for DiffMultibuffer {
                         .into_any_element(),
                 )
             })
-            .when(is_empty && !is_loading, |el| {
+            .when(failed && !is_loading, |view| {
+                view.child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .justify_center()
+                        .child(
+                            Label::new(ui::t("Some files could not be compared"))
+                                .color(Color::Warning)
+                                .size(LabelSize::Small),
+                        )
+                        .child(
+                            Button::new("retry-diff", ui::t("Retry")).on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    let base = this.diff_base(cx).clone();
+                                    this.branch_diff
+                                        .update(cx, |list, cx| list.set_diff_base(base, cx));
+                                    let view = cx.weak_entity();
+                                    this._task = window
+                                        .spawn(cx, async move |cx| Self::refresh(view, cx).await);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+            })
+            .when(is_empty && !is_loading && !failed, |el| {
                 let keybinding_focus_handle = self.focus_handle(cx);
                 let remote_button = if let Some(panel) = self
                     .workspace
@@ -953,7 +1229,17 @@ impl Render for DiffMultibuffer {
                         ),
                 )
             })
-            .when(!is_empty, |el| el.child(self.editor.clone()))
+            .on_action(cx.listener(|this, _: &PreviousDiffFile, window, cx| {
+                this.navigate_file(-1, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &NextDiffFile, window, cx| this.navigate_file(1, window, cx)),
+            )
+            .on_action(cx.listener(Self::jump_to_source))
+            .when(!is_empty, |el| {
+                el.child(self.revision_bar(cx))
+                    .child(div().w_full().flex_1().min_h_0().child(self.editor.clone()))
+            })
     }
 }
 

@@ -45,9 +45,19 @@ The Git Panel docks on the left by default. To move it to the right, change **Gi
 
 #### Reviewing the Git Log
 
-Choose **Git Log** from **Changes** or **History** to open the log below the editor. The branch tree groups local branches, remote branches and tags by their slash-separated names. For example, expand **Local** → **feature** to find `feature/editor`. Searching reveals matching paths. Clearing the search restores the previous expansion state.
+Choose **Git Log** in the Git panel to open the log below the editor. The branch tree groups local branches, remote branches and tags by their slash-separated names. For example, expand **Local** → **feature** to find `feature/editor`. Searching reveals matching paths. Clearing the search restores the previous expansion state.
 
-Select a branch to filter the log without switching your working tree. Enter a commit message fragment or hash in the commit search field and press Enter. Select a commit to see its message and changed files.
+Select a branch to filter the log without switching your working tree. Mark a branch as a favorite to move it up in its group. Use **+** to keep a second log open with different filters. Switching repositories closes additional logs.
+
+For local repositories, combine a message or hash with branch, author, date and path filters. Press Enter to apply the text. Enable **Regular Expression** for Git extended regular expressions. You can select several files or directories and enter a path that no longer exists. Choose **Exclude Merge Commits** to hide merges.
+
+Select a commit to see its files and message. Drag either divider or double-click it to reset the layout. Select a file to compare its two revisions. Double-click a commit or press Enter to open its full diff. The details pane hides on narrow screens.
+
+**Worktrees** lists the checkouts associated with the repository. **Console** shows recent Git tasks, queue times and running times. A finished task may have failed. Check the operation's notification for its result.
+
+If your local project has several active Git repositories, open **All Repositories** to see their commits in time order. Filter the loaded rows by repository, author, subject or hash. The view starts with up to 150 commits per repository. Load more to search older history. Double-click a row to see the diff from that repository. **Show in Repository Log** selects its repository and locates the commit without checking out a branch.
+
+To compare any two local revisions, select the starting commit and `Shift+click` the target. You can also right-click the target and choose **Compare**. The tab shows the two commit IDs in order. Use the file arrows to inspect the net changes, including files added or deleted between the revisions.
 
 To locate a commit from **History**, select the commit and choose **Git Log**. The log clears its commit search and switches to **All Branches** to reveal the selected commit.
 
@@ -59,6 +69,16 @@ Right-click a branch in the Git Log tree to switch branches, create a branch fro
 - **Cherry-Pick Tip…** applies the latest commit on that branch. To apply a different commit, right-click its row in **Git Log** or **History** and choose **Cherry-Pick into…**.
 
 These write operations require a trusted, writable local repository. Commit or stash changes to tracked files before merging or cherry-picking. If Git reports conflicts, resolve them and stage the affected files, then run `git merge --continue` or `git cherry-pick --continue`. To cancel the operation, use the corresponding `--abort` command.
+
+#### Reordering unpublished commits
+
+Save your edits and start with a clean working tree on a local topic branch. Right-click the oldest commit you want to change and choose **Interactive Rebase from Here…**. The preview includes that commit through HEAD, up to 32 linear commits. Root commits, merges and protected branches are excluded. Luma checks local remote-tracking references. Fetch first if they may be out of date.
+
+Use the arrow keys to select a commit and `Alt+Up` or `Alt+Down` to move it. Press `F` to combine it with the preceding retained commit and discard its message, or `D` to drop its changes. Press the same key again to restore **Pick**. Escape cancels the preview.
+
+Review the order and the changes you will discard before confirming. Luma saves the original tip under `refs/luma/rebase/` and shows the backup reference. You can inspect it with `git log` or create a branch from it. Rewriting can change commit IDs. It leaves the remote untouched.
+
+If a conflict interrupts the operation, resolve and stage the affected files. Right-click a log entry to continue or abort the rebase. Aborting discards your resolutions. Luma only resumes sessions it started.
 
 #### Switching to Tree View
 
@@ -76,11 +96,32 @@ The colored bars in the gutter that show added, modified, and deleted lines can 
 
 Zed wraps commit messages at 72 characters (a Git convention). To change this, search for "Git Commit" in Settings and adjust **Preferred Line Length**.
 
+## File Diff
+
+Click a file in the Git panel to preview its changes. Press Enter to focus the comparison. The default for `git_panel.entry_primary_click_action` is `file_diff`. Choose `project_diff` to open the full list of changes or `view_file` to open the source directly.
+
+| Comparison  | Left                     | Right           |
+| ----------- | ------------------------ | --------------- |
+| Uncommitted | HEAD                     | Working tree    |
+| Staged      | HEAD                     | Staging area    |
+| Unstaged    | Staging area             | Working tree    |
+| Commit      | First parent, if present | Selected commit |
+
+The side-by-side view places line numbers and change actions between the two versions. Blue marks replacements, green marks additions and gray marks deletions. Open the arrow beside a change to see the actions available for that block. The staging area and historical revisions are read-only. Editing the working tree changes the source buffer.
+
+- Press `F7` or `Shift+F7` to move between changes.
+- Press `Alt+Right` or `Alt+Left` to move between files in the comparison.
+- Press `F4` to open the working tree file when available.
+- Use the toolbar to collapse unchanged sections or switch between side-by-side and unified views. Narrow windows use a unified view automatically.
+- Open **Comparison Settings** in a working tree diff to choose a comparison, lock editing, wrap long lines or stage a file.
+
+### Ignoring whitespace
+
+Use **Whitespace** in a single-file comparison to ignore leading and trailing spaces or all whitespace within lines. Luma recalculates change highlights and navigation while preserving line breaks and the original text. This preview is read-only. Choose **Do Not Ignore Whitespace** to edit, stage or restore changes. Check the exact diff before committing changes in whitespace-sensitive languages.
+
 ## Project Diff
 
-You can see all of the changes captured by Git in Zed by opening the Project Diff ({#kb git::Diff}), accessible via the {#action git::Diff} action in the Command Palette or the Git Panel.
-
-All of the changes displayed in the Project Diff behave exactly the same as any other multibuffer: they are all editable excerpts of files.
+Open {#action git::Diff} ({#kb git::Diff}) to review changes across files. You can edit working tree excerpts directly. The revision labels tell you which versions you are comparing.
 
 You can stage or unstage each hunk as well as a whole file by hitting the buttons on the tab bar or their corresponding keybindings.
 
@@ -123,7 +164,7 @@ See [Configuring Zed](./configuring-zed.md) for more about the Settings Editor.
 - **Split**: Shows the original and modified versions side by side. Useful for comparing file structure or reviewing large changes.
 - **Unified**: Shows changes inline with additions and deletions in a single view. Useful for focusing on specific line changes.
 
-You can switch between modes at any time. Your preference applies to [Project Diff](#project-diff), [File History](#file-history), and [Stash Diff View](#stash-diff-view). These diff views function as [multibuffers](./multibuffers.md), allowing you to edit multiple excerpts simultaneously.
+Your default also applies to [Project Diff](#project-diff), [File History](#file-history), and [Stash Diff View](#stash-diff-view). The toolbar in a single-file comparison switches the current view.
 
 ## File History
 
@@ -182,9 +223,23 @@ To open a changed file in the editor without a diff view, right-click on the fil
 
 <!-- Add media -->
 
+### Organizing work in changelists
+
+In a trusted local worktree, select changed files and choose **Move to Changelist** → **New Changelist…**. Each file belongs to at most one named list. Luma stores the grouping locally for this worktree. Deleting a list keeps your files and staged changes.
+
+Select a list to select its files. Use **Stage Changelist** to stage their full contents, or stage individual changes in the exact diff. When a named list exists, stage your changes explicitly before committing. If a file outside the selected list is staged, unstage it first.
+
+To put work aside, save the files and choose **Shelve Selected Changes…**. Review the file list before confirming. The stash includes staged and unstaged changes in those files, including selected untracked files. Unstage unrelated files first. Use [Managing Stashes](#managing-stashes) to inspect or restore the result.
+
 ## Committing
 
-Zed offers two commit textareas:
+Use **Recent Commit Messages** to reuse a message. Luma asks before replacing a draft. **Commit Options** includes amend, signoff and hook settings.
+
+Enable **Check Whitespace and Conflict Markers** in **Commit Options** to run `git diff --cached --check` against the staged changes. On failure, your draft and staged changes remain available for correction. The check is off by default and resets when you switch repositories.
+
+**Commit and Push…** creates a local commit first. Review the repository, branch, commit and destination before you confirm the push. Cancelling leaves the local commit in place. The combined action requires a writable local repository and a single push destination. It does not set the upstream. Use **Publish** to set one.
+
+You can enter a commit message in either place.
 
 1. The first one is available right at the bottom of the Git Panel. Hitting {#kb git::Commit} immediately commits all of your staged changes.
 2. The second is available via the action {#action git::ExpandCommitEditor} or via hitting the {#kb git::ExpandCommitEditor} while focused in the Git Panel commit textarea.
@@ -252,7 +307,17 @@ Non-Git folders in the same project are included in the new workspace as-is.
 
 ## Merge Conflicts
 
-When you encounter merge conflicts after a merge, rebase, or pull, Zed highlights the conflicting regions in your files and displays resolution buttons above each conflict.
+Select a conflicted file in the Git panel to open the three-way editor. For inline resolution, open the source file directly.
+
+### Using the three-way editor
+
+The two sides show the versions from Git's index. Edit the result in the center. **Show Merge Base** switches the left pane to the common ancestor when one exists. During a rebase, the current side is the branch being built and the incoming side is the commit being replayed.
+
+1. Use `F7` or `Shift+F7` to navigate conflicts. Choose **Accept Left**, **Accept Right** or **Accept Both**. Accepting both places the current version first.
+2. For a manual resolution, edit the result and choose **Mark Resolved**. Editing a resolved block can reopen it. **Reset Conflict** restores the initial draft for that block.
+3. Once every conflict is resolved, choose **Apply** and confirm. This replaces the contents of the open source buffer. Review, save and stage the file separately.
+
+If the source or index changes during review, copy any edits you want to retain before reopening the merge editor. This editor requires a trusted, writable local project, both text versions, recognizable markers and UTF-8 files of at most 8 MiB each. For deleted files, choose whether to keep or remove the file, then stage that choice.
 
 ### Viewing Conflicts
 

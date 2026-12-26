@@ -35,6 +35,7 @@ A pattern with that name already exists in this rule list.	此规则列表中已
 A primary key cannot be nullable	主键列不能允许 NULL
 A private file is included in the changes. Unstage it before generating a commit message.	变更中包含私有文件，请将其排除后再生成提交信息。
 A remote operation is already in progress	已有远程操作正在进行
+A remote-tracking branch already contains these commits.	远端跟踪分支已包含所选提交。
 A unique name used to identify this provider.	用于标识此提供商的唯一名称。
 A worktree creation is already in progress	正在创建工作树
 A worktree with this name already exists	已存在同名工作树
@@ -54,9 +55,15 @@ API URL	API 地址
 API URL cannot be empty	API 地址不能为空
 API key	API 密钥
 API key configured	已配置 API 密钥
+Abort Interactive Rebase…	中止交互式变基…
+Abort Rebase	中止变基
+Abort this interactive rebase?	中止本次交互式变基？
 About Luma	关于 Luma
 Absolute	绝对
 Accept	接受
+Accept Both	两者都接受
+Accept Left	接受左侧
+Accept Right	接受右侧
 Accept Terms of Service	接受服务条款
 Accept invite	接受邀请
 Access	访问权限
@@ -195,6 +202,7 @@ All Components	所有组件
 All Editors	所有编辑器
 All Files	所有文件
 All Options	所有选项
+All Repositories	所有仓库
 All Servers Operational	所有服务器运行正常
 All conflicts marked as resolved	所有冲突均已标记为已解决
 All data sources	所有数据源
@@ -233,6 +241,7 @@ Always for selected commands	始终允许所选命令
 Ambiguous column	列名不明确
 Amend	修订提交
 Amend Tracked	修订已跟踪的更改
+Amend and Push…	修订并推送…
 Amount of data lost during transfer	传输过程中丢失的数据量
 Amount of indentation for nested items.	嵌套条目的缩进量。
 Amount of time to wait before changing focus.	切换焦点前的等待时间。
@@ -262,6 +271,7 @@ Append value	追加值
 Application menu	应用菜单
 Apply	应用
 Apply Quick Fix	应用快速修复
+Apply merge result?	应用合并结果？
 Apply once	仅执行本次
 Apply viewport size	应用视口尺寸
 Applying change…	正在应用更改…
@@ -292,6 +302,7 @@ Authentication Required	需要验证身份
 Authentication failed. Check user and credentials	身份验证失败，请检查用户名和凭据
 Authentication method is configured in settings. Edit settings.json to change.	已在设置中配置身份验证方式。请编辑 settings.json 进行更改。
 Author	作者
+Author Date	作者日期
 Authorized	已授权
 Auto	自动
 Auto Compact	自动压缩
@@ -338,6 +349,7 @@ Back to top	返回顶部
 Background	背景
 Background Coloring	背景着色
 Backup and Update	备份并更新
+Backup reference	备份引用
 Bad Prediction	预测不准确
 Bar	竖线
 Base	基础
@@ -374,6 +386,7 @@ Boundary	边界
 Bounded	限制宽度
 Branch	分支
 Branch & Stash	分支与贮藏
+Branch Actions	分支操作
 Branch Changes	分支更改
 Branch Diff	分支差异
 Branch Picker	分支选择器
@@ -426,6 +439,7 @@ Cancel request not accepted	取消请求未被接受
 Cancelled	已取消
 Cancelling…	正在取消…
 Cannot clear query history	无法清除查询历史
+Cannot compare both text versions. Open the file to resolve it manually.	无法比较双方的文本版本，请打开文件手动解决冲突。
 Cannot connect to database	无法连接数据库
 Cannot connect to the selected database	无法连接到所选数据库
 Cannot create a named worktree in a project with multiple repositories	包含多个仓库的项目无法创建命名工作树
@@ -458,8 +472,10 @@ Cannot start OpenSSH	无法启动 OpenSSH
 Cannot start database transaction	无法启动数据库事务
 Cannot store system credentials	无法保存系统凭据
 Cannot switch databases	无法切换数据库
+Cannot verify a single push destination. Check the remote configuration.	无法确认唯一的推送地址，请检查远端配置。
 Cannot verify a unique routine signature and definition	无法确认唯一的例程签名与定义
 Cannot verify import target. Refresh and preview again	无法确认导入目标，请刷新后重新预览
+Cannot verify local Git history.	无法核对本地 Git 历史。
 Cannot verify schema change	无法确认结构变更结果
 Cannot write database audit log	无法写入数据库审计日志
 Caps lock is on.	大写锁定已开启。
@@ -470,6 +486,7 @@ Center	居中
 Center on Match	居中显示匹配项
 Centered Layout Left Padding	居中布局左边距
 Centered Layout Right Padding	居中布局右边距
+Change Actions	更改操作
 Change Address of Currently Viewed Memory	更改当前查看的内存地址
 Change Keybinding…	更改快捷键…
 Change Mode	更改模式
@@ -477,6 +494,9 @@ Change Model	更改模型
 Change Profile	更改配置
 Change Scope	更改范围
 Change Thinking Effort	更改思考强度
+Changelist Name	变更列表名称
+Changelists	变更列表
+Changes updated	更改已更新
 Changing access closes this database's query sessions, rolls back open transactions and stops exports.	更改授权将关闭该库的查询会话，回滚未提交的事务并停止导出。
 Change code language	更改代码语言
 Change data type	修改数据类型
@@ -492,6 +512,8 @@ Chat about your codebase.	讨论你的代码库。
 Check OpenSSH, the trusted host key, SSH agent and database port	请检查 OpenSSH、受信任的主机密钥、SSH 代理和数据库端口
 Check Out Tracking Branch	检出跟踪分支
 Check TTL	查询剩余生存时间
+Check Whitespace and Conflict Markers	检查空白与冲突标记
+Check changed files	检查更改文件
 Check constraint	检查约束
 Check for Updates	检查更新
 Check the filter value and column type	请检查筛选值和列类型
@@ -545,6 +567,7 @@ Claude Agent support is built-in to Luma!	Luma 已内置 Claude Agent 支持！
 Clear	清除
 Clear All	全部清除
 Clear All Breakpoints	清除所有断点
+Clear All Filters	清除全部筛选
 Clear Branch Filter	清除分支筛选
 Clear Commit Search	清空提交搜索
 Clear Events	清空事件
@@ -552,6 +575,7 @@ Clear Filter	清空筛选
 Clear Keystrokes	清空按键
 Clear Messages	清空消息
 Clear Outputs	清空输出
+Clear Path Filter	清除路径筛选
 Clear Plan	清除计划
 Clear Run Status	清除运行状态
 Clear Search	清空搜索
@@ -633,6 +657,7 @@ Collapse All Groups	折叠所有分组
 Collapse All Search Results	折叠所有搜索结果
 Collapse Commit Editor	折叠提交编辑器
 Collapse Subchannels	折叠子频道
+Collapse Unchanged Fragments	折叠未更改的部分
 Collapse Untracked Diff	折叠未跟踪文件的差异
 Collapsed	折叠
 Collation	排序规则
@@ -660,13 +685,21 @@ Command to automatically run when Luma creates a Terminal Thread shell in the ag
 Commands	命令
 Commands executed in the terminal	在终端中执行的命令
 Commit	提交
+Commit Date	提交日期
+Commit Details	提交详细信息
 Commit Editor	提交信息编辑器
+Commit IDs may change. Dropped changes and fixup messages will be removed from this branch. Nothing will be pushed.	提交 ID 可能改变。此分支将移除已丢弃的更改和被合并提交的说明。不会推送到远端。
 Commit Message	提交信息
+Commit Options	提交选项
 Commit SHA	提交 SHA
 Commit SHA Copied!	已复制提交 SHA
+Commit Staged	提交已暂存的更改
 Commit Title Max Length	提交标题长度上限
 Commit Tracked	提交已跟踪的更改
+Commit and Push requires a local repository	提交并推送需要本地仓库
+Commit and Push…	提交并推送…
 Commit in progress	正在提交
+Commit or stash all changes before rebasing.	变基前请提交或储藏所有更改。
 Commit transaction?	提交事务？
 Committing…	正在提交…
 Compact	紧凑
@@ -676,8 +709,11 @@ Compaction Failed	压缩失败
 Compare	比较
 Compare Against Base	与基准分支比较
 Compare Marked Files	比较标记的文件
+Compare file trees	比较文件树
+Compare revisions	比较版本
 Compare schemas	比较数据库结构
 Compare with Current Branch	与当前分支比较
+Comparison Settings	比较设置
 Compatible APIs	兼容的 API
 Completion Detail Alignment	补全详情对齐方式
 Completion Menu Item Kind	补全项类型
@@ -712,7 +748,9 @@ Configured Servers	已配置的服务器
 Confirm	确认
 Confirm Selections	确认选择
 Confirm the connection risk before testing or saving	请先确认连接风险，再测试或保存
+Conflict file changed. Reopen the merge editor.	冲突文件或版本已变化，请重新打开合并编辑器。
 Conflict marked as resolved	冲突已标记为已解决
+Conflict markers remain in the result.	合并结果中仍有冲突标记。
 Conflict with Accept Keybinding	与接受建议的快捷键冲突
 Conflicts	冲突
 Conflicts marked as resolved	冲突已标记为已解决
@@ -753,14 +791,17 @@ Context Too Large	上下文过大
 Context Variables	上下文变量
 Context Window	上下文窗口
 Continue	继续
+Continue Interactive Rebase	继续交互式变基
 Continue Iterating	继续迭代
 Continue Program	继续运行程序
 Continue Thread	继续执行线程
 Continue the conversation, @ to include files	继续对话，@ 引用文件
 Continue the conversation, @ to include files, / for commands	继续对话，@ 引用文件，/ 使用命令
+Continue this interactive rebase?	继续本次交互式变基？
 Conversation changes	会话更改
 Copied	已复制
 Copies all rows without foreign keys or triggers. If copying fails the new table may remain.	复制全部数据，不含外键和触发器。若复制失败，已创建的新表可能保留。
+Copy Backup Reference	复制备份引用
 Copy column name	复制列名
 Copy column values	复制整列数据
 Copy original JSON	复制原始 JSON
@@ -769,7 +810,13 @@ Copy row as INSERT	将此行复制为 INSERT
 Copy table structure	复制表结构
 Copy table structure and data	复制表结构和数据
 Copying data requires permission to inspect destination triggers	复制数据需要查看目标表触发器的权限
+Could not apply filters. Check the regular expression.	无法应用筛选，请检查正则表达式。
 Could not close the Elasticsearch snapshot	无法关闭 Elasticsearch 搜索快照
+Could not create the backup reference.	无法创建备份引用。
+Could not load Git history	无法加载 Git 历史
+Could not load changes	无法加载更改
+Could not load commit changes	无法加载本次提交的更改
+Could not load commit details	无法加载提交详情
 Could not open an Elasticsearch snapshot	无法创建 Elasticsearch 搜索快照
 Could not write the SQL file. Check the connection, permissions and disk space.	无法写入 SQL 文件。请检查连接、权限和磁盘空间。
 Create index	创建索引
@@ -791,19 +838,26 @@ Decimal places	小数位
 Default database	默认数据库
 Default value	默认值
 Definition	定义
+Delete Changelist…	删除变更列表…
+Delete changelist?	删除变更列表？
 Delete database…	删除数据库…
 Delete entry	删除条目
 Delete field	删除字段
 Delete query window	删除查询窗口
 Delete query window?	删除查询窗口？
 Delete table…	删除表…
+Deleted	已删除
+Deleted file	已删除文件
 Deleting a referenced row will also delete matching rows here.	删除被引用行时，本表中匹配的行也会被删除。
 Descending	降序
 Describe a task, @ to include files	描述任务，@ 引用文件
 Describe a task, @ to include files, / for commands	描述任务，@ 引用文件，/ 使用命令
 Deselect all	取消全选
 Design table…	设计表…
+Difference in Current File	当前文件中的差异位置
 Disabled · Plain TCP	关闭 · 普通 TCP
+Discard the resolutions and return to the original commit.	将丢弃本次冲突解决结果并回到原始提交。
+Do Not Ignore Whitespace	保留空白
 Document exceeds the preview limit. Copy is disabled.	文档超出预览上限，已禁用复制。
 Document source is unavailable	无法获取文档原文
 Documents	文档
@@ -812,6 +866,7 @@ Drop constraint	删除约束
 Drop database	删除数据库
 Drop default	移除默认值
 Drop table	删除表
+Drop this commit	移除此提交
 Dropping a column permanently deletes its data.	删除列将永久删除该列的数据。
 Dump SQL file	转储 SQL 文件
 Dump structure and data	转储结构和数据
@@ -820,13 +875,16 @@ Duplicate column name	列名重复
 Duplicate index column	索引列重复
 Duplicate query	创建查询副本
 Duplicate table	复制表
+Duration	耗时
 Edit database	编辑数据库
 Edit database…	编辑数据库…
 Edit score	编辑分数
+Editable	可编辑
 Elasticsearch export requires a single concrete index with metadata access	请选择一个可读取元数据的实体索引
 Elasticsearch export requires an index or search result	仅能导出 Elasticsearch 索引或搜索结果
 Elasticsearch export response exceeds 8 MiB	Elasticsearch 单批响应超过 8 MiB，导出已中止
 Elasticsearch result window exceeds 10000	Elasticsearch 结果窗口不能超过 10000 条
+Empty Revision	空版本
 Enter 1 to 2147483647 seconds	请输入 1 到 2147483647 之间的秒数
 Enter a Redis ACL username	请输入 Redis ACL 用户名
 Enter a Redis password or select No auth	请输入 Redis 密码，或选择无认证
@@ -835,12 +893,15 @@ Enter a filter value	请输入筛选值
 Enter a finite Redis score	请输入有限数值作为分数
 Enter a name of up to 80 characters	请输入不超过 80 个字符的名称
 Enter a new field or member name	请输入未使用的字段或成员名称
+Enter a repository-relative path	请输入仓库内的相对路径
+Enter a unique changelist name.	请输入不重复的变更列表名称。
 Enter a user name	请输入用户名
 Enter a valid number	请输入有效数字
 Enter one unqualified table name	请输入单个表名，不含库名或架构名
 Enter the exact Redis key to confirm deletion	输入完整键名确认删除
 Enter the exact target	请输入完整目标名称
 Enter true or false	请输入 true 或 false
+Exclude Merge Commits	排除合并提交
 Existing rows violate the new SQLite constraints	现有数据不符合新的 SQLite 约束
 Existing tables and stored routines keep their character sets.	已有表和存储例程的字符集保持不变。
 Exists	存在
@@ -860,7 +921,9 @@ Export writer stopped	导出写入已停止
 Exporting rows	正在导出行
 Fields	字段
 File column	文件列
+File not present in this revision	此版本中没有该文件
 File saved, but the export audit could not be completed.	文件已保存，但未能完成导出审计。
+Filter Git history	筛选 Git 历史
 Filter and sort	筛选与排序
 Filter by this field	按此字段筛选
 Filter by this value	按此值筛选
@@ -868,18 +931,29 @@ Filter databases	筛选数据库
 Filter value	筛选值
 Find fields	搜索字段
 Find in this page	在本页查找
+Finish the current Git operation first.	请先完成当前 Git 操作。
+First Parent	父提交
 First page	第一页
+Fixup	合并到前一项
 Focus conversation	专注会话
+Fold into the previous commit	合并到前一个提交
 Foreign key	外键
 Foreign keys require other tables or form a cycle. No SQL file was created.	外键依赖未包含的表或存在循环依赖，未生成 SQL 文件。
+Git could not complete the rebase. Check repository status.	Git 未能完成变基，请检查仓库状态。
+Git environment overrides the repository or index.	Git 环境覆盖了仓库或索引路径。
+Git operation in progress	Git 操作正在进行
+Go to Parent Commit	跳转到父提交
 Grid editing requires a base table with a primary key, supported columns and verifiable original values.	编辑需要带主键的普通表、受支持的列类型和可核验的原始值。触发器或元数据权限也可能限制编辑。
 Hide Editor	收起编辑器
+Hide Git Tool Window	隐藏 Git 工具窗口
 Hide Navigation	收起导航栏
 Hide SQL editor	隐藏 SQL 编辑器
 I accept connecting without certificate verification	我接受不验证服务器证书的风险
 I accept sending credentials and data in plaintext	我接受凭据和数据可能以明文传输的风险
 I accept skipping hostname verification	我接受不验证服务器主机名的风险
 I accept that TLS may fall back to plaintext	我接受 TLS 不可用时使用明文连接
+Ignore All Whitespace	忽略全部空白
+Ignore Leading and Trailing Whitespace	忽略行首和行尾空白
 Import up to 10000 rows with 64 columns	请选择 1 至 10,000 行且不超过 64 列的数据
 Import wizard…	导入向导…
 Incomplete Elasticsearch export. Run the search again.	Elasticsearch 导出结果不完整，请重新执行搜索。
@@ -888,6 +962,11 @@ Incomplete search results	检索结果不完整
 Index	索引
 Index name	索引名
 Indices	索引
+Interactive Rebase	交互式变基
+Interactive Rebase from Here…	从此提交开始交互式变基…
+Interactive rebase aborted	已中止交互式变基
+Interactive rebase completed	交互式变基已完成
+Interactive rebase paused	交互式变基已暂停
 Invalid CHECK expression	CHECK 表达式无效
 Invalid VARCHAR length for this character set	VARCHAR 长度不符合当前字符集限制
 Invalid change for this Redis key	此 Redis 键不支持该变更
@@ -900,27 +979,47 @@ Invalid or oversized routine arguments	例程参数无效或过大
 Invalid schema change	结构变更无效
 Invalid table view	表格筛选、排序或分页设置无效
 JSON array	JSON 数组
+Jump to Branch Tip	跳转到分支最新提交
+Jump to Source	跳转到源文件
 Keeps the current expiration. This change may be irreversible.	保留当前过期时间。此变更可能无法撤销。
 Key details	键详情
 Keys	键
 Kind	种类
+Last Commit	上次提交
 Legacy protection	旧版保护
 Length	长度
+List remotes	读取远端列表
+List stashes	读取储藏列表
+Load Merge Versions	读取合并版本
+Load Older Commits	加载更早的提交
+Load commit template	读取提交模板
+Load comparison revisions	读取比较版本
 Loading metadata…	正在加载元数据…
 Loading parameters…	正在加载参数…
+Local commits, oldest first	本地提交，最早的在前
+Locate Current Branch	定位当前分支
+Lock Editing	锁定编辑
 Manage key…	管理键…
 Map or skip each source column	请为每个源字段选择目标列或跳过
 Mapping changed. Reset the filters and sort.	字段映射已变化，请重置筛选与排序。
+Mark Resolved	标记为已解决
 Mark as viewed	标为已阅
 Match	匹配
 Match all conditions	满足所有条件
 Match phrase	短语匹配
 Maximize Editor	放大编辑器
+Merge Base	合并基点
+Merge cancelled. Your draft is still open.	合并已取消，草稿仍保留在当前标签页。
 Missing	缺失
 Modify column	修改列
 Modify table	修改表
 Modify table…	修改表…
+Move Earlier	上移
+Move Later	下移
+Move to Changelist	移至变更列表
 Navigation	导航栏
+New Changelist…	新建变更列表…
+New Log Tab	新建日志标签页
 New column name	新列名
 New command	新建命令
 New database	新建数据库
@@ -934,15 +1033,20 @@ New table	新建表
 New table name	新表名
 New table…	新建表…
 New type	新类型
+Next Conflict	下一个冲突
+Next File	下一个文件
 Next document	下一条文档
 Next file	下一个文件
+No Git tasks yet	暂无 Git 任务
 No auth	无认证
+No changes for this file	此文件没有更改
 No documents found	未找到文档
 No expiration	永不过期
 No fields found	未找到字段
 No parameters	无参数
 No pending changes in this conversation	此会话暂无待审查的更改
 No removable constraints	没有可移除的约束
+No text differences	没有文本差异
 No writable columns to copy	没有可复制的可写列
 Not null	非空
 Number	数字
@@ -952,6 +1056,7 @@ Only InnoDB tables can be dumped consistently	仅支持对 InnoDB 表进行一�
 Only changes tracked in this conversation are shown. They may include manual edits.	仅显示此会话跟踪的更改，可能包含手动编辑。
 Only lossless type widening is supported	仅支持可无损扩大的列类型
 Only read-only results can be exported in full	仅只读结果支持全量导出
+Only the grouping will be removed. Files and staged changes will be kept.	只移除分组，文件和已暂存的更改都会保留。
 Open DSL in console	在控制台打开 DSL
 Open SQL as draft…	打开 SQL 草稿…
 Open a file to explain it	请先打开要解释的文件
@@ -1108,9 +1213,69 @@ Cursors	光标位置
 Custom	自定义
 Custom answer	自填答案
 Enter a custom answer	请输入自填答案
+Other files are staged. Unstage them before continuing.	还有其他文件已暂存，请先取消暂存。
+Ours	当前版本
+Parents	父提交
+Pick	保留
+Prepare commit message	准备提交信息
+Previous Conflict	上一个冲突
+Previous File	上一个文件
+Publication check uses local remote-tracking refs only.	发布状态仅根据本地远端跟踪引用判断。
+Push all outgoing commits?	推送此分支所有待推送的提交？
+Push is unavailable in a shared session	协作会话中无法推送
+Queue Time	排队时间
+Read Only	只读
+Read commit details	读取提交详情
+Read current revision	读取当前版本
+Read remote configuration	读取远端配置
+Recent Commit Messages	近期提交信息
+Refresh comparison revisions	刷新比较版本
+Refresh repository status	刷新仓库状态
+Regular Expression	正则表达式
+Remove from Changelist	移出变更列表
+Rename Changelist…	重命名变更列表…
+Replace conflict markers in the open file. Review the result, then save and stage it separately.	将替换当前文件中的冲突标记。请检查合并结果，再保存并暂存文件。
+Repository, author, subject or hash…	仓库、作者、提交标题或哈希…
+Repository-relative file or folder…	仓库内的文件或目录…
+Requires a trusted local repository with write access.	仅支持可信且可写的本地仓库。
+Reset Conflict	重置当前冲突
+Resolve Conflicts…	解决冲突…
+Resolve all conflicts before applying.	请先解决所有冲突。
+Resolve and stage the conflicts, then right-click a log entry to continue or abort.	解决冲突并暂存后，右键单击日志中的提交以继续或中止。
+Restore this commit	恢复此提交
+Result	合并结果
+Rewrite local history?	改写本地提交历史？
+Run Git hook	运行 Git 钩子
+Run Time	运行时间
+Save changes in this repository before rebasing.	变基前请保存该仓库中编辑的文件。
+Save the selected files and resolve conflicts before continuing.	请先保存所选文件并解决冲突。
+Select Diff Base	选择比较基准
+Select a commit to see changes	选择要查看更改的提交
 Select an answer	请选择一项
 Select at least one answer	请至少选择一项
 Interactive questions	交互式提问
+Select changed files first.	请先选择有更改的文件。
+Select up to 32 linear commits on the current branch, excluding the root.	请选择当前分支上不含根提交的线性历史，最多 32 个提交。
+Shallow clone boundary	已到浅克隆历史边界
+Shelve	搁置
+Shelve Selected Changes…	搁置所选更改…
+Shelve selected files?	搁置所选文件？
+Show Merge Base	显示共同基线
+Show Project Diff	查看项目差异
+Show in Repository Log	在仓库日志中显示
+Side by Side	并排
+Some files could not be compared	部分文件无法比较
+Stage Changelist	暂存此列表
+Stage all changes in these files?	暂存这些文件中的全部更改？
+Stage all resolutions and remove unrelated changes first.	请先暂存所有解决结果，并移除无关的暂存项。
+Stage files before committing a changelist.	提交变更列表前请先暂存文件。
+Staged changes check failed. Review whitespace and conflict markers.	已暂存更改检查失败，请检查空白和冲突标记。
+Staging Area	暂存区
+Start Rebase	开始变基
+Synchronize Scrolling	同步滚动
+The rebase plan is invalid or out of date.	变基计划无效或已过期。
+The repository or selection changed. Check the selected files and try again.	仓库或选择已变化，请核对所选文件后重试。
+The repository, branch or remote changed. Push cancelled.	仓库、分支或远端已变更，已取消推送。
 The runtime requested an unsupported interaction. No access was granted.	运行时请求了暂不支持的交互，未授予任何权限。
 Custom Button Layout	自定义按钮布局
 Custom Commands	自定义命令
@@ -2720,6 +2885,18 @@ Test resources	测试资源
 Inferred from path	按路径推断
 Build model	构建模型
 Generated	自动生成
+The selected files will be stored in Git stash, including staged and unstaged changes.	所选文件的已暂存和未暂存更改都会移入 Git 储藏。
+The staged resolutions will be committed.	将提交已暂存的冲突解决结果。
+The upstream is missing, changed or has diverged.	上游分支缺失、已变更或已分叉。
+Theirs	传入版本
+This branch is protected.	此分支受保护。
+This push will not set an upstream. Use Publish to set one.	这次推送不会设置上游分支。可通过“发布”设置上游。
+This rebase was started elsewhere or its state changed.	变基由其他操作发起，或其状态已变化。
+Toggle Soft Wrap	切换自动换行
+Topological Order	拓扑顺序
+Unrecognized conflict markers. Resolve this file manually.	无法识别冲突标记，请手动解决此文件的冲突。
+Update staged files	更新暂存文件
+Update the index	更新暂存区
 Waiting for build synchronization.	正在等待构建工具同步。
 Unresolved classpath entries	未解析的类路径条目
 Unresolved module	未解析的模块
@@ -4856,6 +5033,7 @@ Words	单词
 Words Min Length	单词最小长度
 Work with your team in realtime with collaborative editing, voice, shared notes and more.	与团队实时协作，支持共同编辑、语音通话和共享笔记等功能。
 Working Directory	工作目录
+Working Tree	工作区
 Workspace	工作区
 Workspace Layout	工作区布局
 Workspace Restoration	恢复工作区
@@ -4863,6 +5041,7 @@ Workspace closed	工作区已关闭
 Worktree	工作树
 Worktree creation is not supported in collaborative projects	协作项目不支持创建工作树
 Worktree creation was canceled	已取消创建工作树
+Worktrees	工作树
 Wrap Content	自动换行
 Wrap Guides	换行参考线
 Wrap agent-run terminal commands in an OS-level sandbox. When off, commands run with Luma's own permissions.	在操作系统级沙箱中运行智能体的终端命令。关闭后，命令将以应用自身的权限运行。

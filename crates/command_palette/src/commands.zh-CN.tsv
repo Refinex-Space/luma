@@ -46,6 +46,10 @@ line_ending_selector	行尾符选择器
 lsp_command_selector	LSP 命令选择器
 lsp_tool	LSP 工具
 markdown	Markdown
+AcceptBoth	两者都接受
+AcceptLeft	接受左侧
+AcceptRight	接受右侧
+ApplyMerge	应用合并结果
 Maven	Maven 项目
 menu	菜单
 multi_workspace	多工作区
@@ -512,6 +516,7 @@ MoveToEndOfLargerSyntaxNode	移到外层语法节点末尾
 MoveToEndOfLine	移到行尾
 MoveToEndOfParagraph	移到段落末尾
 MoveToEndOfPreviousExcerpt	移到上一片段末尾
+MoveToNewChangelist	移到新变更列表
 MoveToNextCommentParagraph	移到下一注释段落
 MoveToNextSubwordEnd	移到下一个子词末尾
 MoveToNextWordEnd	移到下一个单词末尾
@@ -525,6 +530,7 @@ MoveToStartOfParagraph	移到段落开头
 MoveUp	上移
 MultiSelectNext	多选下一项
 Mute	静音
+NewChangelist	新建变更列表
 NewDataSource	新建数据源
 NewDirectory	新建目录
 NewFile	新建文件
@@ -542,6 +548,8 @@ Newline	换行
 NewlineAbove	在上方插入新行
 NewlineBelow	在下方插入新行
 NextBreakpointProperty	下一个断点属性
+NextConflict	下一个冲突
+NextDiffFile	下一个差异文件
 NextEdit	下一处编辑
 NextEditPrediction	下一条编辑预测
 NextEntry	下一项
@@ -571,6 +579,7 @@ OpenDebugTasks	打开调试任务
 OpenDefaultKeymap	打开默认快捷键
 OpenDefaultSettings	打开默认设置
 OpenDependencyAnalyzer	打开依赖分析器
+OpenDiffSource	跳转到差异源文件
 OpenDocs	打开文档
 OpenEditPredictionContextView	打开编辑预测上下文视图
 OpenExcerpts	打开代码片段
@@ -649,6 +658,8 @@ Pause	暂停
 PopCurrentStash	弹出当前储藏
 PreviewPrediction	预览预测
 PreviousBreakpointProperty	上一个断点属性
+PreviousConflict	上一个冲突
+PreviousDiffFile	上一个差异文件
 PreviousEdit	上一处编辑
 PreviousEditPrediction	上一条编辑预测
 PreviousEntry	上一项
@@ -833,6 +844,7 @@ SetPreviewRight	在右侧显示预览
 SetSortByName	按名称排序
 SetSortByPath	按路径排序
 ShareProject	共享项目
+ShelveSelected	搁置所选更改
 ShowAll	全部显示
 ShowAllBranches	显示所有分支
 ShowAllSidebarThreadMetadata	显示侧边栏中所有会话的元数据

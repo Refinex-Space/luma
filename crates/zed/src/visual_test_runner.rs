@@ -35,6 +35,7 @@
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 //!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, or compact directory.
+//!   LUMA_GIT_VISUAL - Capture the isolated Git workbench in an absolute dark, light, or compact directory.
 //!   LUMA_JDK_VISUAL - Capture the isolated JDK manager in this absolute directory.
 //!   LUMA_JDK_17, LUMA_JDK_21, LUMA_JDK_25 - Optional absolute homes for sample metadata.
 //!   LUMA_MAVEN_NAVIGATOR_HOME - Use an installed Maven home with the isolated inventory tree fixture.
@@ -79,6 +80,10 @@
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/annotation_processing.rs"]
 mod annotation_processing;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/git_workbench.rs"]
+mod git_workbench;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/gradle.rs"]
@@ -142,6 +147,14 @@ fn main() {
     env_logger::builder()
         .filter_level(log::LevelFilter::Info)
         .init();
+
+    if let Some(output) = std::env::var_os("LUMA_GIT_VISUAL") {
+        if let Err(error) = git_workbench::run_isolated(Path::new(&output)) {
+            eprintln!("Git workbench visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if let Some(output) = std::env::var_os("LUMA_JAVA_CONTEXT_VISUAL") {
         if let Err(error) = java_context::run_isolated(Path::new(&output)) {
@@ -401,6 +414,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     if std::env::var_os("LUMA_NATIVE_VISUAL").is_some()
         || std::env::var_os("LUMA_ORM_PROBE").is_some()
         || std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some()
+        || std::env::var_os("LUMA_GIT_VISUAL").is_some()
         || std::env::var_os("LUMA_JAVA_CONTEXT_VISUAL").is_some()
     {
         cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
@@ -508,6 +522,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     }
     if let Some(output) = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL") {
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_GIT_VISUAL") {
+        return git_workbench::preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_GRADLE_VISUAL") {
         return gradle::preview(&project_path, Path::new(&output), app_state, &mut cx);

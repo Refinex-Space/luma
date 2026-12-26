@@ -1,3 +1,4 @@
+pub(super) mod comparison_gutter;
 use std::cmp;
 
 use collections::{HashMap, HashSet};
@@ -94,6 +95,7 @@ impl SplitEditorView {
 fn render_resize_handle(
     state: &Entity<SplitEditorState>,
     separator_color: Hsla,
+    divider_width: Pixels,
     _window: &mut Window,
     _cx: &mut App,
 ) -> AnyElement {
@@ -104,13 +106,13 @@ fn render_resize_handle(
         .relative()
         .h_full()
         .flex_shrink_0()
-        .w(px(1.))
+        .w(divider_width)
         .bg(separator_color)
         .child(
             div()
                 .id("split-resize-handle")
                 .absolute()
-                .left(px(-RESIZE_HANDLE_WIDTH / 2.0))
+                .left((divider_width - px(RESIZE_HANDLE_WIDTH)) / 2.)
                 .w(px(RESIZE_HANDLE_WIDTH))
                 .h_full()
                 .cursor_col_resize()
@@ -149,9 +151,29 @@ impl RenderOnce for SplitEditorView {
         let left_ratio = self.split_state.read(cx).left_ratio();
         let right_ratio = self.split_state.read(cx).right_ratio();
 
-        let separator_color = cx.theme().colors().border_variant;
-
-        let resize_handle = render_resize_handle(&self.split_state, separator_color, window, cx);
+        let gutter = splittable_editor.git_comparison.then(|| {
+            comparison_gutter::GitGutter::new(
+                left_ratio,
+                &self.style,
+                &lhs_editor,
+                &rhs_editor,
+                window,
+                cx,
+            )
+        });
+        lhs.set_git_comparison(gutter.is_some());
+        rhs.set_git_comparison(gutter.is_some());
+        let (divider_width, separator_color) = match &gutter {
+            Some(gutter) => (gutter.width, cx.theme().colors().editor_background),
+            None => (px(1.), cx.theme().colors().border_variant),
+        };
+        let resize_handle = render_resize_handle(
+            &self.split_state,
+            separator_color,
+            divider_width,
+            window,
+            cx,
+        );
 
         let state_for_drag = self.split_state.downgrade();
 
@@ -159,6 +181,7 @@ impl RenderOnce for SplitEditorView {
             lhs_editor.clone(),
             rhs_editor.clone(),
             self.style.clone(),
+            gutter,
         );
 
         let lhs_editor_for_order = lhs_editor;
@@ -220,14 +243,21 @@ struct SplitBufferHeadersElement {
     lhs_editor: Entity<Editor>,
     rhs_editor: Entity<Editor>,
     style: EditorStyle,
+    gutter: Option<comparison_gutter::GitGutter>,
 }
 
 impl SplitBufferHeadersElement {
-    fn new(lhs_editor: Entity<Editor>, rhs_editor: Entity<Editor>, style: EditorStyle) -> Self {
+    fn new(
+        lhs_editor: Entity<Editor>,
+        rhs_editor: Entity<Editor>,
+        style: EditorStyle,
+        gutter: Option<comparison_gutter::GitGutter>,
+    ) -> Self {
         Self {
             lhs_editor,
             rhs_editor,
             style,
+            gutter,
         }
     }
 }
@@ -239,6 +269,7 @@ struct BufferHeaderLayout {
 struct SplitBufferHeadersPrepaintState {
     content_bounds: Bounds<Pixels>,
     sticky_header: Option<AnyElement>,
+    gutter: Option<AnyElement>,
     non_sticky_headers: Vec<BufferHeaderLayout>,
 }
 
@@ -284,6 +315,7 @@ impl Element for SplitBufferHeadersElement {
             return SplitBufferHeadersPrepaintState {
                 content_bounds: bounds,
                 sticky_header: None,
+                gutter: None,
                 non_sticky_headers: Vec::new(),
             };
         }
@@ -321,6 +353,9 @@ impl Element for SplitBufferHeadersElement {
 
         window.with_rem_size(rem_size, |window| {
             window.with_text_style(Some(text_style), |window| {
+                if let Some(gutter) = &mut prepaint.gutter {
+                    gutter.paint(window, cx);
+                }
                 window.with_content_mask(
                     Some(ContentMask {
                         bounds: prepaint.content_bounds,
@@ -384,6 +419,22 @@ impl SplitBufferHeadersElement {
         );
         let end_row = DisplayRow(end_row);
 
+        let gutter = self.gutter.as_ref().map(|gutter| {
+            let left = self
+                .lhs_editor
+                .update(cx, |editor, cx| editor.snapshot(window, cx));
+            gutter.prepaint(
+                self,
+                &left,
+                &snapshot,
+                bounds,
+                line_height,
+                start_row..end_row.next_row().min(max_row.next_row()),
+                window,
+                cx,
+            )
+        });
+
         let (selected_buffer_ids, latest_selection_anchors) =
             self.compute_selection_info(&snapshot, cx);
 
@@ -432,6 +483,7 @@ impl SplitBufferHeadersElement {
         SplitBufferHeadersPrepaintState {
             content_bounds,
             sticky_header,
+            gutter,
             non_sticky_headers,
         }
     }

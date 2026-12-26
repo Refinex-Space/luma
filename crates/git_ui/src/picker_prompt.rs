@@ -55,8 +55,12 @@ impl PickerPrompt {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let picker =
-            cx.new(|cx| Picker::uniform_list(delegate, window, cx).initial_width(rems(rem_width)));
+        let picker = cx.new(|cx| {
+            // A stashed picker would keep the one-shot sender alive after cancellation.
+            Picker::uniform_list(delegate, window, cx)
+                .reopenable(false, cx)
+                .initial_width(rems(rem_width))
+        });
         let _subscription = cx.subscribe(&picker, |_, _, _, cx| cx.emit(DismissEvent));
         Self {
             picker,

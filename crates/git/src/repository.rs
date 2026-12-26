@@ -41,6 +41,9 @@ use util::{ResultExt, paths};
 use uuid::Uuid;
 
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
+mod merge_inputs;
+pub mod rebase;
+pub use merge_inputs::MergeInputs;
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
 
@@ -610,6 +613,82 @@ async fn load_commit_object<R: smol::io::AsyncBufRead + Unpin>(
     }
 }
 
+async fn load_raw_commit_diff(git: &GitBinary, output: &[u8]) -> Result<CommitDiff> {
+    if output.is_empty() {
+        return Ok(CommitDiff {
+            files: Vec::new(),
+            is_shallow_boundary: false,
+        });
+    }
+    let raw = String::from_utf8_lossy(output);
+    let changes = parse_git_diff_raw(&raw);
+
+    let mut cat_file_process = git
+        .build_command(&["cat-file", "--batch=%(objectsize)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting git cat-file process")?;
+
+    let mut files = Vec::<CommitFile>::new();
+    let stdin = cat_file_process
+        .stdin
+        .take()
+        .context("git cat-file process has no stdin")?;
+    let stdout = cat_file_process
+        .stdout
+        .take()
+        .context("git cat-file process has no stdout")?;
+    let mut stdin = BufWriter::with_capacity(512, stdin);
+    let mut stdout = BufReader::new(stdout);
+    let mut info_line = String::new();
+    let mut newline = [b'\0'];
+    for change in changes {
+        let change = change?;
+        let path = change.path;
+        // Git outputs `/`-delimited paths even on Windows.
+        let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
+            continue;
+        };
+
+        let objects = [change.new_object, change.old_object];
+        let mut has_blobs = false;
+        for object in objects.iter().flatten() {
+            if object.kind == CommitDiffObjectKind::Blob {
+                stdin.write_all(object.oid.as_bytes()).await?;
+                stdin.write_all(b"\n").await?;
+                has_blobs = true;
+            }
+        }
+        if has_blobs {
+            stdin.flush().await?;
+        }
+
+        let [new_object, old_object] = objects;
+        let new_object =
+            load_commit_object(new_object, &mut stdout, &mut info_line, &mut newline).await?;
+        let old_object =
+            load_commit_object(old_object, &mut stdout, &mut info_line, &mut newline).await?;
+        let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
+            || old_object.as_ref().is_some_and(|object| object.is_binary);
+        let new_content = new_object.map(|object| object.content);
+        let old_content = old_object.map(|object| object.content);
+
+        files.push(CommitFile {
+            path: RepoPath(Arc::from(rel_path)),
+            old_content,
+            new_content,
+            is_binary,
+        })
+    }
+
+    Ok(CommitDiff {
+        files,
+        is_shallow_boundary: false,
+    })
+}
+
 async fn read_shallow_file(shallow_file_path: &Path) -> Result<Option<String>> {
     match smol::fs::read_to_string(shallow_file_path).await {
         Ok(contents) => Ok(Some(contents)),
@@ -648,6 +727,36 @@ async fn is_shallow_boundary_commit(
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct Remote {
     pub name: SharedString,
+}
+
+impl Remote {
+    pub fn is_valid_push_name(&self) -> bool {
+        !self.name.trim().is_empty()
+            && !self.name.starts_with('-')
+            && !self.name.contains(char::is_control)
+    }
+}
+
+/// Opaque because even a local Git configuration can include credentials in a URL.
+#[derive(PartialEq, Eq)]
+pub struct PushDestination(Vec<u8>);
+
+impl PushDestination {
+    pub fn single(url: &[u8]) -> Result<Self> {
+        anyhow::ensure!(
+            !url.is_empty() && !url.iter().any(u8::is_ascii_control),
+            BranchSyncError::InvalidTarget
+        );
+        Ok(Self(url.to_vec()))
+    }
+}
+
+pub struct ConfirmedPush {
+    pub branch: Branch,
+    pub commit: SharedString,
+    pub remote: Remote,
+    pub remote_ref: SharedString,
+    pub destination: PushDestination,
 }
 
 #[derive(Clone)]
@@ -806,6 +915,21 @@ pub struct LogFilterIndex {
     pub commits: HashMap<LogAuthor, Vec<(Oid, i64)>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogFilterQuery {
+    pub text: SharedString,
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub paths: Vec<RepoPath>,
+    pub exclude_merges: bool,
+}
+
+impl LogFilterQuery {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.paths.is_empty() && !self.exclude_merges
+    }
+}
+
 pub struct SearchCommitArgs {
     pub query: SharedString,
     pub case_sensitive: bool,
@@ -911,7 +1035,27 @@ impl PullRequestContext {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineCommit {
+    pub sha: Oid,
+    pub timestamp: i64,
+    pub author: SharedString,
+    pub subject: SharedString,
+}
+
 pub trait GitRepository: Send + Sync {
+    fn check_staged_changes(&self) -> BoxFuture<'_, Result<()>> {
+        async { bail!("Checking staged changes requires a local repository") }.boxed()
+    }
+
+    fn timeline(&self, _limit: usize) -> BoxFuture<'_, Result<Vec<TimelineCommit>>> {
+        async { bail!("Timeline requires a local Git repository") }.boxed()
+    }
+
+    fn merge_inputs(&self, _path: RepoPath) -> BoxFuture<'_, Result<MergeInputs>> {
+        async { bail!("Merge inputs require a local repository") }.boxed()
+    }
+
     fn pull_request_context(
         &self,
         _base: Oid,
@@ -955,6 +1099,22 @@ pub trait GitRepository: Send + Sync {
     /// Returns the URL of all remotes.
     fn remote_urls(&self) -> BoxFuture<'_, HashMap<String, String>>;
 
+    /// Resolves the effective push URL in the same environment as the push.
+    /// Multiple destinations are ambiguous.
+    fn push_destination(
+        &self,
+        remote: Remote,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<PushDestination>>;
+
+    fn push_confirmed_commit(
+        &self,
+        target: ConfirmedPush,
+        askpass: AskPassDelegate,
+        env: Arc<HashMap<String, String>>,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>>;
+
     /// Resolve a list of refs to SHAs.
     fn revparse_batch(&self, revs: Vec<String>) -> BoxFuture<'_, Result<Vec<Option<String>>>>;
 
@@ -991,6 +1151,13 @@ pub trait GitRepository: Send + Sync {
     fn branches(&self) -> BoxFuture<'_, Result<BranchesScanResult>>;
 
     fn change_branch(&self, name: String) -> BoxFuture<'_, Result<()>>;
+    fn interactive_rebase(
+        &self,
+        _request: rebase::Request,
+    ) -> BoxFuture<'_, Result<rebase::Outcome>> {
+        async { bail!("Interactive rebase requires a local repository") }.boxed()
+    }
+
     fn apply_branch_operation(
         &self,
         _operation: BranchOperation,
@@ -1077,6 +1244,16 @@ pub trait GitRepository: Send + Sync {
         ignore_shallow_boundary: bool,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<CommitDiff>>;
+
+    fn compare_commits(
+        &self,
+        _base: Oid,
+        _target: Oid,
+        _cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<CommitDiff>> {
+        async { bail!("Commit comparison is not supported by this repository") }.boxed()
+    }
+
     fn blame(
         &self,
         path: RepoPath,
@@ -1261,6 +1438,13 @@ pub trait GitRepository: Send + Sync {
     ) -> BoxFuture<'_, Result<()>>;
 
     fn log_filter_index(&self) -> BoxFuture<'_, Result<LogFilterIndex>> {
+        self.query_log_filter_index(LogFilterQuery::default())
+    }
+
+    fn query_log_filter_index(
+        &self,
+        _query: LogFilterQuery,
+    ) -> BoxFuture<'_, Result<LogFilterIndex>> {
         async { bail!("commit metadata is unavailable") }.boxed()
     }
 
@@ -1556,6 +1740,83 @@ fn parse_remote_urls(stdout: &str) -> HashMap<String, String> {
 }
 
 impl GitRepository for RealGitRepository {
+    fn check_staged_changes(&self) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        let trust = self.is_trusted.clone();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                anyhow::ensure!(
+                    git.is_trusted && trust.load(std::sync::atomic::Ordering::Acquire),
+                    "Untrusted repository"
+                );
+                // Git includes affected lines in its output. Keep the source out of
+                // both the console and error notifications.
+                let result = git
+                    .build_command(&[
+                        "diff",
+                        "--cached",
+                        "--check",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .await?;
+                anyhow::ensure!(result.status.success(), "Git index check failed");
+                Ok(())
+            })
+            .boxed()
+    }
+
+    fn timeline(&self, limit: usize) -> BoxFuture<'_, Result<Vec<TimelineCommit>>> {
+        let git = self.git_binary();
+        self.executor
+            .spawn(async move {
+                let source = LogSource::All.get_args();
+                let maximum = format!("--max-count={limit}");
+                let mut args = vec![
+                    "log",
+                    "--no-show-signature",
+                    "--no-notes",
+                    "--no-decorate",
+                    "--format=%H%x00%ct%x00%an%x00%s",
+                    "-z",
+                    &maximum,
+                ];
+                args.extend(source.iter().map(|arg| arg.as_ref()));
+                let output = git
+                    .build_command(&args)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .await?;
+                anyhow::ensure!(output.status.success(), "Cannot load repository timeline");
+                let mut entries = Vec::new();
+                let mut fields = output.stdout.split(|byte| *byte == 0);
+                while let Some(sha) = fields.next().filter(|field| !field.is_empty()) {
+                    let timestamp = fields.next().context("Missing commit time")?;
+                    let author = fields.next().context("Missing author")?;
+                    let subject = fields.next().context("Missing subject")?;
+                    entries.push(TimelineCommit {
+                        sha: std::str::from_utf8(sha)?.parse()?,
+                        timestamp: std::str::from_utf8(timestamp)?.parse()?,
+                        author: String::from_utf8_lossy(author).into_owned().into(),
+                        subject: String::from_utf8_lossy(subject).into_owned().into(),
+                    });
+                }
+                Ok(entries)
+            })
+            .boxed()
+    }
+
+    fn merge_inputs(&self, path: RepoPath) -> BoxFuture<'_, Result<MergeInputs>> {
+        merge_inputs::read(self, path)
+    }
+
     fn pull_request_context(
         &self,
         base: Oid,
@@ -1736,75 +1997,36 @@ impl GitRepository for RealGitRepository {
                 String::from_utf8_lossy(&show_output.stderr)
             );
 
-            let show_stdout = String::from_utf8_lossy(&show_output.stdout);
-            let changes = parse_git_diff_raw(&show_stdout);
+            load_raw_commit_diff(&git, &show_output.stdout).await
+        })
+        .boxed()
+    }
 
-            let mut cat_file_process = git
-                .build_command(&["cat-file", "--batch=%(objectsize)"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("starting git cat-file process")?;
-
-            let mut files = Vec::<CommitFile>::new();
-            let stdin = cat_file_process
-                .stdin
-                .take()
-                .context("git cat-file process has no stdin")?;
-            let stdout = cat_file_process
-                .stdout
-                .take()
-                .context("git cat-file process has no stdout")?;
-            let mut stdin = BufWriter::with_capacity(512, stdin);
-            let mut stdout = BufReader::new(stdout);
-            let mut info_line = String::new();
-            let mut newline = [b'\0'];
-            for change in changes {
-                let change = change?;
-                let path = change.path;
-                // git-show outputs `/`-delimited paths even on Windows.
-                let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
-                    continue;
-                };
-
-                let objects = [change.new_object, change.old_object];
-                let mut has_blobs = false;
-                for object in objects.iter().flatten() {
-                    if object.kind == CommitDiffObjectKind::Blob {
-                        stdin.write_all(object.oid.as_bytes()).await?;
-                        stdin.write_all(b"\n").await?;
-                        has_blobs = true;
-                    }
-                }
-                if has_blobs {
-                    stdin.flush().await?;
-                }
-
-                let [new_object, old_object] = objects;
-                let new_object =
-                    load_commit_object(new_object, &mut stdout, &mut info_line, &mut newline)
-                        .await?;
-                let old_object =
-                    load_commit_object(old_object, &mut stdout, &mut info_line, &mut newline)
-                        .await?;
-                let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
-                    || old_object.as_ref().is_some_and(|object| object.is_binary);
-                let new_content = new_object.map(|object| object.content);
-                let old_content = old_object.map(|object| object.content);
-
-                files.push(CommitFile {
-                    path: RepoPath(Arc::from(rel_path)),
-                    old_content,
-                    new_content,
-                    is_binary,
-                })
-            }
-
-            Ok(CommitDiff {
-                files,
-                is_shallow_boundary: false,
-            })
+    fn compare_commits(
+        &self,
+        base: Oid,
+        target: Oid,
+        cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<CommitDiff>> {
+        let git = self.git_binary();
+        cx.background_spawn(async move {
+            // Both endpoints are explicit, even for unrelated histories or a
+            // shallow clone where the parent of either endpoint is unavailable.
+            let output = git
+                .build_command(&["diff", "--raw", "-z", "--no-renames", "--no-abbrev"])
+                .arg(base.to_string())
+                .arg(target.to_string())
+                .arg("--")
+                .stdin(Stdio::null())
+                .output()
+                .await
+                .context("starting git diff process")?;
+            anyhow::ensure!(
+                output.status.success(),
+                "git diff failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            load_raw_commit_diff(&git, &output.stdout).await
         })
         .boxed()
     }
@@ -2023,6 +2245,82 @@ impl GitRepository for RealGitRepository {
                 }
             })
             .boxed()
+    }
+
+    fn push_destination(
+        &self,
+        remote: Remote,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<PushDestination>> {
+        let git = self.git_binary().envs((*env).clone());
+        self.executor
+            .spawn(async move { git.push_destination(&remote).await })
+            .boxed()
+    }
+
+    fn push_confirmed_commit(
+        &self,
+        target: ConfirmedPush,
+        askpass: AskPassDelegate,
+        env: Arc<HashMap<String, String>>,
+        _cx: AsyncApp,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        async move {
+            anyhow::ensure!(self.system_git_binary_path.is_some(), "Git not found");
+            let git = self.git_binary().envs((*env).clone());
+            let branch = &target.branch.ref_name;
+            let commit = target.commit.parse::<Oid>()?;
+            let upstream = target
+                .branch
+                .upstream
+                .as_ref()
+                .map_or("", |upstream| upstream.ref_name.as_str());
+            anyhow::ensure!(
+                branch.starts_with("refs/heads/")
+                    && target.remote_ref.starts_with("refs/heads/")
+                    && git
+                        .run(&["check-ref-format", target.remote_ref.as_str()])
+                        .await
+                        .is_ok(),
+                BranchSyncError::InvalidTarget
+            );
+            let current = git
+                .run(&[
+                    "for-each-ref",
+                    "--format=%(HEAD)%00%(refname)%00%(objectname)%00%(upstream)",
+                    "--",
+                    branch.as_str(),
+                ])
+                .await?;
+            anyhow::ensure!(
+                current == format!("*\0{branch}\0{commit}\0{upstream}")
+                    && git.push_destination(&target.remote).await? == target.destination,
+                BranchSyncError::InvalidTarget
+            );
+            // Pin the confirmed commit and restrict the push to this ref, even
+            // if credentials take time to arrive or the remote is a mirror.
+            let name = target.remote.name.as_str();
+            git.run_remote_command(
+                Some(askpass),
+                &env,
+                &[
+                    "-c",
+                    &format!("remote.{name}.mirror=false"),
+                    "push",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
+                ],
+                |command| {
+                    command
+                        .args(["--", name, &format!("{commit}:{}", target.remote_ref)])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                },
+            )
+            .await
+        }
+        .boxed()
     }
 
     fn revparse_batch(&self, revs: Vec<String>) -> BoxFuture<'_, Result<Vec<Option<String>>>> {
@@ -2754,6 +3052,13 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn interactive_rebase(
+        &self,
+        request: rebase::Request,
+    ) -> BoxFuture<'_, Result<rebase::Outcome>> {
+        rebase::run(self, request)
+    }
+
     fn apply_branch_operation(
         &self,
         operation: BranchOperation,
@@ -3041,7 +3346,28 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git = git?;
-                let mut args = vec!["stash", "push", "--quiet", "--include-untracked"];
+                // An empty pathspec would stash the entire working tree. Literal names
+                // also matter here: "--" alone still lets Git interpret wildcards.
+                anyhow::ensure!(!paths.is_empty(), "No files selected for stash");
+                for path in &paths {
+                    anyhow::ensure!(!path.as_unix_str().is_empty(), "Missing stash path");
+                    match smol::fs::symlink_metadata(git.working_directory.join(path.as_std_path()))
+                        .await
+                    {
+                        Ok(metadata) => {
+                            anyhow::ensure!(!metadata.is_dir(), "Select individual files to stash")
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                let mut args = vec![
+                    "--literal-pathspecs",
+                    "stash",
+                    "push",
+                    "--quiet",
+                    "--include-untracked",
+                ];
                 if let Some(message) = message.as_deref() {
                     args.extend_from_slice(&["--message", message]);
                 }
@@ -3896,7 +4222,10 @@ impl GitRepository for RealGitRepository {
         .boxed()
     }
 
-    fn log_filter_index(&self) -> BoxFuture<'_, Result<LogFilterIndex>> {
+    fn query_log_filter_index(
+        &self,
+        query: LogFilterQuery,
+    ) -> BoxFuture<'_, Result<LogFilterIndex>> {
         let git = self.git_binary();
         self.executor
             .spawn(async move {
@@ -3912,17 +4241,46 @@ impl GitRepository for RealGitRepository {
                     _ => bail!("failed to read Git author identity"),
                 };
                 let source = LogSource::All.get_args();
+                let hash = if query.regex {
+                    None
+                } else {
+                    commit_hash_search_query(&query.text).map(str::to_ascii_lowercase)
+                };
+                let grep;
                 let mut args = vec![
+                    "--literal-pathspecs",
                     "log",
                     "--no-show-signature",
+                    "--no-notes",
                     "--format=%H%x00%at%x00%an%x00%ae",
                 ];
+                if query.exclude_merges {
+                    args.push("--no-merges");
+                }
+                if hash.is_none() && !query.text.is_empty() {
+                    if !query.case_sensitive {
+                        args.push("--regexp-ignore-case");
+                    }
+                    args.push(if query.regex {
+                        "--extended-regexp"
+                    } else {
+                        "--fixed-strings"
+                    });
+                    grep = format!("--grep={}", query.text);
+                    args.push(&grep);
+                }
+                // LogSource::All ends in `--`. Keep every path after it, including names
+                // that look like options, revisions or pathspec magic.
                 args.extend(source.iter().map(|arg| arg.as_ref()));
+                args.extend(query.paths.iter().map(|path| path.as_unix_str()));
                 let output = git.run(&args).await?;
                 // Borrow repeated identities from the log buffer until grouping is complete.
                 let mut groups: HashMap<(&str, &str), Vec<(Oid, i64)>> = HashMap::default();
                 for line in output.lines() {
                     let (sha, identity) = line.split_once('\0').context("missing Git author")?;
+                    if hash.as_ref().is_some_and(|prefix| !sha.starts_with(prefix)) {
+                        continue;
+                    }
                     let (timestamp, identity) =
                         identity.split_once('\0').context("missing author time")?;
                     let (name, email) = identity.split_once('\0').context("missing Git email")?;
@@ -4738,6 +5096,27 @@ impl GitBinary {
             }
         );
         Ok(String::from_utf8(output.stdout)?)
+    }
+
+    async fn push_destination(&self, remote: &Remote) -> Result<PushDestination> {
+        anyhow::ensure!(remote.is_valid_push_name(), BranchSyncError::InvalidTarget);
+        // Never attach stdout or stderr to an error. Strip exactly one line ending
+        // so a second URL cannot be mistaken for part of the first.
+        let output = self
+            .build_command(&[
+                "remote",
+                "get-url",
+                "--push",
+                "--all",
+                "--",
+                remote.name.as_str(),
+            ])
+            .output()
+            .await?;
+        anyhow::ensure!(output.status.success(), BranchSyncError::InvalidTarget);
+        let bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        PushDestination::single(bytes)
     }
 
     pub(crate) fn build_command<S>(&self, args: &[S]) -> util::command::Command
@@ -6240,6 +6619,115 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_compare_commits_uses_exact_endpoints_in_both_directions(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("temporary repository");
+        let path = directory.path();
+        git_init_repo(path);
+        let snapshot = |parent: Option<Oid>| {
+            git_command(path, ["add", "--all"]);
+            let tree = git_command_output(path, ["write-tree"]);
+            let commit = match parent {
+                Some(parent) => git_command_output(
+                    path,
+                    [
+                        "commit-tree",
+                        &tree,
+                        "-p",
+                        &parent.to_string(),
+                        "-m",
+                        "snapshot",
+                    ],
+                ),
+                None => git_command_output(path, ["commit-tree", &tree, "-m", "snapshot"]),
+            };
+            commit.parse::<Oid>().expect("snapshot ID")
+        };
+        fs::write(path.join("edited.txt"), "before").expect("base text");
+        fs::write(path.join("removed.txt"), "moved").expect("base file");
+        fs::write(path.join("image.bin"), b"old\0bytes").expect("base binary");
+        let base = snapshot(None);
+        fs::write(path.join("edited.txt"), "middle").expect("intermediate edit");
+        fs::write(path.join("intermediate.txt"), "temporary").expect("intermediate file");
+        let middle = snapshot(Some(base));
+        fs::remove_file(path.join("intermediate.txt")).expect("undo intermediate addition");
+        fs::rename(path.join("removed.txt"), path.join("new name.txt")).expect("rename");
+        fs::write(path.join("edited.txt"), "after").expect("target text");
+        fs::write(path.join("image.bin"), b"new\0bytes").expect("target binary");
+        let target = snapshot(Some(middle));
+        fs::write(path.join("edited.txt"), "uncommitted").expect("uncommitted work");
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("test repository");
+
+        for (from, to, old_text, new_text, old_binary, new_binary, deleted, added) in [
+            (
+                base,
+                target,
+                "before",
+                "after",
+                b"old\0bytes",
+                b"new\0bytes",
+                "removed.txt",
+                "new name.txt",
+            ),
+            (
+                target,
+                base,
+                "after",
+                "before",
+                b"new\0bytes",
+                b"old\0bytes",
+                "new name.txt",
+                "removed.txt",
+            ),
+        ] {
+            let diff = repository
+                .compare_commits(from, to, cx.to_async())
+                .await
+                .expect("compare endpoints");
+            assert!(!diff.is_shallow_boundary);
+            assert_eq!(diff.files.len(), 4);
+            let file = |name: &str| {
+                diff.files
+                    .iter()
+                    .find(|file| file.path.as_unix_str() == name)
+                    .expect("changed file")
+            };
+            let text = file("edited.txt");
+            assert!(!text.is_binary);
+            assert_eq!(text.old_content.as_deref(), Some(old_text.as_bytes()));
+            assert_eq!(text.new_content.as_deref(), Some(new_text.as_bytes()));
+            assert_eq!(file(deleted).status(), CommitFileStatus::Deleted);
+            assert_eq!(file(added).status(), CommitFileStatus::Added);
+            let binary = file("image.bin");
+            assert!(binary.is_binary);
+            assert_eq!(binary.old_content.as_deref(), Some(old_binary.as_slice()));
+            assert_eq!(binary.new_content.as_deref(), Some(new_binary.as_slice()));
+        }
+        assert!(
+            repository
+                .compare_commits(base, base, cx.to_async())
+                .await
+                .expect("same commit")
+                .files
+                .is_empty()
+        );
+        fs::write(path.join(".git/shallow"), format!("{target}\n")).expect("shallow boundary");
+        let single = repository
+            .load_commit(target.to_string(), false, cx.to_async())
+            .await
+            .expect("single commit");
+        assert!(single.is_shallow_boundary);
+        let comparison = repository
+            .compare_commits(base, target, cx.to_async())
+            .await
+            .expect("two available trees");
+        assert!(!comparison.is_shallow_boundary);
+        assert_eq!(comparison.files.len(), 4);
+    }
+
+    #[gpui::test]
     async fn test_load_commit_with_gitlink_changes(cx: &mut TestAppContext) {
         const FIRST_SUBMODULE_COMMIT: &str = "1111111111111111111111111111111111111111";
         const SECOND_SUBMODULE_COMMIT: &str = "2222222222222222222222222222222222222222";
@@ -6559,6 +7047,160 @@ mod tests {
                 .await
                 .unwrap(),
             "true"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_stash_paths_are_explicit_literal_files(cx: &mut TestAppContext) {
+        let (directory, repo, _, _) = branch_operation_repository(cx);
+        let root = directory.path();
+        fs::create_dir(root.join("nested")).expect("directory");
+        for path in ["nested/[ab]", "nested/a", "-option"] {
+            fs::write(root.join(path), "original").expect("write original");
+        }
+        git_command(root, ["add", "--", "."]);
+        git_command(root, ["commit", "-m", "paths"]);
+        for path in ["nested/[ab]", "nested/a", "-option"] {
+            fs::write(root.join(path), "updated").expect("edit file");
+        }
+        fs::write(root.join("new file"), "untracked").expect("create untracked file");
+        let env = Arc::new(HashMap::default());
+        assert!(
+            repo.stash_paths(Vec::new(), None, env.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            repo.stash_paths(
+                vec![RepoPath::new("nested").expect("directory")],
+                None,
+                env.clone()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("nested/a")).expect("sibling"),
+            "updated"
+        );
+        repo.stash_paths(
+            vec![
+                RepoPath::new("nested/[ab]").expect("literal"),
+                RepoPath::new("-option").expect("leading dash"),
+                RepoPath::new("new file").expect("untracked"),
+            ],
+            Some("checks".into()),
+            env.clone(),
+        )
+        .await
+        .expect("stash selected");
+        assert_eq!(
+            fs::read_to_string(root.join("nested/[ab]")).expect("selected"),
+            "original"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("-option")).expect("option"),
+            "original"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("nested/a")).expect("sibling"),
+            "updated"
+        );
+        assert_eq!(
+            git_command_output(root, ["show", "stash@{0}:nested/a"]),
+            "original"
+        );
+        assert!(!root.join("new file").exists());
+        repo.stash_apply(Some(0), env).await.expect("apply shelf");
+        for path in ["nested/[ab]", "nested/a", "-option"] {
+            assert_eq!(
+                fs::read_to_string(root.join(path)).expect("restored"),
+                "updated"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("new file")).expect("restored untracked"),
+            "untracked"
+        );
+        assert_eq!(
+            git_command_output(root, ["stash", "list", "--format=%gd"]),
+            "stash@{0}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_merge_inputs_read_real_unmerged_index(cx: &mut TestAppContext) {
+        let (directory, repo, _, feature) = branch_operation_repository(cx);
+        let root = directory.path();
+        fs::write(root.join("common"), "local").expect("edit local");
+        git_command(root, ["commit", "-am", "local"]);
+        let output = repo
+            .git_binary()
+            .build_command(&["merge", "--no-edit", &feature.to_string()])
+            .output()
+            .await
+            .expect("merge fixture");
+        assert!(!output.status.success());
+        let path = RepoPath::new("common").expect("path");
+        let inputs = repo
+            .merge_inputs(path.clone())
+            .await
+            .expect("unmerged stages");
+        assert_eq!(inputs.base.as_deref(), Some("base"));
+        assert_eq!(inputs.ours.as_ref(), "local");
+        assert_eq!(inputs.theirs.as_ref(), "feature");
+        assert!(inputs.working.contains("<<<<<<<"));
+        repo.set_trusted(false);
+        assert!(repo.merge_inputs(path).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn test_timeline_includes_other_branches_and_obeys_limit(cx: &mut TestAppContext) {
+        let (_directory, repo, main, feature) = branch_operation_repository(cx);
+        assert!(repo.timeline(0).await.expect("empty page").is_empty());
+        assert_eq!(repo.timeline(2).await.expect("partial page").len(), 2);
+        let entries = repo.timeline(100).await.expect("local history");
+        assert_eq!(entries.len(), 3);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.sha == main && entry.subject.as_str() == "target")
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.sha == feature && entry.subject.as_str() == "feature")
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.timestamp > 0 && !entry.author.is_empty())
+        );
+    }
+
+    #[gpui::test]
+    async fn test_check_staged_changes_checks_the_index_only(cx: &mut TestAppContext) {
+        let (directory, repo, _, _) = branch_operation_repository(cx);
+        let file = directory.path().join("common");
+        fs::write(&file, "first  \n").expect("unstaged change");
+        repo.check_staged_changes()
+            .await
+            .expect("working copy is ignored");
+        git_command(directory.path(), ["add", "--", "common"]);
+        fs::write(&file, "fixed\n").expect("worktree fixed");
+        assert!(repo.check_staged_changes().await.is_err());
+        git_command(directory.path(), ["add", "--", "common"]);
+        repo.check_staged_changes().await.expect("index fixed");
+        fs::write(
+            &file,
+            "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> branch\n",
+        )
+        .expect("conflict");
+        git_command(directory.path(), ["add", "--", "common"]);
+        assert!(repo.check_staged_changes().await.is_err());
+        assert_eq!(
+            git_command_output(directory.path(), ["show", ":common"]),
+            "<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> branch"
         );
     }
 
@@ -7438,6 +8080,148 @@ mod tests {
                 SharedString::from("HEAD -> refs/heads/main"),
                 SharedString::from("refs/remotes/origin/main"),
             ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_log_filter_query_combines_paths_text_and_merge_policy(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("test directory");
+        let path = directory.path();
+        git_init_repo(path);
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("test repository");
+        let matches = |query: LogFilterQuery| async {
+            repository
+                .query_log_filter_index(query)
+                .await
+                .expect("log filter")
+                .commits
+                .into_values()
+                .flatten()
+                .map(|(sha, _)| sha)
+                .collect::<HashSet<_>>()
+        };
+        assert!(
+            matches(LogFilterQuery {
+                text: "update".into(),
+                ..Default::default()
+            })
+            .await
+            .is_empty()
+        );
+        let commit = |file: &str, message: &str| {
+            fs::write(path.join(file), message).expect("write test file");
+            git_command(path, ["add", "."]);
+            git_command(path, ["commit", "-m", message]);
+            git_command_output(path, ["rev-parse", "HEAD"])
+                .parse::<Oid>()
+                .expect("commit id")
+        };
+        fs::create_dir(path.join("with space")).expect("create directory");
+        let literal = commit("with space/[ab]", "Update issue 12");
+        let sibling = commit("with space/a", "Update issue 34");
+        git_command(path, ["switch", "-c", "side"]);
+        let side = commit("--all", "update issue 56");
+        git_command(path, ["switch", "main"]);
+        let main = commit("other", "New file\n\n--no-merges");
+        git_command(path, ["merge", "--no-ff", "-m", "Update issue 78", "side"]);
+        let query = LogFilterQuery {
+            text: "^update issue [0-9]+$".into(),
+            regex: true,
+            exclude_merges: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            matches(query.clone()).await,
+            HashSet::from([literal, sibling, side])
+        );
+        assert_eq!(
+            matches(LogFilterQuery {
+                exclude_merges: false,
+                ..query.clone()
+            })
+            .await
+            .len(),
+            4
+        );
+        assert_eq!(
+            matches(LogFilterQuery {
+                case_sensitive: true,
+                ..query.clone()
+            })
+            .await,
+            HashSet::from([side])
+        );
+        assert!(
+            matches(LogFilterQuery {
+                regex: false,
+                ..query.clone()
+            })
+            .await
+            .is_empty()
+        );
+        assert_eq!(
+            matches(LogFilterQuery {
+                paths: vec![
+                    RepoPath::new("with space/[ab]").expect("literal path"),
+                    RepoPath::new("--all").expect("option-like path")
+                ],
+                ..query.clone()
+            })
+            .await,
+            HashSet::from([literal, side])
+        );
+        assert_eq!(
+            matches(LogFilterQuery {
+                paths: vec![RepoPath::new("with space").expect("directory")],
+                ..query.clone()
+            })
+            .await,
+            HashSet::from([literal, sibling])
+        );
+        assert!(
+            repository
+                .query_log_filter_index(LogFilterQuery {
+                    text: "[".into(),
+                    ..query
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            matches(LogFilterQuery {
+                text: "--no-merges".into(),
+                ..Default::default()
+            })
+            .await,
+            HashSet::from([main])
+        );
+        let prefix: SharedString = side
+            .to_string()
+            .chars()
+            .take(10)
+            .collect::<String>()
+            .to_ascii_uppercase()
+            .into();
+        assert_eq!(
+            matches(LogFilterQuery {
+                text: prefix.clone(),
+                ..Default::default()
+            })
+            .await,
+            HashSet::from([side])
+        );
+        assert!(
+            matches(LogFilterQuery {
+                text: prefix,
+                paths: vec![RepoPath::new("other").expect("unrelated path")],
+                ..Default::default()
+            })
+            .await
+            .is_empty()
         );
     }
 
@@ -9197,6 +9981,41 @@ mod tests {
                     Some(SharedString::from("upstream/main")),
                 ),
             ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_single_push_destination_tracks_pushurl(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("temporary repository");
+        let path = directory.path();
+        git_init_repo(path);
+        git_command(path, ["remote", "add", "origin", "fetch-only"]);
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("test repository");
+        let destination = || {
+            repository.push_destination(
+                Remote {
+                    name: "origin".into(),
+                },
+                Arc::new(HashMap::default()),
+            )
+        };
+        let initial = destination().await.expect("initial destination");
+        git_command(path, ["config", "remote.origin.pushurl", "write target"]);
+        let redirected = destination().await.expect("changed destination");
+        assert!(
+            initial != redirected,
+            "a changed pushurl must invalidate confirmation"
+        );
+        git_command(
+            path,
+            ["config", "--add", "remote.origin.pushurl", "second target"],
+        );
+        assert!(
+            destination().await.is_err(),
+            "multiple push targets must be rejected"
         );
     }
 
