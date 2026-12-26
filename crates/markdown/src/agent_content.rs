@@ -598,6 +598,125 @@ mod tests {
     }
 
     #[gpui::test]
+    fn agent_coalesces_table_updates_before_publishing(cx: &mut TestAppContext) {
+        let markdown = message("| 名称 | 状态 |\n", cx);
+        cx.run_until_parked();
+        markdown.read_with(cx, |markdown, _| {
+            assert!(markdown.parsed_markdown.agent_tables.is_empty());
+        });
+        let published = Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let published = published.clone();
+            cx.observe(&markdown, move |markdown, cx| {
+                published
+                    .borrow_mut()
+                    .push(markdown.read(cx).parsed_markdown.source.clone());
+            })
+            .detach();
+        });
+        markdown.update(cx, |markdown, cx| {
+            markdown.append("| --- |", cx);
+            markdown.append(" --- |\n| A |", cx);
+            markdown.append(" 就绪 |", cx);
+            assert!(markdown.source.ends_with("就绪 |"));
+        });
+        cx.run_until_parked();
+        markdown.update(cx, |markdown, cx| {
+            assert_eq!(
+                published.borrow().as_slice(),
+                std::slice::from_ref(&markdown.source)
+            );
+            assert_eq!(markdown.parsed_markdown.agent_tables.len(), 1);
+            markdown.replace(markdown.source.clone(), cx);
+            assert!(!markdown.has_pending_render());
+        });
+        let (_view, cx) = conversation(&markdown, cx);
+        let initial = cx.debug_bounds("markdown_table").expect("late delimiter");
+        markdown.update(cx, |markdown, cx| markdown.append("\n| B | 完成 |", cx));
+        cx.run_until_parked();
+        let expanded = cx.debug_bounds("markdown_table").expect("late row");
+        assert_eq!(expanded.origin, initial.origin);
+        assert!(expanded.size.height > initial.size.height);
+        click(cx, "agent-table-tsv-0");
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("名称\t状态\nA\t就绪\nB\t完成")
+        );
+    }
+
+    #[gpui::test]
+    fn agent_reuses_stable_roots_across_delayed_diagram_and_correction(cx: &mut TestAppContext) {
+        let table = "| Name | Status |\n| --- | --- |\n| A | ok |";
+        let prefix = format!("{table}\n\n~~~mermaid\nflowchart TD\n A --> B\n");
+        let markdown = message(&prefix, cx);
+        let (_view, cx) = conversation(&markdown, cx);
+        let previous = markdown.read_with(cx, |markdown, _| {
+            assert!(markdown.parsed_markdown.mermaid_diagrams.is_empty());
+            markdown
+                .parsed_markdown
+                .agent_tables
+                .get(&0)
+                .expect("table")
+                .clone()
+        });
+        markdown.update(cx, |markdown, cx| {
+            markdown.append("~~~\n\n旧结论", cx);
+        });
+        cx.run_until_parked();
+        let offset = table.len() + 2;
+        markdown.update(cx, |markdown, cx| {
+            assert!(
+                markdown
+                    .parsed_markdown
+                    .mermaid_diagrams
+                    .contains_key(&offset)
+            );
+            assert!(
+                markdown
+                    .parsed_markdown
+                    .agent_tables
+                    .get(&0)
+                    .is_some_and(|table| Arc::ptr_eq(&previous, table))
+            );
+            markdown.toggle_mermaid_tab(offset);
+            markdown.enlarged_tables.insert(0);
+            markdown.selection.start = 2;
+            markdown.selection.end = 6;
+            markdown.set_search_highlights(
+                vec![2..6, prefix.len() + 5..markdown.source.len()],
+                Some(0),
+                cx,
+            );
+            markdown.reset(format!("{prefix}~~~\n\n新结论").into(), cx);
+        });
+        cx.run_until_parked();
+        markdown.read_with(cx, |markdown, _| {
+            assert!(markdown.parsed_markdown.source.ends_with("新结论"));
+            assert!(
+                markdown
+                    .parsed_markdown
+                    .agent_tables
+                    .get(&0)
+                    .is_some_and(|table| Arc::ptr_eq(&previous, table))
+            );
+            assert!(markdown.is_mermaid_showing_code(offset));
+            assert!(markdown.enlarged_tables.contains(&0));
+            assert_eq!(markdown.selected_source(), Some("Name"));
+            assert_eq!(markdown.search_highlights(), &[2..6]);
+            assert_eq!(markdown.active_search_highlight(), Some(0));
+        });
+        click(cx, "agent-table-markdown-0");
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(table)
+        );
+    }
+
+    #[gpui::test]
     fn agent_does_not_publish_superseded_parse(cx: &mut TestAppContext) {
         let markdown = message("旧消息 [旧目标](https://example.org/old)", cx);
         let published = Rc::new(std::cell::RefCell::new(Vec::new()));

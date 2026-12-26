@@ -23,6 +23,7 @@ mod activity;
 mod approval;
 mod checks;
 mod enhancer;
+mod motion;
 mod predictions;
 mod session_controls;
 mod timeline_tools;
@@ -243,7 +244,7 @@ impl Render for GeneratingMark {
             .gap(px(2.))
             .with_animation(
                 "agent-activity-wave",
-                Animation::new(Duration::from_millis(1350))
+                Animation::new(Duration::from_millis(1600))
                     .repeat_synced()
                     .with_max_fps(24.),
                 move |mark, phase| {
@@ -718,10 +719,13 @@ pub struct ThreadView {
     predictions: predictions::Predictions,
     show_work_steps: bool,
     pub list_state: ListState,
+    motion: motion::TranscriptMotion,
     #[cfg(feature = "test-support")]
     pub timeline_renders: usize,
     #[cfg(feature = "test-support")]
     pub entry_renders: std::cell::Cell<usize>,
+    #[cfg(feature = "test-support")]
+    pub observe_visible_reply: Option<Rc<dyn Fn(gpui::EntityId, SharedString)>>,
     pub(super) activity: activity::ActivityHistory,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
@@ -1366,11 +1370,15 @@ impl ThreadView {
             .recoverable_submissions()
             .map(|(submission_id, _)| submission_id)
             .collect();
+        thread.update(cx, |thread, cx| thread.flush_streaming_text(cx));
         let mut this = Self {
+            motion: Default::default(),
             #[cfg(feature = "test-support")]
             timeline_renders: 0,
             #[cfg(feature = "test-support")]
             entry_renders: Default::default(),
+            #[cfg(feature = "test-support")]
+            observe_visible_reply: None,
             root_thread_id,
             session_id,
             parent_session_id,
@@ -1477,14 +1485,17 @@ impl ThreadView {
                 // directly would panic from a double borrow.
                 cx.defer(move |cx| {
                     let scroll_top = list_state.logical_scroll_top();
-                    let _ = thread_view.update(cx, |this, cx| {
-                        if let Some(thread) = this.as_native_thread(cx) {
-                            thread.update(cx, |thread, _cx| {
-                                thread.set_ui_scroll_position(Some(scroll_top));
-                            });
-                        }
-                        this.schedule_save(cx);
-                    });
+                    thread_view
+                        .update(cx, |this, cx| {
+                            this.user_scrolled(cx);
+                            if let Some(thread) = this.as_native_thread(cx) {
+                                thread.update(cx, |thread, _cx| {
+                                    thread.set_ui_scroll_position(Some(scroll_top));
+                                });
+                            }
+                            this.schedule_save(cx);
+                        })
+                        .log_err();
                 });
             });
 
@@ -1838,6 +1849,7 @@ impl ThreadView {
                 });
             }
             ViewEvent::MessageEditorEvent(_editor, MessageEditorEvent::Focus) => {
+                self.pause_reading(cx);
                 if self.can_edit_user_message(event.entry_index, cx) {
                     self.editing_message = Some(event.entry_index);
                     cx.notify();
@@ -1947,14 +1959,21 @@ impl ThreadView {
     fn initialize_turn(&mut self, cx: &mut Context<Self>) -> usize {
         self.turn_fields.turn_generation += 1;
         let generation = self.turn_fields.turn_generation;
-        self.turn_fields.turn_started_at = Some(Instant::now());
+        self.turn_fields.turn_started_at = Some(cx.background_executor().now());
         self.turn_fields.last_turn_duration = None;
         self.turn_fields.last_turn_tokens = None;
         self.turn_fields.turn_tokens = Some(0);
         self.turn_fields._turn_timer_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        if !this.motion.hidden && this.list_state.is_following_tail() {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -1962,15 +1981,16 @@ impl ThreadView {
         generation
     }
 
-    pub fn stop_turn(&mut self, generation: usize, _cx: &mut Context<Self>) {
+    pub fn stop_turn(&mut self, generation: usize, cx: &mut Context<Self>) {
         if self.turn_fields.turn_generation != generation {
             return;
         }
-        self.turn_fields.last_turn_duration = self
-            .turn_fields
-            .turn_started_at
-            .take()
-            .map(|started| started.elapsed());
+        self.turn_fields.last_turn_duration =
+            self.turn_fields.turn_started_at.take().map(|started| {
+                cx.background_executor()
+                    .now()
+                    .saturating_duration_since(started)
+            });
         self.turn_fields.last_turn_tokens = self.turn_fields.turn_tokens.take();
         self.turn_fields._turn_timer_task = None;
     }
@@ -1995,7 +2015,12 @@ impl ThreadView {
             ForegroundActivity::Running | ForegroundActivity::RequiresAction => {
                 if self.turn_fields.reported_activity_generation != Some(activity_generation) {
                     self.initialize_turn(cx);
-                    self.turn_fields.turn_started_at = started_at;
+                    // Use the dispatcher's clock from attachment onwards. Capture
+                    // already elapsed work once, including a turn begun off-screen.
+                    self.turn_fields.turn_started_at = started_at.map(|started| {
+                        let now = cx.background_executor().now();
+                        now.checked_sub(started.elapsed()).unwrap_or(now)
+                    });
                     self.turn_fields.reported_activity_generation = Some(activity_generation);
                 }
             }
@@ -2789,10 +2814,7 @@ impl ThreadView {
                 this.set_editor_is_expanded(false, cx);
             })?;
 
-            let _ = this.update(cx, |this, cx| {
-                this.list_state.scroll_to_end();
-                cx.notify();
-            });
+            this.update(cx, |this, cx| this.follow_latest(cx))?;
 
             let _stop_turn = (!uses_reported_activity).then(|| {
                 let this = this.clone();
@@ -5969,14 +5991,7 @@ impl ThreadView {
         // automatically scrolling to the end of the compaction context element,
         // which would feel off, as we assume the user is trying to read it from
         // top to bottom.
-        if self.list_state.is_following_tail()
-            && !self
-                .entry_view_state
-                .read(cx)
-                .is_compaction_expanded(entry_ix)
-        {
-            self.list_state.pause_following_tail();
-        }
+        self.pause_reading(cx);
 
         self.entry_view_state.update(cx, |state, _cx| {
             state.toggle_compaction_expansion(entry_ix);
@@ -8136,6 +8151,7 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 
 impl ThreadView {
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
+        self.prepare_transcript(cx);
         self.sync_activity(cx);
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         // The viewport includes the margins so the scrollbar and wheel hit area
@@ -8163,6 +8179,11 @@ impl ThreadView {
         list(
             self.list_state.clone(),
             cx.processor(move |this, index: usize, window, cx| {
+                if this.entry_view_state.read(cx).needs_editor(index) {
+                    this.entry_view_state.update(cx, |state, cx| {
+                        state.materialize_entry(index, &this.thread, window, cx)
+                    });
+                }
                 let entries = this.thread.read(cx).entries();
                 if let Some(entry) = entries.get(index) {
                     let rendered = this.render_activity_entry(
@@ -8175,7 +8196,8 @@ impl ThreadView {
                     );
                     let rendered =
                         this.with_pending_approvals(index, rendered.into_any_element(), cx);
-                    centered_container(rendered).into_any_element()
+                    let row = this.animated_row(entry, rendered, cx);
+                    centered_container(row).into_any_element()
                 } else if this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                         || this.has_pending_request_elicitation(cx);
@@ -8238,9 +8260,13 @@ impl ThreadView {
                     (strip.is_some() && !editing).then(|| editor.read(cx).transcript_body(cx));
                 let attachments_only = body.as_deref().is_some_and(|text| text.trim().is_empty());
                 let width = match message.content.source_blocks() {
-                    [acp_v2::ContentBlock::Text(text)] if !editing => {
-                        MessageEditor::transcript_text_width(&text.text, window, cx)
-                    }
+                    [acp_v2::ContentBlock::Text(text)] if !editing => self.prompt_width(
+                        editor.entity_id(),
+                        message.content.source_version(),
+                        &text.text,
+                        window,
+                        cx,
+                    ),
                     _ => body
                         .as_deref()
                         .and_then(|text| MessageEditor::transcript_text_width(text, window, cx)),
@@ -8346,7 +8372,8 @@ impl ThreadView {
                         });
                     actions.id(("message-controls",entry_ix))
                         .when(!focused && !long, |actions| {
-                            actions.opacity(0.).group_hover("user-message", |style| style.opacity(1.)).in_focus(|style|style.opacity(1.))
+                            let opacity = self.hover_opacity(input_id,window,cx);
+                            actions.opacity(0.).group_hover("user-message", |style| style.opacity(opacity)).in_focus(|style|style.opacity(1.))
                         })
                         .when_some(entry.sent_at(), |actions, sent_at| {
                             actions.child(Self::message_time(entry_ix, sent_at).mr_1())
@@ -8391,6 +8418,24 @@ impl ThreadView {
                 };
                 v_flex()
                     .id(("user_message", entry_ix))
+                    .when(!cx.reduce_motion() && !editing && !long, |row| {
+                        row.on_hover(cx.listener(move |this, hovered, _, cx| {
+                            if *hovered {
+                                this.motion.hovered =
+                                    Some((input_id, cx.background_executor().now()));
+                                cx.notify();
+                            } else if this.motion.hovered.is_some_and(|(id, _)| id == input_id) {
+                                this.motion.hovered = None;
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .when_some(
+                        self.entry_view_state
+                            .read(cx)
+                            .editor_container_focus(entry_ix),
+                        |row, focus| row.track_focus(&focus),
+                    )
                     .debug_selector(move || format!("user-message-row-{entry_ix}"))
                     .w_full()
                     .items_end()
@@ -9372,11 +9417,11 @@ impl ThreadView {
     }
 
     pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
-        self.list_state.scroll_to_end();
-        cx.notify();
+        self.follow_latest(cx);
     }
 
     pub(crate) fn scroll_to_entry(&mut self, entry_ix: usize, cx: &mut Context<Self>) {
+        self.pause_reading(cx);
         self.list_state.scroll_to(ListOffset {
             item_ix: entry_ix,
             offset_in_item: px(0.),
@@ -9403,6 +9448,7 @@ impl ThreadView {
     }
 
     pub(crate) fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
+        self.pause_reading(cx);
         self.list_state.scroll_to(ListOffset::default());
         cx.notify();
     }
@@ -9414,6 +9460,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         let page_height = self.list_state.viewport_bounds().size.height;
+        self.pause_reading(cx);
         self.list_state.scroll_by(-page_height * 0.9);
         cx.notify();
     }
@@ -9426,6 +9473,7 @@ impl ThreadView {
     ) {
         let page_height = self.list_state.viewport_bounds().size.height;
         self.list_state.scroll_by(page_height * 0.9);
+        self.user_scrolled(cx);
         cx.notify();
     }
 
@@ -9435,6 +9483,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pause_reading(cx);
         self.list_state.scroll_by(-window.line_height() * 3.);
         cx.notify();
     }
@@ -9446,6 +9495,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         self.list_state.scroll_by(window.line_height() * 3.);
+        self.user_scrolled(cx);
         cx.notify();
     }
 
@@ -9536,6 +9586,7 @@ impl ThreadView {
         }
 
         self.thread_search_visible = false;
+        self.sync_streaming_policy(cx);
         self.message_editor.focus_handle(cx).focus(window, cx);
         cx.notify();
         true
@@ -9547,6 +9598,8 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.thread
+            .update(cx, |thread, cx| thread.flush_streaming_text(cx));
         let search_bar = if let Some(search_bar) = self.thread_search_bar.clone() {
             search_bar
         } else {
@@ -9583,6 +9636,7 @@ impl ThreadView {
                 |this, _bar, event, window, cx| {
                     if matches!(event, ThreadSearchBarEvent::Dismissed) {
                         this.thread_search_visible = false;
+                        this.sync_streaming_policy(cx);
                         this.message_editor.focus_handle(cx).focus(window, cx);
                         cx.notify();
                     }
@@ -9598,10 +9652,13 @@ impl ThreadView {
         if self.thread_search_visible && search_bar_focused {
             search_bar.update(cx, |bar, cx| bar.clear_highlights(cx));
             self.thread_search_visible = false;
+            self.sync_streaming_policy(cx);
             self.message_editor.focus_handle(cx).focus(window, cx);
             cx.notify();
         } else {
             self.thread_search_visible = true;
+            self.pause_reading(cx);
+            self.sync_streaming_policy(cx);
             search_bar.update(cx, |bar, cx| bar.focus_and_refresh(window, cx));
             cx.notify();
         }
@@ -9666,7 +9723,10 @@ impl ThreadView {
         let elapsed_label = show_stats
             .then(|| {
                 self.turn_fields.turn_started_at.and_then(|started_at| {
-                    let elapsed = started_at.elapsed();
+                    let elapsed = cx
+                        .background_executor()
+                        .now()
+                        .saturating_duration_since(started_at);
                     (elapsed > STOPWATCH_THRESHOLD).then(|| duration_alt_display(elapsed))
                 })
             })
@@ -9853,7 +9913,11 @@ impl ThreadView {
     }
 
     fn streaming_tail(&self, cx: &App) -> Option<gpui::EntityId> {
-        if cx.reduce_motion() || self.thread_search_visible || self.editing_message.is_some() {
+        if self.motion.hidden
+            || cx.reduce_motion()
+            || self.thread_search_visible
+            || self.editing_message.is_some()
+        {
             return None;
         }
         let thread = self.thread.read(cx);
@@ -9884,7 +9948,8 @@ impl ThreadView {
     ) -> AnyElement {
         let active = !thought && self.streaming_tail(cx) == Some(markdown.entity_id());
         let style = Self::response_markdown_style(window, cx, thought);
-        let element = self.render_markdown(markdown, style, reply_index);
+        let element = self.render_markdown(markdown.clone(), style, reply_index);
+        let element = self.track_reading_line(&markdown, element, cx);
         if !active {
             return element.into_any_element();
         }
@@ -9894,7 +9959,7 @@ impl ThreadView {
             .child(
                 element.with_animation(
                     "streaming-cursor",
-                    Animation::new(Duration::from_millis(1250))
+                    Animation::new(Duration::from_millis(1600))
                         .repeat_synced()
                         .with_max_fps(15.)
                         .with_easing(pulsating_between(0.4, 1.)),
@@ -9961,6 +10026,15 @@ impl ThreadView {
                     };
                     div()
                         .id(("message-content-block", block_ix))
+                        .when(block.markdown().is_some(), |item| {
+                            item.on_mouse_move(cx.listener(
+                                |this, event: &gpui::MouseMoveEvent, _, cx| {
+                                    if event.pressed_button == Some(gpui::MouseButton::Left) {
+                                        this.pause_reading(cx);
+                                    }
+                                },
+                            ))
+                        })
                         .debug_selector(move || {
                             format!("message-content-{entry_ix}-{chunk_ix}-{block_ix}")
                         })
@@ -10497,9 +10571,13 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         let opening = !self.entry_view_state.read(cx).is_tool_call_expanded(id);
-        if opening && self.list_state.is_following_tail() {
-            self.list_state.pause_following_tail();
+        let entries = self.thread.read(cx).entries();
+        let live_tail = matches!(entries.last(),Some(AgentThreadEntry::ToolCall(call))
+            if call.id==*id && call.status()==ToolCallStatus::InProgress);
+        if !live_tail || !self.list_state.is_following_tail() {
+            self.pause_reading(cx);
         }
+        self.begin_disclosure(id, cx);
         self.entry_view_state.update(cx, |state, _| {
             state.toggle_tool_call_expansion(id);
         });
@@ -14861,10 +14939,9 @@ impl ThreadView {
             reply_index,
         )
         // Zooming a diagram grows/shrinks its block; pause tail-following so the
-        // viewport stays put instead of snapping back to the bottom. The list
-        // resumes following on its own once the content returns to the bottom.
+        // viewport stays put until the user chooses to return to the bottom.
         .on_mermaid_zoom(move |_window, _cx| {
-            list_state.pause_following_tail();
+            list_state.set_follow_mode(gpui::FollowMode::Normal);
         })
     }
 
@@ -15707,9 +15784,16 @@ impl ThreadView {
             })
             .map(|this| {
                 if has_messages {
-                    this.child(self.render_entries(cx))
-                        .vertical_scrollbar_for(&list_state, window, cx)
-                        .into_any()
+                    this.child(
+                        v_flex()
+                            .min_h_0()
+                            .flex_1()
+                            .w_full()
+                            .child(self.render_entries(cx))
+                            .vertical_scrollbar_for(&list_state, window, cx),
+                    )
+                    .children(self.latest_button(cx))
+                    .into_any()
                 } else {
                     this.when(
                         !agent_workspace

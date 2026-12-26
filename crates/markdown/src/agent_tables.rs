@@ -10,6 +10,10 @@ pub(super) struct CellSelection {
 }
 
 impl CellSelection {
+    pub(super) fn table(&self) -> usize {
+        self.head.table
+    }
+
     fn contains(&self, cell: TableCell) -> bool {
         self.head.table == cell.table
             && (self.head.row.min(self.anchor.row)..=self.head.row.max(self.anchor.row))
@@ -132,11 +136,12 @@ impl AgentTable {
 pub(super) fn collect(
     source: &str,
     events: &[(Range<usize>, MarkdownEvent)],
+    retained_events: usize,
 ) -> BTreeMap<usize, Arc<AgentTable>> {
     let mut tables = BTreeMap::default();
     let mut table = None;
     let mut start_cell = 0;
-    for (index, (range, event)) in events.iter().enumerate() {
+    for (index, (range, event)) in events.iter().enumerate().skip(retained_events) {
         match event {
             MarkdownEvent::Start(MarkdownTag::Table(columns)) => {
                 table = Some(AgentTable {

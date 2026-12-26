@@ -46,8 +46,8 @@ use gpui::{
     ImageFormat, ImageSource, InputHandler, KeyContext, Length, MouseButton, MouseDownEvent,
     MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Stateful,
     StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign,
-    TextLayout, TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout,
-    actions, canvas, img, point, quad, relative, size,
+    TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout, actions, canvas,
+    img, point, quad, relative, size,
 };
 use language::{
     Bias, CharClassifier, Language, LanguageRegistry, OffsetUtf16, ResolvedHighlights, Rope,
@@ -81,6 +81,7 @@ type FormulaEditCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>
 type ImageClickCallback = Rc<dyn Fn(ImageSource, SharedString, &mut Window, &mut App)>;
 type OpenCodeCallback = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 type SelectionCallback = Box<dyn Fn(Option<MarkdownSelection>, &mut App)>;
+type TextLayoutCallback = Box<dyn Fn(TextLayout<'_>, &mut Window, &mut App)>;
 
 pub struct MarkdownSelection {
     pub text: String,
@@ -1096,15 +1097,26 @@ impl Markdown {
     }
 
     pub fn append(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.source = SharedString::new(self.source.to_string() + text);
+        if self.options.agent_content && text.is_empty() {
+            return;
+        }
+        let mut source = String::with_capacity(self.source.len() + text.len());
+        source.push_str(&self.source);
+        source.push_str(text);
+        self.source = source.into();
         self.parse(cx);
     }
 
     pub fn replace(&mut self, source: impl Into<SharedString>, cx: &mut Context<Self>) {
         let source = source.into();
-        if self.options.agent_content && !source.starts_with(self.source.as_ref()) {
-            self.reset(source, cx);
-            return;
+        if self.options.agent_content {
+            if source == self.source {
+                return;
+            }
+            if !source.starts_with(self.source.as_ref()) {
+                self.reset(source, cx);
+                return;
+            }
         }
         self.source = source;
         self.parse(cx);
@@ -1166,26 +1178,52 @@ impl Markdown {
         if !self.source.is_empty() {
             self.pending_heading_scroll = None;
         }
-        self.source = source;
-        self.selection = Selection::default();
-        if self.options.agent_content {
-            self.selected_cells = None;
-            self.reveal_cell = None;
-            self.enlarged_tables.clear();
-            self.expanded_code_blocks.clear();
-            self.wrapped_code_blocks.clear();
-            self.clear_code_block_scroll_handles();
+        let retained = if self.options.agent_content {
+            let retained = parser::agent_prefix(&source, &self.parsed_markdown).source_len;
+            self.selected_cells = self.selected_cells.filter(|cells| cells.table() < retained);
+            self.reveal_cell = self.reveal_cell.filter(|cell| cell.table < retained);
+            self.enlarged_tables.retain(|offset| *offset < retained);
+            self.expanded_code_blocks
+                .retain(|offset| *offset < retained);
+            self.wrapped_code_blocks.retain(|offset| *offset < retained);
+            self.code_block_scroll_handles
+                .retain(|offset, _| *offset < retained);
             self.pressed_link = None;
             self.pressed_footnote_ref = None;
-            self.mermaid_views.clear();
-            self.mermaid_state.clear(cx);
+            self.mermaid_views.retain(|offset, _| *offset < retained);
+            self.mermaid_state
+                .retain_prefix(&self.parsed_markdown, retained, cx);
+            if self.context_menu_range.end > retained {
+                self.context_menu_range = 0..0;
+                self.context_menu_selected_text = None;
+                self.context_menu_selected_markdown = None;
+                self.context_menu_link = None;
+            }
+            retained
+        } else {
+            0
+        };
+        self.source = source;
+        if retained == 0 || self.selection.end > retained {
+            self.selection = Selection::default();
+        }
+        if retained == 0 {
+            self.search_highlights = Rc::default();
+            self.active_search_highlight = None;
+        } else {
+            let kept = self
+                .search_highlights
+                .iter()
+                .take_while(|range| range.end <= retained)
+                .count();
+            self.search_highlights = self.search_highlights[..kept].into();
+            self.active_search_highlight =
+                self.active_search_highlight.filter(|index| *index < kept);
         }
         self.autoscroll_request = None;
         self.pending_autoscroll = None;
         self.pending_parse = None;
         self.should_reparse = false;
-        self.search_highlights = Rc::default();
-        self.active_search_highlight = None;
         // Don't clear parsed_markdown here - keep existing content visible until new parse completes
         self.parse(cx);
     }
@@ -1390,7 +1428,23 @@ impl Markdown {
             return;
         }
         self.should_reparse = false;
-        self.pending_parse = Some(self.start_background_parse(cx));
+        // The first visible fragment starts immediately. Subsequent deltas from a
+        // single dispatcher turn can share the latest snapshot without a timer.
+        self.pending_parse = Some(
+            if self.options.agent_content && !self.parsed_markdown.source.is_empty() {
+                cx.spawn(async |this, cx| {
+                    let Ok(task) = this.update(cx, |this, cx| {
+                        this.should_reparse = false;
+                        this.start_background_parse(cx)
+                    }) else {
+                        return;
+                    };
+                    task.await;
+                })
+            } else {
+                self.start_background_parse(cx)
+            },
+        );
     }
 
     fn start_background_parse(&self, cx: &Context<Self>) -> Task<()> {
@@ -1398,6 +1452,7 @@ impl Markdown {
         let agent_content = self.options.agent_content;
         let options = self.options;
         let previous = agent_content.then(|| self.parsed_markdown.clone());
+        let previous_images = agent_content.then(|| self.images_by_source_offset.clone());
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_html = self.options.parse_html;
         let document_extensions = self.options.document_extensions;
@@ -1435,15 +1490,18 @@ impl Markdown {
                 );
             }
 
-            let parsed = if agent_content {
+            let (parsed, prefix) = if agent_content {
                 parser::parse_agent_document(&source, options, previous.as_deref())
             } else {
-                parse_document(
-                    &source,
-                    should_parse_html,
-                    should_parse_heading_slugs,
-                    should_parse_metadata_blocks,
-                    document_extensions,
+                (
+                    parse_document(
+                        &source,
+                        should_parse_html,
+                        should_parse_heading_slugs,
+                        should_parse_metadata_blocks,
+                        document_extensions,
+                    ),
+                    parser::AgentPrefix::default(),
                 )
             };
             let mut events = parsed.events;
@@ -1455,8 +1513,8 @@ impl Markdown {
             } else {
                 BTreeMap::default()
             };
-            let agent_tables = if agent_content {
-                agent_tables::collect(&source, &events)
+            let mut agent_tables = if agent_content {
+                agent_tables::collect(&source, &events, prefix.event_count)
             } else {
                 BTreeMap::default()
             };
@@ -1470,12 +1528,28 @@ impl Markdown {
             let footnote_definitions = parsed.footnote_definitions;
             let link_definition_spans = parsed.link_definition_spans;
             let has_untagged_code_block = parsed.has_untagged_code_block;
-            let mermaid_diagrams = if should_render_mermaid_diagrams {
-                extract_mermaid_diagrams(&source, &events)
+            let tail = &events[prefix.event_count..];
+            let mut mermaid_diagrams = if should_render_mermaid_diagrams {
+                extract_mermaid_diagrams(&source, tail)
             } else {
                 BTreeMap::default()
             };
-            let mut images_by_source_offset = HashMap::default();
+            let mut images_by_source_offset = previous_images.unwrap_or_default();
+            images_by_source_offset.retain(|offset, _| *offset < prefix.source_len);
+            if let Some(previous) = &previous {
+                agent_tables.extend(
+                    previous
+                        .agent_tables
+                        .range(..prefix.source_len)
+                        .map(|(&offset, table)| (offset, table.clone())),
+                );
+                mermaid_diagrams.extend(
+                    previous
+                        .mermaid_diagrams
+                        .range(..prefix.source_len)
+                        .map(|(&offset, diagram)| (offset, diagram.clone())),
+                );
+            }
             let mut languages_by_name = TreeMap::default();
             let mut languages_by_path = TreeMap::default();
             let mut fallback_code_block_language = None;
@@ -1507,7 +1581,7 @@ impl Markdown {
                 }
             }
 
-            for (range, event) in &events {
+            for (range, event) in tail {
                 if let MarkdownEvent::Start(MarkdownTag::Image { dest_url, .. }) = event
                     && let Some(data_url) = dest_url.strip_prefix("data:")
                 {
@@ -1556,7 +1630,11 @@ impl Markdown {
                 fallback_code_block_language,
                 code_block_highlights: Arc::default(),
             };
-            parsed.code_block_highlights = Arc::new(compute_code_block_highlights(&parsed));
+            parsed.code_block_highlights = Arc::new(compute_code_block_highlights(
+                &parsed,
+                previous.as_deref(),
+                prefix.event_count,
+            ));
             (parsed, images_by_source_offset)
         });
 
@@ -1969,7 +2047,7 @@ pub fn parse_non_rendered_source_ranges(
         }
     } else {
         let parsed = if options.agent_content {
-            parser::parse_agent_document(source, options, None)
+            parser::parse_agent_document(source, options, None).0
         } else {
             parse_document(
                 source,
@@ -2012,9 +2090,14 @@ struct PendingCodeBlock<'a> {
     texts: Vec<(MarkdownEventIndex, &'a str)>,
 }
 
-fn compute_code_block_highlights(parsed: &ParsedMarkdown) -> CodeBlockHighlights {
+fn compute_code_block_highlights(
+    parsed: &ParsedMarkdown,
+    previous: Option<&ParsedMarkdown>,
+    retained_events: usize,
+) -> CodeBlockHighlights {
     let mut code_block_highlights = CodeBlockHighlights::default();
     let mut pending_block: Option<PendingCodeBlock> = None;
+    let mut previous_highlights = None;
     for (event_index, (range, event)) in parsed.events.iter().enumerate() {
         let event_index = MarkdownEventIndex(event_index);
         match event {
@@ -2023,16 +2106,36 @@ fn compute_code_block_highlights(parsed: &ParsedMarkdown) -> CodeBlockHighlights
                     pending_block = None;
                     continue;
                 }
-                pending_block = parsed
-                    .code_block_language(kind)
-                    .map(|language| PendingCodeBlock {
+                pending_block = parsed.code_block_language(kind).map(|language| {
+                    previous_highlights = previous
+                        .filter(|previous| {
+                            event_index.0 < retained_events
+                                && previous
+                                    .code_block_language(kind)
+                                    .is_some_and(|old| Arc::ptr_eq(&language, &old))
+                        })
+                        .map(|parsed| &parsed.code_block_highlights);
+                    PendingCodeBlock {
                         language,
                         texts: Vec::new(),
-                    });
+                    }
+                });
             }
             MarkdownEvent::End(MarkdownTagEnd::CodeBlock) => {
                 if let Some(block) = pending_block.take() {
-                    highlight_code_block(block, &mut code_block_highlights);
+                    if let Some(previous) = previous_highlights.take()
+                        && block.texts.iter().all(|(index, _)| {
+                            previous.get(index).is_none_or(|runs| runs.is_current())
+                        })
+                    {
+                        for (index, _) in block.texts {
+                            if let Some(runs) = previous.get(&index) {
+                                code_block_highlights.insert(index, runs.clone());
+                            }
+                        }
+                    } else {
+                        highlight_code_block(block, &mut code_block_highlights);
+                    }
                 }
             }
             MarkdownEvent::Text => {
@@ -2160,6 +2263,7 @@ pub struct MarkdownElement {
     move_table_axis: Option<table_controls::MoveTableAxis>,
     table_menu: Option<table_controls::TableMenuBuilder>,
     on_viewport_anchor: Option<Box<dyn Fn(usize, &mut Window, &mut App)>>,
+    on_text_layout: Option<TextLayoutCallback>,
     on_url_hover: Option<UrlHoverCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
     on_source_click: Option<SourceClickCallback>,
@@ -2207,6 +2311,7 @@ impl MarkdownElement {
             move_table_axis: None,
             table_menu: None,
             on_viewport_anchor: None,
+            on_text_layout: None,
             on_url_hover: None,
             code_span_link: None,
             on_source_click: None,
@@ -2439,6 +2544,15 @@ impl MarkdownElement {
         callback: impl Fn(usize, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_viewport_anchor = Some(Box::new(callback));
+        self
+    }
+
+    /// Observes visual rows in window coordinates after layout and before autoscroll.
+    pub fn on_text_layout(
+        mut self,
+        callback: impl Fn(TextLayout<'_>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_text_layout = Some(Box::new(callback));
         self
     }
 
@@ -3335,6 +3449,11 @@ impl Element for MarkdownElement {
             self.style.syntax.clone(),
             highlights,
             parsed_markdown.first_rendered_block_start(),
+            self.markdown
+                .read(cx)
+                .options
+                .agent_content
+                .then(|| self.markdown.entity_id()),
         );
         let markdown_end = if let Some(last) = parsed_markdown.events.last() {
             last.0.end
@@ -4518,6 +4637,9 @@ impl Element for MarkdownElement {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         rendered_markdown.element.prepaint(window, cx);
+        if let Some(callback) = &self.on_text_layout {
+            callback(TextLayout(&rendered_markdown.text), window, cx);
+        }
         self.autoscroll(&rendered_markdown.text, window, cx);
         if let AutoscrollBehavior::Controlled(scroll) = &self.autoscroll {
             if let Some(toolbar) = self.selection_toolbar.take() {
@@ -5036,6 +5158,7 @@ struct MetadataCellStyle {
 
 struct MarkdownElementBuilder {
     div_stack: Vec<DivStackEntry>,
+    agent_document: Option<gpui::EntityId>,
     rendered_lines: Vec<Rc<RenderedLine>>,
     pending_line: PendingLine,
     rendered_links: Vec<RenderedLink>,
@@ -5151,8 +5274,10 @@ impl MarkdownElementBuilder {
         syntax_theme: Arc<SyntaxTheme>,
         highlights: MarkdownHighlights,
         first_block_start: usize,
+        agent_document: Option<gpui::EntityId>,
     ) -> Self {
         Self {
+            agent_document,
             div_stack: vec![{
                 let mut base_div = div();
                 base_div.style().refine(container_style);
@@ -5645,6 +5770,7 @@ impl MarkdownElementBuilder {
             RenderedLineElement {
                 text,
                 line: rendered_line,
+                agent_document: self.agent_document,
             }
             .into_any_element(),
         );
@@ -5670,6 +5796,7 @@ impl MarkdownElementBuilder {
 struct RenderedLineElement {
     text: StyledText,
     line: Rc<RenderedLine>,
+    agent_document: Option<gpui::EntityId>,
 }
 
 impl Element for RenderedLineElement {
@@ -5691,6 +5818,17 @@ impl Element for RenderedLineElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        if let Some(document) = self.agent_document
+            && let Some(first) = self.line.source_mappings.first()
+        {
+            // A late preview may add or remove siblings. Keep GPUI's keyed text
+            // measurements in their own scope so their ordinal doesn't change.
+            return window.with_id(("agent-markdown", document), |window| {
+                window.with_id(("line", first.source_index), |window| {
+                    self.text.request_layout(None, inspector_id, window, cx)
+                })
+            });
+        }
         self.text.request_layout(None, inspector_id, window, cx)
     }
 
@@ -5729,7 +5867,7 @@ impl Element for RenderedLineElement {
 }
 
 struct RenderedLine {
-    layout: TextLayout,
+    layout: gpui::TextLayout,
     visible_bounds: Cell<Option<Bounds<Pixels>>>,
     source_mappings: Vec<SourceMapping>,
     source_end: usize,
@@ -6126,6 +6264,57 @@ fn source_index_for_rendered(mappings: &[SourceMapping], rendered_index: usize) 
 pub struct RenderedMarkdown {
     element: AnyElement,
     text: RenderedText,
+}
+
+/// A view of the current frame's text, including soft wraps and ancestor clipping.
+#[derive(Clone, Copy)]
+pub struct TextLayout<'a>(&'a RenderedText);
+
+impl TextLayout<'_> {
+    /// Returns a source byte offset and the row top for the first visible text at or below `y`.
+    pub fn first_visible(&self, y: Pixels) -> Option<(usize, Pixels)> {
+        self.0.visible_lines().find_map(|line| {
+            let visible = line.visible_bounds.get()?;
+            let probe = y.max(visible.top());
+            let height = line.layout.line_height();
+            if probe >= visible.bottom() || visible.size.width <= px(0.) || height <= px(0.) {
+                return None;
+            }
+            let top = line.layout.bounds().top();
+            let row_top = top + height * ((probe - top) / height).floor();
+            // Probing the middle avoids assigning a hard break to the end of its previous row.
+            let position = point(visible.left(), row_top + height * 0.5);
+            let index = line
+                .source_index_for_position(position)
+                .unwrap_or_else(|index| index);
+            Some((index, row_top))
+        })
+    }
+
+    /// Finds a row even when its text has moved outside the viewport.
+    pub fn source_top(&self, index: usize) -> Option<Pixels> {
+        let line = self.0.lines.iter().find(|line| {
+            index < line.source_end
+                && line
+                    .source_mappings
+                    .first()
+                    .is_some_and(|mapping| mapping.source_index <= index)
+        })?;
+        let start = line.rendered_index_for_source_index(index);
+        // GPUI's caret at a wrap boundary belongs to the previous row. The glyph
+        // starting there belongs to the next row and must be used for reading anchors.
+        let mut top = None;
+        line.for_each_bounds_in_rendered_range(
+            &line.wrapped_line_segments(),
+            start..start + 1,
+            |bounds| top = Some(bounds.top()),
+        );
+        top.or_else(|| {
+            self.0
+                .position_for_source_index(index)
+                .map(|(position, _)| position.y)
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -7220,6 +7409,60 @@ mod tests {
             !stale.is_current(),
             "a theme change must make parse-time highlights stale so rendering re-resolves them"
         );
+    }
+
+    #[gpui::test]
+    fn agent_tail_reuses_images_and_only_current_highlights(cx: &mut TestAppContext) {
+        let source = "![preview](data:image/png;base64,AA==)\n\n~~~rust\nfn main() {}\n~~~\n\n回答";
+        let code_start = source.find("fn main").expect("code");
+        let language = language::rust_lang();
+        language.set_theme(&rust_test_theme());
+        let registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        registry.add(language.clone());
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                Some(registry),
+                None,
+                MarkdownOptions {
+                    agent_content: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let highlights = cached_code_block_highlights(&markdown, code_start, cx);
+        let image = markdown.update(cx, |markdown, cx| {
+            markdown.append("继续", cx);
+            markdown
+                .images_by_source_offset
+                .get(&0)
+                .expect("embedded image")
+                .clone()
+        });
+        cx.run_until_parked();
+        let reused = cached_code_block_highlights(&markdown, code_start, cx);
+        assert!(Arc::ptr_eq(&highlights.runs, &reused.runs));
+        language.set_theme(&rust_test_theme());
+        assert!(!reused.is_current());
+        markdown.update(cx, |markdown, cx| {
+            assert!(
+                markdown
+                    .images_by_source_offset
+                    .get(&0)
+                    .is_some_and(|current| Arc::ptr_eq(&image, current))
+            );
+            markdown.append("。", cx);
+        });
+        cx.run_until_parked();
+        assert!(cached_code_block_highlights(&markdown, code_start, cx).is_current());
+        markdown.update(cx, |markdown, cx| markdown.reset("修正整条内容".into(), cx));
+        cx.run_until_parked();
+        markdown.read_with(cx, |markdown, _| {
+            assert!(markdown.images_by_source_offset.is_empty());
+            assert!(markdown.parsed_markdown.code_block_highlights.is_empty());
+        });
     }
 
     #[gpui::test]
@@ -9346,6 +9589,35 @@ mod tests {
             cx.opened_url(),
             Some("https://example.com/link".to_string())
         );
+    }
+
+    #[gpui::test]
+    fn text_layout_tracks_wrapped_and_clipped_rows(cx: &mut TestAppContext) {
+        let source = "起点 **one two three four five six seven eight nine ten** 继续阅读\n\n下一段";
+        let rendered = render_markdown_at_width(source, px(122.), cx);
+        let layout = TextLayout(&rendered);
+        let rows = rendered.bounds_for_source_range(0..source.len());
+        assert!(rows.len() > 2);
+        for row in &rows {
+            let (source_index, top) = layout.first_visible(row.top()).expect("visible text");
+            assert_eq!(top, row.top());
+            assert_eq!(layout.source_top(source_index), Some(row.top()));
+        }
+        let (index, top) = layout.first_visible(px(0.)).expect("first row");
+        rendered
+            .lines
+            .first()
+            .expect("paragraph")
+            .visible_bounds
+            .set(None);
+        assert_eq!(layout.source_top(index), Some(top));
+        assert!(
+            layout
+                .first_visible(px(0.))
+                .is_some_and(|(_, next)| next > top)
+        );
+        assert_eq!(layout.source_top(source.len() + 1), None);
+        assert_eq!(layout.first_visible(px(900.)), None);
     }
 
     #[gpui::test]

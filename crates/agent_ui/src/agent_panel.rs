@@ -4832,11 +4832,19 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let old_view = std::mem::replace(&mut self.base_view, new_view);
+        if let BaseView::AgentThread { conversation_view } = &old_view
+            && let Some(view) = conversation_view.read(cx).active_thread().cloned()
+        {
+            view.update(cx, |view, cx| view.set_transcript_hidden(true, cx));
+        }
         self.retain_running_thread(old_view, cx);
 
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             let conversation_view = conversation_view.read(cx);
             let thread_agent = conversation_view.agent_key().clone();
+            if let Some(view) = conversation_view.active_thread().cloned() {
+                view.update(cx, |view, cx| view.set_transcript_hidden(false, cx));
+            }
             if self.selected_agent != thread_agent {
                 self.selected_agent = thread_agent;
                 self.serialize(cx);

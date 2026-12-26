@@ -316,11 +316,17 @@ pub fn document_headings(source: &str) -> Arc<[DocumentHeading]> {
         .into()
 }
 
-/// Only resume at a parser-confirmed root whose first complete line was unchanged.
-/// A partial row, list continuation or a closing fence can still reinterpret the last root.
-/// Reference definitions and front matter affect earlier tokens, so those use a full parse.
-fn agent_restart_offset(text: &str, previous: &crate::ParsedMarkdown) -> usize {
-    if previous.root_block_starts.len() < 2
+#[derive(Default, Clone, Copy)]
+pub(crate) struct AgentPrefix {
+    pub source_len: usize,
+    pub event_count: usize,
+}
+
+/// A blank line can still join two list items or two pieces of indented code.
+/// In those cases we require the parser-confirmed next root's entire first line
+/// to be unchanged. A table header and a partial fence always stay in the suffix.
+pub(crate) fn agent_prefix(text: &str, previous: &crate::ParsedMarkdown) -> AgentPrefix {
+    if previous.root_block_starts.is_empty()
         || text.starts_with("---")
         || text.contains("+++")
         || text.contains("]:")
@@ -328,31 +334,69 @@ fn agent_restart_offset(text: &str, previous: &crate::ParsedMarkdown) -> usize {
         || !previous.metadata_blocks.is_empty()
         || !previous.link_definition_spans.is_empty()
     {
-        return 0;
+        return AgentPrefix::default();
     }
-    let prefix = previous
-        .source
-        .bytes()
-        .zip(text.bytes())
-        .take_while(|(before, after)| before == after)
-        .count();
-    previous
-        .root_block_starts
+    let common = if text.starts_with(previous.source.as_ref()) {
+        previous.source.len()
+    } else {
+        previous
+            .source
+            .bytes()
+            .zip(text.bytes())
+            .take_while(|(before, after)| before == after)
+            .count()
+    };
+    let roots = previous
+        .events
         .iter()
+        .enumerate()
         .rev()
-        .copied()
-        .find(|&offset| {
-            offset > 0
-                && offset < prefix
-                && text
-                    .get(..offset)
-                    .is_some_and(|prefix| prefix.ends_with("\n\n") || prefix.ends_with("\r\n\r\n"))
-                && text
-                    .as_bytes()
-                    .get(offset..prefix)
-                    .is_some_and(|line| line.contains(&b'\n'))
-        })
-        .unwrap_or_default()
+        .filter_map(|(index, (range, event))| {
+            matches!(event, MarkdownEvent::RootStart).then_some((index, range.start))
+        });
+    let end = (previous.events.len(), previous.source.len());
+    for (event_count, offset) in std::iter::once(end).chain(roots) {
+        if offset == 0
+            || offset > common
+            || !text
+                .get(..offset)
+                .is_some_and(|prefix| prefix.ends_with("\n\n") || prefix.ends_with("\r\n\r\n"))
+        {
+            continue;
+        }
+        let events = &previous.events[..event_count];
+        let [.., (_, end), (_, MarkdownEvent::RootEnd(_))] = events else {
+            continue;
+        };
+        let independent = match end {
+            MarkdownEvent::End(
+                MarkdownTagEnd::Paragraph
+                | MarkdownTagEnd::Heading(_)
+                | MarkdownTagEnd::Table
+                | MarkdownTagEnd::BlockQuote(_),
+            )
+            | MarkdownEvent::Rule => true,
+            MarkdownEvent::End(MarkdownTagEnd::CodeBlock) => events
+                .iter()
+                .rev()
+                .find_map(|(_, event)| {
+                    if let MarkdownEvent::Start(MarkdownTag::CodeBlock { metadata, .. }) = event {
+                        Some(metadata.is_fenced_closed)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(false),
+            _ => false,
+        };
+        if independent || text.as_bytes()[offset..common].contains(&b'\n') {
+            return AgentPrefix {
+                source_len: offset,
+                event_count,
+            };
+        }
+    }
+    AgentPrefix::default()
 }
 
 fn allowed_agent_link(text: &str, offset: usize, kind: LinkType, destination: &str) -> bool {
@@ -404,8 +448,11 @@ pub(crate) fn parse_agent_document(
     text: &str,
     options: crate::MarkdownOptions,
     previous: Option<&crate::ParsedMarkdown>,
-) -> ParsedMarkdownData {
-    let restart = previous.map_or(0, |previous| agent_restart_offset(text, previous));
+) -> (ParsedMarkdownData, AgentPrefix) {
+    let prefix = previous
+        .map(|previous| agent_prefix(text, previous))
+        .unwrap_or_default();
+    let restart = prefix.source_len;
     let suffix = text.get(restart..).unwrap_or(text);
     let mut parsed = parse_document(
         suffix,
@@ -441,11 +488,8 @@ pub(crate) fn parse_agent_document(
         let retained = previous
             .root_block_starts
             .partition_point(|&offset| offset < restart);
-        let mut events = Vec::with_capacity(previous.events.len() + parsed.events.len());
-        for (range, event) in previous.events.iter() {
-            if matches!(event, MarkdownEvent::RootStart) && range.start == restart {
-                break;
-            }
+        let mut events = Vec::with_capacity(prefix.event_count + parsed.events.len());
+        for (range, event) in previous.events.iter().take(prefix.event_count) {
             if let MarkdownEvent::Start(MarkdownTag::CodeBlock { kind, .. }) = event {
                 match kind {
                     CodeBlockKind::FencedLang(name) => {
@@ -486,7 +530,7 @@ pub(crate) fn parse_agent_document(
             .collect();
         parsed.footnote_definitions = build_footnote_definitions(&parsed.events);
     }
-    parsed
+    (parsed, prefix)
 }
 
 pub(crate) fn parse_document(
@@ -1335,6 +1379,8 @@ mod tests {
             "Title\n\n> 引用\n\n- item\n\n  - nested\n\n  续行\n\n~~~java\nA\n~~~\n\n[项目](https://example.org/test)\n",
             "# 第一段\n\n[引用][doc]\n\n示例 $x^2$\n\n[doc]: https://example.org/path\n\n[^1]: 脚注\n",
             "第一段\r\n\r\n~~~src/main.rs\r\n  fn main() {}\r\n~~~\r\n\r\n第二段\r\n\r\n~~~~mermaid\r\nflowchart LR\r\n A --> B\r\n~~~~",
+            "Heading\n\n- one\n\n- two\n\n  extra\n\n    nested\n\n> first\n\n> next\n\n    a\n\n    b\n\nend",
+            "Intro\n\n| Header |\n| --- |\n| initial |\n\n~~~mermaid\n\nflowchart TD\n A --> B\n~~~\n\nend",
             "---\ntitle: Example\n---\n\n段落\n\n第二段\n",
         ] {
             let mut previous = crate::ParsedMarkdown::default();
@@ -1343,11 +1389,11 @@ mod tests {
                 .map(|(index, ch)| index + ch.len_utf8())
             {
                 let prefix = source.get(..end).expect("character boundary");
-                resumed |= agent_restart_offset(prefix, &previous) > 0;
-                let current = parse_agent_document(prefix, options, Some(&previous));
+                let (current, retained) = parse_agent_document(prefix, options, Some(&previous));
+                resumed |= retained.source_len > 0;
                 assert_eq!(
                     current,
-                    parse_agent_document(prefix, options, None),
+                    parse_agent_document(prefix, options, None).0,
                     "{prefix:?}"
                 );
                 previous.source = prefix.to_owned().into();
@@ -1361,13 +1407,38 @@ mod tests {
     }
 
     #[test]
+    fn agent_keeps_the_root_before_an_unfinished_or_replaced_paragraph() {
+        let options = crate::MarkdownOptions {
+            agent_content: true,
+            ..Default::default()
+        };
+        let old = "开头\n\n~~~rust\nfn original() {}\n~~~\n\n结果";
+        let (parsed, _) = parse_agent_document(old, options, None);
+        let previous = crate::ParsedMarkdown {
+            source: old.into(),
+            events: parsed.events.into(),
+            root_block_starts: parsed.root_block_starts.into(),
+            ..Default::default()
+        };
+        let tail_start = old.find("结果").expect("tail");
+        for tail in ["结果正常", "修正", "| A |\n| --- |\n| 1 |", "- 下一步"] {
+            let updated = format!("{}{tail}", &old[..tail_start]);
+            assert_eq!(agent_prefix(&updated, &previous).source_len, tail_start);
+            assert_eq!(
+                parse_agent_document(&updated, options, Some(&previous)).0,
+                parse_agent_document(&updated, options, None).0
+            );
+        }
+    }
+
+    #[test]
     fn agent_corrected_tail_reuses_only_unchanged_blocks() {
         let options = crate::MarkdownOptions {
             agent_content: true,
             ..Default::default()
         };
         let old = "前言\n\n~~~rust\nfn original() {}\n~~~\n\n旧目标";
-        let parsed = parse_agent_document(old, options, None);
+        let (parsed, _) = parse_agent_document(old, options, None);
         let previous = crate::ParsedMarkdown {
             source: old.into(),
             events: parsed.events.into(),
@@ -1379,8 +1450,8 @@ mod tests {
             "前言\n\n~~~rust\nfn original() {}\n~~~\n\n[i][doc]\n\n[doc]: https://example.org",
         ] {
             assert_eq!(
-                parse_agent_document(updated, options, Some(&previous)),
-                parse_agent_document(updated, options, None)
+                parse_agent_document(updated, options, Some(&previous)).0,
+                parse_agent_document(updated, options, None).0
             );
         }
     }

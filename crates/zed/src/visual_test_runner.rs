@@ -5494,6 +5494,13 @@ fn run_native_runtime_preview(
             std::fs::File::create_new(root.join(".message-phase"))?;
         }
     }
+    if replay
+        .as_deref()
+        .is_some_and(|name| name.starts_with("motion-"))
+    {
+        std::fs::File::create_new(root.join(".message-phase"))?;
+        std::fs::File::create_new(root.join(".motion"))?;
+    }
     if replay.as_deref() == Some("layout-420-luma") {
         std::fs::write(
             root.join("orders.txt"),
@@ -5562,12 +5569,15 @@ fn run_native_runtime_preview(
         use gpui::UpdateGlobal as _;
         if matches!(
             replay.as_deref(),
-            Some("layout-320-zoom" | "mixed-320-zoom")
+            Some("layout-320-zoom" | "mixed-320-zoom" | "motion-reduced" | "meter-reduced")
         ) {
             cx.set_reduce_motion(true);
         }
         settings::SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |content| {
+                if matches!(replay.as_deref(), Some("motion-reduced" | "meter-reduced")) {
+                    content.reduce_motion = Some(settings::ReduceMotionMode::On);
+                }
                 if matches!(
                     replay.as_deref(),
                     Some("layout-320-zoom" | "mixed-320-zoom")

@@ -323,6 +323,12 @@ pub(super) fn respond(request: &Value, turns: &mut usize) -> Result<bool> {
             );
             fence(index as u64 + 1)?;
         }
+        if Path::new(".motion").try_exists()? {
+            notify(
+                "item/completed",
+                json!({"item":{"type":"agentMessage","id":"intro","phase":"commentary","text":"先检查订单逻辑，再补空订单用例，最后运行指定单测。"}}),
+            );
+        }
         for (index, path) in FILES.iter().enumerate() {
             notify(
                 "item/started",
@@ -389,10 +395,49 @@ struct Recording<'a> {
     trace: fs::File,
     start: Instant,
     elapsed: u64,
+    continuous: bool,
 }
 
 impl Recording<'_> {
     fn frame(&mut self, label: &str, delay: u64, cx: &mut VisualTestAppContext) -> Result<()> {
+        if !self.continuous {
+            return self.capture(label, delay, cx);
+        }
+        let stop = match label {
+            "input" => 600,
+            "first" => 1300,
+            "more" => 1850,
+            "plan" => 2600,
+            "working" => 3350,
+            "reads" => 4100,
+            "changes" => 4750,
+            "expand" => 4950,
+            "expanded" => 5600,
+            "approval" => 7300,
+            "output" => 7800,
+            "command" => 8950,
+            "stream" => 9700,
+            "scroll-up" => 10300,
+            "reading" => 10900,
+            "late-output" => 11500,
+            "open-code" => 12100,
+            "open-chart" => 12700,
+            "chart" => 13400,
+            "late-image" => 15000,
+            "bottom" => 17100,
+            "complete" => 20000,
+            _ => anyhow::bail!("unknown motion stage {label}"),
+        };
+        let first = self.elapsed;
+        self.capture(label, 16, cx)?;
+        while self.elapsed < stop {
+            let step = if self.elapsed - first < 200 { 32 } else { 100 };
+            self.capture("hold", step.min(stop - self.elapsed), cx)?;
+        }
+        Ok(())
+    }
+
+    fn capture(&mut self, label: &str, delay: u64, cx: &mut VisualTestAppContext) -> Result<()> {
         self.elapsed += delay;
         let start = Instant::now();
         cx.advance_clock(Duration::from_millis(delay));
@@ -514,6 +559,7 @@ pub(super) fn run(
         trace: fs::File::create_new(output.join("frames.jsonl"))?,
         start: Instant::now(),
         elapsed: 0,
+        continuous: case.starts_with("motion-"),
     };
     if case.ends_with("-login") {
         recording.frame("login", 400, cx)?;
@@ -530,6 +576,9 @@ pub(super) fn run(
         .read(|cx| panel.read(cx).active_thread_view(cx))
         .context("missing Codex draft")?;
     let thread = cx.read(|cx| view.read(cx).thread.clone());
+    if case.starts_with("meter-") {
+        return measure_motion(case.ends_with("reduced"), &thread, &mut recording, cx);
+    }
     if case == "group-3" {
         thread.update(cx, |thread, cx| {
             thread.set_provisional_title("订单校验".into(), cx);
@@ -1205,7 +1254,27 @@ pub(super) fn run(
             recording.frame("scroll-up", 100, cx)?;
         }
         if number == 14 {
-            view.update(cx, |view, cx| view.scroll_to_end(cx));
+            if recording.continuous || case == "narrow-targets" {
+                let bounds = cx.read(|cx| view.read(cx).list_state.viewport_bounds());
+                let focused =
+                    cx.update_window(handle.into(), |_, window, cx| window.focused(cx))?;
+                cx.simulate_click(
+                    handle.into(),
+                    point(bounds.right() - px(72.), bounds.bottom() + px(15.)),
+                    Modifiers::none(),
+                );
+                cx.run_until_parked();
+                ensure!(
+                    cx.read(|cx| view.read(cx).list_state.is_following_tail()),
+                    "latest button did not re-engage tail"
+                );
+                ensure!(
+                    cx.update_window(handle.into(), |_, window, cx| window.focused(cx))? == focused,
+                    "reading changed keyboard focus"
+                );
+            } else {
+                view.update(cx, |view, cx| view.scroll_to_end(cx));
+            }
             recording.frame("bottom", 200, cx)?;
         }
         fs::write(gate(number)?, [])?;
@@ -1297,6 +1366,10 @@ pub(super) fn run(
         ensure!(turn.final_message_seen);
         Ok(())
     })?;
+    if recording.continuous {
+        ensure!(cx.read(|cx| cx.reduce_motion()) == case.ends_with("reduced"));
+        return Ok(());
+    }
     if case == "wide-native" {
         ensure!(tools.revoked());
         let click = |x, y, cx: &mut VisualTestAppContext| {
@@ -1523,6 +1596,9 @@ fn stress(
     let view = cx
         .read(|cx| recording.panel.read(cx).active_thread_view(cx))
         .context("timeline")?;
+    let mut probe = std::env::var_os("LUMA_CAPTURE_FRAME_TIMES")
+        .map(|_| FrameProbe::new(recording.output, recording.handle))
+        .transpose()?;
     let mut previous = Instant::now();
     for index in 0..iterations {
         if case == "stream" && index % 6 == 0 {
@@ -1534,6 +1610,9 @@ fn stress(
                 )
             })?;
             cx.run_until_parked();
+        }
+        if let Some(probe) = probe.as_mut() {
+            probe.drain(index, "setup")?;
         }
         let start = Instant::now();
         match case {
@@ -1648,6 +1727,9 @@ fn stress(
         });
         writeln!(samples, "{row}")?;
         previous = end;
+        if let Some(probe) = probe.as_mut() {
+            probe.drain(index, "event")?;
+        }
         if case == "output" {
             let open = Instant::now();
             recording.click_row("log", 16., cx)?;
@@ -1661,4 +1743,230 @@ fn stress(
         ensure!(cx.read(|cx| thread.read(cx).entries().len() == 2000));
     }
     recording.frame(case, 450, cx)
+}
+
+// Use GPUI's per-window draw events. An injected event can be coalesced into
+// an existing update, or cause several separate draws before the queue settles.
+struct FrameProbe {
+    target: gpui::WindowId,
+    current: Vec<(Instant, Instant)>,
+    collector: gpui::profiler::FrameTimingCollector,
+    started: Instant,
+    last_draw: Option<Instant>,
+    file: fs::File,
+    restore: bool,
+}
+
+impl FrameProbe {
+    fn new(output: &Path, window: WindowHandle<MultiWorkspace>) -> Result<Self> {
+        let file = fs::File::create_new(output.join("draws.jsonl"))?;
+        let restore = gpui::profiler::set_trace_enabled(true);
+        Ok(Self {
+            target: gpui::AnyWindowHandle::from(window).window_id(),
+            current: Vec::new(),
+            collector: gpui::profiler::FrameTimingCollector::new(),
+            started: Instant::now(),
+            last_draw: None,
+            file,
+            restore,
+        })
+    }
+
+    fn drain(&mut self, index: usize, source: &str) -> Result<Option<Instant>> {
+        self.current.clear();
+        let mut last = None;
+        for event in self.collector.collect_unseen() {
+            let gpui::profiler::FrameEvent::Draw(frame) = event else {
+                continue;
+            };
+            if frame.window_id != self.target {
+                continue;
+            }
+            self.current.push((frame.draw_start, frame.draw_end));
+            let end = frame.draw_end;
+            let row = json!({"index":index,"source":source,
+                "at_us":end.saturating_duration_since(self.started).as_micros(),
+                "draw_us":end.saturating_duration_since(frame.draw_start).as_micros(),
+                "layout_us":frame.phases.request_layout.as_micros(),
+                "prepaint_us":frame.phases.prepaint.as_micros(),
+                "paint_us":frame.phases.paint.as_micros(),
+                "interval_us":self.last_draw.map(|time|end.saturating_duration_since(time).as_micros()),
+                "invalidations":frame.invalidations
+            });
+            writeln!(self.file, "{row}")?;
+            self.last_draw = Some(end);
+            last = Some(end);
+        }
+        Ok(last)
+    }
+}
+
+impl Drop for FrameProbe {
+    fn drop(&mut self) {
+        if self.restore {
+            gpui::profiler::set_trace_enabled(false);
+        }
+    }
+}
+
+fn measure_motion(
+    reduced: bool,
+    thread: &Entity<AcpThread>,
+    recording: &mut Recording,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    ensure!(cx.read(|cx| cx.reduce_motion()) == reduced);
+    let view = cx
+        .read(|cx| recording.panel.read(cx).active_thread_view(cx))
+        .context("active view")?;
+    // Keep a genuine in-progress fixture turn until all visible deltas settle.
+    let submitted = thread.update(cx, |thread, cx| thread.send(vec!["cancel".into()], cx));
+    wait(cx, |cx| thread.read(cx).entries().len() >= 2)?;
+    let mut file = fs::File::create_new(recording.output.join("ticks.jsonl"))?;
+    let mut probe = FrameProbe::new(recording.output, recording.handle)?;
+    let mut previous = Instant::now();
+    let mut logical = 0;
+    let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    view.update(cx, |view, _| {
+        let observed = observed.clone();
+        view.observe_visible_reply = Some(std::rc::Rc::new(move |id, source| {
+            observed.borrow_mut().push((id, source, Instant::now()));
+        }));
+    });
+    for attempt in 0..20 {
+        let key = format!("meter-{attempt}");
+        thread.update(cx, |thread, cx| {
+            thread.upsert_user_message(
+                acp_v2::UserMessage::new(format!("prompt-{attempt}"))
+                    .content(vec!["核对订单金额".into()]),
+                cx,
+            )
+        })?;
+        cx.run_until_parked();
+        probe.drain(attempt, "setup")?;
+        let mut expected = String::new();
+        let burst = "逐项核对订单金额、折扣与精度。".repeat(9);
+        for tick in 0..25 {
+            let mut delta = match tick {
+                0 => "核对金额。",
+                2 => "检查空订单，",
+                4 => "保留原始精度。",
+                6 => &burst,
+                _ => "",
+            };
+            let replacement = attempt == 19 && tick == 8;
+            if replacement {
+                delta = "已核对空订单与有效金额。";
+                expected.clear();
+            }
+            expected.push_str(delta);
+            let gap = if attempt == 18 && tick == 9 { 96 } else { 16 };
+            observed.borrow_mut().clear();
+            let start = Instant::now();
+            let mut merged = 0;
+            if !delta.is_empty() {
+                thread.update(cx, |thread, cx| -> Result<()> {
+                    if replacement {
+                        thread.upsert_assistant_message(
+                            acp_v2::AgentMessage::new(key.clone())
+                                .content(vec![delta.to_owned().into()]),
+                            cx,
+                        )?;
+                    } else {
+                        thread.append_message_chunk(
+                            MessageKind::Assistant,
+                            acp_v2::ContentChunk::new(delta.to_owned().into(), key.clone()),
+                            cx,
+                        )?;
+                    }
+                    merged = start.elapsed().as_micros();
+                    Ok(())
+                })?;
+            }
+            logical += gap;
+            cx.advance_clock(Duration::from_millis(gap));
+            let callbacks = cx.update_window(recording.handle.into(), |_, window, cx| {
+                window.simulate_next_frame(cx)
+            })?;
+            cx.run_until_parked();
+            let end = Instant::now();
+            let arrival = start.duration_since(probe.started).as_micros();
+            let latest = probe.drain(attempt * 25 + tick, "tick")?;
+            let (source, display, parsed, visible, views, rows, painted) =
+                cx.read(|cx| -> Result<_> {
+                    let entries = thread.read(cx).entries();
+                    let Some(AgentThreadEntry::AssistantMessage(answer)) = entries.last() else {
+                        anyhow::bail!("missing answer")
+                    };
+                    let Some(acp_thread::AssistantMessageChunk::Message { block, .. }) =
+                        answer.chunks.last()
+                    else {
+                        anyhow::bail!("missing output")
+                    };
+                    let entity = block.markdowns().last().context("Markdown")?;
+                    let body = entity.read(cx);
+                    // A simulation tick may contain multiple draws or none. Only
+                    // acknowledge text observed inside the target window's draw.
+                    let painted = observed.borrow().iter().find_map(|(id, text, at)| {
+                        if *id != entity.entity_id() || text.as_ref() != expected.as_str() {
+                            return None;
+                        }
+                        probe
+                            .current
+                            .iter()
+                            .find(|(begin, end)| begin <= at && at <= end)
+                            .map(|(_, end)| end.duration_since(probe.started).as_micros())
+                    });
+                    let raw = block
+                        .source_blocks()
+                        .iter()
+                        .filter_map(|block| match block {
+                            acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>();
+                    ensure!(raw == expected, "source differs at {attempt}/{tick}");
+                    let view = view.read(cx);
+                    let viewport = view.list_state.viewport_bounds();
+                    let visible = view
+                        .list_state
+                        .bounds_for_item(entries.len() - 1)
+                        .is_some_and(|bounds| {
+                            bounds.top() < viewport.bottom() && bounds.bottom() > viewport.top()
+                        });
+                    Ok((
+                        raw.len(),
+                        body.source().len(),
+                        body.parsed_markdown_snapshot().source().len(),
+                        visible,
+                        view.timeline_renders,
+                        view.entry_renders.get(),
+                        painted,
+                    ))
+                })?;
+            if tick == 24 {
+                ensure!(
+                    source == parsed && source == display,
+                    "not caught up at {attempt}"
+                );
+            }
+            let row = json!({"matched_draw_us":painted,"attempt":attempt,"tick":tick,"time_ms":logical,"clock_step":gap,
+                "arrival_us":arrival,"merge_us":merged,"work_us":(end-start).as_micros(),
+                "interval_us":(end-previous).as_micros(),
+                "draw_end_us":latest.map(|draw|draw.duration_since(probe.started).as_micros()),
+                "source_bytes":source,"display_bytes":display,"parsed_bytes":parsed,
+                "visible":visible,"callbacks":callbacks,"rows":rows,"views":views
+            });
+            writeln!(file, "{row}")?;
+            previous = end;
+        }
+    }
+    drop(probe);
+    recording.frame("output", 100, cx)?;
+    let cancelled = thread.update(cx, |thread, cx| thread.cancel(cx));
+    wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle)?;
+    use futures::FutureExt as _;
+    cancelled.now_or_never().context("cancel receipt")??;
+    submitted.now_or_never().context("submit receipt")??;
+    recording.frame("idle", 500, cx)
 }

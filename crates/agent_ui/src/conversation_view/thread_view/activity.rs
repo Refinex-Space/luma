@@ -196,9 +196,19 @@ impl ActivityHistory {
                         for run in
                             segment.chunk_by(|left, right| tool_family(left) == tool_family(right))
                         {
-                            // Preserve a tool-only turn's last visible result. A failed
-                            // or unrelated call on either side must stay outside this group.
-                            let keep_last = run_start + run.len() == offset + turn.len();
+                            // A batch of located reads without inline output is already
+                            // complete. Holding the last file outside the group makes
+                            // the count and row height jump when a patch arrives.
+                            let file_batch = run.len() >= BATCH_SIZE
+                                && run.iter().all(|entry| {
+                                    matches!(entry,AgentThreadEntry::ToolCall(tool)
+                                    if *tool.kind()==acp_v2::ToolKind::Read
+                                        && tool.locations.len()==1
+                                        && tool.content().is_empty()
+                                        && tool.raw_output.is_none())
+                                });
+                            let keep_last =
+                                !file_batch && run_start + run.len() == offset + turn.len();
                             let count = run.len().saturating_sub(usize::from(keep_last));
                             if run.first().is_some_and(is_tool) && count >= BATCH_SIZE {
                                 self.add_group(
@@ -648,9 +658,8 @@ impl ThreadView {
                                         ),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !expanded && this.list_state.is_following_tail() {
-                                        this.list_state.pause_following_tail();
-                                    }
+                                    this.pause_reading(cx);
+                                    this.begin_disclosure(&id, cx);
                                     this.activity.open.insert(id.clone(), !expanded);
                                     this.activity.invalidate(index);
                                     cx.notify();
@@ -665,15 +674,7 @@ impl ThreadView {
                 .border_l_1()
                 .border_color(cx.theme().colors().border_variant)
                 .child(self.render_entry(index, entries.len(), entry, window, cx));
-            row = if !cx.reduce_motion() && index == group.range.start {
-                row.child(detail.with_animation(
-                    ("activity-reveal", index),
-                    Animation::new(Duration::from_millis(150)).with_easing(ease_in_out),
-                    |view, progress| view.opacity(0.6 + progress * 0.4),
-                ))
-            } else {
-                row.child(detail)
-            };
+            row = row.child(detail);
         }
         row.into_any_element()
     }

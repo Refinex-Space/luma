@@ -87,7 +87,7 @@ impl TimelineTool<'_> {
         title
     }
 
-    fn indicators(&self, cx: &App) -> Div {
+    fn indicators(&self, started_at: Option<Instant>, cx: &App) -> Div {
         let status = self.call.status();
         let mut row = h_flex().flex_none().gap_1();
         let Some(tool) = self.facts else {
@@ -137,9 +137,13 @@ impl TimelineTool<'_> {
             }
         }
         let duration = tool.duration_ms.map(Duration::from_millis).or_else(|| {
-            tool.started_at
-                .filter(|_| status == ToolCallStatus::InProgress)
-                .map(|start| start.elapsed())
+            started_at
+                .filter(|_| status == ToolCallStatus::InProgress && tool.started_at.is_some())
+                .map(|start| {
+                    cx.background_executor()
+                        .now()
+                        .saturating_duration_since(start)
+                })
         });
         if let Some(duration) =
             duration.filter(|value| tool.duration_ms.is_some() || value.as_secs() > 0)
@@ -602,7 +606,12 @@ impl ThreadView {
                                     .color(Color::Accent),
                             )
                         },
-                        |header| header.child(row.indicators(cx)),
+                        |header| {
+                            header.child(row.indicators(
+                                self.entry_view_state.read(cx).tool_start_time(index),
+                                cx,
+                            ))
+                        },
                     )
                     .child(
                         Icon::new(if row.expanded {

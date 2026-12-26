@@ -1270,7 +1270,18 @@ impl ConversationView {
             return;
         };
 
+        let old = connected.active_view().cloned();
         connected.navigate_to_thread(session_id);
+        let current = connected.active_view().cloned();
+        if old != current {
+            // Navigation can be dispatched from the old view's own action handler.
+            cx.defer_in(window, move |this, _, cx| {
+                for view in old.iter().chain(current.iter()) {
+                    let hidden = this.active_thread() != Some(view);
+                    view.update(cx, |view, cx| view.set_transcript_hidden(hidden, cx));
+                }
+            });
+        }
         if let Some(view) = self.active_thread() {
             view.read(cx).activation_focus_handle(cx).focus(window, cx);
         }
@@ -2675,6 +2686,7 @@ impl ConversationView {
                         );
                     });
                     active.update(cx, |active, cx| {
+                        active.note_output(start..end, true, cx);
                         for index in start..end {
                             active.sync_elicitation_state_for_entry(index, window, cx);
                         }
@@ -2693,6 +2705,7 @@ impl ConversationView {
                     });
                     list_state.remeasure_items(*index..*index + 1);
                     active.update(cx, |active, cx| {
+                        active.note_output(*index..*index + 1, false, cx);
                         active.activity.invalidate(*index);
                         if active.editing_message == Some(*index)
                             && !active.can_edit_user_message(*index, cx)
@@ -3059,6 +3072,16 @@ impl ConversationView {
                 }
                 cx.notify();
             }
+        }
+        // The retained source is already current. A pending literal suffix
+        // cannot change the visible row until its Markdown is published.
+        if let AcpThreadEvent::EntryUpdated(index) = event
+            && !is_subagent
+            && thread.read(cx).pending_text_entry() == Some(*index)
+            && let Some(view) = self.thread_view(&session_id)
+            && !view.read(cx).thread_search_visible
+        {
+            return;
         }
         cx.notify();
     }
@@ -3560,6 +3583,8 @@ impl ConversationView {
             conversation.register_thread(subagent.clone(), cx);
         });
         let view = self.new_thread_view(subagent, conversation, false, None, window, cx);
+        // Until the user navigates into it, the parent owns the visible timeline.
+        view.update(cx, |view, cx| view.set_transcript_hidden(true, cx));
         if let Some(connected) = self.as_connected_mut() {
             connected.threads.insert(subagent_session_id, view);
         }
@@ -17096,6 +17121,427 @@ pub(crate) mod tests {
                 assert_eq!(copied.as_deref(), Some(expected));
             }
         }
+    }
+
+    #[gpui::test]
+    async fn motion_selection_and_resize_wait_for_explicit_follow(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let list = view.read_with(cx, |view, _| view.list_state.clone());
+        let put = |id: &str, body: String, cx: &mut VisualTestContext| {
+            thread
+                .update(cx, |thread, cx| {
+                    thread.upsert_assistant_message(
+                        acp_v2::AgentMessage::new(id.to_owned()).content(vec![body.into()]),
+                        cx,
+                    )
+                })
+                .expect("payload");
+            cx.run_until_parked();
+        };
+        put(
+            "first",
+            "highlight this paragraph to hold the reader position".into(),
+            cx,
+        );
+        let bounds = cx
+            .debug_bounds("message-content-0-0-0")
+            .expect("first reply");
+        let from = point(bounds.left() + px(3.), bounds.center().y);
+        let to = point(bounds.left() + px(115.), bounds.center().y);
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(
+            !list.is_following_tail(),
+            "must stop following during the drag"
+        );
+        cx.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        let body = thread.read_with(cx, |thread, _| {
+            let Some(AgentThreadEntry::AssistantMessage(reply)) = thread.entries().first() else {
+                panic!("first reply")
+            };
+            let Some(AssistantMessageChunk::Message { block, .. }) = reply.chunks.first() else {
+                panic!("first block")
+            };
+            block.markdowns().next().expect("text").clone()
+        });
+        assert!(body.read_with(cx, |body, _| body.has_selection()));
+        assert!(!list.is_following_tail());
+        put("continued", "更多内容\n\n".repeat(90), cx);
+        let viewport = list.viewport_bounds();
+        let before = cx
+            .debug_bounds("message-content-0-0-0")
+            .expect("reader")
+            .top()
+            - viewport.top();
+        message_editor(&conversation, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("one\ntwo\nthree\nfour", window, cx)
+        });
+        cx.run_until_parked();
+        assert!(!list.is_following_tail());
+        cx.simulate_resize(size(px(1080.), px(720.)));
+        cx.run_until_parked();
+        let after = cx
+            .debug_bounds("message-content-0-0-0")
+            .expect("reader after resize")
+            .top()
+            - list.viewport_bounds().top();
+        assert!(
+            (before - after).abs() <= px(2.),
+            "offset {before:?} -> {after:?}"
+        );
+        assert!(body.read_with(cx, |body, _| body.has_selection()));
+        assert!(!list.is_following_tail());
+        view.update(cx, |view, cx| view.scroll_to_end(cx));
+        cx.run_until_parked();
+        assert!(list.is_following_tail());
+        assert!(cx.debug_bounds("agent-jump-to-latest").is_none());
+    }
+
+    #[gpui::test]
+    async fn motion_completed_read_batch_does_not_move_when_patch_follows(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            for id in ["first", "second", "third", "fourth"] {
+                let file = Path::new(util::path!("/project")).join(id);
+                let read = acp_v1::ToolCall::new(id, "Read")
+                    .kind(acp_v1::ToolKind::Read)
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .locations(vec![acp_v1::ToolCallLocation::new(file)]);
+                thread
+                    .handle_session_update(acp_v1::SessionUpdate::ToolCall(read), cx)
+                    .expect("read");
+            }
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("activity-summary-0").expect("read summary");
+        assert!(cx.debug_bounds("tool-call-fourth-standalone").is_none());
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_local_tool_call(
+                    acp_v2::ToolCallUpdate::new("patch")
+                        .title("changed")
+                        .kind(acp_v2::ToolKind::Edit)
+                        .status(acp_v2::ToolCallStatus::Completed),
+                    cx,
+                )
+            })
+            .expect("patch");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("activity-summary-0")
+                .expect("still one group"),
+            first
+        );
+        cx.simulate_click(first.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-call-fourth-standalone").is_some());
+    }
+
+    #[gpui::test]
+    async fn motion_subagent_switch_never_replays_hidden_deltas(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let root = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let child = acp_v2::SessionId::new("other");
+        conversation.update(cx, |view, cx| {
+            view.load_subagent_session(child.clone(), root.clone(), cx)
+        });
+        cx.run_until_parked();
+        let child_thread = conversation.read_with(cx, |view, cx| {
+            view.thread_view(&child)
+                .expect("child")
+                .read(cx)
+                .thread
+                .clone()
+        });
+        let append = |thread: &Entity<AcpThread>, cx: &mut VisualTestContext| {
+            thread
+                .update(cx, |thread, cx| {
+                    thread.append_message_chunk(
+                        acp_thread::MessageKind::Assistant,
+                        acp_v2::ContentChunk::new("中文👩🏽‍💻".repeat(48).into(), "response"),
+                        cx,
+                    )
+                })
+                .expect("chunk");
+            cx.run_until_parked();
+        };
+        append(&child_thread, cx);
+        append(&child_thread, cx);
+        assert!(child_thread.read_with(cx, |thread, _| thread.pending_text_entry().is_none()));
+        append(&thread, cx);
+        append(&thread, cx);
+        assert!(thread.read_with(cx, |thread, _| thread.pending_text_entry().is_some()));
+        conversation.update_in(cx, |view, window, cx| {
+            view.navigate_to_thread(child, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(child_thread.read_with(cx, |thread, _| thread.pending_text_entry().is_none()));
+        append(&child_thread, cx);
+        assert!(child_thread.read_with(cx, |thread, _| thread.pending_text_entry().is_some()));
+        append(&thread, cx);
+        assert!(thread.read_with(cx, |thread, _| thread.pending_text_entry().is_none()));
+        conversation.update_in(cx, |view, window, cx| {
+            view.navigate_to_thread(root, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(active_thread(&conversation, cx), view);
+        assert!(child_thread.read_with(cx, |thread, _| thread.pending_text_entry().is_none()));
+        assert!(thread.read_with(cx, |thread, _| thread.pending_text_entry().is_none()));
+        append(&thread, cx);
+        assert!(thread.read_with(cx, |thread, _| thread.pending_text_entry().is_some()));
+    }
+
+    #[gpui::test]
+    async fn motion_virtual_history_search_materializes_an_offscreen_hit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            for index in 0..160 {
+                thread
+                    .upsert_user_message(
+                        acp_v2::UserMessage::new(format!("user-{index}"))
+                            .content(vec![format!("prompt-{index:03}").into()]),
+                        cx,
+                    )
+                    .expect("historical prompt");
+                thread
+                    .upsert_assistant_message(
+                        acp_v2::AgentMessage::new(format!("reply-{index}"))
+                            .content(vec!["ok".into()]),
+                        cx,
+                    )
+                    .expect("reply");
+            }
+        });
+        cx.run_until_parked();
+        let state = view.read_with(cx, |view, _| view.entry_view_state.clone());
+        assert!(state.read_with(cx, |state, _| state.needs_editor(40)));
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_search(&crate::ToggleSearch, window, cx)
+        });
+        cx.run_until_parked();
+        let bar = view
+            .read_with(cx, |view, _| view.thread_search_bar.clone())
+            .expect("search");
+        bar.update_in(cx, |bar, window, cx| {
+            bar.query_editor
+                .update(cx, |editor, cx| editor.set_text("prompt-020", window, cx));
+            bar.update_matches(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |bar, _| bar.match_count()), 1);
+        state.read_with(cx, |state, cx| {
+            assert!(state.needs_editor(180));
+            let editor = state
+                .entry(40)
+                .and_then(|entry| entry.message_editor())
+                .expect("matched prompt");
+            assert_eq!(editor.read(cx).text(cx), "prompt-020");
+        });
+    }
+
+    #[gpui::test]
+    async fn motion_search_and_switch_show_the_full_authoritative_response(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let append = |text: &str, cx: &mut VisualTestContext| {
+            thread
+                .update(cx, |thread, cx| {
+                    thread.append_message_chunk(
+                        acp_thread::MessageKind::Assistant,
+                        acp_v2::ContentChunk::new(text.to_owned().into(), "motion"),
+                        cx,
+                    )
+                })
+                .expect("append");
+            cx.run_until_parked();
+        };
+        append("开头", cx);
+        append(&format!("{}第一处", "缓显。".repeat(32)), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_search(&crate::ToggleSearch, window, cx)
+        });
+        cx.run_until_parked();
+        let bar = view
+            .read_with(cx, |view, _| view.thread_search_bar.clone())
+            .expect("search");
+        for query in ["第一处", "第二处"] {
+            if query == "第二处" {
+                append(&format!("{}第二处", "组合👩🏽‍💻".repeat(28)), cx);
+            }
+            bar.update_in(cx, |bar, window, cx| {
+                bar.query_editor
+                    .update(cx, |editor, cx| editor.set_text(query, window, cx));
+                bar.update_matches(window, cx);
+            });
+            cx.run_until_parked();
+            let expected = thread.read_with(cx, |thread, cx| {
+                let Some(AgentThreadEntry::AssistantMessage(reply)) = thread.entries().last()
+                else {
+                    panic!("reply")
+                };
+                let Some(AssistantMessageChunk::Message { block, .. }) = reply.chunks.last() else {
+                    panic!("message")
+                };
+                let text = block.markdowns().next().expect("source").read(cx).source();
+                assert!(text.ends_with(query));
+                text.len() - query.len()..text.len()
+            });
+            assert_eq!(
+                bar.read_with(cx, |bar, _| bar.match_source_ranges()),
+                vec![expected]
+            );
+        }
+        view.update_in(cx, |view, window, cx| {
+            view.close_thread_search(window, cx);
+        });
+        append(&"继续检查".repeat(80), cx);
+        view.update(cx, |view, cx| view.set_transcript_hidden(true, cx));
+        append("切换期间的正文。", cx);
+        view.update(cx, |view, cx| view.set_transcript_hidden(false, cx));
+        thread.read_with(cx, |thread, cx| {
+            let Some(AgentThreadEntry::AssistantMessage(message)) = thread.entries().last() else {
+                panic!("assistant")
+            };
+            let Some(AssistantMessageChunk::Message { block, .. }) = message.chunks.last() else {
+                panic!("body")
+            };
+            let displayed = block
+                .markdowns()
+                .next()
+                .expect("markdown")
+                .read(cx)
+                .source();
+            assert!(displayed.ends_with("切换期间的正文。"));
+            assert_eq!(
+                displayed.to_string(),
+                block
+                    .source_blocks()
+                    .iter()
+                    .filter_map(|block| match block {
+                        acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn motion_reader_ignores_late_height_and_restores_follow_on_click(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let list = view.read_with(cx, |view, _| view.list_state.clone());
+        let put = |key: &str, body: String, cx: &mut VisualTestContext| {
+            thread
+                .update(cx, |thread, cx| {
+                    thread.upsert_assistant_message(
+                        acp_v2::AgentMessage::new(key.to_owned()).content(vec![body.into()]),
+                        cx,
+                    )
+                })
+                .expect("reply");
+            cx.run_until_parked();
+        };
+        put("top", "开始".into(), cx);
+        view.update(cx, |view, cx| view.pause_reading(cx));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        assert!(!list.is_following_tail(), "layout re-armed following");
+        put("reading", "第一段文字。\n\n".repeat(65), cx);
+        assert!(!list.is_following_tail());
+        view.update(cx, |view, cx| {
+            view.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(155.),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let first = cx
+            .debug_bounds("message-content-0-1-0")
+            .expect("reading block");
+        put(
+            "top",
+            "|步骤|结果|\n|---|---|\n".to_string() + &"|金额|正常|\n".repeat(6),
+            cx,
+        );
+        let measured = cx
+            .debug_bounds("message-content-0-1-0")
+            .expect("anchored reading block");
+        assert!(
+            (measured.top() - first.top()).abs() <= px(2.),
+            "table displaced text {first:?} -> {measured:?}"
+        );
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_assistant_message(
+                    acp_v2::AgentMessage::new("top").content(vec![acp_v2::ContentBlock::Image(
+                        acp_v2::ImageContent::new(
+                            match png_image() {
+                                acp_v1::ContentBlock::Image(image) => image.data,
+                                _ => panic!("fixture image"),
+                            },
+                            "image/png",
+                        ),
+                    )]),
+                    cx,
+                )
+            })
+            .expect("late image");
+        cx.run_until_parked();
+        let measured = cx
+            .debug_bounds("message-content-0-1-0")
+            .expect("anchor after image");
+        assert!(
+            (measured.top() - first.top()).abs() <= px(2.),
+            "image displaced text {first:?} -> {measured:?}"
+        );
+        let jump = cx
+            .debug_bounds("agent-jump-to-latest")
+            .expect("return to latest");
+        let focused = cx.update(|window, cx| window.focused(cx));
+        cx.simulate_click(jump.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(list.is_following_tail());
+        assert!(cx.debug_bounds("agent-jump-to-latest").is_none());
+        assert_eq!(focused, cx.update(|window, cx| window.focused(cx)));
+        put("after", "追加".repeat(500), cx);
+        assert!(list.is_following_tail());
     }
 
     #[gpui::test]

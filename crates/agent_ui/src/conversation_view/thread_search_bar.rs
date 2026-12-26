@@ -106,6 +106,11 @@ struct MatchKey {
 }
 
 enum SearchTarget {
+    DeferredUser {
+        entry_ix: usize,
+        version: acp_thread::MessageContentVersion,
+        text: String,
+    },
     Editor {
         entry_ix: usize,
         editor: Entity<Editor>,
@@ -121,6 +126,11 @@ enum SearchTarget {
 }
 
 enum ScannedTarget {
+    DeferredUser {
+        entry_ix: usize,
+        version: acp_thread::MessageContentVersion,
+        ranges: Vec<Range<usize>>,
+    },
     Editor {
         entry_ix: usize,
         editor: Entity<Editor>,
@@ -352,7 +362,19 @@ impl ThreadSearchBar {
         for (entry_ix, entry) in thread.entries().iter().enumerate() {
             match entry {
                 // Past user messages render through `MessageEditor`, not markdown.
-                AgentThreadEntry::UserMessage(_) => {
+                AgentThreadEntry::UserMessage(message) => {
+                    if entry_view_state.needs_editor(entry_ix)
+                        && let [agent_client_protocol::v2::schema::ContentBlock::Text(text)] =
+                            message.content.source_blocks()
+                        && text.meta.is_none()
+                    {
+                        targets.push(SearchTarget::DeferredUser {
+                            entry_ix,
+                            version: message.content.source_version(),
+                            text: text.text.clone(),
+                        });
+                        continue;
+                    }
                     let editor = entry_view_state
                         .entry(entry_ix)
                         .and_then(|view_entry| view_entry.message_editor())
@@ -446,6 +468,18 @@ impl ThreadSearchBar {
                     targets
                         .into_iter()
                         .filter_map(|target| match target {
+                            SearchTarget::DeferredUser {
+                                entry_ix,
+                                version,
+                                text,
+                            } => {
+                                let ranges = query.search_str(&text);
+                                (!ranges.is_empty()).then_some(ScannedTarget::DeferredUser {
+                                    entry_ix,
+                                    version,
+                                    ranges,
+                                })
+                            }
                             SearchTarget::Editor {
                                 entry_ix,
                                 editor,
@@ -534,6 +568,67 @@ impl ThreadSearchBar {
 
         for target in scanned {
             match target {
+                ScannedTarget::DeferredUser {
+                    entry_ix,
+                    version,
+                    ranges,
+                } => {
+                    // During an asynchronous scan the same slot may have been
+                    // removed, reused, or mounted by a scroll.
+                    if !self
+                        .thread
+                        .read(cx)
+                        .entries()
+                        .get(entry_ix)
+                        .and_then(AgentThreadEntry::user_message)
+                        .is_some_and(|message| message.content.source_version() == version)
+                    {
+                        continue;
+                    }
+                    if self.entry_view_state.read(cx).needs_editor(entry_ix) {
+                        self.entry_view_state.update(cx, |state, cx| {
+                            state.materialize_entry(entry_ix, &self.thread, window, cx)
+                        });
+                    }
+                    let Some(editor) = self
+                        .entry_view_state
+                        .read(cx)
+                        .entry(entry_ix)
+                        .and_then(|entry| entry.message_editor())
+                        .map(|view| view.read(cx).editor().clone())
+                    else {
+                        continue;
+                    };
+                    let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+                    let Some([agent_client_protocol::v2::schema::ContentBlock::Text(source)]) =
+                        self.thread
+                            .read(cx)
+                            .entries()
+                            .get(entry_ix)
+                            .and_then(AgentThreadEntry::user_message)
+                            .map(|message| message.content.source_blocks())
+                    else {
+                        continue;
+                    };
+                    if snapshot.text() != source.text {
+                        continue;
+                    }
+                    let weak = editor.downgrade();
+                    for (index, range) in ranges.into_iter().enumerate() {
+                        let anchor_range = snapshot.anchor_before(MultiBufferOffset(range.start))
+                            ..snapshot.anchor_after(MultiBufferOffset(range.end));
+                        self.matches.push(ThreadMatch {
+                            entry_ix,
+                            target: MatchTarget::Editor {
+                                editor: weak.clone(),
+                                anchor_range,
+                                editor_match_ix: index,
+                            },
+                            source_range: range,
+                        });
+                    }
+                    self.highlighted_editors.push(weak);
+                }
                 ScannedTarget::Editor {
                     entry_ix,
                     editor,

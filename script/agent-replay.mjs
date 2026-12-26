@@ -9,16 +9,18 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const args = process.argv.slice(2);
 const workspace = args[0] === "--phase=03";
 const blocks = args[0] === "--phase=04";
-const current = blocks || workspace || args[0] === "--phase=02";
+const motion = args[0] === "--phase=05";
+const current = motion || blocks || workspace || args[0] === "--phase=02";
 if (current) args.shift();
-const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), blocks ? "04-blocks" : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline");
+const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), motion ? "05-motion" : blocks ? "04-blocks" : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline");
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
     "history", "burst", "output", "parallel", "stream", "cancel", "switch"];
 if (current) scenarios.push("wide-native");
 if (workspace) scenarios.push(...["420-dark", "420-light", "420-login", "320-dark", "640-dark",
     "960-light", "420-en", "320-zoom", "420-luma", "320-luma"].map(name => "layout-" + name));
-if (blocks) scenarios.push("group-1","group-2","group-3","group-4",
+if (blocks || motion) scenarios.push("group-1","group-2","group-3","group-4",
     "mixed-320-zoom", "mixed-420-luma", "mixed-640-en", "mixed-960-light");
+if (motion) scenarios.push("meter-normal", "meter-reduced", "motion-normal", "motion-reduced");
 const requested = args;
 assert.equal(new Set(requested).size, requested.length, "Duplicate case");
 assert(requested.every(name => name === "fixtures" || (current && name === "recorded") || scenarios.includes(name)), "Unknown replay");
@@ -115,6 +117,57 @@ function measure(directory, scenario, log) {
         assert(frame, "Missing " + name);
         return frame;
     };
+    if (scenario.startsWith("meter-")) {
+        const ticks = read("ticks.jsonl");
+        const draws = read("draws.jsonl");
+        assert.equal(ticks.length, 500);
+        assert(draws.some(d => d.draw_us > 0), "missing draw samples");
+        summary.draw = stats(draws.filter(d => d.source === "tick").map(d => d.draw_us));
+        const first = [];
+        const caught = [];
+        for (let attempt = 0; attempt < 20; attempt++) {
+            const row = ticks.filter(t => t.attempt === attempt);
+            assert.equal(row.length, 25);
+            const rendered = t => t.visible && Number.isFinite(t.matched_draw_us);
+            const start = row.slice(0, 2).find(rendered);
+            assert(start, "First fragment was not drawn before the next input");
+            first.push(start.matched_draw_us - row[0].arrival_us);
+            const last = row.at(-1);
+            assert.equal(last.parsed_bytes, last.source_bytes);
+            assert.equal(last.display_bytes, last.source_bytes);
+            // The final two attempts simulate a slow clock and a superseding correction.
+            if (attempt < 18) {
+                const full = row.slice(6).find(rendered);
+                assert(full, "Missing a complete, visible revision");
+                const delta = full.time_ms - row[6].time_ms + row[6].clock_step;
+                assert(delta <= (scenario.endsWith("reduced") ? row[6].clock_step : 220));
+                caught.push(delta * 1000);
+            }
+        }
+        summary.firstVisible = stats(first);
+        summary.catchUpClock = stats(caught);
+        return summary;
+    }
+    if (scenario.startsWith("motion-")) {
+        assert.equal(frames.at(-1).script_ms, 20000);
+        assert(frames.length >= 200);
+        assert(frames.every((f, i) => f.script_ms - (frames[i - 1]?.script_ms ?? 0) <= 100));
+        for (const label of ["first", "expand", "scroll-up", "late-image", "bottom", "complete"]) at(label);
+        assert.equal(at("complete").state.entries, 9);
+        const active = at("stream").state;
+        const reading = at("scroll-up").state;
+        assert(active.following && (active.item !== reading.item || Math.abs(active.offset - reading.offset) > 2),
+            "Scroll gesture did not actually move the viewport");
+        assert(at("bottom").state.following);
+        const away = frames.filter(f => f.script_ms >= at("scroll-up").script_ms && f.script_ms <= at("late-image").script_ms);
+        assert(away.every(f => !f.state.following), "scroll stolen");
+        const positions = away.map(f => f.state.tools.find(t => t[1] === "read-0")?.[3]);
+        assert(positions.every(Number.isFinite));
+        summary.anchorDriftPx = Math.max(...positions) - Math.min(...positions);
+        assert(summary.anchorDriftPx <= 2, "Reader anchor moved while detached");
+        summary.width = at("first").state.width;
+        return summary;
+    }
     if (scenario.startsWith("group-") && scenario !== "group-4") {
         const labels = {
             "group-1": ["prompt", "summary", "answer", "plan-open", "plan-updated", "long-input"],
@@ -206,6 +259,7 @@ for (const scenario of requested.length ? requested : scenarios) {
         env: { HOME: output, TMPDIR: temporary, USER: "test", LOGNAME: "test",
             LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin", SEED: "1", ZED_STATELESS: "1",
             LUMA_NATIVE_VISUAL: output, LUMA_NATIVE_REPLAY: scenario,
+            ...(motion ? { LUMA_CAPTURE_FRAME_TIMES: "1" } : {}),
             ...(scenario.endsWith("luma") || scenario.startsWith("group-") ? { LUMA_NATIVE_DARK: "1" } : {}),
             ...(scenario.endsWith("login") ? { LUMA_NATIVE_SIGNED_OUT: "1" } : {}),
             ...(scenario.endsWith("light") ? { LUMA_NATIVE_LIGHT: "1" } : {}) },

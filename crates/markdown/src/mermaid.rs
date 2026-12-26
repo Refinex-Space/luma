@@ -238,7 +238,18 @@ impl MermaidState {
             }
         }
 
-        let new_order_set: std::collections::HashSet<_> = new_order.iter().cloned().collect();
+        self.order = new_order;
+        self.evict_unused(cx);
+    }
+
+    pub(crate) fn retain_prefix(&mut self, parsed: &ParsedMarkdown, end: usize, cx: &mut App) {
+        self.order
+            .truncate(parsed.mermaid_diagrams.range(..end).count());
+        self.evict_unused(cx);
+    }
+
+    fn evict_unused(&mut self, cx: &mut App) {
+        let new_order_set: std::collections::HashSet<_> = self.order.iter().collect();
         self.cache.retain(|content, cached| {
             let keep = new_order_set.contains(content);
             if !keep {
@@ -246,7 +257,6 @@ impl MermaidState {
             }
             keep
         });
-        self.order = new_order;
     }
 
     pub(crate) fn has_pending_render(&self) -> bool {
@@ -721,13 +731,32 @@ pub(crate) fn render_mermaid_diagram(
                 diagram.update(cx, |_, cx| cx.notify());
             });
         }
-        let size = mermaid_display_size(mermaid_base_size(image, *scale), zoom);
-        let diagram = img(ImageSource::Render(image.clone()))
-            .w(size.width)
-            .h(size.height)
-            .with_fallback(|| {
-                Label::new(ui::t("Failed to Load Mermaid Diagram")).into_any_element()
-            });
+        let natural = mermaid_base_size(image, *scale);
+        let size = mermaid_display_size(natural, zoom);
+        let diagram = img(ImageSource::Render(image.clone())).with_fallback(|| {
+            Label::new(ui::t("Failed to Load Mermaid Diagram")).into_any_element()
+        });
+        let diagram = if agent_content
+            && natural.height > px(0.)
+            && markdown
+                .read(cx)
+                .mermaid_views
+                .get(&source_offset)
+                .is_some_and(|view| view.zoomed_to_fit)
+        {
+            // Image computes an absolute intrinsic height when given auto. Let
+            // the layout engine reserve the fitted rectangle on its first pass,
+            // before a scroll handle has reported the measured sidebar width.
+            div()
+                .relative()
+                .w_full()
+                .max_w(natural.width)
+                .aspect_ratio(natural.width / natural.height)
+                .child(diagram.absolute().size_full())
+                .into_any_element()
+        } else {
+            diagram.w(size.width).h(size.height).into_any_element()
+        };
         let diagram = mermaid_scroll_container(
             markdown.clone(),
             source_offset,
