@@ -696,6 +696,7 @@ pub struct ThreadView {
     title_editor_sync_version: Option<(gpui::EntityId, clock::Global)>,
     title_edited: bool,
     pub config_options_view: Option<Entity<ConfigOptionsView>>,
+    codex_session: Option<Rc<CodexSession>>,
     pub mode_selector: Option<Entity<ModeSelector>>,
     pub model_selector: Option<Entity<ModelSelectorPopover>>,
     pub profile_selector: Option<Entity<ProfileSelector>>,
@@ -1013,6 +1014,7 @@ impl ThreadView {
         workspace: WeakEntity<Workspace>,
         entry_view_state: Entity<EntryViewState>,
         config_options_view: Option<Entity<ConfigOptionsView>>,
+        codex_session: Option<Rc<CodexSession>>,
         mode_selector: Option<Entity<ModeSelector>>,
         model_selector: Option<Entity<ModelSelectorPopover>>,
         profile_selector: Option<Entity<ProfileSelector>>,
@@ -1337,6 +1339,7 @@ impl ThreadView {
             title_editor_sync_version,
             title_edited: false,
             config_options_view,
+            codex_session,
             mode_selector,
             model_selector,
             profile_selector,
@@ -2599,6 +2602,14 @@ impl ThreadView {
                 .ok();
         }
 
+        // Capture the pending change at Enter. It can fail while an image
+        // paste or a mention is still resolving, before the send task runs.
+        let session = self.codex_session.clone();
+        let mut pending = session
+            .as_ref()
+            .and_then(|session| session.pending_change());
+        let editor = message_editor.read(cx).editor().clone();
+        let original = editor.read(cx).buffer().read(cx).read(cx).edit_count();
         let contents_task = cx.spawn_in(window, async move |this, cx| {
             let (contents, tracked_buffers) = contents.await?;
 
@@ -2606,6 +2617,18 @@ impl ThreadView {
                 return Ok(None);
             }
 
+            if let Some(session) = session {
+                while let Some(change) = pending.take().or_else(|| session.pending_change()) {
+                    let confirmed = change.await;
+                    if editor.read_with(cx, |editor, cx| editor.buffer().read(cx).read(cx).edit_count()) != original {
+                        return Ok(None);
+                    }
+                    anyhow::ensure!(
+                        matches!(confirmed, Ok(true)),
+                        ui::t("Codex could not restore the saved model or reasoning effort. Check the current selection before sending.")
+                    );
+                }
+            }
             this.read_with(cx, |this, cx| {
                 this.thread.read(cx).validate_prompt_content(&contents)
             })??;

@@ -27,6 +27,7 @@ struct Source {
 }
 
 struct Pending {
+    draft: EnhancementDraft,
     _task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -91,6 +92,10 @@ impl Failure {
 
     fn provider(error: LanguageModelCompletionError) -> Self {
         match error {
+            LanguageModelCompletionError::ProviderRejection {
+                category: language_model::ProviderErrorCategory::PromptTooLarge { .. },
+                ..
+            } => Self::TooLong,
             LanguageModelCompletionError::NoApiKey { .. }
             | LanguageModelCompletionError::DataRetentionConsentRequired { .. }
             | LanguageModelCompletionError::ModelUnavailable { .. } => Self::Configure,
@@ -142,15 +147,29 @@ async fn read_reply(
 ) -> Result<Option<String>, Failure> {
     let mut output = String::new();
     let mut finished = false;
+    let mut commentary = false;
+    let mut received = 0usize;
     while let Some(event) = stream.next().await {
         match event.map_err(Failure::provider)? {
-            Event::Text(text)
-                if !finished && output.len().saturating_add(text.len()) <= MAX_RESPONSE_BYTES =>
+            // Responses streams use Text for both progress and the final JSON.
+            // Never search unlabelled prose for a JSON fragment.
+            Event::StartMessage { .. } => commentary = false,
+            Event::ReasoningDetails(details) => match details.get("phase").and_then(|v| v.as_str())
             {
-                output.push_str(&text);
+                Some("commentary") => commentary = true,
+                Some("final_answer") => commentary = false,
+                _ => {}
+            },
+            Event::Text(text) if !finished => {
+                received = received.saturating_add(text.len());
+                if received > MAX_RESPONSE_BYTES {
+                    return Err(Failure::ResponseTooLong);
+                }
+                if !commentary {
+                    output.push_str(&text);
+                }
             }
             Event::Stop(StopReason::EndTurn) if !finished => finished = true,
-            Event::Text(_) if !finished => return Err(Failure::ResponseTooLong),
             Event::Stop(StopReason::MaxTokens) => return Err(Failure::Incomplete),
             Event::Stop(_)
             | Event::Text(_)
@@ -216,13 +235,20 @@ impl ThreadView {
         let selected = |category| {
             self.config_options_view
                 .as_ref()
-                .and_then(|view| view.read(cx).selected_label(category))
+                .and_then(|view| view.read(cx).selected_id(category))
         };
         let settings = AgentSettings::get_global(cx);
+        let native = self.target_model(cx).as_ref().map(model_key);
+        // The native picker updates asynchronously after the thread has changed.
+        let external = if native.is_none() {
+            selected(acp_v2::SessionConfigOptionCategory::Model)
+                .or_else(|| self.current_model_id(cx))
+        } else {
+            None
+        };
         Target {
-            native: self.target_model(cx).as_ref().map(model_key),
-            external: selected(acp_v2::SessionConfigOptionCategory::Model)
-                .or_else(|| self.current_model_id(cx)),
+            native,
+            external,
             mode: selected(acp_v2::SessionConfigOptionCategory::Mode)
                 .or_else(|| self.current_mode_id(cx).map(|mode| mode.to_string())),
             setting: settings.prompt_enhancer_model.clone(),
@@ -276,6 +302,12 @@ impl ThreadView {
     }
 
     pub(super) fn enhancement_edited(&mut self, cx: &mut Context<Self>) {
+        // An edit queued before the click can arrive after the request started.
+        if let Some(pending) = &self.enhancer.pending
+            && pending.draft.matches(self.message_editor.read(cx), cx)
+        {
+            return;
+        }
         if let Some(Feedback::Changed { applied, .. }) = &self.enhancer.feedback
             && applied.matches(self.message_editor.read(cx), cx)
         {
@@ -339,14 +371,6 @@ impl ThreadView {
         if !model.supports_thinking() {
             request.temperature = Some(0.0);
         }
-        let input_bytes = request
-            .messages
-            .iter()
-            .map(|message| message.string_contents().len())
-            .sum::<usize>();
-        if input_bytes as u64 > model.max_input_tokens() {
-            return Err(Failure::TooLong);
-        }
         if let Some(selection) = &target.setting {
             request.thinking_allowed = selection.enable_thinking && model.supports_thinking();
             request.thinking_effort = selection.effort.clone().filter(|value| {
@@ -390,14 +414,30 @@ impl ThreadView {
             );
         }
         let provider_id = model.provider_id();
+        let login = provider.quota_generation(cx);
         subscriptions.push(cx.subscribe(
             &LanguageModelRegistry::global(cx),
-            move |this, _, event, cx| {
-                if matches!(event, language_model::Event::RemovedProvider(id) | language_model::Event::ProviderStateChanged(id) if id == &provider_id) {
-                    this.cancel_enhancement(cx);
+            move |this, registry, event, cx| {
+                // A subscription token refresh also publishes ProviderStateChanged.
+                // Without a login revision a change could still mean a new account.
+                match event {
+                    language_model::Event::RemovedProvider(id) if id == &provider_id => {}
+                    language_model::Event::ProviderStateChanged(id) if id == &provider_id => {
+                        if login.is_some()
+                            && registry.read(cx).provider(id).is_some_and(|current| {
+                                current.quota_generation(cx) == login
+                                    && current.is_authenticated(cx)
+                            })
+                        {
+                            return;
+                        }
+                    }
+                    _ => return,
                 }
+                this.cancel_enhancement(cx);
             },
         ));
+        let pending_draft = draft.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let response = async {
                 let stream = provider
@@ -418,11 +458,17 @@ impl ThreadView {
                     || !AgentSettings::get_global(cx).enabled(cx)
                     || target != this.enhancement_target(cx)
                     || !draft.matches(this.message_editor.read(cx), cx)
-                    || !provider.is_authenticated(cx)
-                    || !LanguageModelRegistry::read_global(cx)
-                        .provider(&model.provider_id)
-                        .is_some_and(|current| Arc::ptr_eq(&current, &provider))
                 {
+                    return;
+                }
+                if provider.quota_generation(cx) != login
+                    || !resolve_model(this.target_model(cx).as_ref(), target.setting.as_ref(), cx)
+                        .is_ok_and(|(selected, current)| {
+                            Arc::ptr_eq(&current, &provider)
+                                && selected.upstream_provider_id() == model.upstream_provider_id()
+                        })
+                {
+                    this.enhancer.feedback = Some(Feedback::Error(Failure::Configure));
                     return;
                 }
                 this.enhancer.feedback = Some(match response {
@@ -449,6 +495,7 @@ impl ThreadView {
             .ok();
         });
         self.enhancer.pending = Some(Pending {
+            draft: pending_draft,
             _task: task,
             _subscriptions: subscriptions,
         });
@@ -783,6 +830,38 @@ mod tests {
                 local.pending_completions().is_empty() && other.pending_completions().is_empty()
             );
         });
+    }
+
+    #[gpui::test]
+    async fn enhancer_uses_only_the_final_message(_cx: &mut gpui::TestAppContext) {
+        let draft = Enhancement::prepare("Fix login", &[], None).expect("draft");
+        let phase = |phase| Event::ReasoningDetails(serde_json::json!({"phase":phase}));
+        let message = |id: &str| Event::StartMessage {
+            message_id: id.into(),
+        };
+        let progress = vec![
+            message("progress"),
+            phase("commentary"),
+            Event::Text(r#"{"prompt":"Fix login with a test."}"#.into()),
+            phase("commentary"),
+        ];
+        let read = |mut events: Vec<Event>| {
+            events.push(Event::Stop(StopReason::EndTurn));
+            read_reply(&draft, stream::iter(events.into_iter().map(Ok)).boxed())
+        };
+        let mut events = progress.clone();
+        events.extend([
+            message("answer"),
+            phase("final_answer"),
+            Event::Text(r#"{"prompt":"Fix login"#.into()),
+            phase("final_answer"),
+            Event::Text(r#" and verify retry."}"#.into()),
+        ]);
+        assert_eq!(
+            read(events).await,
+            Ok(Some("Fix login and verify retry.".into()))
+        );
+        assert_eq!(read(progress).await, Err(Failure::Incomplete));
     }
 
     #[gpui::test]

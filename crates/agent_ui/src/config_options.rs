@@ -1,3 +1,5 @@
+pub(crate) mod codex;
+
 use std::{rc::Rc, sync::Arc};
 
 use acp_thread::AgentSessionConfigOptions;
@@ -173,6 +175,21 @@ impl ConfigOptionsView {
                     return None;
                 };
                 find_option_name(&select.options, &select.current_value)
+            })
+    }
+
+    pub(crate) fn selected_id(&self, category: acp::SessionConfigOptionCategory) -> Option<String> {
+        self.config_options
+            .config_options()
+            .iter()
+            .find_map(|option| {
+                if toolbar_category(option) != Some(&category) {
+                    return None;
+                }
+                let acp::SessionConfigKind::Select(select) = &option.kind else {
+                    return None;
+                };
+                Some(select.current_value.0.to_string())
             })
     }
 

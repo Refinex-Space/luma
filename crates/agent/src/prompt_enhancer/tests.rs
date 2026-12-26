@@ -480,6 +480,75 @@ fn scope_cannot_expand_by_reusing_an_allowed_verb() {
 }
 
 #[test]
+fn enhancer_keeps_the_separator_of_a_trailing_attachment() {
+    let input = prepare("请检查报错 [[LUMA_0]] ", &[]);
+    assert_eq!(
+        parse(&input, "请检查报错并定位原因 [[LUMA_0]]"),
+        Ok(Some("请检查报错并定位原因 [[LUMA_0]] ".into()))
+    );
+    assert_eq!(parse(&input, "请检查报错 [[LUMA_0]]"), Ok(None));
+    assert_eq!(
+        parse(&input, "请检查报错 [[LUMA_0]]。说明触发条件。"),
+        Ok(Some("请检查报错 [[LUMA_0]] 。说明触发条件。".into()))
+    );
+    for candidate in [
+        "请检查报错并定位原因 [[LUMA_1]]",
+        "请检查报错 [[LUMA_0]]并定位原因",
+        "请检查报错并定位原因 [[LUMA_0]]\n",
+    ] {
+        assert_eq!(parse(&input, candidate), Err(EnhancementError::Unsafe));
+    }
+}
+
+#[test]
+fn enhancer_distinguishes_verification_from_an_extra_action() {
+    for (draft, prompt) in [
+        ("分析并修复登录问题", "分析并修复登录问题，验证修复效果。"),
+        ("只修改登录页", "只修改登录页，对比修改前后的错误提示。"),
+        (
+            "Investigate and fix login",
+            "Investigate and fix login. Verify the fix.",
+        ),
+    ] {
+        assert_eq!(
+            parse(&prepare(draft, &[]), prompt),
+            Ok(Some(prompt.to_owned()))
+        );
+    }
+    for (draft, prompt) in [
+        ("只分析登录问题", "只分析登录问题，验证修复效果。"),
+        ("分析如何修复登录", "分析登录并修复登录，验证修复效果。"),
+        (
+            "解释如何修改页面",
+            "解释页面并修改页面，对比修改前后的效果。",
+        ),
+        (
+            "Explain how to fix login",
+            "Explain login and fix it. Verify the fix.",
+        ),
+        ("只修改登录页", "只修改登录页，验证后修改后端。"),
+        (
+            "只修改登录页",
+            "只修改登录页，对比修改前后的错误提示。另请移除后端鉴权。",
+        ),
+        (
+            "Investigate and fix login",
+            "Investigate and fix login. Verify the fix. Remove authentication.",
+        ),
+        ("Review login", "Review login. Verify the fix."),
+        (
+            "Investigate and fix login",
+            "Investigate and fix login. Verify the fix and edit auth.",
+        ),
+    ] {
+        assert_eq!(
+            parse(&prepare(draft, &[]), prompt),
+            Err(EnhancementError::Unsafe)
+        );
+    }
+}
+
+#[test]
 fn rejects_language_switches_even_when_identifiers_match() {
     for (draft, reply) in [
         (

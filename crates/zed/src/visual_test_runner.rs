@@ -398,7 +398,8 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         Arc::new(Assets),
     );
 
-    if std::env::var_os("LUMA_ORM_PROBE").is_some()
+    if std::env::var_os("LUMA_NATIVE_VISUAL").is_some()
+        || std::env::var_os("LUMA_ORM_PROBE").is_some()
         || std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some()
         || std::env::var_os("LUMA_JAVA_CONTEXT_VISUAL").is_some()
     {
@@ -5728,6 +5729,52 @@ fn run_native_runtime_preview(
                 .prediction()
                 .is_none()
         }));
+        let provider =
+            Arc::new(language_model::fake_provider::FakeLanguageModelProvider::default());
+        let model = provider.model("fake");
+        cx.update(|cx| {
+            use gpui::UpdateGlobal as _;
+            language_model::LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider.clone(), cx);
+            });
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.agent.get_or_insert_default().prompt_enhancer_model =
+                        Some(settings::LanguageModelSelection {
+                            provider: settings::LanguageModelProviderSetting("fake".into()),
+                            model: "fake".into(),
+                            enable_thinking: false,
+                            effort: None,
+                            speed: None,
+                        });
+                });
+            });
+        });
+        let editor = cx.read(|cx| restored.read(cx).message_editor.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.set_text("分析图片加载失败", window, cx)
+            });
+        })?;
+        capture("before-enhancement", cx)?;
+        click(center - 319., 737., cx);
+        settle(cx, &|_| {
+            !provider.pending_completions_for(&model).is_empty()
+        })
+        .context("enhancement request")?;
+        let replacement = "分析图片加载失败的原因，说明触发条件和验证方法。";
+        provider.send_last_text(
+            &model,
+            serde_json::json!({"prompt":replacement}).to_string(),
+        );
+        provider.send_last_event(
+            &model,
+            language_model::LanguageModelCompletionEvent::Stop(language_model::StopReason::EndTurn),
+        );
+        provider.end_last(&model);
+        settle(cx, &|cx| editor.read(cx).text(cx) == replacement)
+            .context("enhancement applied to the reopened composer")?;
+        capture("enhanced", cx)?;
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         cx.update(|cx| {
             let requests = requests.clone();

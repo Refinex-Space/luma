@@ -76,7 +76,7 @@ use workspace::{
 };
 use zed_actions::agent::{Chat, ToggleModelSelector};
 
-use super::config_options::ConfigOptionsView;
+use super::config_options::{ConfigOptionsView, codex::CodexSession};
 use super::entry_view_state::EntryViewState;
 use crate::ModeSelector;
 use crate::ModelSelectorPopover;
@@ -1099,6 +1099,7 @@ pub struct ConversationView {
     /// causes mermaid diagrams to re-render).
     last_theme_id: Option<String>,
     draft_prompt_persist_task: Option<Task<()>>,
+    codex_session: Option<Rc<CodexSession>>,
     /// Cache + worktree snapshot for resolving paths in markdown code spans.
     /// Shared with the child [`ThreadView`] when one is constructed.
     pub(crate) code_span_resolver: AgentCodeSpanResolver,
@@ -1512,6 +1513,7 @@ impl ConversationView {
             loading_status: None,
             last_theme_id: Some(cx.theme().id.clone()),
             draft_prompt_persist_task: None,
+            codex_session: None,
             code_span_resolver,
             images: images::ImageCache::default(),
             request_elicitation_form_states: HashMap::default(),
@@ -1549,6 +1551,9 @@ impl ConversationView {
             self.request_elicitation_form_states.clear();
         }
 
+        if !matches!(state, ServerState::Connected(_)) {
+            self.codex_session = None;
+        }
         self.server_state = state;
         cx.emit(StateChange);
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
@@ -1842,41 +1847,19 @@ impl ConversationView {
                 Ok(thread) => Ok(thread),
             };
 
-            if let Ok(thread) = &result
-                && resume_session_id.is_some()
-                && connection.agent_id().as_ref() == agent_servers::CODEX_ID
+            let codex_session = result.as_ref().ok().and_then(|thread| {
+                this.read_with(cx, |this, cx| {
+                    if this.recovery.as_ref().is_some_and(|recovery| !recovery.accepts(thread.read(cx))) {
+                        return None;
+                    }
+                    CodexSession::new(this.thread_id, thread, resume_session_id.is_some(), cx)
+                }).log_err().flatten()
+            });
+            // Resolve the pair before building the picker or restoring queued input.
+            if let Some(session) = &codex_session
+                && let Some(restore) = cx.update(|_, cx| session.restore(cx)).log_err().flatten()
             {
-                use gpui::FutureExt as _;
-
-                // Resolve the advisory before building the picker or restoring queued input.
-                let restore = cx
-                    .update(|_, cx| {
-                        let state = thread.read(cx);
-                        if state.notices().is_empty()
-                            || state.parent_session_id().is_some()
-                            || state.status() != ThreadStatus::Idle
-                            || state.is_waiting_for_confirmation()
-                        {
-                            return None;
-                        }
-                        let config = connection.session_config_options(state.session_id(), cx)?;
-                        let notices = state.notices().to_vec();
-                        crate::config_options::restore_codex_model(
-                            connection.agent_id().as_ref(),
-                            &notices,
-                            config.as_ref(),
-                            cx,
-                        )
-                    })
-                    .log_err()
-                    .flatten();
-                if let Some(restore) = restore
-                    && let Ok(Some(id)) = restore
-                        .with_timeout(Duration::from_secs(3), cx.background_executor())
-                        .await
-                {
-                    thread.update(cx, |thread, cx| thread.dismiss_notice(id, cx));
-                }
+                restore.await;
             }
 
             this.update_in(cx, |this, window, cx| {
@@ -1911,6 +1894,7 @@ impl ConversationView {
                                 }
                             })
                         });
+                        this.codex_session = codex_session;
                         let current = this.new_thread_view(
                             thread,
                             conversation.clone(),
@@ -2183,7 +2167,15 @@ impl ConversationView {
 
         // Check for config options first
         // Config options take precedence over legacy mode/model selectors
-        let config_options_provider = connection.session_config_options(&session_id, cx);
+        let codex_session = self
+            .codex_session
+            .as_ref()
+            .filter(|session| session.owns(&thread))
+            .cloned();
+        let config_options_provider = codex_session
+            .clone()
+            .map(|session| session as Rc<dyn acp_thread::AgentSessionConfigOptions>)
+            .or_else(|| connection.session_config_options(&session_id, cx));
 
         let config_options_view;
         let mode_selector;
@@ -2284,6 +2276,7 @@ impl ConversationView {
                 self.workspace.clone(),
                 entry_view_state,
                 config_options_view,
+                codex_session,
                 mode_selector,
                 model_selector,
                 profile_selector,
@@ -2513,6 +2506,35 @@ impl ConversationView {
             return;
         };
         let is_subagent = thread.read(cx).parent_session_id().is_some();
+        if let Some(session) = self
+            .codex_session
+            .as_ref()
+            .filter(|session| session.owns(thread))
+        {
+            match event {
+                AcpThreadEvent::NoticesUpdated
+                | AcpThreadEvent::ConfigOptionsUpdated(_)
+                | AcpThreadEvent::ActivityConfirmedIdle
+                | AcpThreadEvent::StatusChanged => {
+                    if let Some(restore) = session.restore(cx) {
+                        restore.detach();
+                    }
+                }
+                AcpThreadEvent::SubmissionUpdated(id)
+                    if thread.read(cx).latest_submission_id() == Some(*id)
+                        && thread.read(cx).submission(*id).is_some_and(|record| {
+                            matches!(
+                                record.state,
+                                acp_thread::SubmissionState::Accepted { .. }
+                                    | acp_thread::SubmissionState::Completed
+                            )
+                        }) =>
+                {
+                    session.submitted(cx)
+                }
+                _ => {}
+            }
+        }
         if !is_subagent && affects_thread_metadata(event) {
             cx.emit(RootThreadUpdated);
         }
@@ -9867,13 +9889,28 @@ pub(crate) mod tests {
 
     #[derive(Clone, Default)]
     struct RestoredAvailableCommandsConnection {
+        codex: Option<CodexOptions>,
         session_info_update: Option<acp_v1::SessionInfoUpdate>,
         load_response: Arc<Mutex<Option<futures::channel::oneshot::Receiver<()>>>>,
     }
 
     impl AgentConnection for RestoredAvailableCommandsConnection {
         fn agent_id(&self) -> AgentId {
+            if let Some(config) = &self.codex {
+                if config.native {
+                    return agent_servers::NativeProvider::Codex.id();
+                }
+                return AgentId::new(agent_servers::CODEX_ID);
+            }
             AgentId::new("restored-available-commands")
+        }
+
+        fn session_config_options(
+            &self,
+            _: &acp_v2::SessionId,
+            _: &App,
+        ) -> Option<Rc<dyn acp_thread::AgentSessionConfigOptions>> {
+            Some(Rc::new(self.codex.clone()?))
         }
 
         fn telemetry_id(&self) -> SharedString {
@@ -9982,6 +10019,256 @@ pub(crate) mod tests {
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
         }
+    }
+
+    #[derive(Clone)]
+    struct CodexOptions {
+        selection: Arc<Mutex<(String, String)>>,
+        delay: Arc<Mutex<Option<futures::channel::oneshot::Receiver<()>>>>,
+        native: bool,
+    }
+
+    impl acp_thread::AgentSessionConfigOptions for CodexOptions {
+        fn config_options(&self) -> Vec<acp_v2::SessionConfigOption> {
+            use acp_v2::{
+                SessionConfigOption as OptionSpec, SessionConfigOptionCategory as Category,
+                SessionConfigSelectOption as Choice,
+            };
+            let (model, effort) = self.selection.lock().clone();
+            let mut levels = vec![Choice::new("xhigh", "Xhigh")];
+            if model == "gpt-6.1-sol" {
+                levels.push(Choice::new("medium", "Medium"));
+            }
+            let mut options = vec![
+                OptionSpec::select(
+                    "model",
+                    "Model",
+                    model,
+                    vec![
+                        Choice::new("gpt-6.3-astra", "6.3 Astra"),
+                        Choice::new("gpt-6.1-sol", "6.1 Sol"),
+                    ],
+                )
+                .category(Category::Model),
+                OptionSpec::select(
+                    if self.native {
+                        "effort"
+                    } else {
+                        "reasoning_effort"
+                    },
+                    "Effort",
+                    effort,
+                    levels,
+                )
+                .category(Category::ThoughtLevel),
+            ];
+            if self.native {
+                options.push(OptionSpec::boolean("fast", "Fast", true).category(Category::Speed));
+            }
+            options
+        }
+
+        fn set_config_option(
+            &self,
+            id: acp_v2::SessionConfigId,
+            value: acp_v2::SessionConfigOptionValue,
+            cx: &mut App,
+        ) -> Task<Result<Vec<acp_v2::SessionConfigOption>>> {
+            if let Some(delay) = self.delay.lock().take() {
+                let config = self.clone();
+                return cx.spawn(async move |cx| {
+                    delay.await?;
+                    cx.update(|cx| config.set_config_option(id, value, cx))
+                        .await
+                });
+            }
+            let acp_v2::SessionConfigOptionValue::Id { value } = value else {
+                panic!("unexpected non-select option")
+            };
+            if value.0.as_ref() == "unavailable" {
+                return Task::ready(Err(anyhow!("selection rejected")));
+            }
+            let mut selection = self.selection.lock();
+            match id.0.as_ref() {
+                "model" => *selection = (value.0.to_string(), "xhigh".into()),
+                "effort" | "reasoning_effort" if selection.0 == "gpt-6.1-sol" => {
+                    selection.1 = value.0.to_string()
+                }
+                _ => panic!("unexpected option or wrong order"),
+            }
+            drop(selection);
+            Task::ready(Ok(self.config_options()))
+        }
+    }
+
+    #[gpui::test]
+    async fn codex_resume_restores_the_pair_and_handles_late_notices(cx: &mut TestAppContext) {
+        use acp_v2::SessionConfigOptionCategory::{Model, ThoughtLevel};
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().downgrade());
+        let reopen =
+            |id: ThreadId, session: &'static str, model: &str, cx: &mut VisualTestContext| {
+                let state = CodexOptions {
+                    selection: Arc::new(Mutex::new((model.to_owned(), "xhigh".to_owned()))),
+                    delay: Arc::default(),
+                    native: session == "native",
+                };
+                let server = StubAgentServer::new(RestoredAvailableCommandsConnection {
+                    codex: Some(state.clone()),
+                    ..Default::default()
+                });
+                let view = cx.update(|window, cx| {
+                    let connections = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+                    cx.new(|cx| {
+                        ConversationView::new(
+                            Rc::new(server),
+                            connections,
+                            Agent::Custom {
+                                id: agent_servers::CODEX_ID.into(),
+                            },
+                            Some(session.into()),
+                            Some(id),
+                            None,
+                            None,
+                            None,
+                            workspace.clone(),
+                            project.clone(),
+                            None,
+                            AgentThreadSource::AgentPanel,
+                            window,
+                            cx,
+                        )
+                    })
+                });
+                cx.run_until_parked();
+                let thread = active_thread(&view, cx);
+                let options = thread.read_with(cx, |view, _| {
+                    view.config_options_view.clone().expect("config")
+                });
+                (
+                    view,
+                    thread.read_with(cx, |view, _| view.thread.clone()),
+                    options,
+                    state,
+                )
+            };
+        let push_notice = |thread: &Entity<AcpThread>, cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| thread.push_notice(
+                acp_v2::Notice::new(acp_v2::NoticeSeverity::Warning,
+                    "This session was recorded with model `gpt-6.1-sol` but is resuming with `gpt-6.3-astra`. Consider switching back to `gpt-6.1-sol` as it may affect Codex performance."), cx));
+            cx.run_until_parked();
+        };
+        let cycle = |options: &Entity<ConfigOptionsView>, category, cx: &mut VisualTestContext| {
+            assert!(options.update_in(cx, |view, window, cx| {
+                view.cycle_category_option(category, false, window, cx)
+            }));
+            cx.run_until_parked();
+        };
+        let id = ThreadId::new();
+        let wanted = ("gpt-6.1-sol".to_owned(), "medium".to_owned());
+        {
+            let (_view, _thread, options, state) = reopen(id, "first", "gpt-6.3-astra", cx);
+            cycle(&options, Model, cx);
+            cycle(&options, ThoughtLevel, cx);
+            assert_eq!(*state.selection.lock(), wanted);
+        }
+        for model in ["gpt-6.3-astra", "gpt-6.1-sol"] {
+            let (_view, thread, _, state) = reopen(id, "first", model, cx);
+            assert_eq!(*state.selection.lock(), wanted);
+            push_notice(&thread, cx);
+            assert!(thread.read_with(cx, |thread, _| thread.notices().is_empty()));
+            assert_eq!(*state.selection.lock(), wanted);
+        }
+        let native_id = ThreadId::new();
+        {
+            let (_view, _, options, _) = reopen(native_id, "native", "gpt-6.1-sol", cx);
+            cycle(&options, ThoughtLevel, cx);
+        }
+        {
+            let (_view, _, _, state) = reopen(native_id, "native", "gpt-6.1-sol", cx);
+            assert_eq!(*state.selection.lock(), wanted);
+        }
+        {
+            let (_view, thread, _, state) = reopen(native_id, "native", "gpt-6.3-astra", cx);
+            assert_eq!(
+                state.selection.lock().0,
+                "gpt-6.3-astra",
+                "switching would clear Fast"
+            );
+            assert_eq!(thread.read_with(cx, |thread, _| thread.notices().len()), 1);
+        }
+        let (_view, thread, options, state) =
+            reopen(ThreadId::new(), "second", "gpt-6.3-astra", cx);
+        assert_eq!(state.selection.lock().0, "gpt-6.3-astra");
+        push_notice(&thread, cx);
+        assert_eq!(
+            *state.selection.lock(),
+            ("gpt-6.1-sol".into(), "xhigh".into())
+        );
+        assert!(thread.read_with(cx, |thread, _| thread.notices().is_empty()));
+        cycle(&options, Model, cx);
+        push_notice(&thread, cx);
+        assert_eq!(state.selection.lock().0, "gpt-6.3-astra");
+
+        let (view, thread, _, state) = reopen(ThreadId::new(), "third", "gpt-6.3-astra", cx);
+        let (release, delay) = futures::channel::oneshot::channel();
+        *state.delay.lock() = Some(delay);
+        push_notice(&thread, cx);
+        let manual = view.update(cx, |view, cx| {
+            use acp_thread::AgentSessionConfigOptions as _;
+            view.codex_session
+                .as_ref()
+                .expect("session")
+                .set_config_option(
+                    "model".into(),
+                    acp_v2::SessionConfigOptionValue::id("gpt-6.3-astra"),
+                    cx,
+                )
+        });
+        cx.run_until_parked();
+        let composer = active_thread(&view, cx);
+        composer.update_in(cx, |composer, window, cx| {
+            composer
+                .message_editor
+                .update(cx, |editor, cx| editor.set_text("Check this", window, cx));
+            composer.send(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(thread.read_with(cx, |thread, _| thread.latest_submission_id().is_none()));
+        release.send(()).expect("restore is pending");
+        cx.run_until_parked();
+        manual.await.expect("manual selection");
+        assert!(thread.read_with(cx, |thread, _| thread.latest_submission_id().is_some()));
+        assert_eq!(state.selection.lock().0, "gpt-6.3-astra");
+
+        let (view, thread, _, _) = reopen(ThreadId::new(), "fourth", "gpt-6.3-astra", cx);
+        let composer = active_thread(&view, cx);
+        let rejected = cx.update(|window, cx| {
+            use acp_thread::AgentSessionConfigOptions as _;
+            let config = view.read(cx).codex_session.clone().expect("session");
+            let change = config.set_config_option(
+                "model".into(),
+                acp_v2::SessionConfigOptionValue::id("unavailable"),
+                cx,
+            );
+            composer.update(cx, |composer, cx| {
+                composer
+                    .message_editor
+                    .update(cx, |editor, cx| editor.set_text("Keep this", window, cx));
+                composer.send(window, cx);
+            });
+            change
+        });
+        cx.run_until_parked();
+        assert!(rejected.await.is_err());
+        assert!(thread.read_with(cx, |thread, _| thread.latest_submission_id().is_none()));
+        assert_eq!(
+            composer.read_with(cx, |composer, cx| composer.message_editor.read(cx).text(cx)),
+            "Keep this"
+        );
     }
 
     #[gpui::test]
@@ -10177,6 +10464,7 @@ pub(crate) mod tests {
             let (finish_load, load_response) = futures::channel::oneshot::channel();
             let load_response = Arc::new(Mutex::new(Some(load_response)));
             let connection = RestoredAvailableCommandsConnection {
+                codex: None,
                 session_info_update: Some(
                     acp_v1::SessionInfoUpdate::new().title(title.map(str::to_owned)),
                 ),

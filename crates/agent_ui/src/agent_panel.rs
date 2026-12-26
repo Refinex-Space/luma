@@ -18046,6 +18046,95 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_prompt_enhancer_preserves_same_login_during_refresh(cx: &mut TestAppContext) {
+        use language_model::{AccountQuota, LanguageModelCompletionEvent, StopReason};
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let native = view.read_with(&cx, |view, cx| view.as_native_thread(cx).expect("native"));
+        let model = provider.model("fake");
+        provider.set_account_quota(Some(AccountQuota::default()));
+        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        let original = "修复登录问题";
+        for changed_login in [true, false] {
+            crate::test_support::type_draft_prompt(&panel, original, &mut cx);
+            view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+            cx.run_until_parked();
+            let request = provider
+                .pending_completions_for(&model)
+                .pop()
+                .expect("request");
+            if changed_login {
+                provider.set_account_quota(Some(AccountQuota::default()));
+            }
+            cx.update(|_, cx| {
+                LanguageModelRegistry::global(cx).update(cx, |_, cx| {
+                    cx.emit(language_model::Event::ProviderStateChanged(
+                        model.provider_id(),
+                    ));
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(provider.is_stream_closed(&model, &request), changed_login);
+            if !changed_login {
+                provider.send_last_text(&model, r#"{"prompt":"修复登录问题并验证。"}"#);
+                provider.send_last_event(
+                    &model,
+                    LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
+                );
+            }
+            provider.end_stream(&model, &request);
+            cx.run_until_parked();
+            let actual = view.read_with(&cx, |view, cx| view.message_editor.read(cx).text(cx));
+            assert_eq!(
+                actual,
+                if changed_login {
+                    original
+                } else {
+                    "修复登录问题并验证。"
+                }
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_small_context_is_not_a_byte_limit(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let native = view.read_with(&cx, |view, cx| view.as_native_thread(cx).expect("native"));
+        let model = provider.update_model("fake", |model| model.max_input_tokens = 2048);
+        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        crate::test_support::type_draft_prompt(&panel, "检查登录流程", &mut cx);
+        view.update_in(&mut cx, |view, window, cx| view.enhance_prompt(window, cx));
+        cx.run_until_parked();
+        assert_eq!(provider.pending_completions_for(&model).len(), 1);
+        assert!(provider.input_token_count_requests().is_empty());
+        provider.end_last(&model);
+    }
+
+    #[gpui::test]
+    async fn test_prompt_enhancer_survives_queued_edit_event(cx: &mut TestAppContext) {
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("draft")
+        });
+        let native = view.read_with(&cx, |view, cx| view.as_native_thread(cx).expect("native"));
+        let model = provider.model("fake");
+        native.update(&mut cx, |thread, cx| thread.set_model(model.clone(), cx));
+        cx.run_until_parked();
+        view.update_in(&mut cx, |view, window, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text("检查登录流程", window, cx));
+            view.enhance_prompt(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(view.update(&mut cx, |view, cx| view.cancel_enhancement(cx)));
+    }
+
+    #[gpui::test]
     async fn test_prompt_enhancer_abandons_pending_requests(cx: &mut TestAppContext) {
         let (panel, provider, mut cx) = open_draft(cx).await;
         let view = panel.read_with(&cx, |panel, cx| {

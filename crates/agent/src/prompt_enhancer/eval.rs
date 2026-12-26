@@ -62,6 +62,53 @@ async fn infer(port: u16, system: &str, user: &str) -> Result<(String, u64, u128
 
 #[test]
 #[ignore = "needs the local Ollama model qwen3:4b-instruct and LUMA_EVAL_OLLAMA_PORT"]
+fn compare_local_prompt_enhancer_without_context() -> Result<()> {
+    let port = std::env::var("LUMA_EVAL_OLLAMA_PORT")?.parse::<u16>()?;
+    ensure!(port >= 1024);
+    let mut changed = 0;
+    let drafts = [
+        "帮我仔细排查一下啊，那个图片加载经常失败的问题，然后找到原因修一下。",
+        "目前我们这个列表页刷新以后老是自己跳回顶部啊，这个问题需要彻底解决一下。",
+        "分析并修复登录问题",
+        "分析导出一直失败的原因，只分析，不要改代码。",
+        "请检查报错 [[LUMA_0]] ",
+        "这个加载很慢啊，帮我优化一下",
+        "页面上传文件有时候会失败，能不能查一下然后把它修好。",
+        "帮我看一下这个项目的整体设计啊，还有哪些地方需要改进，给我一份方案。",
+        "请在 6.1 和 6.3 之间切换后，复现并修复思考强度丢失的问题。",
+        "那个对话输入框，点按钮后有时候内容不变啊，然后有时候会跑到别的会话，帮忙定位并修复，尽可能增加回归测试。",
+    ];
+    for (index, draft) in drafts.iter().enumerate() {
+        let enhancement = Enhancement::prepare(draft, &[], None)
+            .map_err(|_| anyhow::anyhow!("invalid fixture"))?;
+        let request = enhancement.request();
+        let [system, user] = request.messages.as_slice() else {
+            anyhow::bail!("expected two messages")
+        };
+        let (reply, _, _) = reqwest_client::runtime().block_on(infer(
+            port,
+            &system.string_contents(),
+            &user.string_contents(),
+        ))?;
+        let outcome = match enhancement.parse(&reply) {
+            Ok(Some(_)) => {
+                changed += 1;
+                "changed"
+            }
+            Ok(None) => "unchanged",
+            Err(_) => "rejected",
+        };
+        println!("without context sample {} {outcome}", index + 1);
+    }
+    ensure!(
+        changed > drafts.len() / 2,
+        "Only {changed} usable rewrites without context"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the local Ollama model qwen3:4b-instruct and LUMA_EVAL_OLLAMA_PORT"]
 fn compare_local_prompt_enhancer() -> Result<()> {
     let port = std::env::var("LUMA_EVAL_OLLAMA_PORT")?.parse::<u16>()?;
     ensure!(port >= 1024);

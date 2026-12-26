@@ -1337,6 +1337,11 @@ impl ThreadMetadataStore {
 
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         if let Some(thread) = self.threads.get(&thread_id) {
+            if thread.agent_id.as_ref() == agent_servers::CODEX_ID
+                || thread.agent_id == agent_servers::NativeProvider::Codex.id()
+            {
+                crate::config_options::codex::forget(thread_id, cx);
+            }
             if let Some(sid) = &thread.session_id {
                 self.threads_by_session.remove(sid);
             }

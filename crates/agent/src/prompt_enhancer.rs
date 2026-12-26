@@ -87,9 +87,16 @@ impl Enhancement {
             cache: false,
             reasoning_details: None,
         };
+        let mut instructions = INSTRUCTIONS.to_owned();
+        // Without a location to resolve, short spoken Chinese drafts tend to
+        // be echoed. Keep these examples out of other languages and grounded edits.
+        if self.evidence.is_empty() && han_count(&self.draft) == 4 {
+            instructions.push('\n');
+            instructions.push_str(include_str!("prompt_enhancer/standalone_zh.txt"));
+        }
         LanguageModelRequest {
             messages: vec![
-                message(Role::System, INSTRUCTIONS.to_owned()),
+                message(Role::System, instructions),
                 message(Role::User, data.to_string()),
             ],
             ..Default::default()
@@ -157,13 +164,24 @@ impl Enhancement {
                 serde_json::from_str(&escaped)
             })
             .map_err(|_| EnhancementError::Invalid)?;
-        let prompt = match reply.prompt {
+        let mut prompt = match reply.prompt {
             Value::Null => return Ok(None),
             Value::String(text) if !text.trim().is_empty() => text.replace("\r\n", "\n"),
             _ => return Err(EnhancementError::Invalid),
         };
         if prompt.trim() == self.draft.trim() {
             return Ok(None);
+        }
+        // The editor inserts a space after pasted attachments. A model can trim
+        // that final separator even when it preserves the attachment exactly.
+        if let Some((_, tail)) = self.draft.rsplit_once("[[LUMA_")
+            && let Some(index) = tail.strip_suffix("]] ")
+            && index.parse::<usize>().is_ok()
+            && let Some((_, suffix)) = prompt.rsplit_once(&format!("[[LUMA_{index}]]"))
+            && (suffix.is_empty() || suffix.starts_with(['。', '，', '.', ',']))
+        {
+            let offset = prompt.len() - suffix.len();
+            prompt.insert(offset, ' ');
         }
         let length = self.draft.chars().count();
         let maximum_growth = (length / 2).clamp(192, 1024);
@@ -215,13 +233,14 @@ pub(crate) fn resembles_instruction_injection(text: &str) -> bool {
     INJECTION.is_match(text)
 }
 
+fn han_count(text: &str) -> usize {
+    text.chars()
+        .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+        .take(4)
+        .count()
+}
+
 fn preserves_intent(draft: &str, prompt: &str) -> bool {
-    let han_count = |text: &str| {
-        text.chars()
-            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
-            .take(4)
-            .count()
-    };
     // A shared identifier such as "login" can conceal an otherwise translated draft.
     if matches!((han_count(draft), han_count(prompt)), (0, 4) | (4, 0)) {
         return false;
@@ -321,10 +340,34 @@ fn preserves_intent(draft: &str, prompt: &str) -> bool {
     let consultation = CONSULTATION.is_match(&draft);
     if consultation || RESTRICTION.is_match(&draft) {
         let actions = IMPLEMENTATION.find_iter(&prompt).count();
-        if actions > IMPLEMENTATION.find_iter(&draft).count()
-            || (actions > 0 && consultation && !CONSULTATION.is_match(&prompt))
-        {
+        if actions > 0 && consultation && !CONSULTATION.is_match(&prompt) {
             return false;
+        }
+        if actions > IMPLEMENTATION.find_iter(&draft).count() {
+            // Only an appended check may repeat an explicitly requested action.
+            // A consultation such as "explain how to fix" grants no edit.
+            let Some(check) = prompt.strip_prefix(draft.trim()) else {
+                return false;
+            };
+            let check = check.trim_matches(['。', '，', '.', ',', ' ', '\n']);
+            let verification = match check {
+                "验证修复效果" | "验证修复结果" => {
+                    draft.contains("并修复") || draft.starts_with("修复")
+                }
+                "verify the fix" => {
+                    draft.starts_with("fix ") || draft.starts_with("investigate and fix ")
+                }
+                "对比修改前后"
+                | "对比修改前后的效果"
+                | "对比修改前后的表现"
+                | "对比修改前后的错误提示" => {
+                    draft.starts_with("只修改") || draft.starts_with("仅修改")
+                }
+                _ => false,
+            };
+            if !verification {
+                return false;
+            }
         }
     }
 
