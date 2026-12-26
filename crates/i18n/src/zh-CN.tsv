@@ -7553,3 +7553,57 @@ Custom connections	自定义连接
 Pinned	已置顶
 Unread	未读
 Agent terminal	智能体终端
+Quote in draft	引用到草稿
+View sent message	查看发送时的消息
+Edit in a new draft	在新草稿中编辑
+Working note	工作说明
+Final response	最终答复
+Copy plan	复制计划
+Test report unavailable	未提供测试报告
+Open original output	打开原始输出
+The agent did not report any checks.	智能体未上报检查结果。
+Confirm access	确认授权
+Confirm elevated access?	确认授予更高权限吗？
+Question {index} of {count}	第 {index} 题，共 {count} 题
+The agent will remember this permission for future actions.	智能体将记住这项授权，后续匹配的操作可直接执行。
+This action requests elevated access.	该操作需要更高权限。
+This address cannot be opened safely. Use the provider’s official client.	无法安全打开此地址，请使用服务商的官方客户端。
+This form is unsupported. For sign-in, use /login or the provider’s official client.	不支持此表单。登录请使用 /login 或服务商的官方客户端。
+This grant covers subsequent actions in this turn.	授权范围包含本轮后续操作。
+Use the provider’s sign-in flow. Never enter credentials in a form.	请通过服务商的官方流程登录，切勿在表单中输入凭据。
+Write access to all files	写入所有文件
+Edit in a fork	在派生会话中编辑
+Thinking summary	思考摘要
+Choose a message range	选择一段消息
+Copy through this reply	复制至此回复
+Quote through this reply	引用至此回复
+Clear message selection	清除消息选择
+No test report	没有测试报告
+Original size	原始尺寸
+Previous image	上一张图片
+Next image	下一张图片
+Copy image	复制图片
+No checks reported	未上报检查
+Reported tests	已上报的测试
+Copy safe diagnostics	复制脱敏诊断
+Clear cell selection	清除单元格选区
+Collapse code block	收起代码块
+Copy Mermaid source	复制 Mermaid 源码
+Copy as TSV	复制为 TSV
+Diagram exceeds the preview limits	图表超出预览限制
+Diagram unavailable	图表不可用
+Enlarge table	放大表格
+Expand code block	展开代码块
+Open code in editor	在编辑器中打开代码
+Restore table size	还原表格大小
+Select cells	选择单元格
+Unsupported diagram content	不支持的图表内容
+Applied	已应用
+Binary file	二进制文件
+Combined output	合并输出
+Diff preview shortened	仅预览部分差异
+File unavailable in this worktree	此工作树中无法打开该文件
+Open full output	打开完整输出
+Proposed	拟议更改
+Reverted	已撤销
+Showing the end of the output	仅显示末尾输出

@@ -2,7 +2,7 @@
 //! write them. Readers never hold a lock across an RPC or a GPUI update.
 use collections::{HashMap, HashSet};
 use std::{
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     sync::{Arc, RwLock},
 };
 use uuid::Uuid;
@@ -118,6 +118,27 @@ pub struct FileChange {
     pub patch: String,
 }
 
+/// A runtime path can describe an operation outside the project. Only these
+/// relative hints may be passed to the worktree for explicit UI navigation.
+pub fn relative_tool_path<'a>(path: &'a Path, root: Option<&Path>) -> Option<&'a Path> {
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root?).ok()?
+    } else {
+        path
+    };
+    let relative = relative.strip_prefix(".").unwrap_or(relative);
+    let text = relative.to_str()?;
+    (!text.is_empty()
+        && !text.chars().any(char::is_control)
+        && !text.starts_with(['/', '\\'])
+        && !text.contains(':')
+        && !text.split(['/', '\\']).any(|part| part == "..")
+        && relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_))))
+    .then_some(relative)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ToolKind {
     Command,
@@ -159,12 +180,19 @@ pub struct Tool {
     pub working_directory: Option<String>,
     pub read_only: Option<bool>,
     pub read_path: Option<String>,
+    pub read_line: Option<u32>,
+    pub result_count: Option<u64>,
     pub status: ToolState,
+    pub reported_status: Option<String>,
     pub changes: Vec<FileChange>,
+    pub patch_revision: Option<u64>,
     pub output: Option<String>,
+    pub output_truncated: bool,
     pub exit_code: Option<i64>,
     pub duration_ms: Option<u64>,
+    pub started_at: Option<std::time::Instant>,
     pub media_count: usize,
+    pub(crate) details_hash: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -236,6 +264,7 @@ pub struct Turn {
     pub route: Option<(String, String)>,
     pub error: Option<String>,
     pub final_message_seen: bool,
+    pub(crate) final_message_id: Option<String>,
     pub terminal_origin: Option<Origin>,
 }
 
@@ -281,6 +310,45 @@ impl Snapshot {
                 self.steering,
                 Some(Delivery::Pending | Delivery::Unconfirmed)
             )
+    }
+
+    pub fn item_origin(&self, key: &str) -> Option<Origin> {
+        let (turn, item) = self.view_items.get(key)?;
+        Some(self.turns.get(*turn)?.items.get(item)?.origin)
+    }
+
+    pub fn message_kind(&self, key: &str) -> Option<MessageKind> {
+        let (turn, item) = self.view_items.get(key)?;
+        let Content::Text { kind, .. } = &self.turns.get(*turn)?.items.get(item)?.content else {
+            return None;
+        };
+        Some(*kind)
+    }
+
+    pub fn is_final_answer(&self, key: &str) -> bool {
+        let Some((index, id)) = self.view_items.get(key) else {
+            return false;
+        };
+        let Some(turn) = self.turns.get(*index) else {
+            return false;
+        };
+        turn.final_message_seen
+            && turn.final_message_id.as_ref() == Some(id)
+            && turn
+                .order
+                .iter()
+                .rev()
+                .filter_map(|id| turn.items.get(id))
+                .find(|item| {
+                    matches!(
+                        item.content,
+                        Content::Text {
+                            kind: MessageKind::Answer,
+                            ..
+                        }
+                    )
+                })
+                .is_some_and(|item| item.complete && &item.id == id)
     }
 
     pub fn tool(&self, key: &str) -> Option<&Tool> {
@@ -413,6 +481,7 @@ impl Writer {
                 route: None,
                 error: None,
                 final_message_seen: false,
+                final_message_id: None,
                 terminal_origin: None,
             });
         });
@@ -559,15 +628,23 @@ impl Writer {
                 }
             }
             Mutation::Replace(mut content) => {
-                if let Content::Tool(next) = &mut content
-                    && next.output.is_none()
-                {
-                    next.output = self.early_output.remove(&id).or_else(|| {
-                        match previous.as_deref().map(|item| &item.content) {
-                            Some(Content::Tool(current)) => current.output.clone(),
-                            _ => None,
+                if let Content::Tool(next) = &mut content {
+                    let current = match previous.as_deref().map(|item| &item.content) {
+                        Some(Content::Tool(current)) => Some(current),
+                        _ => None,
+                    };
+                    if let Some(current) = current {
+                        next.started_at = current.started_at;
+                        if next.working_directory.is_none() {
+                            next.working_directory
+                                .clone_from(&current.working_directory);
                         }
-                    });
+                    }
+                    let early = self.early_output.remove(&id);
+                    if next.output.is_none() {
+                        next.output =
+                            early.or_else(|| current.and_then(|tool| tool.output.clone()));
+                    }
                 }
                 let mut change = None;
                 if let Some(item) = previous {

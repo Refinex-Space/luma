@@ -1,10 +1,40 @@
 use super::*;
 use project::ProjectItem;
+use project::maven::test_run::{TestReport, TestStatus};
 use project::trusted_worktrees::TrustedWorktrees;
 use std::process::{Command, Stdio};
 use terminal::TaskStatus;
 use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use text::ToPoint as _;
+
+fn workspace_test_summary(report: &TestReport) -> String {
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut skipped = 0;
+    for case in &report.cases {
+        match case.status {
+            TestStatus::Passed => passed += 1,
+            TestStatus::Failed | TestStatus::Error => failed += 1,
+            TestStatus::Skipped => skipped += 1,
+        }
+    }
+    let counts = if report.cases.is_empty() {
+        ui::t("No test report").to_owned()
+    } else {
+        format!(
+            "{} {passed} · {} {failed} · {} {skipped}",
+            ui::t("Passed"),
+            ui::t("Failed"),
+            ui::t("Skipped")
+        )
+    };
+    let state = if report.error.is_some() || !report.success || failed > 0 {
+        ui::t("Failed")
+    } else {
+        ui::t("Reported tests")
+    };
+    format!("IDE · Java · {state}\n{counts}")
+}
 
 #[derive(Default)]
 pub(super) struct Checks {
@@ -341,6 +371,54 @@ impl ThreadView {
         Some(result.summary.clone())
     }
 
+    fn workspace_java_run(&self, cx: &App) -> Option<Arc<project::debugger::java::JavaTestResult>> {
+        use project::{debugger::java::TestState, java_project::JavaImportStatus};
+        let thread = self.thread.read(cx);
+        let [root] = thread.work_dirs()?.paths() else {
+            return None;
+        };
+        let project = thread.project().read(cx);
+        if !project.is_local()
+            || TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
+        {
+            return None;
+        }
+        let TestState::Finished(run) = project.java_tests() else {
+            return None;
+        };
+        let tree = project.worktree_for_id(run.tree, cx)?;
+        let import = project.java_project(run.tree)?;
+        if tree.read(cx).abs_path().as_ref() != root.as_path()
+            || import.status() != &JavaImportStatus::Ready
+            || import.snapshot()?.revision != run.revision
+        {
+            return None;
+        }
+        Some(run.clone())
+    }
+
+    fn failed_test_target(
+        &self,
+        cx: &App,
+    ) -> Option<(Arc<project::debugger::java::JavaTestResult>, PathBuf, u32)> {
+        use project::maven::test_run::TestStatus;
+        let run = self.workspace_java_run(cx)?;
+        let (path, line) =
+            run.report
+                .cases
+                .iter()
+                .zip(&run.locations)
+                .find_map(|(case, location)| {
+                    if !matches!(case.status, TestStatus::Failed | TestStatus::Error) {
+                        return None;
+                    }
+                    let (file, line) = location.as_ref()?;
+                    let (_, path) = self.timeline_target(file, cx)?;
+                    Some((path, *line))
+                })?;
+        Some((run, path, line))
+    }
+
     fn check_summary(&self, command: PromptLocalCommand, cx: &App) -> Option<String> {
         let thread = self.thread.read(cx);
         let project = thread.project().read(cx);
@@ -385,10 +463,19 @@ impl ThreadView {
                 ))
             }
             PromptLocalCommand::Test => {
-                let workspace = self.workspace.upgrade()?;
-                let panel = workspace.read(cx).panel::<TerminalPanel>(cx)?;
-                let mut lines = Vec::new();
-                for pane in panel.read(cx).panes() {
+                // IDE reports have a worktree and an import revision, but no
+                // agent call ID. Keep them separate from the turn's commands.
+                let mut lines = self
+                    .workspace_java_run(cx)
+                    .map(|run| workspace_test_summary(&run.report))
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let panel = self
+                    .workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx));
+                let mut task_count = 0;
+                for pane in panel.iter().flat_map(|panel| panel.read(cx).panes()) {
                     for item in pane.read(cx).items() {
                         let Some(terminal) = item.downcast::<TerminalView>() else {
                             continue;
@@ -398,11 +485,12 @@ impl ThreadView {
                         };
                         let status = match task.status {
                             TaskStatus::Running => ui::t("Running"),
-                            TaskStatus::Completed { success: true } => ui::t("Passed"),
+                            TaskStatus::Completed { success: true } => ui::t("Completed"),
                             TaskStatus::Completed { success: false } => ui::t("Failed"),
                             TaskStatus::Unknown => ui::t("Unknown"),
                         };
-                        lines.push(format!("{} {} · {status}", ui::t("Task"), lines.len() + 1));
+                        task_count += 1;
+                        lines.push(format!("{} {task_count} · {status}", ui::t("Task")));
                     }
                 }
                 (!lines.is_empty()).then(|| lines.join("\n"))
@@ -435,6 +523,9 @@ impl ThreadView {
         } else {
             self.check_summary(command, cx)
         };
+        let failure = (command == PromptLocalCommand::Test)
+            .then(|| self.failed_test_target(cx))
+            .flatten();
         let idle = self.checks.task.is_none();
         let targets = self.review_targets(cx);
         let action = match command {
@@ -597,6 +688,35 @@ impl ThreadView {
                     h_flex()
                         .gap_1()
                         .flex_wrap()
+                        .when_some(failure, |row, (run, path, line)| {
+                            row.child(
+                                Button::new(
+                                    "failed-test-source",
+                                    format!("{} · {}", ui::t("Failed"), ui::t("Go to File")),
+                                )
+                                .tab_index(0isize)
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        if let Some((current, target, row)) =
+                                            this.failed_test_target(cx)
+                                            && Arc::ptr_eq(&run, &current)
+                                            && target == path
+                                            && line == row
+                                            && let Some(path) = target.to_str()
+                                        {
+                                            this.open_diff_location(
+                                                path,
+                                                Point::new(line.saturating_sub(1), 0),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                )),
+                            )
+                        })
                         .when_some(action, |row, (name, label)| {
                             row.child(
                                 Button::new("inspect-checks", label)
@@ -704,6 +824,38 @@ impl ThreadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blocks_workspace_report_counts_partial_and_failed_runs_without_leaking_messages() {
+        let mut report = TestReport {
+            success: false,
+            cases: vec![],
+            error: Some("untrusted reason".into()),
+        };
+        assert_eq!(
+            workspace_test_summary(&report),
+            "IDE · Java · Failed\nNo test report"
+        );
+        for status in [
+            TestStatus::Passed,
+            TestStatus::Failed,
+            TestStatus::Error,
+            TestStatus::Skipped,
+        ] {
+            report.cases.push(project::maven::test_run::TestCase {
+                status,
+                class: "Order".into(),
+                name: "amount".into(),
+                duration_ms: 1,
+                message: Some("sensitive".into()),
+                line: Some(12),
+            });
+        }
+        assert_eq!(
+            workspace_test_summary(&report),
+            "IDE · Java · Failed\nPassed 1 · Failed 2 · Skipped 1"
+        );
+    }
+
     #[test]
     fn browser_check_belongs_to_one_attempt_and_a_live_screenshot() {
         let revision = || Revision {

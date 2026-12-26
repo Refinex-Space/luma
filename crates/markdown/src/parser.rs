@@ -316,6 +316,179 @@ pub fn document_headings(source: &str) -> Arc<[DocumentHeading]> {
         .into()
 }
 
+/// Only resume at a parser-confirmed root whose first complete line was unchanged.
+/// A partial row, list continuation or a closing fence can still reinterpret the last root.
+/// Reference definitions and front matter affect earlier tokens, so those use a full parse.
+fn agent_restart_offset(text: &str, previous: &crate::ParsedMarkdown) -> usize {
+    if previous.root_block_starts.len() < 2
+        || text.starts_with("---")
+        || text.contains("+++")
+        || text.contains("]:")
+        || previous.source.contains("]:")
+        || !previous.metadata_blocks.is_empty()
+        || !previous.link_definition_spans.is_empty()
+    {
+        return 0;
+    }
+    let prefix = previous
+        .source
+        .bytes()
+        .zip(text.bytes())
+        .take_while(|(before, after)| before == after)
+        .count();
+    previous
+        .root_block_starts
+        .iter()
+        .rev()
+        .copied()
+        .find(|&offset| {
+            offset > 0
+                && offset < prefix
+                && text
+                    .get(..offset)
+                    .is_some_and(|prefix| prefix.ends_with("\n\n") || prefix.ends_with("\r\n\r\n"))
+                && text
+                    .as_bytes()
+                    .get(offset..prefix)
+                    .is_some_and(|line| line.contains(&b'\n'))
+        })
+        .unwrap_or_default()
+}
+
+fn allowed_agent_link(text: &str, offset: usize, kind: LinkType, destination: &str) -> bool {
+    // Linkify sees the URL inside a partially streamed destination as a standalone URL.
+    // Pulldown will replace the whole construct with an Inline event when the ')' arrives.
+    if matches!(kind, LinkType::Autolink)
+        && let Some(prefix) = text.get(..offset)
+    {
+        let prefix = prefix.trim_end_matches([' ', '\t', '\r', '\n', '<']);
+        if prefix.ends_with("](") || prefix.ends_with('[') {
+            return false;
+        }
+    }
+    let destination = destination.trim();
+    if destination.is_empty()
+        || destination.chars().any(char::is_control)
+        || destination.starts_with("//")
+        || destination.starts_with(r"\\")
+    {
+        return false;
+    }
+    let Some((scheme, target)) = destination.split_once(':') else {
+        return true;
+    };
+    if scheme.len() == 1
+        && scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && target.starts_with(['/', '\\'])
+    {
+        return true;
+    }
+    if scheme.contains(['/', '\\'])
+        || target.starts_with(|c: char| c.is_ascii_digit()) && scheme.contains('.')
+    {
+        return true;
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" | "http" => target
+            .strip_prefix("//")
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/')),
+        "file" => target.starts_with('/'),
+        _ => false,
+    }
+}
+
+pub(crate) fn parse_agent_document(
+    text: &str,
+    options: crate::MarkdownOptions,
+    previous: Option<&crate::ParsedMarkdown>,
+) -> ParsedMarkdownData {
+    let restart = previous.map_or(0, |previous| agent_restart_offset(text, previous));
+    let suffix = text.get(restart..).unwrap_or(text);
+    let mut parsed = parse_document(
+        suffix,
+        false,
+        false,
+        options.render_metadata_blocks && restart == 0,
+        true,
+    );
+    if options.allow_cjk_strong && suffix.contains("**") {
+        crate::inline_styles::resolve_cjk_strong(&mut parsed.events, suffix);
+    }
+
+    let mut skip_link = false;
+    parsed.events.retain_mut(|(span, event)| {
+        if skip_link {
+            skip_link = !matches!(event, MarkdownEvent::End(MarkdownTagEnd::Link));
+            return false;
+        }
+        if let MarkdownEvent::Start(MarkdownTag::Link {
+            link_type,
+            dest_url,
+            ..
+        }) = event
+            && !allowed_agent_link(suffix, span.start, *link_type, dest_url)
+        {
+            *event = MarkdownEvent::Text;
+            skip_link = true;
+        }
+        true
+    });
+
+    if let Some(previous) = previous.filter(|_| restart != 0) {
+        let retained = previous
+            .root_block_starts
+            .partition_point(|&offset| offset < restart);
+        let mut events = Vec::with_capacity(previous.events.len() + parsed.events.len());
+        for (range, event) in previous.events.iter() {
+            if matches!(event, MarkdownEvent::RootStart) && range.start == restart {
+                break;
+            }
+            if let MarkdownEvent::Start(MarkdownTag::CodeBlock { kind, .. }) = event {
+                match kind {
+                    CodeBlockKind::FencedLang(name) => {
+                        parsed.language_names.insert(name.clone());
+                    }
+                    CodeBlockKind::FencedSrc(path) => {
+                        parsed.language_paths.insert(path.path.clone());
+                    }
+                    CodeBlockKind::Fenced => parsed.has_untagged_code_block = true,
+                    CodeBlockKind::Indented => {}
+                }
+            }
+            events.push((range.clone(), event.clone()));
+        }
+        for (range, mut event) in parsed.events {
+            match &mut event {
+                MarkdownEvent::RootEnd(index) => *index += retained,
+                MarkdownEvent::Start(MarkdownTag::CodeBlock { metadata, .. }) => {
+                    metadata.content_range.start += restart;
+                    metadata.content_range.end += restart;
+                }
+                _ => {}
+            }
+            events.push((range.start + restart..range.end + restart, event));
+        }
+        parsed.events = events;
+        parsed.root_block_starts = previous
+            .root_block_starts
+            .iter()
+            .copied()
+            .take(retained)
+            .chain(
+                parsed
+                    .root_block_starts
+                    .iter()
+                    .map(|offset| offset + restart),
+            )
+            .collect();
+        parsed.footnote_definitions = build_footnote_definitions(&parsed.events);
+    }
+    parsed
+}
+
 pub(crate) fn parse_document(
     text: &str,
     parse_html: bool,
@@ -1147,6 +1320,70 @@ mod tests {
         Options::ENABLE_YAML_STYLE_METADATA_BLOCKS.union(Options::ENABLE_MATH);
     const UNWANTED_OPTIONS: Options =
         Options::ENABLE_DEFINITION_LIST.union(Options::ENABLE_WIKILINKS);
+
+    #[test]
+    fn agent_incremental_roots_match_fresh_parses_on_every_character() {
+        let options = crate::MarkdownOptions {
+            agent_content: true,
+            render_metadata_blocks: true,
+            allow_cjk_strong: true,
+            ..Default::default()
+        };
+        let mut resumed = false;
+        for source in [
+            "开头 👩🏽‍💻\n\n**说明。**继续\n\n| 名称 | 值 |\n| --- | ---: |\n| a\\|b | 5 |\n| 新 | 42 |\n\n---\n\n尾行",
+            "Title\n\n> 引用\n\n- item\n\n  - nested\n\n  续行\n\n~~~java\nA\n~~~\n\n[项目](https://example.org/test)\n",
+            "# 第一段\n\n[引用][doc]\n\n示例 $x^2$\n\n[doc]: https://example.org/path\n\n[^1]: 脚注\n",
+            "第一段\r\n\r\n~~~src/main.rs\r\n  fn main() {}\r\n~~~\r\n\r\n第二段\r\n\r\n~~~~mermaid\r\nflowchart LR\r\n A --> B\r\n~~~~",
+            "---\ntitle: Example\n---\n\n段落\n\n第二段\n",
+        ] {
+            let mut previous = crate::ParsedMarkdown::default();
+            for end in source
+                .char_indices()
+                .map(|(index, ch)| index + ch.len_utf8())
+            {
+                let prefix = source.get(..end).expect("character boundary");
+                resumed |= agent_restart_offset(prefix, &previous) > 0;
+                let current = parse_agent_document(prefix, options, Some(&previous));
+                assert_eq!(
+                    current,
+                    parse_agent_document(prefix, options, None),
+                    "{prefix:?}"
+                );
+                previous.source = prefix.to_owned().into();
+                previous.events = current.events.into();
+                previous.root_block_starts = current.root_block_starts.into();
+                previous.metadata_blocks = current.metadata_blocks;
+                previous.link_definition_spans = current.link_definition_spans.into();
+            }
+        }
+        assert!(resumed, "the parser must reuse at least one completed root");
+    }
+
+    #[test]
+    fn agent_corrected_tail_reuses_only_unchanged_blocks() {
+        let options = crate::MarkdownOptions {
+            agent_content: true,
+            ..Default::default()
+        };
+        let old = "前言\n\n~~~rust\nfn original() {}\n~~~\n\n旧目标";
+        let parsed = parse_agent_document(old, options, None);
+        let previous = crate::ParsedMarkdown {
+            source: old.into(),
+            events: parsed.events.into(),
+            root_block_starts: parsed.root_block_starts.into(),
+            ..Default::default()
+        };
+        for updated in [
+            "前言\n\n~~~rust\nfn changed() {}\n~~~\n\n新目标",
+            "前言\n\n~~~rust\nfn original() {}\n~~~\n\n[i][doc]\n\n[doc]: https://example.org",
+        ] {
+            assert_eq!(
+                parse_agent_document(updated, options, Some(&previous)),
+                parse_agent_document(updated, options, None)
+            );
+        }
+    }
 
     #[test]
     fn all_options_considered() {

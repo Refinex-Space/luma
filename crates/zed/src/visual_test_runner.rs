@@ -2275,10 +2275,15 @@ import { AiPaneTabContext } from 'context';
 
 #[cfg(target_os = "macos")]
 fn visual_attachment() -> Result<String> {
+    scaled_attachment(164)
+}
+
+#[cfg(target_os = "macos")]
+fn scaled_attachment(side: u32) -> Result<String> {
     use base64::Engine as _;
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::load_from_memory(EMBEDDED_TEST_IMAGE)?
-        .thumbnail(164, 164)
+        .thumbnail(side, side)
         .write_to(&mut bytes, image::ImageFormat::Png)?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()))
 }
@@ -5470,9 +5475,23 @@ fn run_native_runtime_preview(
     std::fs::create_dir_all(output)?;
     std::fs::create_dir_all(&root)?;
     if replay.is_some() {
-        // Empty markers let the editor verify navigation without changing a real project.
         for file in ["OrderService.java", "OrderServiceTest.java"] {
-            std::fs::File::create_new(root.join(file))?;
+            let mut marker = std::fs::File::create_new(root.join(file))?;
+            if replay.as_deref() == Some("group-2") {
+                use std::io::Write as _;
+                let (line, text) = if file == "OrderService.java" {
+                    (12, "return empty ? ZERO : amount;")
+                } else {
+                    (21, "assertEquals(ZERO, total);")
+                };
+                writeln!(marker, "{}{text}", "\n".repeat(line - 1))?;
+            }
+        }
+        if replay
+            .as_deref()
+            .is_some_and(|name| name.starts_with("mixed-"))
+        {
+            std::fs::File::create_new(root.join(".message-phase"))?;
         }
     }
     if replay.as_deref() == Some("layout-420-luma") {
@@ -5505,7 +5524,10 @@ fn run_native_runtime_preview(
         .is_some_and(|case| case.starts_with("wide-"))
     {
         1440.
-    } else if replay.as_deref() == Some("layout-960-light") {
+    } else if matches!(
+        replay.as_deref(),
+        Some("layout-960-light" | "mixed-960-light")
+    ) {
         1720.
     } else if gallery {
         1740.
@@ -5538,12 +5560,18 @@ fn run_native_runtime_preview(
     handle.update(cx, |multi, _, cx| multi.register_sidebar(sidebar, cx))?;
     cx.update(|cx| {
         use gpui::UpdateGlobal as _;
-        if replay.as_deref() == Some("layout-320-zoom") {
+        if matches!(
+            replay.as_deref(),
+            Some("layout-320-zoom" | "mixed-320-zoom")
+        ) {
             cx.set_reduce_motion(true);
         }
         settings::SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |content| {
-                if replay.as_deref() == Some("layout-320-zoom") {
+                if matches!(
+                    replay.as_deref(),
+                    Some("layout-320-zoom" | "mixed-320-zoom")
+                ) {
                     content.theme.ui_font_size = Some(19.0.into());
                     content.theme.agent_ui_font_size = Some(19.0.into());
                     content.reduce_motion = Some(settings::ReduceMotionMode::On);
@@ -6293,7 +6321,7 @@ fn run_native_runtime_preview(
     capture("question", cx)?;
     cx.simulate_click(
         handle.into(),
-        point(px(490.), px(465.)),
+        point(px(490.), px(503.)),
         Modifiers::default(),
     );
     cx.simulate_input(handle.into(), "compatibility");

@@ -20,12 +20,15 @@ use agent::{
 };
 use agent_skills::MAX_SKILL_DESCRIPTION_LEN;
 mod activity;
+mod approval;
 mod checks;
 mod enhancer;
 mod predictions;
 mod session_controls;
+mod timeline_tools;
 mod token_usage;
 mod tool_summary;
+mod transcript;
 use editor::actions::OpenExcerpts;
 use sandbox::{SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 use session_controls::SessionDetails;
@@ -102,6 +105,7 @@ pub(super) struct ThreadRecovery {
     pub work_dirs: Option<PathList>,
     pub title: Option<SharedString>,
     pub submissions: Vec<SavedSubmission>,
+    pub public_replies: Vec<SharedString>,
     pub draft: Vec<acp_v2::ContentBlock>,
     queued: Vec<QueuedMessageRecovery>,
 }
@@ -631,7 +635,7 @@ mod numbered_code_block_tests {
 ///
 /// Default (no entry in the map) means the last dropdown choice is selected,
 /// which is typically "Only this time".
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum PermissionSelection {
     /// A specific choice from the dropdown (e.g., "Always for terminal", "Only this time").
     /// The index corresponds to the position in the `choices` list from `PermissionOptions`.
@@ -723,15 +727,14 @@ pub struct ThreadView {
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_network_details: HashSet<acp_v2::ToolCallId>,
-    /// Sandbox escalation prompts whose "surprising Unicode" warning the user
-    /// has explicitly acknowledged. Until a prompt's tool call is in this set,
-    /// its allow buttons stay disabled. See [`Self::sandbox_confusable_findings`].
-    acknowledged_confusable_warnings: HashSet<acp_v2::ToolCallId>,
+    confirming_permission: Option<PermissionRequestId>,
     pub subagent_scroll_handles: RefCell<HashMap<acp_v2::SessionId, ScrollHandle>>,
     pub edits_expanded: bool,
     agent_workspace_edits_expanded: bool,
     pub(super) workspace_placeholder: Option<&'static str>,
     pub plan_expanded: bool,
+    expanded_input: HashSet<gpui::EntityId>,
+    response_selection: Option<(usize, acp_thread::MessageContentVersion)>,
     pub queue_expanded: bool,
     pub editor_expanded: bool,
     pub should_be_following: bool,
@@ -744,6 +747,7 @@ pub struct ThreadView {
     pub new_server_version_available: Option<SharedString>,
     pub resumed_without_history: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
+    submitted_choices: HashMap<ElicitationEntryId, Vec<SharedString>>,
     pub _cancel_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     _draft_resolve_task: Option<Task<()>>,
@@ -956,6 +960,29 @@ impl ThreadView {
             project_id: thread.project().entity_id(),
             work_dirs: thread.work_dirs().cloned(),
             title: thread.title(),
+            // Retain inert text, not the old thread, pending actions, or live media loaders.
+            public_replies: thread
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    AgentThreadEntry::AssistantMessage(message)
+                        if !message.is_subagent_output && !message.indented =>
+                    {
+                        Some(&message.chunks)
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|chunk| match chunk {
+                    AssistantMessageChunk::Message { block, .. } => Some(block),
+                    _ => None,
+                })
+                .flat_map(|message| message.blocks())
+                .filter_map(|block| {
+                    let text = block.markdown()?.read(cx).source();
+                    (!text.trim().is_empty()).then(|| text.clone())
+                })
+                .collect(),
             submissions: thread
                 .recoverable_submissions()
                 .chain(self.native_unconfirmed(thread))
@@ -1330,7 +1357,8 @@ impl ThreadView {
         }));
 
         let current_submission = thread.read(cx).latest_submission_id();
-        let images = images::ImageCache::new(thread.read(cx).entries().len());
+        let mut images = images::ImageCache::new(thread.read(cx).entries().len());
+        images.thread = Some(thread.downgrade());
         // Submissions that were already in flight when this view was built have had
         // time to settle, so they are shown without a reveal delay.
         let revealed_unsettled_submissions = thread
@@ -1385,12 +1413,14 @@ impl ThreadView {
             expanded_tool_call_raw_inputs: HashSet::default(),
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
-            acknowledged_confusable_warnings: HashSet::default(),
+            confirming_permission: None,
             subagent_scroll_handles: RefCell::new(HashMap::default()),
             edits_expanded: false,
             agent_workspace_edits_expanded: true,
             workspace_placeholder: None,
             plan_expanded: false,
+            expanded_input: HashSet::default(),
+            response_selection: None,
             queue_expanded: true,
             editor_expanded: false,
             should_be_following: false,
@@ -1402,6 +1432,7 @@ impl ThreadView {
             pending_draft_reads: Rc::new(()),
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
+            submitted_choices: HashMap::default(),
             _cancel_task: None,
             _save_task: None,
             _draft_resolve_task: None,
@@ -3084,7 +3115,7 @@ impl ThreadView {
             parent_session_id = parent_session_id,
             kind = error_kind,
             acp_error_code = acp_error_code,
-            message = message,
+            message = super::diagnostic_reason(&message),
         );
     }
 
@@ -3924,91 +3955,23 @@ impl ThreadView {
                         cx,
                     );
                 }
-            })
-        };
+            });
+            self.list_state.remeasure_items(index..index + 1);
+        }
         self.message_editor.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
-    pub fn authorize_permission_request(
-        &mut self,
-        session_id: acp_v2::SessionId,
-        request_id: PermissionRequestId,
-        outcome: SelectedPermissionOutcome,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.conversation.update(cx, |conversation, cx| {
-            conversation.authorize_permission_request(session_id, request_id, outcome, cx);
-        });
-        if self.should_be_following {
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.follow(CollaboratorId::Agent, window, cx);
-                })
-                .ok();
-        }
-        cx.notify();
-    }
-
     pub fn allow_always(&mut self, _: &AllowAlways, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_allow_blocked_by_confusables(cx) {
-            return;
-        }
         self.authorize_pending_tool_call(acp_v2::PermissionOptionKind::AllowAlways, window, cx);
     }
 
     pub fn allow_once(&mut self, _: &AllowOnce, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_allow_blocked_by_confusables(cx) {
-            return;
-        }
         self.authorize_pending_with_granularity(true, window, cx);
-    }
-
-    /// Whether the currently pending permission prompt is blocked by an
-    /// unacknowledged surprising-Unicode warning, so the keyboard allow
-    /// shortcuts must be ignored (mirroring the disabled allow buttons).
-    fn pending_allow_blocked_by_confusables(&self, cx: &Context<Self>) -> bool {
-        let session_id = self.thread.read(cx).session_id().clone();
-        let Some((_, tool_call_id, _)) = self
-            .conversation
-            .read(cx)
-            .pending_tool_call(&session_id, cx)
-        else {
-            return false;
-        };
-        self.thread.read(cx).entries().iter().any(|entry| {
-            matches!(
-                entry,
-                AgentThreadEntry::ToolCall(call)
-                    if call.id == tool_call_id && self.sandbox_confusables_block_allow(call, cx)
-            )
-        })
     }
 
     pub fn reject_once(&mut self, _: &RejectOnce, window: &mut Window, cx: &mut Context<Self>) {
         self.authorize_pending_with_granularity(false, window, cx);
-    }
-
-    pub fn authorize_pending_tool_call(
-        &mut self,
-        kind: acp_v2::PermissionOptionKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<()> {
-        let session_id = self.thread.read(cx).session_id().clone();
-        self.conversation.update(cx, |conversation, cx| {
-            conversation.authorize_pending_tool_call(&session_id, kind, cx)
-        })?;
-        if self.should_be_following {
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.follow(CollaboratorId::Agent, window, cx);
-                })
-                .ok();
-        }
-        cx.notify();
-        Some(())
     }
 
     fn has_pending_request_elicitation(&self, cx: &App) -> bool {
@@ -4101,6 +4064,7 @@ impl ThreadView {
             .thread
             .read(cx)
             .elicitation(&elicitation_id)
+            .filter(|(_, item)| super::elicitation::can_submit(item))
             .map(|(_, elicitation)| elicitation.request.mode.clone());
 
         let Some(mode) = mode else {
@@ -4176,7 +4140,7 @@ impl ThreadView {
     fn decline_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.respond_to_elicitation(
@@ -4184,12 +4148,13 @@ impl ThreadView {
             acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Decline),
             cx,
         );
+        self.message_editor.focus_handle(cx).focus(window, cx);
     }
 
     fn cancel_elicitation(
         &mut self,
         elicitation_id: ElicitationEntryId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.respond_to_elicitation(
@@ -4197,6 +4162,7 @@ impl ThreadView {
             acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Cancel),
             cx,
         );
+        self.message_editor.focus_handle(cx).focus(window, cx);
     }
 
     fn dismiss_url_elicitation(
@@ -4220,9 +4186,40 @@ impl ThreadView {
     ) {
         let session_id = self.session_id.clone();
         self.elicitation_form_states.remove(&elicitation_id);
+        let thread = self.thread.read(cx);
+        if self.conversation.read(cx).thread(&session_id) != Some(&self.thread) {
+            return;
+        }
+        let Some((_, item)) = thread.elicitation(&elicitation_id) else {
+            return;
+        };
+        if !matches!(item.status, ElicitationStatus::Pending { .. }) {
+            return;
+        }
+        let labels = if agent_servers::NativeProvider::from_id(&thread.connection().agent_id())
+            .is_some()
+            && super::elicitation::is_native_form(item)
+            && let acp_v2::ElicitationMode::Form(mode) = &item.request.mode
+            && let acp_v2::ElicitationAction::Accept(accepted) = &response.action
+            && let Some(content) = &accepted.content
+            && !super::elicitation::requires_sign_in(item)
+        {
+            super::elicitation::answer_summary(&mode.requested_schema, content)
+        } else {
+            Vec::new()
+        };
         self.conversation.update(cx, |conversation, cx| {
-            conversation.respond_to_elicitation(session_id, elicitation_id, response, cx);
+            conversation.respond_to_elicitation(session_id, elicitation_id.clone(), response, cx);
         });
+        if !labels.is_empty()
+            && self
+                .thread
+                .read(cx)
+                .elicitation(&elicitation_id)
+                .is_some_and(|(_, item)| matches!(item.status, ElicitationStatus::Accepted))
+        {
+            self.submitted_choices.insert(elicitation_id, labels);
+        }
         cx.notify();
     }
 
@@ -4278,7 +4275,9 @@ impl ThreadView {
                 .read(cx)
                 .permission_request_for_tool(&acp_v2::ToolCallId::new(tool_call_id))?
         };
-        request.legacy_options()?;
+        if request.legacy_tool_call_id()?.0.as_ref() != tool_call_id {
+            return None;
+        }
         Some((session_id, request.id))
     }
 
@@ -4337,28 +4336,6 @@ impl ThreadView {
             .read(cx)
             .pending_permission_request(&session_id, cx)?;
         self.authorize_with_granularity(returned_session_id, request.id, is_allow, window, cx)
-    }
-
-    fn authorize_with_granularity(
-        &mut self,
-        session_id: acp_v2::SessionId,
-        request_id: PermissionRequestId,
-        is_allow: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<()> {
-        self.conversation.update(cx, |conversation, cx| {
-            conversation.authorize_with_granularity(session_id, request_id, is_allow, cx)
-        })?;
-        if self.should_be_following {
-            self.workspace
-                .update(cx, |workspace, cx| {
-                    workspace.follow(CollaboratorId::Agent, window, cx);
-                })
-                .ok();
-        }
-        cx.notify();
-        Some(())
     }
 
     // edits
@@ -4901,10 +4878,13 @@ impl ThreadView {
         if &request.session_id != thread.session_id() {
             return None;
         }
-        let acp_v2::RequestPermissionSubject::ToolCall(subject) = request.subject.as_ref()? else {
-            return None;
-        };
-        thread.tool_call(&subject.tool_call.tool_call_id)
+        match &request.subject {
+            Some(acp_v2::RequestPermissionSubject::ToolCall(subject)) => {
+                thread.tool_call(&subject.tool_call.tool_call_id)
+            }
+            None => thread.tool_call(&approval::native_tool_id(thread, request)?),
+            _ => None,
+        }
     }
 
     fn render_generic_tool_permissions(
@@ -4969,7 +4949,8 @@ impl ThreadView {
                     continue;
                 };
                 if session_id == &self.session_id
-                    && Self::permission_tool_call(thread, request).is_some()
+                    && (Self::permission_tool_call(thread, request).is_some()
+                        || approval::native_anchor(thread, request).is_some())
                 {
                     continue;
                 }
@@ -4977,7 +4958,8 @@ impl ThreadView {
                     None
                 } else {
                     Some(format!(
-                        "Subagent: {} ({session_id})",
+                        "{} · {} ({session_id})",
+                        ui::t("Subagent"),
                         subagent_label(thread)
                     ))
                 };
@@ -5013,7 +4995,21 @@ impl ThreadView {
         source: Option<String>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let runtime = agent_servers::NativeProvider::from_id(&self.agent_id).is_some();
+        let runtime = agent_servers::NativeProvider::from_id(&self.agent_id).is_some()
+            || self
+                .conversation
+                .read(cx)
+                .thread(&session_id)
+                .is_some_and(|owner| {
+                    agent_servers::NativeProvider::from_id(&owner.read(cx).connection().agent_id())
+                        .is_some()
+                });
+        let source = source.or_else(|| runtime.then(|| self.agent_display_name.to_string()));
+        let pending = self
+            .conversation
+            .read(cx)
+            .permission_request(&session_id, request_id, cx)
+            .is_some();
         // The built-in fallback theme uses identical solid warning colors.
         let status = cx.theme().status();
         let warning_background = if runtime && status.warning_background == status.warning {
@@ -5063,6 +5059,7 @@ impl ThreadView {
         };
         v_flex()
             .id(format!("generic-permission-{request_id:?}"))
+            .tab_group()
             .debug_selector(|| format!("generic-permission-{request_id:?}"))
             .rounded_xl()
             .border_1()
@@ -5117,7 +5114,7 @@ impl ThreadView {
             .children(source.map(|source| {
                 div()
                     .debug_selector(|| format!("generic-permission-source-{session_id}"))
-                    .text_color(cx.theme().colors().text_muted)
+                    .text_color(crate::ui::tool_status_color(Color::Muted, cx).color(cx))
                     .child(source)
             }))
             .children(request.description.as_ref().map(|description| {
@@ -5133,7 +5130,13 @@ impl ThreadView {
                     detail
                         .debug_selector(|| "native-permission-literal".into())
                         .font_buffer(cx)
-                        .child(description.clone())
+                        .child(
+                            div()
+                                .id(format!("permission-resource-{request_id:?}"))
+                                .max_h(px(192.))
+                                .overflow_y_scroll()
+                                .child(description.clone()),
+                        )
                 } else {
                     detail
                         .debug_selector(|| format!("generic-permission-description-{description}"))
@@ -5153,10 +5156,12 @@ impl ThreadView {
                     .flex_wrap()
                     .children(request.options.iter().map(|option| {
                         let option_id = option.option_id.clone();
+                        let option_kind = option.kind.clone();
                         let (icon, style) = match option.kind {
-                            acp_v2::PermissionOptionKind::AllowOnce => {
-                                (IconName::Check, ButtonStyle::Tinted(ui::TintColor::Accent))
-                            }
+                            acp_v2::PermissionOptionKind::AllowOnce => (
+                                IconName::Check,
+                                ButtonStyle::OutlinedCustom(cx.theme().colors().border_focused),
+                            ),
                             acp_v2::PermissionOptionKind::AllowAlways => {
                                 (IconName::AgentShield, ButtonStyle::OutlinedGhost)
                             }
@@ -5185,18 +5190,28 @@ impl ThreadView {
                                 .tab_index(0isize)
                                 .full_width()
                                 .truncate(true)
+                                .disabled(
+                                    !pending
+                                        || (self.confirming_permission == Some(request_id)
+                                            && matches!(
+                                                option.kind,
+                                                acp_v2::PermissionOptionKind::AllowOnce
+                                                    | acp_v2::PermissionOptionKind::AllowAlways
+                                            )),
+                                )
                                 .tooltip(Tooltip::text(option.name.clone()))
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.conversation.update(cx, |conversation, cx| {
-                                            conversation.select_permission_option(
-                                                &session_id,
-                                                request_id,
+                                    move |this, _, window, cx| {
+                                        this.authorize_permission_request(
+                                            session_id.clone(),
+                                            request_id,
+                                            SelectedPermissionOutcome::new(
                                                 option_id.clone(),
-                                                cx,
-                                            );
-                                        });
-                                        cx.notify();
+                                                option_kind.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
                                     },
                                 )),
                             )
@@ -5209,6 +5224,7 @@ impl ThreadView {
                                     format!("generic-permission-cancel-{request_id:?}"),
                                     ui::t("Cancel"),
                                 )
+                                .disabled(!pending)
                                 .size(ButtonSize::Medium)
                                 .tab_index(0isize)
                                 .label_size(LabelSize::Small)
@@ -5279,6 +5295,7 @@ impl ThreadView {
                             h_flex()
                                 .cursor_pointer()
                                 .id(format!("subagent-permission-{}", entry_ix))
+                                .tab_index(0isize)
                                 .group(&group)
                                 .p_1()
                                 .pl_2()
@@ -5336,50 +5353,51 @@ impl ThreadView {
         let active_session_id = self.thread.read(cx).session_id().clone();
         let conversation = self.conversation.read(cx);
         let thread = self.thread.read(cx);
-        let request =
-            conversation.pending_permission_request_for_session(&active_session_id, cx)?;
-        let (entry_ix, tool_call) = if let Some(request) = request.generic_request() {
-            Self::permission_tool_call(thread, request)?
-        } else {
-            if self.is_subagent() {
-                return None;
-            }
-            let tool_call_id =
-                conversation.pending_tool_call_for_session(&active_session_id, cx)?;
-            thread.tool_call(&tool_call_id)?
-        };
-        let pending_count = conversation
+        let mut targets = conversation
             .permission_requests
             .get(&active_session_id)?
             .iter()
-            .filter_map(|id| thread.permission_request(*id))
-            .filter(|request| {
-                request.legacy_tool_call_id().is_some()
-                    || request.generic_request().is_some_and(|request| {
-                        Self::permission_tool_call(thread, request).is_some()
-                    })
+            .filter_map(|id| {
+                let request = thread.permission_request(*id)?;
+                if let Some(request) = request.generic_request() {
+                    Self::permission_tool_call(thread, request)
+                        .map(|(index, call)| (index, Some(call)))
+                        .or_else(|| Some((approval::native_anchor(thread, request)?, None)))
+                } else if !self.is_subagent() {
+                    let (index, call) = thread.tool_call(request.legacy_tool_call_id()?)?;
+                    Some((index, Some(call)))
+                } else {
+                    None
+                }
+            });
+        let pending_count = targets.clone().count();
+        let (entry_ix, tool_call, scroll_icon) = targets.find_map(|(index, call)| {
+            let icon = if self.list_state.item_is_above_viewport(index)? {
+                IconName::ArrowUp
+            } else if self.list_state.item_is_below_viewport(index)? {
+                IconName::ArrowDown
+            } else {
+                return None;
+            };
+            Some((index, call, icon))
+        })?;
+        let card = tool_call
+            .filter(|_| {
+                agent_servers::NativeProvider::from_id(&self.agent_id).is_none()
+                    && agent_servers::NativeProvider::from_id(&thread.connection().agent_id())
+                        .is_none()
             })
-            .count();
-
-        let scroll_icon = if self.list_state.item_is_above_viewport(entry_ix)? {
-            IconName::ArrowUp
-        } else if self.list_state.item_is_below_viewport(entry_ix)? {
-            IconName::ArrowDown
-        } else {
-            return None;
-        };
-
-        let focus_handle = self.focus_handle(cx);
-
-        let card = self.render_any_tool_call(
-            &active_session_id,
-            entry_ix,
-            tool_call,
-            &focus_handle,
-            ToolCallLayout::Floating,
-            window,
-            cx,
-        );
+            .map(|tool_call| {
+                self.render_any_tool_call(
+                    &active_session_id,
+                    entry_ix,
+                    tool_call,
+                    &self.focus_handle(cx),
+                    ToolCallLayout::Floating,
+                    window,
+                    cx,
+                )
+            });
 
         let label: SharedString = if pending_count > 1 {
             format!("{} ({pending_count})", ui::t("Awaiting Confirmation")).into()
@@ -5406,23 +5424,34 @@ impl ThreadView {
                     .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
             )
             .child(
-                Button::new("main-agent-permission-scroll-to", ui::t("Scroll"))
-                    .label_size(LabelSize::Small)
-                    .end_icon(
-                        Icon::new(scroll_icon)
-                            .size(IconSize::XSmall)
-                            .color(Color::Default),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.list_state.scroll_to(ListOffset {
-                            item_ix: entry_ix,
-                            offset_in_item: px(0.0),
-                        });
-                        cx.notify();
-                    })),
+                div()
+                    .debug_selector(|| "approval-jump-button".into())
+                    .child(
+                        Button::new("main-agent-permission-scroll-to", ui::t("Scroll"))
+                            .tab_index(0isize)
+                            .label_size(LabelSize::Small)
+                            .end_icon(
+                                Icon::new(scroll_icon)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Default),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.list_state.scroll_to(ListOffset {
+                                    item_ix: entry_ix,
+                                    offset_in_item: px(0.0),
+                                });
+                                cx.notify();
+                            })),
+                    ),
             );
 
-        Some(v_flex().child(header).child(card).into_any())
+        Some(
+            v_flex()
+                .debug_selector(|| "pending-approval-jump".into())
+                .child(header)
+                .children(card)
+                .into_any(),
+        )
     }
 
     fn render_message_queue_summary(
@@ -5519,13 +5548,13 @@ impl ThreadView {
                     .child(
                         Label::new(ui::t("Plan"))
                             .size(LabelSize::Small)
-                            .color(Color::Muted),
+                            .color(crate::ui::tool_status_color(Color::Muted, cx)),
                     )
                     .when_some(heading, |this, heading| {
                         this.child(
                             Label::new(heading.to_owned())
                                 .size(LabelSize::Small)
-                                .color(Color::Muted)
+                                .color(crate::ui::tool_status_color(Color::Muted, cx))
                                 .truncate(),
                         )
                     })
@@ -5542,8 +5571,23 @@ impl ThreadView {
             .when(plan_expanded, |this| {
                 this.border_b_1().border_color(cx.theme().colors().border)
             })
+            .tab_index(0isize)
+            .aria_expanded(plan_expanded)
+            .aria_label(ui::t("Plan"))
             .child(Disclosure::new("plan_disclosure", plan_expanded))
-            .child(title.flex_1())
+            .child(title.flex_1().min_w_0())
+            .child(
+                IconButton::new("copy-agent-plan", IconName::Copy)
+                    .aria_label(ui::t("Copy plan"))
+                    .tab_index(0isize)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text(ui::t("Copy plan")))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.copy_plan(cx);
+                        cx.stop_propagation();
+                    })),
+            )
             .when_some(plan_path, |this, path| {
                 this.child(
                     IconButton::new("open-plan-file", IconName::ArrowUpRight)
@@ -5618,12 +5662,12 @@ impl ThreadView {
                 .child(
                     Label::new(ui::t("Current:"))
                         .size(LabelSize::Small)
-                        .color(Color::Muted),
+                        .color(crate::ui::tool_status_color(Color::Muted, cx)),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(cx.theme().colors().text_muted)
+                        .text_color(crate::ui::tool_status_color(Color::Muted, cx).color(cx))
                         .line_clamp(1)
                         .child(MarkdownElement::new(
                             entry.content.clone(),
@@ -5650,7 +5694,7 @@ impl ThreadView {
                                         plan.entries().len()
                                     ))
                                     .size(LabelSize::Small)
-                                    .color(Color::Muted),
+                                    .color(crate::ui::tool_status_color(Color::Muted, cx)),
                                 ),
                             ),
                     )
@@ -5666,12 +5710,12 @@ impl ThreadView {
                 .child(
                     Label::new(ui::t("Plan"))
                         .size(LabelSize::Small)
-                        .color(Color::Muted),
+                        .color(crate::ui::tool_status_color(Color::Muted, cx)),
                 )
                 .child(
                     Label::new(status_label)
                         .size(LabelSize::Small)
-                        .color(Color::Muted)
+                        .color(crate::ui::tool_status_color(Color::Muted, cx))
                         .mr_1(),
                 )
         }
@@ -5690,9 +5734,10 @@ impl ThreadView {
                 .py_1()
                 .bg(cx.theme().colors().editor_background)
                 .text_xs()
-                .child(MarkdownElement::new(
+                .child(self.render_markdown(
                     markdown.clone(),
                     MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                    None,
                 ))
                 .into_any_element(),
         }
@@ -8128,7 +8173,9 @@ impl ThreadView {
                         window,
                         cx,
                     );
-                    centered_container(rendered.into_any_element()).into_any_element()
+                    let rendered =
+                        this.with_pending_approvals(index, rendered.into_any_element(), cx);
+                    centered_container(rendered).into_any_element()
                 } else if this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                         || this.has_pending_request_elicitation(cx);
@@ -8198,6 +8245,18 @@ impl ThreadView {
                         .as_deref()
                         .and_then(|text| MessageEditor::transcript_text_width(text, window, cx)),
                 };
+                // The child transcript also contains synthetic instructions. Its
+                // parent can request navigation to an exact, uncollapsed entry.
+                let long = !self.is_subagent() && !editing && !attachments_only && message.content.source_blocks().iter().any(|block| {
+                    matches!(block,acp_v2::ContentBlock::Text(text) if text.text.lines().take(9).count()>8 || text.text.chars().take(361).count()>360)
+                });
+                let input_id = editor.entity_id();
+                let expanded = self.expanded_input.contains(&input_id);
+                let folded_height = (theme_settings::ThemeSettings::get_global(cx)
+                    .agent_buffer_font_size(cx)
+                    * 1.48)
+                    .round()
+                    * 7.;
                 let bubble = div()
                     .debug_selector(move || format!("user-message-bubble-{entry_ix}"))
                     .w_full()
@@ -8215,16 +8274,24 @@ impl ThreadView {
                     .when(editing, |bubble| {
                         bubble.border_1().border_color(colors.border)
                     })
-                    .child(editor.clone());
+                    .child(
+                        div()
+                            .w_full()
+                            .when(long && !expanded, |clip| {
+                                clip.max_h(folded_height).overflow_hidden()
+                            })
+                            .child(editor.clone()),
+                    );
                 // Keep the editor mounted so an attachment-only message can still be edited.
                 let bubble = if attachments_only {
                     div().h_0().w_full().overflow_hidden().child(editor.clone())
                 } else {
                     bubble
                 };
-                let actions = h_flex().h_7().gap_1().pr_1();
+                let actions = h_flex().h_7().gap_0p5().pr_1();
                 let actions = if editing {
                     actions
+                        .id(("editing-controls", entry_ix))
                         .child(
                             IconButton::new("cancel", IconName::Close)
                                 .tooltip(Tooltip::text(ui::t("Cancel")))
@@ -8277,13 +8344,23 @@ impl ThreadView {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                             }
                         });
-                    actions
-                        .when(!focused, |actions| {
-                            actions.opacity(0.).group_hover("user-message", |style| style.opacity(1.))
+                    actions.id(("message-controls",entry_ix))
+                        .when(!focused && !long, |actions| {
+                            actions.opacity(0.).group_hover("user-message", |style| style.opacity(1.)).in_focus(|style|style.opacity(1.))
                         })
                         .when_some(entry.sent_at(), |actions, sent_at| {
                             actions.child(Self::message_time(entry_ix, sent_at).mr_1())
                         })
+                        .when(long,|actions| {
+                            let label = if expanded {ui::t("Collapse")}else{ui::t("Expand")};
+                            actions.child(div().debug_selector(move ||format!("toggle-input-{entry_ix}")).child(Button::new(("expand-input",entry_ix),label).label_size(LabelSize::Small).tab_index(0isize).aria_expanded(expanded)
+                                .on_click(cx.listener(move |this,_,_,cx|{
+                                    if !this.expanded_input.remove(&input_id){this.expanded_input.insert(input_id);}
+                                    this.list_state.remeasure_items(entry_ix..entry_ix+1);
+                                    cx.notify();
+                                }))))
+                        })
+                        .child(self.transcript_actions(entry_ix,true,cx))
                         .child(div().debug_selector(move || format!("copy-user-message-{entry_ix}")).child(copy))
                         .when(editable, |actions| {
                             let focus = editor.focus_handle(cx);
@@ -8340,6 +8417,7 @@ impl ThreadView {
                 is_subagent_output: _,
             }) => {
                 let mut is_blank = true;
+                let phases = self.response_phases(chunks, cx);
 
                 let message_body = v_flex()
                     .w_full()
@@ -8350,8 +8428,27 @@ impl ThreadView {
                                 let this_is_blank = !block.visible_content(cx);
                                 is_blank = is_blank && this_is_blank;
                                 (!this_is_blank).then(|| {
-                                    div()
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
                                         .id(("assistant-message-chunk", chunk_ix))
+                                        .when_some(
+                                            phases
+                                                .get(chunk_ix)
+                                                .copied()
+                                                .flatten()
+                                                .filter(|_| chunk_ix > 0),
+                                            |chunk, label| {
+                                                chunk.child(div().mb_1p5().child(
+                                                    Label::new(label).size(LabelSize::Small).color(
+                                                        crate::ui::tool_status_color(
+                                                            Color::Muted,
+                                                            cx,
+                                                        ),
+                                                    ),
+                                                ))
+                                            },
+                                        )
                                         .child(self.render_message_content(
                                             entry_ix, chunk_ix, block, window, cx,
                                         ))
@@ -8382,6 +8479,12 @@ impl ThreadView {
                         .py_1p5()
                         .w_full()
                         .text_ui(cx)
+                        .when(
+                            self.response_selection
+                                .is_some_and(|(start, _)| start == entry_ix),
+                            |row| row.bg(cx.theme().colors().element_selected),
+                        )
+                        .children(self.speaker(entry_ix, phases.first().copied().flatten(), cx))
                         .child(message_body)
                         .when_some(
                             self.entry_view_state
@@ -8656,12 +8759,65 @@ impl ThreadView {
         _window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let mut handlers = self.elicitation_card_handlers(cx);
+        if super::elicitation::requires_sign_in(elicitation)
+            && self
+                .thread
+                .read(cx)
+                .connection()
+                .auth_methods()
+                .iter()
+                .any(acp_thread::auth_methods::is_supported)
+        {
+            let view = cx.weak_entity();
+            handlers = handlers.with_sign_in(move |id, window, cx| {
+                view.update(cx, |view, cx| {
+                    if !view
+                        .thread
+                        .read(cx)
+                        .elicitation(&id)
+                        .is_some_and(|(_, item)| {
+                            matches!(item.status, ElicitationStatus::Pending { .. })
+                                && super::elicitation::requires_sign_in(item)
+                        })
+                    {
+                        return;
+                    }
+                    let connection = view.thread.read(cx).connection().clone();
+                    let server_view = view.server_view.clone();
+                    view.cancel_elicitation(id, window, cx);
+                    window.defer(cx, move |window, cx| {
+                        if server_view
+                            .upgrade()
+                            .and_then(|view| view.read(cx).request_elicitation_connection())
+                            .is_some_and(|current| Rc::ptr_eq(&current, &connection))
+                        {
+                            ConversationView::handle_auth_required(
+                                server_view,
+                                AuthRequired::new(),
+                                connection,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .log_err();
+            });
+        }
         ElicitationCard::new(
             entry_ix,
             elicitation,
             self.agent_display_name.clone(),
             self.elicitation_form_states.get(&elicitation.id),
-            self.elicitation_card_handlers(cx),
+            handlers,
+        )
+        .with_choices(
+            self.submitted_choices
+                .get(&elicitation.id)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
         )
         .render(cx)
     }
@@ -8707,7 +8863,20 @@ impl ThreadView {
                     .log_err();
                 }
             },
-            move |_elicitation_id, url, _window, cx| cx.open_url(&url),
+            {
+                let view = view.clone();
+                move |id, url, _window, cx| {
+                    if view.upgrade().is_some_and(|view| {
+                        view.read(cx)
+                            .thread
+                            .read(cx)
+                            .elicitation(&id)
+                            .is_some_and(|(_, item)| super::elicitation::can_open_url(item, &url))
+                    }) {
+                        cx.open_url(&url);
+                    }
+                }
+            },
             {
                 let view = view.clone();
                 move |elicitation_id, field_name, value, cx| {
@@ -9025,8 +9194,13 @@ impl ThreadView {
             .mb_1p5()
             .px_4()
             .gap_1()
+            .id(("response-controls", entry_ix))
             .opacity(0.)
             .group_hover("agent-reply", |style| style.opacity(1.))
+            .in_focus(|style| style.opacity(1.))
+            .when_some(response_index, |row, index| {
+                row.child(self.transcript_actions(index, false, cx))
+            })
             .when_some(copy_response_button, |this, button| {
                 this.child(
                     div()
@@ -9487,7 +9661,8 @@ impl ThreadView {
     }
 
     fn render_generating(&self, confirmation: bool, cx: &App) -> impl IntoElement {
-        let show_stats = AgentSettings::get_global(cx).show_turn_stats;
+        let show_stats = AgentSettings::get_global(cx).show_turn_stats
+            || self.turn_fields.turn_started_at.is_some();
         let elapsed_label = show_stats
             .then(|| {
                 self.turn_fields.turn_started_at.and_then(|started_at| {
@@ -9550,7 +9725,7 @@ impl ThreadView {
                             ui::t("Generating")
                         })
                         .size(LabelSize::Small)
-                        .color(Color::Muted),
+                        .color(crate::ui::tool_status_color(Color::Muted, cx)),
                     )
                 }
             })
@@ -9740,8 +9915,26 @@ impl ThreadView {
         let (thought, reply_index) = match self.thread.read(cx).entries().get(entry_ix) {
             Some(AgentThreadEntry::AssistantMessage(message)) => match message.chunks.get(chunk_ix)
             {
-                Some(AssistantMessageChunk::Message { .. }) if !message.is_subagent_output => {
-                    (false, Some(entry_ix))
+                Some(AssistantMessageChunk::Message { identity, .. })
+                    if !message.is_subagent_output =>
+                {
+                    let live = if let Some(tools) =
+                        agent_servers::SessionTools::for_thread(&self.thread, cx)
+                    {
+                        let key = match identity {
+                            acp_thread::MessageIdentity::Legacy(Some(id)) => Some(id.0.as_ref()),
+                            acp_thread::MessageIdentity::Keyed(id) => Some(id.0.as_ref()),
+                            _ => None,
+                        };
+                        key.is_some_and(|key| {
+                            tools.facts.with(|facts| {
+                                facts.item_origin(key) == Some(agent_servers::session::Origin::Live)
+                            })
+                        })
+                    } else {
+                        self.thread.read(cx).latest_submission_id().is_some()
+                    };
+                    (false, live.then_some(entry_ix))
                 }
                 Some(AssistantMessageChunk::Thought { .. }) => (true, None),
                 _ => (false, None),
@@ -9818,6 +10011,9 @@ impl ThreadView {
             .child(
                 h_flex()
                     .id(header_id)
+                    .tab_index(0isize)
+                    .aria_expanded(is_open)
+                    .aria_label(ui::t("Thinking summary"))
                     .group(&card_header_id)
                     .relative()
                     .cursor_pointer()
@@ -9843,7 +10039,7 @@ impl ThreadView {
                                     .child(if active {
                                         ui::t("Thinking")
                                     } else {
-                                        ui::t("Thoughts")
+                                        ui::t("Thinking summary")
                                     }),
                             ),
                     )
@@ -9982,6 +10178,14 @@ impl ThreadView {
                             })
                             .separator()
                         })
+                        .when_some(selected_text.clone(), |menu, text| {
+                            let entity = entity.clone();
+                            menu.entry(ui::t("Quote in draft"), None, move |window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.quote_into_draft(text.as_ref(), window, cx)
+                                });
+                            })
+                        })
                         .when_some(selected_text, |menu, selected_text| {
                             menu.entry(
                                 ui::t("Copy"),
@@ -10005,6 +10209,10 @@ impl ThreadView {
                             )
                         })
                         .item(copy_this_agent_response)
+                        .map(|menu| {
+                            entity
+                                .update(cx, |view, cx| view.response_range_menu(menu, entry_ix, cx))
+                        })
                         .separator()
                         .item(scroll_item)
                         .item(open_thread_as_markdown)
@@ -10062,6 +10270,9 @@ impl ThreadView {
             .filter_map(|i| entries.get(i))
             .filter_map(|entry| {
                 if let AgentThreadEntry::AssistantMessage(message) = entry {
+                    if message.is_subagent_output {
+                        return None;
+                    }
                     let text = message
                         .chunks
                         .iter()
@@ -10977,9 +11188,36 @@ impl ThreadView {
 
         let generic_permissions =
             self.render_generic_tool_permissions(active_session_id, tool_call, cx);
+        // A native file approval already carries the exact proposed patch.
+        // Rendering its preliminary output above the card duplicates the diff
+        // and can push the decision out of a narrow viewport.
+        if tool_call.kind() == &acp_v2::ToolKind::Edit
+            && agent_servers::NativeProvider::from_id(&self.thread.read(cx).connection().agent_id())
+                .is_some()
+            && generic_permissions.is_some()
+        {
+            return v_flex()
+                .min_w_0()
+                .mx_3()
+                .my_1()
+                .children(generic_permissions);
+        }
         let needs_confirmation =
             matches!(tool_call.status(), ToolCallStatus::WaitingForConfirmation)
                 || generic_permissions.is_some();
+        if !needs_confirmation
+            && let Some(row) = self.render_timeline_tool(
+                active_session_id,
+                entry_ix,
+                tool_call,
+                focus_handle,
+                layout,
+                window,
+                cx,
+            )
+        {
+            return row;
+        }
         let is_terminal_tool = matches!(tool_call.kind(), acp_v2::ToolKind::Execute);
 
         let is_edit = matches!(tool_call.kind(), acp_v2::ToolKind::Edit)
@@ -11659,6 +11897,7 @@ impl ThreadView {
             .when(!confusable_findings.is_empty(), |this| {
                 this.child(self.render_sandbox_confusable_warning(
                     tool_call_id,
+                    details,
                     &confusable_findings,
                     window,
                     cx,
@@ -11725,37 +11964,30 @@ impl ThreadView {
             .warn_confusable_unicode
     }
 
-    /// Whether this tool call's sandbox escalation shows surprising Unicode that
-    /// the user hasn't acknowledged yet. While true, the prompt's allow buttons
-    /// stay disabled so the user can't grant access to a lookalike target
-    /// without first ticking the acknowledgement checkbox.
-    fn sandbox_confusables_block_allow(&self, tool_call: &ToolCall, cx: &App) -> bool {
-        if !Self::confusable_warning_enabled(cx) {
-            return false;
-        }
-        let Some(details) = tool_call.sandbox_authorization_details.as_ref() else {
-            return false;
-        };
-        if self
-            .acknowledged_confusable_warnings
-            .contains(&tool_call.id)
-        {
-            return false;
-        }
-        !Self::sandbox_confusable_findings(details).is_empty()
-    }
-
     /// Red banner warning that a requested domain or path contains surprising
     /// Unicode characters, with a checkbox the user must tick to unlock the
     /// allow buttons. See [`Self::sandbox_confusables_block_allow`].
     fn render_sandbox_confusable_warning(
         &self,
         tool_call_id: &acp_v2::ToolCallId,
+        details: &SandboxAuthorizationDetails,
         findings: &[(String, Vec<unicode_confusables::SuspiciousChar>)],
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let acknowledged = self.acknowledged_confusable_warnings.contains(tool_call_id);
+        let request = self
+            .thread
+            .read(cx)
+            .permission_request_for_tool(tool_call_id)
+            .map(|request| request.id);
+        let owner = self.thread.entity_id();
+        let acknowledged = request.is_some_and(|id| {
+            self.conversation
+                .read(cx)
+                .acknowledged_confusable_warnings
+                .get(&id)
+                .is_some_and(|(thread, resource)| *thread == owner && resource == details)
+        });
         let line_height = window.line_height();
 
         v_flex()
@@ -11834,14 +12066,20 @@ impl ThreadView {
                 .label_size(LabelSize::Small)
                 .on_click(cx.listener({
                     let tool_call_id = tool_call_id.clone();
+                    let details = details.clone();
                     move |this, state: &ToggleState, _window, cx| {
-                        if *state == ToggleState::Selected {
-                            this.acknowledged_confusable_warnings
-                                .insert(tool_call_id.clone());
-                        } else {
-                            this.acknowledged_confusable_warnings.remove(&tool_call_id);
-                        }
-                        cx.notify();
+                        let Some(id) = request else { return };
+                        if !this.thread.read(cx).tool_call(&tool_call_id).is_some_and(|(_, tool)| {
+                            tool.authorization_id() == Some(id) && tool.sandbox_authorization_details.as_ref() == Some(&details)
+                        }) { return; }
+                        this.conversation.update(cx, |conversation, cx| {
+                            if *state == ToggleState::Selected {
+                                conversation.acknowledged_confusable_warnings.insert(id, (owner, details.clone()));
+                            } else {
+                                conversation.acknowledged_confusable_warnings.remove(&id);
+                            }
+                            cx.notify();
+                        });
                     }
                 })),
             )
@@ -12114,7 +12352,9 @@ impl ThreadView {
                         Button::new(("allow-btn", entry_ix), ui::t("Allow"))
                             .size(ButtonSize::Medium)
                             .tab_index(0isize)
-                            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                            .style(ButtonStyle::OutlinedCustom(
+                                cx.theme().colors().border_focused,
+                            ))
                             .disabled(allow_disabled)
                             .start_icon(
                                 Icon::new(IconName::Check)
@@ -12520,7 +12760,11 @@ impl ThreadView {
                         let this = this.start_icon(icon).disabled(disabled).when(
                             matches!(option.kind, acp_v2::PermissionOptionKind::AllowOnce)
                                 && !is_retry,
-                            |button| button.style(ButtonStyle::Tinted(ui::TintColor::Accent)),
+                            |button| {
+                                button.style(ButtonStyle::OutlinedCustom(
+                                    cx.theme().colors().border_focused,
+                                ))
+                            },
                         );
 
                         let Some(action) = action else {
@@ -12917,6 +13161,9 @@ impl ThreadView {
             .entries()
             .get(entry_ix)?
             .location(location_ix)?;
+        if self.open_native_tool_location(&tool_call_location, window, cx) {
+            return None;
+        }
 
         let project_path = self
             .project
@@ -13190,7 +13437,17 @@ impl ThreadView {
             }
         } else if let Some(resource_link) = content.resource_link() {
             self.render_resource_link(resource_link, cx)
-        } else if let Some((image, _)) = content.image() {
+        } else if let Some((image, dimensions)) = content.image() {
+            if let Some(reason) = images::preview_error(image, dimensions) {
+                return div()
+                    .debug_selector(|| "agent-image-error".into())
+                    .child(
+                        Label::new(reason)
+                            .size(LabelSize::Small)
+                            .color(Color::Warning),
+                    )
+                    .into_any_element();
+            }
             let location = tool_call.and_then(|tool_call| tool_call.locations.first().cloned());
             self.render_image_output(
                 entry_ix,
@@ -13459,11 +13716,6 @@ impl ThreadView {
         card_layout: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        if image.format() == gpui::ImageFormat::Svg {
-            return Label::new(ui::t("Invalid or unsupported image"))
-                .color(Color::Warning)
-                .into_any_element();
-        }
         let workspace = self.workspace.clone();
         v_flex()
             .gap_2()
@@ -13492,7 +13744,14 @@ impl ThreadView {
                 div()
                     .id(("image-output", context_ix))
                     .debug_selector(|| "agent-output-image".into())
-                    .map(|frame| expandable_image(frame, workspace, image.clone().into()))
+                    .map(|frame| {
+                        images::expandable_thread_image(
+                            frame,
+                            workspace,
+                            image.clone().into(),
+                            Some(self.thread.downgrade()),
+                        )
+                    })
                     .w_full()
                     .max_w_96()
                     .rounded_md()
@@ -14194,7 +14453,11 @@ impl ThreadView {
             .title(ui::t("Request Refused"))
             .icon(IconName::XCircle)
             .description(refusal_message.clone())
-            .actions_slot(self.create_copy_button(&refusal_message))
+            .actions_slot(super::diagnostic_copy_button(
+                &self.workspace,
+                ui::t("Request Refused"),
+                &refusal_message,
+            ))
             .dismiss_action(self.dismiss_error_button(cx))
     }
 
@@ -14212,7 +14475,11 @@ impl ThreadView {
                 h_flex()
                     .gap_0p5()
                     .child(self.authenticate_button(cx))
-                    .child(self.create_copy_button(error)),
+                    .child(super::diagnostic_copy_button(
+                        &self.workspace,
+                        ui::t("Authentication Required"),
+                        &error,
+                    )),
             )
             .dismiss_action(self.dismiss_error_button(cx))
     }
@@ -14261,7 +14528,11 @@ impl ThreadView {
                 h_flex()
                     .gap_0p5()
                     .child(action)
-                    .child(self.create_copy_button(message)),
+                    .child(super::diagnostic_copy_button(
+                        &self.workspace,
+                        ui::t("Free Usage Exceeded"),
+                        message,
+                    )),
             )
             .dismiss_action(self.dismiss_error_button(cx))
     }
@@ -14275,6 +14546,7 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) -> Callout {
         let can_resume = show_retry && self.thread.read(cx).can_retry(cx);
+        let show_copy = show_copy || show_retry;
         let show_actions = can_resume || show_copy;
 
         Callout::new()
@@ -14288,7 +14560,11 @@ impl ThreadView {
                         .gap_0p5()
                         .when(can_resume, |this| this.child(self.retry_button(cx)))
                         .when(show_copy, |this| {
-                            this.child(self.create_copy_button(message.clone()))
+                            this.child(super::diagnostic_copy_button(
+                                &self.workspace,
+                                title,
+                                &message,
+                            ))
                         }),
                 )
             })
@@ -14403,12 +14679,9 @@ impl ThreadView {
             .icon(IconName::XCircle)
             .title(ui::t("Context Too Large"))
             .description(MESSAGE)
-            .actions_slot(
-                h_flex()
-                    .gap_0p5()
-                    .child(self.new_thread_button(cx))
-                    .child(self.create_copy_button(MESSAGE)),
-            )
+            .actions_slot(h_flex().gap_0p5().child(self.new_thread_button(cx)).child(
+                super::diagnostic_copy_button(&self.workspace, ui::t("Context Too Large"), MESSAGE),
+            ))
             .dismiss_action(self.dismiss_error_button(cx))
     }
 
@@ -14563,7 +14836,11 @@ impl ThreadView {
                                 })),
                         )
                     })
-                    .child(self.create_copy_button(error.to_string())),
+                    .child(super::diagnostic_copy_button(
+                        &self.workspace,
+                        ui::t("An Error Happened"),
+                        &error,
+                    )),
             )
             .dismiss_action(self.dismiss_error_button(cx))
     }
@@ -14589,12 +14866,6 @@ impl ThreadView {
         .on_mermaid_zoom(move |_window, _cx| {
             list_state.pause_following_tail();
         })
-    }
-
-    fn create_copy_button(&self, message: impl Into<String>) -> impl IntoElement {
-        let message = message.into();
-
-        CopyButton::new("copy-error-message", message).tooltip_label(ui::t("Copy Error Message"))
     }
 
     fn dismiss_error_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -16122,7 +16393,12 @@ pub(crate) fn open_link(
                 }
             }
             MentionUri::Fetch { url } => {
-                cx.open_url(url.as_str());
+                if matches!(url.scheme(), "http" | "https")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                {
+                    cx.open_url(url.as_str());
+                }
             }
             MentionUri::Diagnostics { .. } => {}
             MentionUri::TerminalSelection { .. } => {}
@@ -16147,10 +16423,35 @@ pub(crate) fn open_link(
                     .detach_and_log_err(cx);
             }
         })
-    } else {
-        workspace.update(cx, |workspace, cx| {
-            workspace.open_url_or_file(&url, None, window, cx);
-        });
+    } else if let Ok(destination) = Url::parse(&url) {
+        match destination.scheme() {
+            "http" | "https"
+                if destination.username().is_empty() && destination.password().is_none() =>
+            {
+                cx.open_url(&url)
+            }
+            "mailto" | "tel" => cx.open_url(&url),
+            "javascript" | "data" | "vbscript" | "blob" | "file" => {}
+            _ => {
+                if destination.password().is_some() || !destination.username().is_empty() {
+                    return;
+                }
+                let decision = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    ui::t("Open link"),
+                    Some(&url),
+                    &[ui::t("Cancel"), ui::t("Open")],
+                    cx,
+                );
+                let workspace = workspace.downgrade();
+                cx.spawn(async move |cx| {
+                    if matches!(decision.await, Ok(1)) && workspace.upgrade().is_some() {
+                        cx.update(|cx| cx.open_url(&url));
+                    }
+                })
+                .detach();
+            }
+        }
     }
 }
 
@@ -16946,14 +17247,42 @@ mod tests {
             "com.example.viewer:",
             "com.example.viewer::",
         ] {
+            let previous = cx.opened_url();
             multi_workspace.update_in(cx, |_, window, cx| {
                 open_link(SharedString::from(url), &workspace.downgrade(), window, cx);
             });
             cx.run_until_parked();
+            if url.starts_with("custom:") || url.starts_with("com.example.") {
+                assert_eq!(
+                    cx.opened_url(),
+                    previous,
+                    "unexpected application activation: {url}"
+                );
+                cx.simulate_prompt_answer(ui::t("Open"));
+                cx.run_until_parked();
+            }
             assert_eq!(cx.opened_url().as_deref(), Some(url));
             workspace.read_with(cx, |workspace, cx| {
                 assert!(workspace.active_item(cx).is_none());
             });
+        }
+        for url in [
+            "https://user@example.invalid/report",
+            "javascript:alert(1)",
+            "data:text/plain,blocked",
+            "blob:https://example.com/id",
+        ] {
+            let previous = cx.opened_url();
+            multi_workspace.update_in(cx, |_, window, cx| {
+                open_link(url.into(), &workspace.downgrade(), window, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.opened_url(),
+                previous,
+                "unexpected application activation: {url}"
+            );
+            assert!(cx.pending_prompt().is_none());
         }
         project.read_with(cx, |project, cx| {
             assert_eq!(project.worktrees(cx).count(), 1);

@@ -176,8 +176,10 @@ impl ActivityHistory {
                 let mut first = offset;
                 for segment in turn.split(|entry| !can_group(entry, &awaiting_permission, cx)) {
                     let end = first + segment.len();
-                    let has_answer =
-                        complete && segment.last().is_some_and(|entry| is_answer(entry, cx));
+                    let homogeneous = segment.iter().filter_map(tool_family).all_equal();
+                    let has_answer = complete
+                        && homogeneous
+                        && segment.last().is_some_and(|entry| is_answer(entry, cx));
                     if has_answer {
                         if let Some(last_tool) = segment.iter().rposition(is_tool) {
                             self.add_group(
@@ -191,12 +193,14 @@ impl ActivityHistory {
                         }
                     } else {
                         let mut run_start = first;
-                        for run in segment.split(|entry| !is_tool(entry)) {
-                            // In a tool-only turn the last result is the user's
-                            // only outcome. Never put it behind a group.
+                        for run in
+                            segment.chunk_by(|left, right| tool_family(left) == tool_family(right))
+                        {
+                            // Preserve a tool-only turn's last visible result. A failed
+                            // or unrelated call on either side must stay outside this group.
                             let keep_last = run_start + run.len() == offset + turn.len();
                             let count = run.len().saturating_sub(usize::from(keep_last));
-                            if count >= BATCH_SIZE {
+                            if run.first().is_some_and(is_tool) && count >= BATCH_SIZE {
                                 self.add_group(
                                     &mut groups,
                                     run_start,
@@ -206,7 +210,7 @@ impl ActivityHistory {
                                     cx,
                                 );
                             }
-                            run_start += run.len() + 1;
+                            run_start += run.len();
                         }
                     }
                     first = end + 1;
@@ -273,6 +277,13 @@ impl ActivityHistory {
     }
 }
 
+fn tool_family(entry: &AgentThreadEntry) -> Option<&acp_v2::ToolKind> {
+    match entry {
+        AgentThreadEntry::ToolCall(tool) => Some(tool.kind()),
+        _ => None,
+    }
+}
+
 fn is_tool(entry: &AgentThreadEntry) -> bool {
     matches!(entry, AgentThreadEntry::ToolCall(_))
 }
@@ -300,11 +311,17 @@ fn can_group(
         }
         AgentThreadEntry::ToolCall(tool) => {
             tool.status() == ToolCallStatus::Completed
-                && !(tool.kind() == &acp_v2::ToolKind::Edit && tool.locations.len() > 1)
-                && !matches!(
+                && matches!(
                     tool.kind(),
-                    acp_v2::ToolKind::Delete | acp_v2::ToolKind::Move
+                    acp_v2::ToolKind::Read | acp_v2::ToolKind::Search
                 )
+                && !tool
+                    .content()
+                    .iter()
+                    .any(|content| content.image().is_some())
+                && tool.diffs().next().is_none()
+                && tool.sandbox_authorization_details.is_none()
+                && tool.sandbox_fallback_authorization_details.is_none()
                 && !awaiting_permission.contains(&tool.id)
                 && !tool.is_subagent()
                 && tool.sandbox_not_applied.is_none()
@@ -327,6 +344,27 @@ fn can_group(
     }
 }
 
+fn command_outcome(
+    status: agent_servers::session::ToolState,
+    exit: Option<i64>,
+) -> (String, Color) {
+    use agent_servers::session::ToolState;
+    let (text, color) = match status {
+        ToolState::Declined => (ui::t("Rejected"), Color::Warning),
+        ToolState::Cancelled => (ui::t("Interrupted"), Color::Warning),
+        ToolState::Failed => (ui::t("Failed"), Color::Error),
+        ToolState::Succeeded => (ui::t("Completed"), Color::Muted),
+        ToolState::Running => (ui::t("Running"), Color::Accent),
+    };
+    match exit {
+        Some(code) if code != 0 => (format!("{} {code}", ui::t("Exit code")), Color::Error),
+        Some(0) if status == ToolState::Succeeded => {
+            (format!("{} 0", ui::t("Exit code")), Color::Muted)
+        }
+        _ => (text.into(), color),
+    }
+}
+
 impl ThreadView {
     pub(super) fn sync_activity(&mut self, cx: &App) {
         self.activity.update(
@@ -345,17 +383,21 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> Option<Div> {
         use agent_servers::session::{ToolKind, ToolState};
-        // Most visible turns are text only. Avoid locking the native snapshot
-        // for every completed response on every streamed chunk.
-        let entries = self.thread.read(cx).entries().get(start..end)?;
-        if !entries.iter().any(|entry| matches!(entry, AgentThreadEntry::ToolCall(tool) if *tool.kind() == acp_v2::ToolKind::Edit)) {
+        let thread = self.thread.read(cx);
+        if !matches!(thread.entries().get(end),Some(AgentThreadEntry::AssistantMessage(message)) if !message.is_subagent_output && !message.indented)
+        {
+            return None;
+        }
+        let entries = thread.entries().get(start..end)?;
+        if !entries.iter().any(|entry| matches!(entry, AgentThreadEntry::ToolCall(tool) if matches!(*tool.kind(), acp_v2::ToolKind::Edit | acp_v2::ToolKind::Execute))) {
             return None;
         }
         let tools = agent_servers::SessionTools::for_thread(&self.thread, cx)?;
-        let (patch, count, result) = tools.facts.with(|facts| {
+        let (patches, count, commands) = tools.facts.with(|facts| {
             let mut changes = HashSet::default();
-            let mut patch = None;
-            let mut result = None;
+            let mut seen = HashSet::default();
+            let mut patches = Vec::new();
+            let mut commands = Vec::new();
             for (offset, entry) in entries.iter().enumerate() {
                 let AgentThreadEntry::ToolCall(call) = entry else {
                     continue;
@@ -363,29 +405,45 @@ impl ThreadView {
                 let Some(tool) = facts.tool(call.id.0.as_ref()) else {
                     continue;
                 };
+                if !seen.insert(&call.id) || tool.status == ToolState::Running {
+                    continue;
+                }
                 if tool.status == ToolState::Succeeded && !tool.changes.is_empty() {
                     for change in &tool.changes {
                         changes.insert(change.destination.as_ref().unwrap_or(&change.path));
                     }
-                    patch.get_or_insert((start + offset, call.id.clone()));
+                    patches.push((start + offset, call.id.clone()));
                 }
-                if tool.kind == ToolKind::Command
-                    && let Some(exit) = tool.exit_code
-                {
-                    result = Some((start + offset, call.id.clone(), exit, tool.title.clone()));
+                if tool.kind == ToolKind::Command {
+                    // Distinct attempts, even for an identical command, can have different results.
+                    commands.push((
+                        start + offset,
+                        call.id.clone(),
+                        command_outcome(tool.status, tool.exit_code),
+                        util::redact::redact_command(&tool.title),
+                    ));
                 }
             }
-            (patch, changes.len(), result)
+            (patches, changes.len(), commands)
         });
-        let (index, id) = patch?;
-        let reveal = |index: usize, id: acp_v2::ToolCallId| {
+        if patches.is_empty() && commands.is_empty() {
+            return None;
+        }
+        let reveal = |targets: Vec<(usize, acp_v2::ToolCallId)>| {
             cx.listener(move |this,_:&gpui::ClickEvent,_,cx| {
-                if !matches!(this.thread.read(cx).entries().get(index), Some(AgentThreadEntry::ToolCall(current)) if current.id == id) {
+                let Some((index,_)) = targets.first() else {return};
+                if targets.iter().any(|(index,id)|!matches!(this.thread.read(cx).entries().get(*index), Some(AgentThreadEntry::ToolCall(current)) if current.id == *id)) {
                     return;
                 }
-                this.activity.reveal(index);
-                this.entry_view_state.update(cx,|state,_|state.expand_tool_call(id.clone()));
-                this.scroll_to_entry(index,cx);
+                for (position,_) in &targets {
+                    this.activity.reveal(*position);
+                }
+                this.entry_view_state.update(cx,|state,_| {
+                    for (_,id) in &targets {
+                        state.expand_tool_call(id.clone());
+                    }
+                });
+                this.scroll_to_entry(*index,cx);
             })
         };
         let label = if count == 1 {
@@ -393,39 +451,68 @@ impl ThreadView {
         } else {
             ui::t("Review {count} files").replace("{count}", &count.to_string())
         };
+        let has_commands = !commands.is_empty();
         Some(
-            h_flex()
+            div()
                 .w_full()
                 .min_w_0()
                 .px_4()
-                .gap_2()
-                .flex_wrap()
                 .debug_selector(|| "agent-turn-result".into())
-                .when_some(result, |row, (index, id, exit, title)| {
-                    row.child(
-                        Button::new(
-                            ("command-result", end),
-                            format!("{} {exit}", ui::t("Exit code")),
-                        )
-                        .label_size(LabelSize::Small)
-                        .tab_index(0isize)
-                        .start_icon(Icon::new(IconName::Terminal).size(IconSize::Small))
-                        .color(if exit == 0 {
-                            Color::Success
-                        } else {
-                            Color::Error
-                        })
-                        .tooltip(Tooltip::text(title))
-                        .on_click(reveal(index, id)),
-                    )
-                })
                 .child(
-                    Button::new(("review-turn", end), label)
-                        .label_size(LabelSize::Small)
-                        .tab_index(0isize)
-                        .start_icon(Icon::new(IconName::FileDiff).size(IconSize::Small))
-                        .end_icon(Icon::new(IconName::ChevronRight).size(IconSize::XSmall))
-                        .on_click(reveal(index, id)),
+                    h_flex()
+                        .id(("turn-results", end))
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .flex_wrap()
+                        .max_h_24()
+                        .overflow_y_scroll()
+                        .children(
+                            commands
+                                .into_iter()
+                                .map(|(index, id, (text, color), title)| {
+                                    Button::new(("command-result", index), text)
+                                        .label_size(LabelSize::Small)
+                                        .tab_index(0isize)
+                                        .start_icon(
+                                            Icon::new(IconName::Terminal).size(IconSize::Small),
+                                        )
+                                        .color(crate::ui::tool_status_color(color, cx))
+                                        .tooltip(Tooltip::text(title))
+                                        .on_click(reveal(vec![(index, id)]))
+                                }),
+                        )
+                        .child(
+                            Button::new(
+                                ("turn-checks", end),
+                                if has_commands {
+                                    ui::t("No test report")
+                                } else {
+                                    ui::t("No checks reported")
+                                },
+                            )
+                            .tab_index(0isize)
+                            .label_size(LabelSize::Small)
+                            .color(crate::ui::tool_status_color(Color::Muted, cx))
+                            .tooltip(Tooltip::text(PromptLocalCommand::Test.label()))
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.toggle_checks(PromptLocalCommand::Test, window, cx)
+                                },
+                            )),
+                        )
+                        .when(count > 0, |row| {
+                            row.child(
+                                Button::new(("review-turn", end), label)
+                                    .label_size(LabelSize::Small)
+                                    .tab_index(0isize)
+                                    .start_icon(Icon::new(IconName::FileDiff).size(IconSize::Small))
+                                    .end_icon(
+                                        Icon::new(IconName::ChevronRight).size(IconSize::XSmall),
+                                    )
+                                    .on_click(reveal(patches)),
+                            )
+                        }),
                 ),
         )
     }
@@ -543,7 +630,10 @@ impl ThreadView {
                                             div().min_w_0().overflow_hidden().child(
                                                 Label::new(display)
                                                     .size(LabelSize::Small)
-                                                    .color(Color::Muted)
+                                                    .color(crate::ui::tool_status_color(
+                                                        Color::Muted,
+                                                        cx,
+                                                    ))
                                                     .truncate(),
                                             ),
                                         )
@@ -554,7 +644,7 @@ impl ThreadView {
                                                 IconName::ChevronRight
                                             })
                                             .size(IconSize::XSmall)
-                                            .color(Color::Muted),
+                                            .color(crate::ui::tool_status_color(Color::Muted, cx)),
                                         ),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -592,6 +682,22 @@ impl ThreadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_turn_result_never_infers_a_test_pass_from_exit_zero() {
+        use agent_servers::session::ToolState;
+        assert_eq!(
+            command_outcome(ToolState::Succeeded, Some(0)).0,
+            "Exit code 0"
+        );
+        assert_eq!(command_outcome(ToolState::Failed, Some(0)).0, "Failed");
+        assert_eq!(
+            command_outcome(ToolState::Failed, Some(17)).0,
+            "Exit code 17"
+        );
+        assert_eq!(command_outcome(ToolState::Declined, None).0, "Rejected");
+        assert_eq!(command_outcome(ToolState::Cancelled, None).0, "Interrupted");
+    }
 
     #[test]
     fn test_response_activity_omits_empty_categories_and_uses_real_counts() {

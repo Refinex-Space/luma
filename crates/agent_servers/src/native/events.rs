@@ -7,10 +7,14 @@ use crate::session::{
     Change, Content, Execution, FileChange, Input, MessageKind, Mutation, Origin, Plan, Scope,
     Surface, Tokens, Tool, ToolKind, ToolState, Usage, Writer,
 };
+use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result, ensure};
 use collections::{HashMap, HashSet};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    path::Path,
+};
 use uuid::Uuid;
 
 pub(super) struct Projection {
@@ -25,6 +29,8 @@ pub(super) struct Projection {
     // links and scope subsequent uses to a different turn.
     visible_ids: HashSet<String>,
     aliases: HashMap<String, String>,
+    phases: HashMap<String, MessageKind>,
+    hidden_progress: HashSet<String>,
 }
 
 #[cfg(test)]
@@ -61,6 +67,8 @@ impl Projection {
             patch_revisions: Default::default(),
             visible_ids: Default::default(),
             aliases: Default::default(),
+            phases: Default::default(),
+            hidden_progress: Default::default(),
         }
     }
 
@@ -73,6 +81,8 @@ impl Projection {
         self.patches.clear();
         self.patch_revisions.clear();
         self.aliases.clear();
+        self.phases.clear();
+        self.hidden_progress.clear();
         self.cursor = None;
         Ok(())
     }
@@ -91,6 +101,14 @@ impl Projection {
         self.core.bind_view(key.clone(), id);
         self.aliases.insert(id.to_owned(), key.clone());
         key
+    }
+
+    pub(super) fn existing_tool_key(&self, id: &str) -> Option<&str> {
+        let key = self.aliases.get(id)?;
+        self.core
+            .reader()
+            .with(|snapshot| snapshot.tool(key).is_some())
+            .then_some(key)
     }
 
     fn apply(&mut self, id: &str, complete: bool, mutation: Mutation) -> Change {
@@ -275,12 +293,12 @@ impl Projection {
                 None
             }
             "item/agentMessage/delta" | "item/plan/delta" | "item/reasoning/summaryTextDelta" => {
+                let id = string(params, "itemId")?;
                 let kind = match method {
                     "item/plan/delta" => MessageKind::Plan,
                     "item/reasoning/summaryTextDelta" => MessageKind::PublicSummary,
-                    _ => MessageKind::Answer,
+                    _ => self.phases.get(&id).copied().unwrap_or(MessageKind::Answer),
                 };
-                let id = string(params, "itemId")?;
                 let text = params["delta"]
                     .as_str()
                     .context("Missing text delta")?
@@ -295,9 +313,21 @@ impl Projection {
                     .as_str()
                     .or_else(|| params["message"].as_str())
                     .context("Missing tool progress")?;
-                if let Change::Output(text) =
-                    self.apply(&id, false, Mutation::Output(delta.to_owned()))
-                {
+                let delta = if method == "item/mcpToolCall/progress" {
+                    // A subsequent fragment can start in the middle of the
+                    // sensitive field. Only a final snapshot is self-contained.
+                    if self.hidden_progress.contains(&id) {
+                        return Ok(None);
+                    }
+                    let display = tool_result_text(&Value::String(delta.to_owned()));
+                    if display == "…" && delta != display {
+                        self.hidden_progress.insert(id.clone());
+                    }
+                    display
+                } else {
+                    delta.to_owned()
+                };
+                if let Change::Output(text) = self.apply(&id, false, Mutation::Output(delta)) {
                     Some(Event::ToolDelta {
                         id: self.key(&id),
                         text,
@@ -490,6 +520,16 @@ impl Projection {
                 return Ok(if replay { event } else { None });
             }
             "agentMessage" | "plan" | "reasoning" => {
+                if kind == "agentMessage" {
+                    let phase = match item["phase"].as_str() {
+                        Some("commentary") => Some(MessageKind::Commentary),
+                        Some("final_answer") => Some(MessageKind::Answer),
+                        _ => None,
+                    };
+                    if let Some(phase) = phase {
+                        self.phases.insert(id.clone(), phase);
+                    }
+                }
                 if !done {
                     return Ok(None);
                 }
@@ -514,15 +554,15 @@ impl Projection {
                             .join("\n"),
                     ),
                     _ => {
-                        if item["phase"] == "final_answer" {
-                            self.core.edit_turn(|turn| turn.final_message_seen = true);
+                        let phase = self.phases.get(&id).copied();
+                        if phase == Some(MessageKind::Answer) {
+                            self.core.edit_turn(|turn| {
+                                turn.final_message_seen = true;
+                                turn.final_message_id = Some(id.clone());
+                            });
                         }
                         (
-                            if item["phase"] == "commentary" {
-                                MessageKind::Commentary
-                            } else {
-                                MessageKind::Answer
-                            },
+                            phase.unwrap_or(MessageKind::Answer),
                             item["text"].as_str().unwrap_or_default().to_owned(),
                         )
                     }
@@ -606,6 +646,8 @@ impl Projection {
                         self.patches.insert(id.clone(), preview.clone());
                     }
                     command_output = Some(preview);
+                } else {
+                    command_output = Some(String::new());
                 }
                 let title = match changes.as_slice() {
                     [file] => file.destination.as_ref().unwrap_or(&file.path).clone(),
@@ -634,12 +676,20 @@ impl Projection {
             "mcpToolCall" => {
                 if let Some(blocks) = item["result"]["content"].as_array() {
                     self.blocks(&id, blocks, false);
-                    media = self.media.blocks(blocks);
+                    media = tool_blocks(&mut self.media, blocks);
+                    command_output = item["result"]
+                        .get("structuredContent")
+                        .filter(|value| !value.is_null())
+                        .map(tool_result_text)
+                        .or_else(|| Some(String::new()));
                 } else {
                     command_output = item
                         .get("result")
                         .filter(|value| !value.is_null())
-                        .map(Value::to_string);
+                        .map(tool_result_text);
+                }
+                if command_output.as_deref().is_none_or(str::is_empty) && !item["error"].is_null() {
+                    command_output = Some(tool_result_text(&item["error"]));
                 }
                 let server = string(item, "server")?;
                 let tool = string(item, "tool")?;
@@ -648,7 +698,8 @@ impl Projection {
             "dynamicToolCall" => {
                 if let Some(blocks) = item["contentItems"].as_array() {
                     self.blocks(&id, blocks, false);
-                    media = self.media.blocks(blocks);
+                    media = tool_blocks(&mut self.media, blocks);
+                    command_output = Some(String::new());
                 }
                 let tool = string(item, "tool")?;
                 (
@@ -692,7 +743,14 @@ impl Projection {
                 command_output = Some(
                     children
                         .iter()
-                        .map(|(child, state)| format!("{child} · {state}"))
+                        .map(|(child, state)| {
+                            let summary = &item["agentsStates"][child]["message"];
+                            if summary.is_null() {
+                                format!("{child} · {state}")
+                            } else {
+                                format!("{child} · {state}\n{}", tool_result_text(summary))
+                            }
+                        })
                         .collect::<Vec<_>>()
                         .join("\n"),
                 );
@@ -705,6 +763,15 @@ impl Projection {
                 item["query"].as_str().unwrap_or("Web search").to_owned(),
                 ToolKind::WebSearch,
             ),
+            _ if kind.ends_with("ToolCall") => {
+                let title: String = kind.chars().take(96).collect();
+                command_output = item
+                    .get("result")
+                    .or_else(|| item.get("error"))
+                    .filter(|value| value.is_object() || value.is_array())
+                    .map(tool_result_text);
+                (title.clone(), ToolKind::Other(title))
+            }
             "contextCompaction" => {
                 let change = self.apply(&id, done, Mutation::Replace(Content::Compaction));
                 return Ok((done && change != Change::None).then(|| Event::Compaction {
@@ -747,7 +814,9 @@ impl Projection {
             _ if !done => ToolState::Running,
             Some("declined" | "rejected") => ToolState::Declined,
             Some("interrupted" | "cancelled" | "canceled") => ToolState::Cancelled,
-            Some("failed") => ToolState::Failed,
+            Some("failed" | "conflict" | "conflicted") => ToolState::Failed,
+            Some("reverted" | "undone") => ToolState::Cancelled,
+            _ if item["result"]["isError"] == true || !item["error"].is_null() => ToolState::Failed,
             _ if item["success"] == false || exit_code.is_some_and(|code| code != 0) => {
                 ToolState::Failed
             }
@@ -760,6 +829,20 @@ impl Projection {
             .take(32)
             .map(|key| key.chars().take(64).collect())
             .collect();
+        let input = match &category {
+            ToolKind::Mcp { .. } | ToolKind::Dynamic { .. } => item.get("arguments"),
+            ToolKind::Other(_) => item
+                .get("arguments")
+                .filter(|input| input.is_object() || input.is_array()),
+            _ => None,
+        }
+        .map(acp_thread::tool_display_value);
+        // A correction can replace text or arguments without changing the block
+        // count. Keep the equality hint, not a second copy of media or arguments.
+        let mut details = DefaultHasher::new();
+        input.hash(&mut details);
+        item["result"]["content"].hash(&mut details);
+        item["contentItems"].hash(&mut details);
         // A read action is evidence for a file count, not a grant to resolve
         // or open arbitrary locations supplied by the runtime.
         let read_path = (category == ToolKind::Read)
@@ -770,6 +853,12 @@ impl Projection {
             })
             .flatten();
         let tool = Tool {
+            read_line: read_path.as_ref().and_then(|_| {
+                item["commandActions"].as_array()?.first()?["line"]
+                    .as_u64()?
+                    .try_into()
+                    .ok()
+            }),
             read_path,
             kind: category,
             title,
@@ -777,11 +866,28 @@ impl Projection {
             working_directory: item["cwd"].as_str().map(str::to_owned),
             read_only: item["readOnlyHint"].as_bool(),
             status,
+            reported_status: item["status"].as_str().map(str::to_owned),
+            result_count: item["resultCount"]
+                .as_u64()
+                .or_else(|| item["result"]["resultCount"].as_u64())
+                .or_else(|| {
+                    let [action] = item["commandActions"].as_array()?.as_slice() else {
+                        return None;
+                    };
+                    if action["type"] != "search" || action["command"] != item["command"] {
+                        return None;
+                    }
+                    action["resultCount"].as_u64()
+                }),
             changes,
+            patch_revision: self.patch_revisions.get(&id).copied(),
             output: command_output,
+            output_truncated: item["truncated"] == true || item["outputTruncated"] == true,
             exit_code,
             duration_ms: item["durationMs"].as_u64(),
+            started_at: (!done && !replay).then(std::time::Instant::now),
             media_count: media.0.len(),
+            details_hash: details.finish(),
         };
         let Change::Replace(Content::Tool(tool)) =
             self.apply(&id, done, Mutation::Replace(Content::Tool(tool)))
@@ -805,18 +911,58 @@ impl Projection {
         let mut paths = tool
             .changes
             .into_iter()
-            .map(|change| change.destination.unwrap_or(change.path));
+            .map(|change| change.destination.unwrap_or(change.path))
+            .chain(tool.read_path);
         Ok(Some(Event::Tool {
             id: self.key(&id),
             title: tool.title,
             kind: kind.into(),
             status: status.into(),
+            input,
             output: tool.output,
             path: paths.next(),
             additional_paths: paths.collect(),
             media,
         }))
     }
+}
+
+fn tool_result_text(value: &Value) -> String {
+    match acp_thread::tool_display_value(value) {
+        Value::String(text) => text,
+        display => serde_json::to_string_pretty(&display).unwrap_or_else(|_| display.to_string()),
+    }
+}
+
+fn tool_blocks(budget: &mut Budget, values: &[Value]) -> Blocks {
+    let mut blocks = Vec::with_capacity(values.len());
+    for value in values {
+        match value["type"].as_str() {
+            Some("text" | "inputText") if value["text"].is_string() => {
+                blocks.push(tool_result_text(&value["text"]).into());
+            }
+            Some("resource_link" | "resourceLink") if value["uri"].is_string() => {
+                let uri = value["uri"].as_str().unwrap_or_default();
+                let name = value["name"].as_str().unwrap_or(uri);
+                blocks.push(acp::ContentBlock::ResourceLink(acp::ResourceLink::new(
+                    name, uri,
+                )));
+            }
+            Some("resource") if value["resource"]["text"].is_string() => {
+                let resource = &value["resource"];
+                let contents = acp::TextResourceContents::new(
+                    tool_result_text(&resource["text"]),
+                    resource["uri"].as_str().unwrap_or_default(),
+                )
+                .mime_type(resource["mimeType"].as_str().map(acp::MediaType::new));
+                blocks.push(acp::ContentBlock::Resource(acp::EmbeddedResource::new(
+                    acp::EmbeddedResourceResource::TextResourceContents(contents),
+                )));
+            }
+            _ => blocks.extend(budget.blocks(std::slice::from_ref(value)).0),
+        }
+    }
+    Blocks(blocks)
 }
 
 fn tokens(value: &Value) -> Tokens {
@@ -827,5 +973,219 @@ fn tokens(value: &Value) -> Tokens {
         cached: value["cachedInputTokens"].as_u64(),
         cache_write: value["cacheWriteInputTokens"].as_u64(),
         reasoning: value["reasoningOutputTokens"].as_u64(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acp_thread::AgentConnection as _;
+
+    #[test]
+    fn timeline_message_phase_is_bound_to_the_reported_item() -> Result<()> {
+        let mut projection = Projection::default();
+        projection.notification(
+            "item/started",
+            &json!({"item":{"id":"note","type":"agentMessage","phase":"commentary"}}),
+        )?;
+        projection.notification(
+            "item/agentMessage/delta",
+            &json!({"itemId":"note","delta":"progress"}),
+        )?;
+        projection.core.reader().with(|snapshot| {
+            assert_eq!(snapshot.message_kind("note"), Some(MessageKind::Commentary));
+            assert!(!snapshot.is_final_answer("note"));
+        });
+        projection.notification(
+            "item/completed",
+            &json!({"item":{"id":"note","type":"agentMessage","text":"progress"}}),
+        )?;
+        projection.notification(
+            "item/completed",
+            &json!({"item":{"id":"chart","type":"agentMessage","text":"diagram"}}),
+        )?;
+        projection.notification(
+            "item/agentMessage/delta",
+            &json!({"itemId":"reply","delta":"reply"}),
+        )?;
+        projection.core.reader().with(|snapshot| {
+            assert_eq!(snapshot.message_kind("note"), Some(MessageKind::Commentary));
+            assert!(!snapshot.is_final_answer("chart"));
+            assert!(!snapshot.is_final_answer("reply"));
+        });
+        projection.notification("item/completed", &json!({"item":{"id":"reply","type":"agentMessage","phase":"final_answer","text":"reply"}}))?;
+        projection.core.reader().with(|snapshot| {
+            assert!(!snapshot.is_final_answer("chart"));
+            assert!(snapshot.is_final_answer("reply"));
+        });
+        projection.notification(
+            "item/completed",
+            &json!({"item":{"id":"later","type":"agentMessage","text":"later"}}),
+        )?;
+        assert!(
+            !projection
+                .core
+                .reader()
+                .with(|snapshot| snapshot.is_final_answer("later"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_progress_fragments_wait_for_the_final_snapshot() -> Result<()> {
+        let mut projection = Projection::default();
+        let mut item = json!({"id":"progress","type":"mcpToolCall","server":"demo","tool":"fetch"});
+        projection.notification("item/started", &json!({"item":item}))?;
+        for fragment in [r#"{"token":"value"#, r#"synthetic-secret"}"#] {
+            if let Some(Event::ToolDelta { text, .. }) = projection.notification(
+                "item/mcpToolCall/progress",
+                &json!({"itemId":"progress","message":fragment}),
+            )? {
+                assert!(!text.contains("synthetic-secret"));
+            }
+        }
+        item["result"] = json!({"data":[{"text":json!({"secret":"synthetic-secret","note":"visible"}).to_string()}],
+            "url":"/orders?access_token=synthetic-secret"});
+        let Some(Event::Tool {
+            output: Some(output),
+            ..
+        }) = projection.notification("item/completed", &json!({"item":item}))?
+        else {
+            anyhow::bail!("missing tool result");
+        };
+        assert!(output.contains("visible"));
+        assert!(!output.contains("synthetic-secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_single_search_action_uses_reported_counts_only() -> Result<()> {
+        let mut projection = Projection::default();
+        for count in [None, Some(2)] {
+            projection.notification(
+                "item/completed",
+                &json!({"item":{
+                    "id":"find","type":"commandExecution","command":"rg abc",
+                    "commandActions":[{"type":"search","command":"rg abc","resultCount":count}],
+                    "aggregatedOutput":"heading\none\ntwo"
+                }}),
+            )?;
+            projection.core.reader().with(|snapshot| {
+                assert_eq!(snapshot.tool("find").expect("search").result_count, count);
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_privacy_mcp_structured_result() -> Result<()> {
+        let mut projection = Projection::default();
+        let frame = json!({"item": {
+            "id": "mcp", "type": "mcpToolCall", "server": "test", "tool": "inspect",
+            "result": {"status": "public", "nested": [{"Api-KEY": "synthetic-secret", "access_token": "synthetic-secret"}]}
+        }});
+        let Some(Event::Tool {
+            output: Some(output),
+            ..
+        }) = projection.notification("item/completed", &frame)?
+        else {
+            anyhow::bail!("Expected MCP result");
+        };
+        assert!(output.contains("public"));
+        assert!(!output.contains("synthetic-secret"));
+        projection.core.reader().with(|state| {
+            let tool = state.tool("mcp").expect("projected tool");
+            assert_eq!(tool.output.as_deref(), Some(output.as_str()));
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_privacy_mcp_mixed_blocks_and_replacements() -> Result<()> {
+        let mut projection = Projection::default();
+        for content in ["before", "after"] {
+            let frame = json!({"item": {
+                "id":"mcp", "type":"mcpToolCall", "server":"demo", "tool":"inspect",
+                "arguments":{"nested":[{"clientSecret":"synthetic-secret"}],"text":content},
+                "result":{"content":[
+                    {"type":"text","text":json!({"query":content,"password":"synthetic-secret"}).to_string()},
+                    {"type":"resource_link","name":"Docs","uri":"https://example.invalid/docs"},
+                    {"type":"resource","resource":{"uri":"tool://details","text":"local"}}
+                ]}
+            }});
+            let Some(Event::Tool {
+                input: Some(input),
+                media,
+                ..
+            }) = projection.notification("item/completed", &frame)?
+            else {
+                anyhow::bail!("expected fresh tool details");
+            };
+            assert!(!input.to_string().contains("synthetic-secret"));
+            assert_eq!(input["text"], content);
+            let [
+                acp::ContentBlock::Text(text),
+                acp::ContentBlock::ResourceLink(_),
+                acp::ContentBlock::Resource(_),
+            ] = &media.0[..]
+            else {
+                anyhow::bail!("unexpected content types")
+            };
+            assert!(text.text.contains(content));
+            assert!(!text.text.contains("synthetic-secret"));
+            assert!(projection.notification("item/completed", &frame)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn timeline_privacy_patch_replay_never_opens_external_buffers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = crate::e2e_tests::init_test(cx).await;
+        let root = util::path!("/project");
+        let outside = util::path!("/outside/secret.rs");
+        fs.insert_tree(root, json!({"main.rs":""})).await;
+        fs.insert_tree(util::path!("/outside"), json!({"secret.rs":"private"}))
+            .await;
+        let project = project::Project::test(fs, [root.as_ref()], cx).await;
+        let connection = std::rc::Rc::new(acp_thread::StubAgentConnection::new());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(project.clone(), util::path_list::PathList::new(&[root]), cx)
+            })
+            .await
+            .expect("isolated session");
+        let mut projection = Projection::default();
+        let inside = json!({"path": "main.rs", "diff": "+change"});
+        let external = json!({"path": outside, "diff": "-change"});
+        let moved = json!({"path": "old.rs", "kind": {"type": "update", "move_path": outside}, "diff": "+change"});
+        for (id, changes) in [
+            ("first", json!([external, inside])),
+            ("second", json!([inside, external])),
+            ("move", json!([moved, inside])),
+        ] {
+            let frame = json!({"item":{"type":"fileChange","id":id,"changes":changes}});
+            let event = projection
+                .notification("item/completed", &frame)
+                .expect("event")
+                .expect("patch");
+            thread.update(cx, |thread, cx| {
+                event.apply(thread, cx).expect("apply patch")
+            });
+        }
+        cx.run_until_parked();
+        project.read_with(cx, |project, cx| {
+            assert_eq!(project.worktrees(cx).count(), 1);
+            assert_eq!(project.buffer_store().read(cx).buffers().count(), 0);
+        });
+        thread.read_with(cx, |thread, _| {
+            for id in ["first", "second", "move"] {
+                let (_, tool) = thread.tool_call(&id.into()).expect("tool");
+                assert!(
+                    matches!(&tool.locations[..], [target] if target.path == Path::new("main.rs"))
+                );
+            }
+        });
     }
 }

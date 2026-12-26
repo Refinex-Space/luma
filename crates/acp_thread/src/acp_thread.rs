@@ -1850,6 +1850,7 @@ impl ToolCall {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) {
+        let protect_json = self.kind() == &acp_v2::ToolKind::Other;
         match (self.structured_content.last_mut(), content) {
             (
                 Some(ToolCallContent::Text {
@@ -1858,9 +1859,18 @@ impl ToolCall {
                 }),
                 PreparedToolCallContent::Text(more),
             ) => {
-                markdown.update(cx, |markdown, cx| {
-                    markdown.append(&ToolCallText::join(&more), cx)
-                });
+                let structured = protect_json
+                    && fragments
+                        .iter()
+                        .chain(&more)
+                        .map(|fragment| fragment.content.text.trim_start())
+                        .find(|text| !text.is_empty())
+                        .is_some_and(|text| text.starts_with(['{', '[', '`']));
+                if !structured {
+                    markdown.update(cx, |markdown, cx| {
+                        markdown.append(&ToolCallText::join(&more), cx)
+                    });
+                }
                 fragments.extend(more);
             }
             (_, content) => self.structured_content.push(ToolCallContent::from_prepared(
@@ -1878,6 +1888,42 @@ impl ToolCall {
         cx: &mut App,
     ) {
         if !self.structured_content.is_empty() {
+            // Unknown ACP and SDK tools can carry an entire JSON result as a text
+            // block instead of rawOutput. Never rewrite command or patch bodies.
+            if self.kind() == &acp_v2::ToolKind::Other {
+                for content in &self.structured_content {
+                    let (markdown, text) = match content {
+                        ToolCallContent::Text {
+                            markdown,
+                            fragments,
+                        } => {
+                            if !fragments
+                                .iter()
+                                .map(|fragment| fragment.content.text.trim_start())
+                                .find(|text| !text.is_empty())
+                                .is_some_and(|text| text.starts_with(['{', '[', '`']))
+                            {
+                                continue;
+                            }
+                            (markdown, Cow::Owned(ToolCallText::join(fragments)))
+                        }
+                        ToolCallContent::ContentBlock { block, .. } => {
+                            let (Some(markdown), Some(acp_v2::ContentBlock::Text(text))) =
+                                (block.markdown(), block.source.as_ref())
+                            else {
+                                continue;
+                            };
+                            (markdown, Cow::Borrowed(text.text.as_str()))
+                        }
+                        _ => continue,
+                    };
+                    let display = tool_json_text(&text);
+                    let display = display.as_deref().unwrap_or(&text);
+                    if markdown.read(cx).source().as_ref() != display {
+                        update_markdown_in_place(markdown, display, cx);
+                    }
+                }
+            }
             self.raw_output_content = None;
             return;
         }
@@ -2685,6 +2731,8 @@ impl MessageContent {
 pub struct ContentBlock {
     render: RenderBlock,
     source: Option<acp_v2::ContentBlock>,
+    // Only allocate a second resource when its display data differs from the wire value.
+    tool_display: Option<Box<acp_v2::ContentBlock>>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -2716,6 +2764,7 @@ impl ContentBlock {
         Self {
             render: RenderBlock::Markdown { markdown },
             source: None,
+            tool_display: None,
         }
     }
 
@@ -2749,7 +2798,11 @@ impl ContentBlock {
                     | RenderBlock::Unsupported { .. } => Some(block),
                     RenderBlock::Markdown { .. } | RenderBlock::Image { .. } => None,
                 };
-                Self { render, source }
+                Self {
+                    render,
+                    source,
+                    tool_display: None,
+                }
             }
         }
     }
@@ -2759,10 +2812,16 @@ impl ContentBlock {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) -> Self {
-        let render = Self::render_from_source(&block, language_registry, cx);
+        let tool_display = tool_resource_display(&block);
+        let render = Self::render_from_source(
+            tool_display.as_deref().unwrap_or(&block),
+            language_registry,
+            cx,
+        );
         Self {
             render,
             source: Some(block),
+            tool_display,
         }
     }
 
@@ -2772,12 +2831,14 @@ impl ContentBlock {
         language_registry: &Arc<LanguageRegistry>,
         cx: &mut App,
     ) {
-        let reused = match (self.source.as_ref(), &block) {
+        let tool_display = tool_resource_display(&block);
+        let display = tool_display.as_deref().unwrap_or(&block);
+        let reused = match (self.as_view().source, display) {
             (Some(acp_v2::ContentBlock::Text(old)), acp_v2::ContentBlock::Text(new))
                 if matches!(self.render, RenderBlock::Markdown { .. }) =>
             {
                 if old.text != new.text {
-                    self.update_text_in_place(&block, cx);
+                    self.update_text_in_place(display, cx);
                 }
                 true
             }
@@ -2813,12 +2874,13 @@ impl ContentBlock {
             }
             (Some(acp_v2::ContentBlock::Audio(_)), acp_v2::ContentBlock::Audio(_))
             | (Some(acp_v2::ContentBlock::Other(_)), acp_v2::ContentBlock::Other(_)) => true,
-            (Some(previous), _) => previous == &block,
+            (Some(previous), _) => previous == display,
             _ => false,
         };
         if !reused {
-            self.render = Self::render_from_source(&block, language_registry, cx);
+            self.render = Self::render_from_source(display, language_registry, cx);
         }
+        self.tool_display = tool_display;
         self.source = Some(block);
     }
 
@@ -2960,6 +3022,7 @@ impl ContentBlock {
                 markdown: Self::create_markdown(content, language_registry, cx),
             },
             source: None,
+            tool_display: None,
         }
     }
 
@@ -2983,6 +3046,7 @@ impl ContentBlock {
                 Some(language_registry.clone()),
                 None,
                 MarkdownOptions {
+                    agent_content: true,
                     allow_cjk_strong: is_assistant_reply,
                     render_mermaid_diagrams: true,
                     render_metadata_blocks: true,
@@ -3020,7 +3084,7 @@ impl ContentBlock {
     pub fn as_view(&self) -> ContentBlockView<'_> {
         ContentBlockView {
             render: &self.render,
-            source: self.source.as_ref(),
+            source: self.tool_display.as_deref().or(self.source.as_ref()),
         }
     }
 
@@ -9243,8 +9307,180 @@ fn markdown_for_raw_output(
     Some(cx.new(|cx| Markdown::new_deferred(text, Some(language_registry.clone()), cx)))
 }
 
+fn tool_sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace(['_', '-', '.', ' '], "");
+    matches!(
+        key.as_str(),
+        "auth"
+            | "authurl"
+            | "headers"
+            | "env"
+            | "environment"
+            | "account"
+            | "email"
+            | "pass"
+            | "pwd"
+            | "signature"
+            | "bearer"
+            | "key"
+    ) || [
+        "token",
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "credentials",
+        "credential",
+        "authorization",
+        "cookie",
+        "cookies",
+        "privatekey",
+        "apikey",
+        "accesskey",
+        "connectionstring",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+}
+
+fn sensitive_tool_uri(uri: &str) -> bool {
+    let has_secret = |query: &str| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| tool_sensitive_key(&key))
+    };
+    // Never turn a credential-bearing link into a different, clickable destination.
+    url::Url::parse(uri).is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+        || uri.split(['?', '#']).skip(1).any(has_secret)
+}
+
+// ACP may split a value anywhere, including immediately after a credential.
+// Hold incomplete JSON in the protocol fragments, outside the visible document.
+fn tool_json_text(source: &str) -> Option<String> {
+    redact_json_string(source, 0)
+}
+
+fn redact_json_string(source: &str, depth: usize) -> Option<String> {
+    let text = source.trim();
+    let text = if let Some(fenced) = text.strip_prefix("```json") {
+        fenced.trim().strip_suffix("```").unwrap_or(fenced).trim()
+    } else {
+        text
+    };
+    let object = text
+        .strip_prefix('{')
+        .map(str::trim_start)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('"'));
+    let array = text
+        .strip_prefix('[')
+        .map(str::trim_start)
+        .is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(['{', '[', '"', '-'])
+                || rest.starts_with("true")
+                || rest.starts_with("false")
+                || rest.starts_with("null")
+                || rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        });
+    if !object && !array {
+        return None;
+    }
+    // Serialised payloads can themselves contain more JSON. Bound the work
+    // across these strings as well as the ordinary serde nesting limit.
+    if depth >= 4 {
+        return Some("[REDACTED]".to_owned());
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Some("…".to_owned());
+    };
+    let mut display = value.clone();
+    redact_display_fields(&mut display, depth + 1);
+    (display != value).then(|| display.to_string())
+}
+
+fn tool_resource_display(source: &acp_v2::ContentBlock) -> Option<Box<acp_v2::ContentBlock>> {
+    use acp_v2::{ContentBlock as Block, EmbeddedResourceResource as Resource};
+    match source {
+        Block::ResourceLink(link) if sensitive_tool_uri(&link.uri) => {
+            Some(Box::new(Block::from("[REDACTED]")))
+        }
+        Block::Resource(resource) => {
+            let display = match &resource.resource {
+                Resource::TextResourceContents(text) => {
+                    let safe_text = tool_json_text(&text.text);
+                    let hide_uri = sensitive_tool_uri(&text.uri);
+                    if safe_text.is_none() && !hide_uri {
+                        return None;
+                    }
+                    let mut text = text.clone();
+                    if let Some(safe_text) = safe_text {
+                        text.text = safe_text;
+                    }
+                    if hide_uri {
+                        text.uri = "[REDACTED]".to_owned();
+                    }
+                    Resource::TextResourceContents(text)
+                }
+                Resource::BlobResourceContents(blob) if sensitive_tool_uri(&blob.uri) => {
+                    let mut blob = blob.clone();
+                    blob.uri = "[REDACTED]".to_owned();
+                    Resource::BlobResourceContents(blob)
+                }
+                _ => return None,
+            };
+            let mut resource = resource.clone();
+            resource.resource = display;
+            Some(Box::new(Block::Resource(resource)))
+        }
+        _ => None,
+    }
+}
+
+/// Redact the display copy before it can reach Markdown, transcript search, or export.
+/// Keep the original value intact for protocol updates and authorization.
+pub fn tool_display_value(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    // Some hosts put serialized JSON into a string result.
+    let mut display = match value {
+        Value::String(text) if text.trim_start().starts_with(['{', '[']) => {
+            serde_json::from_str(text).unwrap_or_else(|_| {
+                tool_json_text(text).map_or_else(|| value.clone(), Value::String)
+            })
+        }
+        _ => value.clone(),
+    };
+    redact_display_fields(&mut display, 0);
+    display
+}
+
+fn redact_display_fields(value: &mut serde_json::Value, depth: usize) {
+    use serde_json::Value;
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if tool_sensitive_key(key) {
+                    *value = Value::String("[REDACTED]".to_owned());
+                } else {
+                    redact_display_fields(value, depth);
+                }
+            }
+        }
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| redact_display_fields(value, depth)),
+        Value::String(text) => {
+            if let Some(safe) = redact_json_string(text, depth) {
+                *text = safe;
+            } else if text.starts_with("data:image/")
+                || (text.contains(['?', '#', '@']) && sensitive_tool_uri(text))
+            {
+                *text = "[REDACTED]".to_owned();
+            }
+        }
+        _ => {}
+    }
+}
+
 fn raw_output_text(raw_output: &serde_json::Value) -> Option<String> {
-    match raw_output {
+    match &tool_display_value(raw_output) {
         serde_json::Value::Null => None,
         serde_json::Value::Bool(value) => Some(value.to_string()),
         serde_json::Value::Number(value) => Some(value.to_string()),
@@ -11025,6 +11261,71 @@ mod tests {
                     .as_ref()
                     .and_then(|meta| meta.get("inner")),
                 Some(&serde_json::json!("second"))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn timeline_privacy_resource_content_and_links_preserve_protocol_source(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let resource = |text: &str, uri: &str| {
+                acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+                    acp_v2::EmbeddedResourceResource::TextResourceContents(
+                        acp_v2::TextResourceContents::new(text, uri).mime_type("application/json"),
+                    ),
+                ))
+            };
+            let original = resource(
+                r#"{"query":"visible","secret":"synthetic-secret"}"#,
+                "tool://host/details?token=synthetic-secret",
+            );
+            let mut block = ContentBlock::new_tool_content(original.clone(), &languages, cx);
+            assert_eq!(block.source.as_ref(), Some(&original));
+            assert!(block.text_content(cx).expect("text").contains("visible"));
+            assert!(
+                !block
+                    .text_content(cx)
+                    .expect("copy")
+                    .contains("synthetic-secret")
+            );
+            assert!(!block.to_markdown(cx).contains("synthetic-secret"));
+            let updated = resource(
+                r#"{"nested":[{"password":"synthetic-updated"}]}"#,
+                "tool://demo/info",
+            );
+            block.update_tool_content(updated.clone(), &languages, cx);
+            assert_eq!(block.source.as_ref(), Some(&updated));
+            assert!(
+                !block
+                    .text_content(cx)
+                    .expect("copy")
+                    .contains("synthetic-updated")
+            );
+            assert!(!block.to_markdown(cx).contains("synthetic-updated"));
+            for uri in [
+                "https://demo:synthetic-secret@example.invalid/file",
+                "https://example.invalid/file?Api%5fKey=synthetic-secret",
+                "https://example.invalid/file#access_token=synthetic-secret",
+            ] {
+                let link =
+                    acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new("name", uri));
+                block.update_tool_content(link.clone(), &languages, cx);
+                assert_eq!(block.source.as_ref(), Some(&link));
+                assert!(block.as_view().resource_link().is_none());
+                assert!(!block.to_markdown(cx).contains("synthetic-secret"));
+            }
+            let safe = acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
+                "name",
+                "https://example.invalid/search?q=visible",
+            ));
+            block.update_tool_content(safe, &languages, cx);
+            assert_eq!(
+                block.as_view().resource_link().expect("link").uri,
+                "https://example.invalid/search?q=visible"
             );
         });
     }
@@ -19531,6 +19832,118 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn timeline_privacy_json_chunks_never_expose_an_unclosed_secret(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let mut call = ToolCall::from_acp(
+                acp_v1::ToolCall::new("tool", "Unknown"),
+                Some(ToolCallStatus::InProgress),
+                languages.clone(),
+                &HashMap::default(),
+                cx,
+            )
+            .expect("tool");
+            let chunk = |text: &str| {
+                PreparedToolCallContent::Text(vec![ToolCallText {
+                    content: acp_v2::TextContent::new(text),
+                    meta: None,
+                }])
+            };
+            for text in [
+                r#"{"data":[{"api_key":"synthetic-secret""#,
+                r#","token":"synthetic-secret"}]"#,
+            ] {
+                call.append_content(chunk(text), &languages, cx);
+                assert!(!call.to_markdown(cx).contains("synthetic-secret"));
+                assert!(
+                    !call
+                        .content()
+                        .first()
+                        .expect("fragment")
+                        .text_content(cx)
+                        .expect("copy")
+                        .contains("synthetic-secret")
+                );
+            }
+            call.append_content(chunk(r#","query":"visible"}"#), &languages, cx);
+            assert!(call.to_markdown(cx).contains("visible"));
+            assert!(!call.to_markdown(cx).contains("synthetic-secret"));
+        });
+    }
+
+    #[gpui::test]
+    fn timeline_privacy_json_embedded_in_a_tool_text_block(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let result =
+                json!({"nested":[{"API-Key":"synthetic-secret","query":"visible"}]}).to_string();
+            let call = ToolCall::from_acp(
+                acp_v1::ToolCall::new("tool", "Unknown").content(vec![result.as_str().into()]),
+                Some(ToolCallStatus::Completed),
+                languages,
+                &HashMap::default(),
+                cx,
+            )
+            .expect("tool");
+            let text = call.to_markdown(cx);
+            assert!(text.contains("visible"));
+            assert!(!text.contains("synthetic-secret"));
+        });
+    }
+
+    #[gpui::test]
+    fn timeline_privacy_tool_details_updates_and_export(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let params = json!({"nested":[{"API-Key":"synthetic-secret","query":"visible",
+                "url":"https://example.invalid/path?access_token=synthetic-secret",
+                "endpoint":"https://synthetic-secret@example.invalid/doc"}]});
+            let mut call = ToolCall::from_acp(
+                acp_v1::ToolCall::new("tool", "Tool")
+                    .raw_input(params.clone())
+                    .content(vec!["structured".into()]),
+                Some(ToolCallStatus::Pending),
+                languages.clone(),
+                &HashMap::default(),
+                cx,
+            )
+            .expect("tool");
+            assert_eq!(call.raw_input.as_ref(), Some(&params));
+            let input = call.raw_input_markdown.clone().expect("input");
+            assert!(!input.read(cx).source().contains("synthetic-secret"));
+            assert!(input.read(cx).source().contains("visible"));
+            let updated = json!({"data":{"access_token":"synthetic-updated","count":7,
+                "url":"https://example.invalid/path?Api-Key=synthetic-updated"}});
+            call.apply_patch(
+                ToolCallPatch::legacy(
+                    acp_v1::ToolCallUpdateFields::new()
+                        .raw_input(updated.clone())
+                        .raw_output(updated.clone()),
+                    None,
+                ),
+                languages.clone(),
+                ToolTerminalResolver::registered(&HashMap::default()),
+                cx,
+            )
+            .expect("replace");
+            call.apply_patch(
+                ToolCallPatch::legacy(acp_v1::ToolCallUpdateFields::new().content(vec![]), None),
+                languages,
+                ToolTerminalResolver::registered(&HashMap::default()),
+                cx,
+            )
+            .expect("restore raw output");
+            assert_eq!(call.raw_output.as_ref(), Some(&updated));
+            assert!(!input.read(cx).source().contains("synthetic-updated"));
+            assert!(call.to_markdown(cx).contains("count"));
+            assert!(!call.to_markdown(cx).contains("synthetic-updated"));
+        });
     }
 
     #[gpui::test]

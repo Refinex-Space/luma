@@ -28,6 +28,104 @@ const MERMAID_ZOOM_STEP: f32 = 0.1;
 /// How many pixels of precise (trackpad) scroll make up one zoom tick.
 const PIXELS_PER_ZOOM_TICK: f32 = 20.0;
 
+const MAX_AGENT_DIAGRAMS: usize = 8;
+const MAX_DIAGRAM_BYTES: usize = 32 * 1024;
+const MAX_DIAGRAM_LINES: usize = 256;
+const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug)]
+enum PreviewError {
+    TooLarge,
+    Unsupported,
+}
+
+impl std::fmt::Display for PreviewError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str("Mermaid preview exceeds limits"),
+            Self::Unsupported => f.write_str("Unsupported Mermaid content"),
+        }
+    }
+}
+
+impl std::error::Error for PreviewError {}
+
+fn validate_agent_diagram(source: &str) -> Result<(), PreviewError> {
+    if source.len() > MAX_DIAGRAM_BYTES
+        || source.lines().count() > MAX_DIAGRAM_LINES
+        || source.matches([';', '>', '&']).count() > 512
+    {
+        return Err(PreviewError::TooLarge);
+    }
+    Ok(())
+}
+
+fn fits_raster_budget(width: f32, height: f32, scale: f32) -> bool {
+    let width = (width * SMOOTH_SVG_SCALE_FACTOR * scale).ceil();
+    let height = (height * SMOOTH_SVG_SCALE_FACTOR * scale).ceil();
+    (1.0..=4096.0).contains(&width)
+        && (1.0..=4096.0).contains(&height)
+        && width * height <= 8.0 * 1024.0 * 1024.0
+}
+
+fn validate_agent_svg(svg: &str, scale: f32) -> Result<(), PreviewError> {
+    if svg.len() > MAX_SVG_BYTES {
+        return Err(PreviewError::TooLarge);
+    }
+    // The renderer produces resvg-safe SVG. Reject embedded image nodes before handing
+    // that output to GPUI: a default SVG resolver may also accept local file paths.
+    let svg = svg.to_ascii_lowercase();
+    if svg.contains("<image")
+        || svg.contains(":image")
+        || svg.contains("<script")
+        || svg.contains("<foreignobject")
+        || svg.contains("<!entity")
+    {
+        return Err(PreviewError::Unsupported);
+    }
+    let root = svg
+        .split_once("<svg")
+        .and_then(|(_, tag)| tag.split_once('>'))
+        .map(|(root, _)| root)
+        .ok_or(PreviewError::Unsupported)?;
+    let attribute = |name| {
+        root.split_once(name)?
+            .1
+            .split_once('"')
+            .map(|(value, _)| value)
+    };
+    let mut view_box = attribute(" viewbox=\"")
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .skip(2);
+    let mut dimension = |name| {
+        let value =
+            attribute(name).and_then(|value| value.trim_end_matches("px").parse::<f32>().ok());
+        let extent = view_box.next().and_then(|value| value.parse::<f32>().ok());
+        value.or(extent).ok_or(PreviewError::Unsupported)
+    };
+    if !fits_raster_budget(dimension(" width=\"")?, dimension(" height=\"")?, scale) {
+        return Err(PreviewError::TooLarge);
+    }
+    Ok(())
+}
+
+fn agent_error_label(error: &anyhow::Error) -> SharedString {
+    match error.downcast_ref::<PreviewError>() {
+        Some(PreviewError::TooLarge) => ui::t("Diagram exceeds the preview limits").into(),
+        Some(PreviewError::Unsupported) => ui::t("Unsupported diagram content").into(),
+        None => {
+            let message = ui::t("Diagram unavailable");
+            let location = error.to_string();
+            if location.starts_with("Mermaid L") {
+                format!("{message} · {location}").into()
+            } else {
+                message.into()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedMarkdownMermaidDiagram {
     pub(crate) content_range: Range<usize>,
@@ -42,6 +140,7 @@ pub(crate) struct ParsedMarkdownMermaidDiagramContents {
 
 #[derive(Default, Clone)]
 pub(crate) struct MermaidState {
+    agent_content: bool,
     cache: MermaidDiagramCache,
     order: Vec<ParsedMarkdownMermaidDiagramContents>,
 }
@@ -60,6 +159,13 @@ struct CachedMermaidDiagram {
 }
 
 impl MermaidState {
+    pub(crate) fn new(agent_content: bool) -> Self {
+        Self {
+            agent_content,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn clear(&mut self, cx: &mut App) {
         for cached in self.cache.values() {
             cached.drop_images(cx);
@@ -105,8 +211,11 @@ impl MermaidState {
 
         for (idx, new_content) in new_order.iter().enumerate() {
             if !self.cache.contains_key(new_content) {
-                let fallback =
-                    Self::get_fallback_image(idx, &self.order, new_order.len(), &self.cache);
+                let fallback = if self.agent_content {
+                    None
+                } else {
+                    Self::get_fallback_image(idx, &self.order, new_order.len(), &self.cache)
+                };
                 // The cache is keyed by contents, so duplicate diagrams share
                 // one entry; if duplicates have different zooms, the zoom of
                 // the first occurrence wins.
@@ -114,15 +223,18 @@ impl MermaidState {
                     .get(idx)
                     .copied()
                     .map_or(1.0, &zoom_for_offset);
-                self.cache.insert(
-                    new_content.clone(),
-                    Arc::new(CachedMermaidDiagram::new(
+                let entry = if self.agent_content && idx >= MAX_AGENT_DIAGRAMS {
+                    CachedMermaidDiagram::too_many()
+                } else {
+                    CachedMermaidDiagram::new(
                         new_content.clone(),
                         zoom,
                         fallback,
+                        self.agent_content,
                         cx,
-                    )),
-                );
+                    )
+                };
+                self.cache.insert(new_content.clone(), Arc::new(entry));
             }
         }
 
@@ -170,6 +282,14 @@ impl MermaidState {
         zoom: f32,
         cx: &mut Context<Markdown>,
     ) {
+        // Keep scaling the existing raster when a sharper one would exceed the budget.
+        if self.agent_content
+            && self.natural_size(contents).is_some_and(|size| {
+                !fits_raster_budget(size.width.into(), size.height.into(), zoom)
+            })
+        {
+            return;
+        }
         let Some(cached) = self.cache.get_mut(contents) else {
             return;
         };
@@ -209,10 +329,21 @@ impl MermaidState {
 }
 
 impl CachedMermaidDiagram {
+    fn too_many() -> Self {
+        Self {
+            render_image: Arc::new(OnceLock::from(Err(PreviewError::TooLarge.into()))),
+            parsed_svg: Arc::default(),
+            fallback_image: None,
+            rasterized_scale: 1.,
+            _task: Task::ready(()),
+        }
+    }
+
     fn new(
         contents: ParsedMarkdownMermaidDiagramContents,
         zoom: f32,
         fallback_image: Option<(Arc<RenderImage>, f32)>,
+        agent_content: bool,
         cx: &mut Context<Markdown>,
     ) -> Self {
         let render_image = Arc::new(OnceLock::<anyhow::Result<Arc<RenderImage>>>::new());
@@ -227,16 +358,22 @@ impl CachedMermaidDiagram {
             async move |this, cx| {
                 let value = cx
                     .background_spawn(async move {
+                        if agent_content {
+                            validate_agent_diagram(&contents.contents)?;
+                        }
                         let svg_string = mermaid_render::render_to_svg(
                             &contents.contents,
                             &mermaid_theme,
                             &svg_renderer,
                         )?;
+                        let scale = contents.scale as f32 / 100.0 * zoom;
+                        if agent_content {
+                            validate_agent_svg(&svg_string, scale)?;
+                        }
                         let tree = svg_renderer
                             .parse_svg(svg_string.as_bytes())
                             .map_err(|error| anyhow::anyhow!("{error}"))?;
                         let tree = Arc::new(tree);
-                        let scale = contents.scale as f32 / 100.0 * zoom;
                         let image = svg_renderer
                             .render_parsed(&tree, scale)
                             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -520,7 +657,9 @@ pub(crate) fn render_mermaid_diagram(
 ) -> AnyElement {
     let cached = mermaid_state.cache.get(&parsed.contents);
     let render_result = cached.and_then(|cached| cached.render_image.get());
-    let show_interactive = copy_button_visibility != CopyButtonVisibility::Hidden;
+    let show_interactive =
+        copy_button_visibility != CopyButtonVisibility::Hidden && !style.prevent_mouse_interaction;
+    let agent_content = mermaid_state.agent_content;
 
     let code = parsed.contents.contents.clone();
 
@@ -537,16 +676,51 @@ pub(crate) fn render_mermaid_diagram(
     };
 
     if show_interactive {
-        container = container.child(render_mermaid_tab_header(
+        let failed = agent_content && render_result.is_some_and(Result::is_err);
+        let tabs = render_mermaid_tab_header(
             source_offset,
-            showing_code,
+            showing_code || failed,
             markdown.clone(),
-        ));
+            failed,
+            agent_content.then(|| cx.theme().colors().border_focused),
+        );
+        if agent_content {
+            let diagram = render_result
+                .and_then(|result| result.as_ref().ok())
+                .filter(|_| !showing_code)
+                .cloned();
+            container = container.child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .mb_1()
+                    .child(tabs.mb_0())
+                    .child(agent_mermaid_actions(
+                        &markdown,
+                        source_offset,
+                        code.clone(),
+                        diagram,
+                        on_inspect.clone(),
+                        on_zoom.clone(),
+                    )),
+            );
+        } else {
+            container = container.child(tabs);
+        }
     }
     let body = if let Some((image, scale)) = image.as_ref().filter(|_| !showing_code) {
         let scroll = markdown.update(cx, |markdown, _| {
             markdown.mermaid_scroll_handle(source_offset)
         });
+        // The first layout establishes the available width. Re-evaluate fit
+        // once the real sidebar has measured the diagram.
+        if agent_content && scroll.bounds().size.width == px(0.) {
+            let diagram = markdown.clone();
+            window.on_next_frame(move |_, cx| {
+                diagram.update(cx, |_, cx| cx.notify());
+            });
+        }
         let size = mermaid_display_size(mermaid_base_size(image, *scale), zoom);
         let diagram = img(ImageSource::Render(image.clone()))
             .w(size.width)
@@ -554,14 +728,33 @@ pub(crate) fn render_mermaid_diagram(
             .with_fallback(|| {
                 Label::new(ui::t("Failed to Load Mermaid Diagram")).into_any_element()
             });
-        let diagram =
-            mermaid_scroll_container(markdown.clone(), source_offset, &scroll, on_zoom.clone())
-                .child(diagram)
-                .into_any_element();
+        let diagram = mermaid_scroll_container(
+            markdown.clone(),
+            source_offset,
+            &scroll,
+            on_zoom.clone(),
+            agent_content,
+        )
+        .debug_selector(move || format!("mermaid-preview-{source_offset}"))
+        .child(diagram)
+        .into_any_element();
         with_mermaid_horizontal_scrollbar(source_offset, &scroll, diagram, window, cx)
     } else {
-        if !showing_code && show_interactive {
+        if (!showing_code || agent_content) && show_interactive {
             match render_result {
+                Some(Err(error)) if agent_content => {
+                    container = container.child(
+                        div()
+                            .debug_selector(move || format!("mermaid-error-{source_offset}"))
+                            .min_w_0()
+                            .mb_1()
+                            .child(
+                                Label::new(agent_error_label(error))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            ),
+                    );
+                }
                 Some(Err(error)) => {
                     container = container.child(
                         Label::new(if ui::is_chinese() {
@@ -573,21 +766,21 @@ pub(crate) fn render_mermaid_diagram(
                         .color(Color::Muted),
                     );
                 }
-                None => {
+                None if !showing_code => {
                     container = container.child(
                         Label::new(ui::t("Rendering diagram…"))
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     );
                 }
-                Some(Ok(_)) => {}
+                Some(Ok(_)) | None => {}
             }
         }
         code_view()
     };
     container
         .child(body)
-        .when(show_interactive, |container| {
+        .when(show_interactive && !agent_content, |container| {
             let inspect = render_result
                 .and_then(|result| result.as_ref().ok())
                 .filter(|_| !showing_code)
@@ -615,6 +808,7 @@ fn mermaid_scroll_container(
     source_offset: usize,
     scroll_handle: &ScrollHandle,
     on_zoom: Option<MermaidZoomCallback>,
+    agent_content: bool,
 ) -> Stateful<Div> {
     let mut container = div()
         .id(ElementId::named_usize(
@@ -622,7 +816,48 @@ fn mermaid_scroll_container(
             source_offset,
         ))
         .w_full()
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when_else(
+            agent_content,
+            |this| {
+                let start = markdown.clone();
+                let drag = markdown.clone();
+                let finish = {
+                    let diagram = markdown.clone();
+                    move |_: &gpui::MouseUpEvent, _: &mut Window, cx: &mut App| {
+                        diagram.update(cx, |md, _| {
+                            if let Some(view) = md.mermaid_views.get_mut(&source_offset) {
+                                view.drag = None;
+                            }
+                        });
+                    }
+                };
+                this.cursor(gpui::CursorStyle::OpenHand)
+                    .on_mouse_down(gpui::MouseButton::Left, move |event, _, cx| {
+                        start.update(cx, |md, _| {
+                            let view = md.mermaid_views.entry(source_offset).or_default();
+                            view.drag = Some((event.position, view.scroll_handle.offset()));
+                        });
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_move(move |event, _, cx| {
+                        if event.pressed_button == Some(gpui::MouseButton::Left) {
+                            drag.update(cx, |md, cx| {
+                                if let Some(view) = md.mermaid_views.get(&source_offset)
+                                    && let Some((origin, offset)) = view.drag
+                                {
+                                    let x = (offset.x + event.position.x - origin.x)
+                                        .clamp(-view.scroll_handle.max_offset().x, px(0.));
+                                    view.scroll_handle.set_offset(gpui::point(x, offset.y));
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    })
+                    .on_mouse_up(gpui::MouseButton::Left, finish.clone())
+                    .on_mouse_up_out(gpui::MouseButton::Left, finish)
+            },
+            |this| this.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+        )
         .overflow_x_scroll()
         .track_scroll(scroll_handle)
         .on_scroll(on_mermaid_zoom_scroll(markdown, source_offset, on_zoom));
@@ -663,11 +898,111 @@ fn with_mermaid_horizontal_scrollbar(
         .into_any_element()
 }
 
+fn agent_mermaid_actions(
+    markdown: &Entity<Markdown>,
+    offset: usize,
+    source: SharedString,
+    image: Option<Arc<RenderImage>>,
+    on_inspect: Option<ImageClickCallback>,
+    on_zoom: Option<MermaidZoomCallback>,
+) -> Div {
+    use crate::agent_content::control;
+    let zoom = |name, icon, label, step| {
+        let diagram = markdown.clone();
+        let on_zoom = on_zoom.clone();
+        control(markdown, name, offset, icon, label, move |window, cx| {
+            let changed = diagram.update(cx, |markdown, cx| {
+                let current = markdown.mermaid_zoom_level(offset);
+                let next = if step == 0.0 { 0.0 } else { current + step };
+                markdown.set_mermaid_zoom_level(offset, next, cx);
+                markdown.mermaid_zoom_level(offset) != current
+            });
+            if changed && let Some(on_zoom) = &on_zoom {
+                on_zoom(window, cx);
+            }
+        })
+    };
+    let for_copy = markdown.clone();
+    h_flex()
+        .gap_0p5()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(image.is_some(), |bar| {
+            bar.child(zoom(
+                "agent-mermaid-zoom-out",
+                IconName::Dash,
+                ui::t("Zoom out"),
+                -0.25_f32,
+            ))
+            .child(zoom(
+                "agent-mermaid-zoom-in",
+                IconName::Plus,
+                ui::t("Zoom in"),
+                0.25_f32,
+            ))
+            .child(zoom(
+                "agent-mermaid-fit",
+                IconName::RotateCcw,
+                ui::t("Fit to window"),
+                0.0_f32,
+            ))
+        })
+        .when_some(image.zip(on_inspect), |bar, (image, inspect)| {
+            let diagram = markdown.clone();
+            bar.child(control(
+                markdown,
+                "agent-mermaid-inspect",
+                offset,
+                IconName::Maximize,
+                ui::t("Enlarge diagram"),
+                move |window, cx| {
+                    let current = diagram.read(cx);
+                    let rendered = current
+                        .parsed_markdown
+                        .mermaid_diagrams
+                        .get(&offset)
+                        .and_then(|parsed| current.mermaid_state.cache.get(&parsed.contents))
+                        .and_then(|cached| cached.render_image.get())
+                        .and_then(|result| result.as_ref().ok());
+                    if rendered.is_some_and(|current| Arc::ptr_eq(current, &image)) {
+                        inspect(
+                            ImageSource::Render(image.clone()),
+                            ui::t("Mermaid diagram").into(),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            ))
+        })
+        .child(control(
+            markdown,
+            "agent-mermaid-copy",
+            offset,
+            IconName::Copy,
+            ui::t("Copy Mermaid source"),
+            move |_, cx| {
+                let current = for_copy.read(cx);
+                if let Some(parsed) = current.parsed_markdown.mermaid_diagrams.get(&offset)
+                    && parsed.contents.contents == source
+                    && current.source.get(parsed.content_range.clone())
+                        == current
+                            .parsed_markdown
+                            .source
+                            .get(parsed.content_range.clone())
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(source.to_string()));
+                }
+            },
+        ))
+}
+
 fn render_mermaid_tab_header(
     source_offset: usize,
     showing_code: bool,
     markdown: Entity<Markdown>,
-) -> impl IntoElement {
+    failed: bool,
+    outline: Option<gpui::Hsla>,
+) -> Div {
     let preview_id = ElementId::NamedChild(
         Arc::new(ElementId::from((
             "mermaid-tab-preview",
@@ -691,8 +1026,20 @@ fn render_mermaid_tab_header(
                 .debug_selector(move || format!("mermaid-diagram-{source_offset}"))
                 .child(
                     Button::new(preview_id, ui::t("Diagram"))
+                        .disabled(failed)
+                        .tab_index(0_isize)
                         .label_size(LabelSize::Small)
-                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                        .selected_style(
+                            outline
+                                .map(ButtonStyle::OutlinedCustom)
+                                .unwrap_or(ButtonStyle::Tinted(TintColor::Accent)),
+                        )
+                        .when(outline.is_some(), |button| {
+                            // ButtonLike reserves border space from the base style.
+                            button
+                                .style(ButtonStyle::OutlinedCustom(gpui::transparent_black()))
+                                .selected_label_color(Color::Default)
+                        })
                         .toggle_state(!showing_code)
                         .on_click(move |_event, _window, cx| {
                             preview_markdown.update(cx, |md, cx| {
@@ -708,9 +1055,19 @@ fn render_mermaid_tab_header(
             div()
                 .debug_selector(move || format!("mermaid-source-{source_offset}"))
                 .child(
-                    Button::new(code_id, if ui::is_chinese() { "源码" } else { "Source" })
+                    Button::new(code_id, ui::t("Source code"))
+                        .tab_index(0_isize)
                         .label_size(LabelSize::Small)
-                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                        .selected_style(
+                            outline
+                                .map(ButtonStyle::OutlinedCustom)
+                                .unwrap_or(ButtonStyle::Tinted(TintColor::Accent)),
+                        )
+                        .when(outline.is_some(), |button| {
+                            button
+                                .style(ButtonStyle::OutlinedCustom(gpui::transparent_black()))
+                                .selected_label_color(Color::Default)
+                        })
                         .toggle_state(showing_code)
                         .on_click(move |_event, _window, cx| {
                             code_markdown.update(cx, |md, cx| {
@@ -1000,6 +1357,29 @@ mod tests {
             .position(|diagram| diagram == &new_content)?;
         MermaidState::get_fallback_image(idx, old_full_order, new_full_order.len(), cache)
             .map(|(image, _)| image)
+    }
+
+    #[test]
+    fn agent_diagram_checks_inputs_and_raster_cost_before_rendering() {
+        use super::{fits_raster_budget, validate_agent_diagram, validate_agent_svg};
+
+        assert!(validate_agent_diagram(&"a".repeat(33 * 1024)).is_err());
+        assert!(validate_agent_diagram(&"a\n".repeat(257)).is_err());
+        assert!(validate_agent_diagram(&"a --> b;".repeat(600)).is_err());
+        assert!(validate_agent_svg(r#"<svg width="100%" viewBox="0 0 120 80"></svg>"#, 2.).is_ok());
+        assert!(validate_agent_svg(r#"<svg viewBox="0 0 8500 5000"></svg>"#, 1.).is_err());
+        assert!(
+            validate_agent_svg(
+                r#"<svg width="100" height="100"><image href="file:///outside"/></svg>"#,
+                1.
+            )
+            .is_err()
+        );
+        assert!(
+            validate_agent_svg(r#"<svg width="100" height="100"><script/></svg>"#, 1.).is_err()
+        );
+        assert!(!fits_raster_budget(f32::INFINITY, 10., 1.));
+        assert!(!fits_raster_budget(2000., 1800., 1.));
     }
 
     #[test]
@@ -1800,7 +2180,7 @@ mod tests {
         for (source, succeeds) in [("flowchart TD\n  A --> B", true), ("not a diagram", false)] {
             let contents = mermaid_contents(source);
             markdown.update(cx, |markdown, cx| {
-                let cached = CachedMermaidDiagram::new(contents.clone(), 1.0, None, cx);
+                let cached = CachedMermaidDiagram::new(contents.clone(), 1.0, None, false, cx);
                 markdown
                     .mermaid_state
                     .cache

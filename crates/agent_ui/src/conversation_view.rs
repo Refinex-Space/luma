@@ -357,6 +357,55 @@ pub(crate) enum ThreadError {
     },
 }
 
+// Tool stderr and provider failures can contain credentials and file contents.
+// A diagnostic must be useful without incorporating any of their free text.
+fn diagnostic_copy_button(
+    workspace: &WeakEntity<Workspace>,
+    category: &'static str,
+    message: &str,
+) -> impl IntoElement + use<> {
+    let workspace = workspace.clone();
+    let safe = safe_diagnostics(category, message);
+    IconButton::new("copy-error-message", IconName::Copy)
+        .tab_index(0isize)
+        .icon_size(IconSize::Small)
+        .aria_label(ui::t("Copy safe diagnostics"))
+        .tooltip(Tooltip::text(ui::t("Copy safe diagnostics")))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(ClipboardItem::new_string(safe.clone()));
+            crate::agent_panel::AgentPanel::show_deferred_toast(&workspace, ui::t("Copied"), cx);
+        })
+}
+
+fn diagnostic_reason(message: &str) -> &'static str {
+    let text = message.to_ascii_lowercase();
+    [
+        "timed out",
+        "connection refused",
+        "connection reset",
+        "broken pipe",
+        "permission denied",
+        "not found",
+        "unauthorized",
+        "rate limit",
+        "disconnected",
+        "unexpected end of file",
+    ]
+    .into_iter()
+    .find(|reason| text.contains(reason))
+    .unwrap_or("unknown")
+}
+
+fn safe_diagnostics(category: &'static str, message: &str) -> String {
+    let reason = diagnostic_reason(message);
+    format!(
+        "Luma Agent\ncategory={category}\nplatform={}-{}\nreason={reason}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
 fn agent_error_markdown(
     message: SharedString,
     protocol_version: Option<ProtocolVersion>,
@@ -512,6 +561,8 @@ pub(crate) struct Conversation {
     threads: HashMap<acp_v2::SessionId, Entity<AcpThread>>,
     permission_requests: IndexMap<acp_v2::SessionId, Vec<PermissionRequestId>>,
     permission_selections: HashMap<PermissionRequestId, thread_view::PermissionSelection>,
+    acknowledged_confusable_warnings:
+        HashMap<PermissionRequestId, (gpui::EntityId, acp_thread::SandboxAuthorizationDetails)>,
     elicitation_requests: IndexMap<acp_v2::SessionId, Vec<ElicitationEntryId>>,
     subscriptions: Vec<Subscription>,
     updated_at: Option<Instant>,
@@ -521,6 +572,17 @@ impl Conversation {
     pub fn register_thread(&mut self, thread: Entity<AcpThread>, cx: &mut Context<Self>) {
         let thread_state = thread.read(cx);
         let session_id = thread_state.session_id().clone();
+        if self
+            .threads
+            .get(&session_id)
+            .is_some_and(|previous| previous != &thread)
+            && let Some(ids) = self.permission_requests.shift_remove(&session_id)
+        {
+            for id in ids {
+                self.permission_selections.remove(&id);
+                self.acknowledged_confusable_warnings.remove(&id);
+            }
+        }
         for request in thread_state.pending_permission_requests() {
             self.add_permission_request(&session_id, &request.id);
         }
@@ -548,6 +610,7 @@ impl Conversation {
                     }
                     AcpThreadEvent::ToolAuthorizationReceived(id) => {
                         this.permission_selections.remove(id);
+                        this.acknowledged_confusable_warnings.remove(id);
                         if let Some(requests) = this.permission_requests.get_mut(&session_id) {
                             requests.retain(|request_id| request_id != id);
                             if requests.is_empty() {
@@ -785,6 +848,7 @@ impl Conversation {
     /// Returns the first pending tool call request for exactly `session_id`.
     /// Unlike `pending_tool_call`, this does not use the global FIFO pending
     /// request for non-subagent sessions.
+    #[cfg(test)]
     pub fn pending_tool_call_for_session(
         &self,
         session_id: &acp_v2::SessionId,
@@ -826,40 +890,6 @@ impl Conversation {
         thread.update(cx, |thread, cx| {
             thread.respond_to_elicitation(&elicitation_id, response, cx);
         });
-        Some(())
-    }
-
-    pub fn authorize_pending_tool_call(
-        &mut self,
-        session_id: &acp_v2::SessionId,
-        kind: acp_v2::PermissionOptionKind,
-        cx: &mut Context<Self>,
-    ) -> Option<()> {
-        let (authorize_session_id, request) = self.pending_permission_request(session_id, cx)?;
-        let option = permission_option_for_action(request.legacy_options()?, kind)?;
-        self.authorize_permission_request(
-            authorize_session_id,
-            request.id,
-            SelectedPermissionOutcome::new(option.option_id.clone(), option.kind.clone()),
-            cx,
-        );
-        Some(())
-    }
-
-    pub fn authorize_with_granularity(
-        &mut self,
-        session_id: acp_v2::SessionId,
-        request_id: PermissionRequestId,
-        is_allow: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<()> {
-        let request = self.permission_request(&session_id, request_id, cx)?;
-        let outcome = resolve_outcome_from_selection(
-            request.legacy_options()?,
-            self.permission_selections.get(&request_id),
-            is_allow,
-        )?;
-        self.authorize_permission_request(session_id, request_id, outcome, cx);
         Some(())
     }
 
@@ -4004,7 +4034,34 @@ impl ConversationView {
             return Vec::new();
         };
 
-        let handlers = Self::request_elicitation_card_handlers(view);
+        let mut handlers = Self::request_elicitation_card_handlers(view.clone());
+        if self.has_auth_methods() {
+            handlers = handlers.with_sign_in(move |id, window, cx| {
+                let Some(server) = view.upgrade() else { return };
+                let Some(connection) = server.read(cx).request_elicitation_connection() else {
+                    return;
+                };
+                let Some(store) = connection.request_elicitations() else {
+                    return;
+                };
+                if store.read(cx).elicitation(&id).is_some_and(|(_, item)| {
+                    matches!(item.status, ElicitationStatus::Pending { .. })
+                        && elicitation::requires_sign_in(item)
+                }) {
+                    server.update(cx, |server, cx| {
+                        server.cancel_request_elicitation(id, window, cx)
+                    });
+                    Self::handle_auth_required(
+                        view.clone(),
+                        AuthRequired::new(),
+                        connection,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        }
         let agent_display_name = self.agent_display_name(connection.as_ref(), cx);
 
         store
@@ -4065,7 +4122,23 @@ impl ConversationView {
                     .log_err();
                 }
             },
-            move |_elicitation_id, url, _window, cx| cx.open_url(&url),
+            {
+                let view = view.clone();
+                move |id, url, _window, cx| {
+                    if view
+                        .upgrade()
+                        .and_then(|view| view.read(cx).request_elicitation_store())
+                        .is_some_and(|store| {
+                            store
+                                .read(cx)
+                                .elicitation(&id)
+                                .is_some_and(|(_, item)| elicitation::can_open_url(item, &url))
+                        })
+                    {
+                        cx.open_url(&url);
+                    }
+                }
+            },
             {
                 let view = view.clone();
                 move |elicitation_id, field_name, value, cx| {
@@ -4137,6 +4210,7 @@ impl ConversationView {
         let mode = store
             .read(cx)
             .elicitation(&elicitation_id)
+            .filter(|(_, item)| elicitation::can_submit(item))
             .map(|(_, elicitation)| elicitation.request.mode.clone());
         let Some(mode) = mode else {
             return;
@@ -4307,8 +4381,124 @@ impl ConversationView {
             "Agent Panel Error Shown",
             agent = agent_name,
             kind = error_kind,
-            message = error.to_string(),
+            message = diagnostic_reason(&error.to_string()),
         );
+    }
+
+    fn saved_copies(&self) -> impl Iterator<Item = &SavedSubmission> {
+        self.saved_submissions.iter().chain(
+            self.recovery
+                .iter()
+                .flat_map(|recovery| &recovery.submissions),
+        )
+    }
+
+    fn confirm_discard_submissions(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let copies = self
+            .saved_copies()
+            .map(|saved| saved.content.clone())
+            .collect::<Vec<_>>();
+        if copies.is_empty() {
+            return;
+        }
+        let session = self.root_session_id.clone();
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            ui::t("Discard Saved Submissions"),
+            Some(ui::t(
+                "Discard local copies only; does not cancel agent work",
+            )),
+            &[
+                gpui::PromptButton::cancel(ui::t("Cancel")),
+                gpui::PromptButton::new(ui::t("Discard")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if !matches!(answer.await, Ok(1)) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                // A reconnect may have installed new, identically worded submissions.
+                if this.root_session_id != session
+                    || this.saved_copies().count() != copies.len()
+                    || !this
+                        .saved_copies()
+                        .zip(&copies)
+                        .all(|(saved, old)| Arc::ptr_eq(&saved.content, old))
+                {
+                    return;
+                }
+                this.saved_submissions.clear();
+                if let Some(recovery) = &mut this.recovery {
+                    recovery.submissions.clear();
+                }
+                cx.notify();
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn disconnected_history(&self, cx: &Context<Self>) -> Option<Div> {
+        let history = &self.recovery.as_ref()?.public_replies;
+        let last = history.last()?;
+        let preview = util::truncate_and_trailoff(last, 1200);
+        Some(
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px_4()
+                .py_2()
+                .gap_2()
+                .debug_selector(|| "disconnected-response".into())
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .justify_between()
+                        .child(Label::new(ui::t("Previous response")).size(LabelSize::Small))
+                        .child(
+                            Button::new("open-saved-replies", ui::t("View History"))
+                                .tab_index(0isize)
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let Some(recovery) = &this.recovery else {
+                                        return;
+                                    };
+                                    let text = recovery
+                                        .public_replies
+                                        .iter()
+                                        .map(|source| source.as_ref())
+                                        .collect::<Vec<&str>>()
+                                        .join("\n\n---\n\n");
+                                    let workspace = this.workspace.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        workspace
+                                            .update(cx, |workspace, cx| {
+                                                crate::ui::open_read_only_markdown_buffer(
+                                                    workspace,
+                                                    ui::t("Previous response").to_owned(),
+                                                    text,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .log_err();
+                                    });
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("previous-response")
+                        .w_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(preview.to_string()),
+                ),
+        )
     }
 
     fn copy_saved_input_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4316,6 +4506,7 @@ impl ConversationView {
             .debug_selector(|| "copy-saved-agent-input".into())
             .child(
                 Button::new("copy-saved-agent-input", ui::t("Copy Saved Input"))
+                    .tab_index(0isize)
                     .tooltip(Tooltip::text(ui::t(
                         "Copy the original content and receipt evidence as JSON",
                     )))
@@ -4383,12 +4574,13 @@ impl ConversationView {
                         ui::t("Retry")
                     },
                 )
+                .tab_index(0isize)
                 .tooltip(Tooltip::text(ui::t("Try to restart the agent")))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.retry_connection(window, cx);
                 })),
             )
-            .child(self.create_copy_button(message.clone()))
+            .child(diagnostic_copy_button(&self.workspace, title, &message))
             .into_any_element();
 
         Callout::new()
@@ -5068,12 +5260,6 @@ impl ConversationView {
         }
     }
 
-    fn create_copy_button(&self, message: impl Into<String>) -> impl IntoElement {
-        let message = message.into();
-
-        CopyButton::new("copy-error-message", message).tooltip_label(ui::t("Copy Error Message"))
-    }
-
     pub(crate) fn reauthenticate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.auth_task.is_some()
             && self.as_connected().is_some_and(|state| {
@@ -5323,6 +5509,7 @@ impl Render for ConversationView {
                 .size_full()
                 .items_center()
                 .justify_end()
+                .children(self.disconnected_history(cx))
                 .child(self.render_load_error(e, window, cx))
                 .children(draft)
                 .into_any(),
@@ -5376,7 +5563,7 @@ impl Render for ConversationView {
 
         v_flex()
             .track_focus(&self.focus_handle)
-            .when(self.as_connected().is_some_and(|state| !state.auth_state.is_ok()), |this| {
+            .when(matches!(self.server_state,ServerState::LoadError{..}) || self.as_connected().is_some_and(|state| !state.auth_state.is_ok()), |this| {
                 this.tab_group()
                     .on_action(|_: &menu::SelectNext, window, cx| window.focus_next(cx))
                     .on_action(|_: &menu::SelectPrevious, window, cx| window.focus_prev(cx))
@@ -5418,14 +5605,10 @@ impl Render for ConversationView {
                                         .debug_selector(|| "discard-saved-agent-submissions".into())
                                         .child(
                                             Button::new("discard-saved-agent-submissions", ui::t("Discard Saved Submissions"))
+                                                .tab_index(0isize)
+                                                .color(Color::Error)
                                                 .tooltip(Tooltip::text(ui::t("Discard local copies only; does not cancel agent work")))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.saved_submissions.clear();
-                                                    if let Some(recovery) = &mut this.recovery {
-                                                        recovery.submissions.clear();
-                                                    }
-                                                    cx.notify();
-                                                })),
+                                                .on_click(cx.listener(|this, _, window, cx| this.confirm_discard_submissions(window,cx))),
                                         ),
                                 )
                             },
@@ -5459,11 +5642,27 @@ fn render_agent_markdown(
             wrap_button_visibility: markdown::WrapButtonVisibility::VisibleOnHover,
             border: false,
         })
+        .agent_content({
+            let workspace = workspace.clone();
+            move |code, window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        crate::ui::open_read_only_markdown_buffer(
+                            workspace,
+                            ui::t("Source code").to_owned(),
+                            code.to_string(),
+                            window,
+                            cx,
+                        );
+                    })
+                    .log_err();
+            }
+        })
         .image_renderer(images.renderer(&workspace, reply_index))
         .on_image_click({
             let workspace = workspace.clone();
             move |source, title, window, cx| {
-                workspace::ImageInspector::open(&workspace, source, title, window, cx);
+                images::inspect_loaded(&workspace, source, title, None, window, cx);
             }
         })
         .on_url_click(move |text, window, cx| {
@@ -5650,7 +5849,7 @@ fn plan_label_markdown_style(
 
     MarkdownStyle {
         base_text_style: TextStyle {
-            color: cx.theme().colors().text_muted,
+            color: crate::ui::tool_status_color(Color::Muted, cx).color(cx),
             strikethrough: if matches!(status, acp_v2::PlanEntryStatus::Completed) {
                 Some(gpui::StrikethroughStyle {
                     thickness: px(1.),
@@ -5694,6 +5893,29 @@ pub(crate) mod tests {
     use crate::thread_metadata_store::ThreadMetadataStore;
 
     use super::*;
+
+    #[test]
+    fn blocks_diagnostics_exclude_session_text_paths_and_credentials() {
+        assert_eq!(
+            diagnostic_reason("file=/private/input?token=synthetic-secret"),
+            "unknown"
+        );
+        let text = safe_diagnostics(
+            "lost",
+            "Connection reset POST https://example.invalid/?token=synthetic-secret\n/private/input\nAuthorization: synthetic-secret",
+        );
+        assert!(text.contains("reason=connection reset"));
+        assert!(text.contains("category=lost"));
+        for field in [
+            "example.invalid",
+            "synthetic-secret",
+            "private",
+            "input",
+            "Authorization",
+        ] {
+            assert!(!text.contains(field));
+        }
+    }
 
     #[test]
     fn test_thread_error_protocol_codes_preserve_context_and_data() {
@@ -11355,6 +11577,13 @@ pub(crate) mod tests {
             .expect("discard local copies");
         cx.simulate_click(discard.center(), gpui::Modifiers::default());
         cx.run_until_parked();
+        cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        conversation_view.read_with(cx, |view, _| assert_eq!(view.saved_submissions.len(), 2));
+        cx.simulate_click(discard.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(ui::t("Discard"));
+        cx.run_until_parked();
         conversation_view.read_with(cx, |view, _| assert!(view.saved_submissions.is_empty()));
         assert!(cx.debug_bounds("copy-saved-agent-input").is_none());
         active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
@@ -13414,6 +13643,59 @@ pub(crate) mod tests {
         });
         connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn blocks_message_quote_retains_text_and_does_not_start_another_turn(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("结果 **ok**".into()),
+        )]);
+        let (view, cx) = setup_full_size_conversation_and_send(connection, "核对金额", cx).await;
+        let editor = message_editor(&view, cx);
+        editor.update_in(cx, |editor, window, cx| editor.set_text("草稿", window, cx));
+        cx.run_until_parked();
+        for id in ["quote-entry-0", "quote-entry-1"] {
+            let button = cx.debug_bounds(id).expect("quote control");
+            cx.simulate_mouse_move(button.center(), None, gpui::Modifiers::none());
+            cx.run_until_parked();
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        }
+        editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), "草稿\n> 核对金额\n\n> 结果 **ok**\n\n");
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+        active_thread(&view, cx).read_with(cx, |view, cx| {
+            assert_eq!(view.thread.read(cx).entries().len(), 2)
+        });
+    }
+
+    #[gpui::test]
+    async fn blocks_long_user_input_expands_and_returns_to_same_height(cx: &mut TestAppContext) {
+        init_test(cx);
+        let text = "中文检查行 👩🏽‍💻 sample code\n".repeat(18);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("ok".into()),
+        )]);
+        let (view, cx) = setup_full_size_conversation_and_send(connection, &text, cx).await;
+        let folded = cx.debug_bounds("user-message-bubble-0").expect("folded");
+        for expanded in [true, false] {
+            let target = cx.debug_bounds("toggle-input-0").expect("disclosure");
+            cx.simulate_click(target.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            let bubble = cx.debug_bounds("user-message-bubble-0").expect("bubble");
+            if expanded {
+                assert!(bubble.size.height > folded.size.height);
+            } else {
+                assert_eq!(bubble.size.height, folded.size.height);
+            }
+        }
+        assert!(message_editor(&view, cx).read_with(cx, |editor, cx| editor.is_empty(cx)));
     }
 
     #[gpui::test]
@@ -16046,6 +16328,36 @@ pub(crate) mod tests {
         cx.run_until_parked();
         cx.debug_bounds("inspector-viewport")
             .expect("open tool image");
+        let directory = tempfile::tempdir().expect("isolated preview export");
+        let target = directory.path().join("chart.png");
+        let save = cx
+            .debug_bounds("save-preview-png")
+            .expect("save as")
+            .center();
+        cx.simulate_click(save, Default::default());
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        assert!(!target.exists());
+        cx.simulate_click(save, Default::default());
+        cx.run_until_parked();
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        assert!(
+            std::fs::read(&target)
+                .expect("saved image")
+                .starts_with(b"\x89PNG")
+        );
+        std::fs::write(&target, b"existing content").expect("simulate an existing file");
+        cx.simulate_click(save, Default::default());
+        cx.run_until_parked();
+        cx.simulate_new_path_selection(|_| Some(target.clone()));
+        cx.run_until_parked();
+        assert_eq!(
+            std::fs::read(&target).expect("original"),
+            b"existing content"
+        );
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(cx.debug_bounds("inspector-viewport").is_none());
@@ -16975,6 +17287,40 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("message-content-3-0-0").is_some());
     }
 
+    fn activity_read(id: &str, status: acp_v1::ToolCallStatus) -> acp_v1::SessionUpdate {
+        acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new(
+                acp_v1::ToolCallId::new(id.to_owned()),
+                "Read file `src/lib.rs`",
+            )
+            .kind(acp_v1::ToolKind::Read)
+            .status(status),
+        )
+    }
+
+    #[gpui::test]
+    async fn blocks_completed_commands_and_writes_do_not_disappear_behind_an_answer(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![
+            activity_command("command", acp_v1::ToolCallStatus::Completed),
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("edit", "Patch")
+                    .kind(acp_v1::ToolKind::Edit)
+                    .status(acp_v1::ToolCallStatus::Completed),
+            ),
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new("Result".into())),
+        ]);
+        let (_conversation, cx) =
+            setup_full_size_conversation_and_send(connection, "Review", cx).await;
+        assert!(cx.debug_bounds("activity-summary-1").is_none());
+        assert!(cx.debug_bounds("tool-call-command-standalone").is_some());
+        assert!(cx.debug_bounds("tool-call-edit-standalone").is_some());
+        assert!(cx.debug_bounds("message-content-3-0-0").is_some());
+    }
+
     #[gpui::test]
     async fn test_activity_history_reveals_progress_and_keeps_the_answer(cx: &mut TestAppContext) {
         init_test(cx);
@@ -16984,7 +17330,7 @@ pub(crate) mod tests {
         };
         connection.set_next_prompt_updates(vec![
             message("Checking the workspace"),
-            activity_command("check", acp_v1::ToolCallStatus::Completed),
+            activity_read("check", acp_v1::ToolCallStatus::Completed),
             message("The final answer"),
         ]);
         let (conversation, cx) =
@@ -17038,10 +17384,7 @@ pub(crate) mod tests {
         thread.update(cx, |thread, cx| {
             for id in ["one", "two", "three", "four"] {
                 thread
-                    .handle_session_update(
-                        activity_command(id, acp_v1::ToolCallStatus::Completed),
-                        cx,
-                    )
+                    .handle_session_update(activity_read(id, acp_v1::ToolCallStatus::Completed), cx)
                     .expect("completed command");
             }
         });
@@ -17055,7 +17398,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("tool-call-four-standalone").is_some());
         connection.set_next_prompt_updates(vec![
-            activity_command("new", acp_v1::ToolCallStatus::Completed),
+            activity_read("new", acp_v1::ToolCallStatus::Completed),
             acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
                 "Second answer".into(),
             )),
@@ -21594,6 +21937,9 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
+        assert!(conversation_view.read_with(cx, |view, cx| view.pending_tool_call(cx).is_some()));
+        confirm_elevated_access(cx);
+
         // Verify tool call was authorized
         conversation_view.read_with(cx, |conversation_view, cx| {
             let tool_call = conversation_view.pending_tool_call(cx);
@@ -21847,6 +22193,9 @@ pub(crate) mod tests {
         });
 
         cx.run_until_parked();
+
+        assert!(thread_view.read_with(cx, |view, cx| view.pending_tool_call(cx).is_some()));
+        confirm_elevated_access(cx);
 
         // Verify tool call was authorized
         thread_view.read_with(cx, |thread_view, cx| {
@@ -22714,6 +23063,10 @@ pub(crate) mod tests {
                             gpui::Modifiers::default(),
                         );
                         cx.run_until_parked();
+                        assert!(child.read_with(cx, |thread, _| {
+                            thread.permission_request(request_id).is_some()
+                        }));
+                        confirm_elevated_access(cx);
                         let acp_thread::RequestPermissionOutcome::Selected(outcome) =
                             response.await
                         else {
@@ -22899,6 +23252,12 @@ pub(crate) mod tests {
                 });
             }
             cx.run_until_parked();
+            if !cancel {
+                assert!(thread.read_with(cx, |thread, _| {
+                    thread.permission_request(request_id).is_some()
+                }));
+                confirm_elevated_access(cx);
+            }
             thread_view.read_with(cx, |view, cx| {
                 assert!(
                     !view
@@ -22994,6 +23353,12 @@ pub(crate) mod tests {
                 );
             });
             cx.run_until_parked();
+            if option_kind == acp_v2::PermissionOptionKind::AllowAlways {
+                assert!(thread.read_with(cx, |thread, _| {
+                    thread.permission_request(request_id).is_some()
+                }));
+                confirm_elevated_access(cx);
+            }
             let acp_thread::RequestPermissionOutcome::Selected(outcome) = response.await else {
                 panic!("known permission action should select an option");
             };
@@ -23673,6 +24038,240 @@ pub(crate) mod tests {
         })
     }
 
+    fn confirm_elevated_access(cx: &mut VisualTestContext) {
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(ui::t("Confirm access"));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn approval_turn_grant_can_be_canceled_replaced_and_confirmed_once(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection =
+            StubAgentConnection::new().with_agent_id(agent_servers::NativeProvider::Codex.id());
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        upsert_permission_test_tool(&thread, "target", cx);
+        let mut request = generic_permission_prompt(&thread, None, cx)
+            .description("resource ∙ /tmp/turn")
+            .meta(acp_v2::Meta::from_iter([
+                ("luma.turnScope".into(), true.into()),
+                ("luma.toolCallId".into(), "target".into()),
+            ]));
+        request
+            .options
+            .retain(|option| matches!(&*option.option_id.0, "once" | "reject"));
+        let (id, mut response) = request_test_generic_permission(&thread, request.clone(), cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("standalone-generic-permissions").is_none());
+        click_generic_permission(id, Some("once"), cx);
+        let (_, detail) = cx.pending_prompt().expect("turn permission confirmation");
+        assert!(detail.contains("/tmp/turn"));
+        assert!((&mut response).now_or_never().is_none());
+        cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        assert!((&mut response).now_or_never().is_none());
+        click_generic_permission(id, Some("once"), cx);
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("target").title("Revised resource"),
+                    cx,
+                )
+                .expect("updated tool");
+        });
+        cx.run_until_parked();
+        confirm_elevated_access(cx);
+        assert!(
+            (&mut response).now_or_never().is_none(),
+            "a changed resource needs another review"
+        );
+        click_generic_permission(id, Some("once"), cx);
+        thread.update(cx, |thread, cx| thread.cancel_permission_request(id, cx));
+        let (next_id, mut next_response) =
+            request_test_generic_permission(&thread, request.clone(), cx);
+        cx.run_until_parked();
+        confirm_elevated_access(cx);
+        assert_eq!(
+            response.await,
+            acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
+        );
+        assert!((&mut next_response).now_or_never().is_none());
+        click_generic_permission(next_id, Some("reject"), cx);
+        assert_eq!(
+            next_response.await,
+            acp_v2::RequestPermissionOutcome::Selected(acp_v2::SelectedPermissionOutcome::new(
+                "reject"
+            ))
+        );
+        let (last_id, mut last_response) = request_test_generic_permission(&thread, request, cx);
+        cx.run_until_parked();
+        click_generic_permission(last_id, Some("once"), cx);
+        click_generic_permission(last_id, Some("once"), cx);
+        assert!((&mut last_response).now_or_never().is_none());
+        confirm_elevated_access(cx);
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(
+            last_response.await,
+            acp_v2::RequestPermissionOutcome::Selected(acp_v2::SelectedPermissionOutcome::new(
+                "once"
+            ))
+        );
+    }
+
+    #[gpui::test]
+    async fn approval_native_request_without_a_tool_jumps_to_its_original_row(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection =
+            StubAgentConnection::new().with_agent_id(agent_servers::NativeProvider::Codex.id());
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        upsert_permission_test_tool(&thread, "preceding-row", cx);
+        let mut request = generic_permission_prompt(&thread, None, cx)
+            .description("shell · /project")
+            .meta(acp_v2::Meta::from_iter([(
+                "luma.afterEntry".into(),
+                0.into(),
+            )]));
+        request
+            .options
+            .retain(|option| matches!(&*option.option_id.0, "once" | "reject"));
+        let (id, mut response) = request_test_generic_permission(&thread, request, cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("native-permission-literal").is_some());
+        assert!(cx.debug_bounds("standalone-generic-permissions").is_none());
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
+                        "Later output\n\n".repeat(100).into(),
+                    )),
+                    cx,
+                )
+                .expect("following message");
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.list_state.scroll_to_end();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let jump = cx
+            .debug_bounds("approval-jump-button")
+            .expect("compact jump action");
+        cx.simulate_click(jump.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pending-approval-jump").is_none());
+        assert!(cx.debug_bounds("native-permission-literal").is_some());
+        assert!((&mut response).now_or_never().is_none());
+        click_generic_permission(id, Some("reject"), cx);
+        assert_eq!(
+            response.await,
+            acp_v2::RequestPermissionOutcome::Selected(acp_v2::SelectedPermissionOutcome::new(
+                "reject"
+            ))
+        );
+    }
+
+    #[gpui::test]
+    async fn approval_parent_shortcut_checks_child_resource_and_request(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let root_view = active_thread(&conversation_view, cx);
+        let (root, conversation) = root_view.read_with(cx, |view, _| {
+            (view.thread.clone(), view.conversation.clone())
+        });
+        let root_id = root.read_with(cx, |thread, _| thread.session_id().clone());
+        let child = conversation_view.update(cx, |view, cx| {
+            let child = create_test_acp_thread(
+                Some(root_id),
+                "approval-child",
+                Rc::new(StubAgentConnection::new()),
+                view.project.clone(),
+                cx,
+            );
+            conversation.update(cx, |conversation, cx| {
+                conversation.register_thread(child.clone(), cx)
+            });
+            child
+        });
+        upsert_permission_test_tool(&root, "same-id", cx);
+        let request = |tool_id: &str, cx: &mut VisualTestContext| {
+            child.update(cx, |thread, cx| {
+                let details = acp_thread::SandboxAuthorizationDetails {
+                    command: Some("download".into()),
+                    network_hosts: vec!["xn--pple-43d.com".into()],
+                    network_all_hosts: false,
+                    write_paths: Vec::new(),
+                    allow_fs_write_all: false,
+                    unsandboxed: false,
+                    reason: String::new(),
+                };
+                thread
+                    .request_tool_call_update_authorization_with_id(
+                        acp_v2::ToolCallUpdate::new(tool_id)
+                            .title("Check host")
+                            .meta(acp_thread::meta_with_sandbox_authorization(details.clone())),
+                        flat_allow_deny_options(),
+                        acp_thread::AuthorizationKind::PermissionGrant,
+                        cx,
+                    )
+                    .map(|(id, response)| (id, details, response))
+                    .expect("child permission")
+            })
+        };
+        for tool_id in ["same-id", "child-only"] {
+            let (id, details, mut answer) = request(tool_id, cx);
+            cx.run_until_parked();
+            root_view.update_in(cx, |view, window, cx| {
+                view.allow_once(&AllowOnce, window, cx)
+            });
+            cx.run_until_parked();
+            assert!((&mut answer).now_or_never().is_none());
+            conversation.update(cx, |conversation, _| {
+                conversation
+                    .acknowledged_confusable_warnings
+                    .insert(id, (child.entity_id(), details));
+            });
+            let (new_id, _, mut next_answer) = request(tool_id, cx);
+            cx.run_until_parked();
+            assert!(matches!(
+                answer.await,
+                acp_thread::RequestPermissionOutcome::Cancelled
+            ));
+            assert!(!conversation.read_with(cx, |conversation, _| {
+                conversation
+                    .acknowledged_confusable_warnings
+                    .contains_key(&id)
+            }));
+            root_view.update_in(cx, |view, window, cx| {
+                view.allow_once(&AllowOnce, window, cx)
+            });
+            assert!((&mut next_answer).now_or_never().is_none());
+            assert!(child.read_with(cx, |thread, _| thread.permission_request(new_id).is_some()));
+            root_view.update_in(cx, |view, window, cx| {
+                view.reject_once(&RejectOnce, window, cx)
+            });
+            cx.run_until_parked();
+            assert!(
+                matches!(next_answer.await, acp_thread::RequestPermissionOutcome::Selected(choice)
+                if choice.option_kind == acp_v2::PermissionOptionKind::RejectOnce)
+            );
+        }
+    }
+
     fn click_generic_permission(
         request_id: PermissionRequestId,
         option_id: Option<&str>,
@@ -23902,6 +24501,10 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("standalone-generic-permissions").is_none());
         click_generic_permission(request_id, Some("always"), cx);
+        assert!(thread.read_with(cx, |thread, _| {
+            thread.permission_request(request_id).is_some()
+        }));
+        confirm_elevated_access(cx);
         assert_eq!(
             response.await,
             acp_v2::RequestPermissionOutcome::Selected(acp_v2::SelectedPermissionOutcome::new(
@@ -24128,6 +24731,10 @@ pub(crate) mod tests {
             );
         }
         click_generic_permission(request_id, Some("permanently"), cx);
+        assert!(thread.read_with(cx, |thread, _| {
+            thread.permission_request(request_id).is_some()
+        }));
+        confirm_elevated_access(cx);
         assert_eq!(
             response.await,
             acp_v2::RequestPermissionOutcome::Selected(acp_v2::SelectedPermissionOutcome::new(

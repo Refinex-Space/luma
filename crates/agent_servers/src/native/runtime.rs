@@ -178,6 +178,16 @@ impl Driver {
                 info.history
                     .push(sdk_event(frame["params"].take(), &mut budget)?);
             }
+            // Some SDK versions restore a flattened prompt without a message ID.
+            // Give it a session-local identity so the normal replay provenance
+            // guard also covers embedded editor context in those prompts.
+            for (index, event) in info.history.iter_mut().enumerate() {
+                if let Event::User { id, .. } = event
+                    && id.as_ref().is_none_or(String::is_empty)
+                {
+                    *id = Some(format!("history:{}:{index}", wire.instance_id()));
+                }
+            }
             (None, info, None)
         };
         let journal = super::domain::Journal::for_instance(
@@ -1058,6 +1068,11 @@ impl Driver {
                 "item/fileChange/requestApproval",
                 &json!({"itemId":item,"patchPreview":preview,"patchRevision":current_revision,"reason":reason}),
             )?;
+            let request = request.for_tool(
+                self.projection
+                    .as_ref()
+                    .and_then(|projection| projection.existing_tool_key(item)),
+            );
             self.next_ticket += 1;
             self.register(
                 self.next_ticket,
@@ -1255,8 +1270,12 @@ impl Driver {
                         let permit = permit
                             .structured(params["supportedResultFormat"] == "structuredContent");
                         self.next_ticket += 1;
-                        let question=Question::Permission{title:ui::t("IDE project overview").to_owned(),
-                            detail:ui::t("Share only the indexed file count for this project with this session. No names or file contents.").to_owned(),turn_scope:false};
+                        let question = Question::Permission {
+                            title: ui::t("IDE project overview").to_owned(),
+                            detail: ui::t("Share only the indexed file count for this project with this session. No names or file contents.").to_owned(),
+                            turn_scope: false,
+                            tool_key: None,
+                        };
                         self.register(self.next_ticket, Some(call), RequestKind::IdeRead);
                         self.pending.insert(
                             self.next_ticket,
@@ -1283,14 +1302,30 @@ impl Driver {
             }
             let Ok((question, response)) = question(&method, &request) else {
                 self.wire.reject(id).await?;
+                let title = if matches!(
+                    method.as_str(),
+                    "item/tool/requestUserInput" | "mcpServer/elicitation/request" | "form"
+                ) {
+                    ui::t(
+                        "This form is unsupported. For sign-in, use /login or the provider’s official client.",
+                    )
+                } else {
+                    ui::t(
+                        "The runtime requested an unsupported interaction. No access was granted.",
+                    )
+                };
                 return send(
                     updates,
                     Update::Event(Event::Extension {
-                        title: ui::t("The runtime requested an unsupported interaction. No access was granted.").to_owned(),
+                        title: title.to_owned(),
                     }),
                 )
                 .await;
             };
+            let question =
+                question.for_tool(self.projection.as_ref().and_then(|projection| {
+                    projection.existing_tool_key(params["itemId"].as_str()?)
+                }));
             self.next_ticket += 1;
             self.register(
                 self.next_ticket,

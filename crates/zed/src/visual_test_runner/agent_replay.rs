@@ -189,6 +189,56 @@ pub(super) fn respond(request: &Value, turns: &mut usize) -> Result<bool> {
     } else if request["method"] == "turn/start" {
         *turns += 1;
         let input = &request["params"]["input"][0]["text"];
+        if input == "检查订单逻辑与并行任务" {
+            println!(
+                "{}",
+                json!({"id":id,"result":{"turn":{"id":"order","status":"inProgress"}}})
+            );
+            notify(
+                "item/completed",
+                json!({"item":read_file(0,"OrderService.java","completed")}),
+            );
+            fence(1)?;
+            notify(
+                "item/completed",
+                json!({"item":{"type":"commandExecution","id":"find","status":"completed","command":"rg amount src","cwd":"/fixture/orders","exitCode":0,"durationMs":81,
+                "commandActions":[{"type":"search","query":"amount","command":"rg amount src","resultCount":2}],"aggregatedOutput":"OrderService.java:12: amount\nOrderServiceTest.java:21: amount"}}),
+            );
+            fence(2)?;
+            for (tool_id, status) in [("alpha", "running"), ("beta", "running")] {
+                notify(
+                    "item/started",
+                    json!({"item":{"type":"collabAgentToolCall","id":tool_id,"status":"inProgress","tool":"spawnAgent","receiverThreadIds":[tool_id],"agentsStates":{(tool_id):{"status":status}}}}),
+                );
+            }
+            fence(3)?;
+            notify(
+                "item/completed",
+                json!({"item":{"type":"mcpToolCall","id":"code-index","server":"catalog","tool":"lookup","arguments":{"name":"Order","authorization":"private-test-value"},"status":"completed","durationMs":117,"result":{"structuredContent":{"matches":2,"token":"not-to-be-rendered","file":"Order.java"}}}}),
+            );
+            fence(4)?;
+            for (tool_id, status, message) in [
+                ("beta", "failed", "索引尚未就绪"),
+                ("alpha", "completed", "完成边界检查"),
+            ] {
+                notify(
+                    "item/completed",
+                    json!({"item":{"type":"collabAgentToolCall","id":tool_id,"status":"completed","tool":"spawnAgent","receiverThreadIds":[tool_id],"agentsStates":{(tool_id):{"status":status,"message":message}}}}),
+                );
+            }
+            fence(5)?;
+            notify(
+                "item/completed",
+                json!({"item":{"type":"commandExecution","id":"broken","command":"./check --orders","cwd":"/fixture/orders","status":"failed","durationMs":1670,"exitCode":17,"aggregatedOutput":"10%\r50%\r100%\n\u{1b}[31mOrderServiceTest.java:21: failed\u{1b}[0m"}}),
+            );
+            notify("item/completed", json!({"item":edit()}));
+            fence(6)?;
+            notify(
+                "turn/completed",
+                json!({"turn":{"id":"order","status":"completed"}}),
+            );
+            return Ok(true);
+        }
         if input == "first" {
             let source = std::env::temp_dir().join("stop-trace.json");
             ensure!(source.metadata()?.len() <= 8192);
@@ -260,6 +310,12 @@ pub(super) fn respond(request: &Value, turns: &mut usize) -> Result<bool> {
             "turn/plan/updated",
             json!({"plan":[{"step":"检查订单逻辑","status":"inProgress"},{"step":"补用例并验证","status":"pending"}]}),
         );
+        if Path::new(".message-phase").try_exists()? {
+            notify(
+                "item/started",
+                json!({"item":{"id":"intro","type":"agentMessage","phase":"commentary","text":""}}),
+            );
+        }
         for (index, text) in INTRO.iter().enumerate() {
             notify(
                 "item/agentMessage/delta",
@@ -391,7 +447,12 @@ impl Recording<'_> {
                     .read(cx)
                     .tool_call(&acp_v2::ToolCallId::new(id.to_owned()))?;
                 let bounds = view.list_state.bounds_for_item(index)?;
-                Some(point(bounds.center().x, bounds.top() + px(offset)))
+                let x = if id == "read-0" && self.output.ends_with("group-2") {
+                    bounds.left() + px(78.)
+                } else {
+                    bounds.center().x
+                };
+                Some(point(x, bounds.top() + px(offset)))
             })
             .with_context(|| format!("unmeasured tool {id}"))?;
         cx.simulate_click(self.handle.into(), position, Modifiers::none());
@@ -424,6 +485,11 @@ pub(super) fn run(
         .and_then(|rest| rest.split_once('-'))
         .map(|(width, _)| width.parse::<f32>())
         .transpose()?;
+    let mixed_width = case
+        .strip_prefix("mixed-")
+        .and_then(|suffix| suffix.split_once('-'))
+        .map(|(width, _)| width.parse::<f32>())
+        .transpose()?;
     if !case.starts_with("wide-") {
         cx.update_window(handle.into(), |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
@@ -431,7 +497,7 @@ pub(super) fn run(
                 workspace.focus_panel::<AgentPanel>(window, cx);
                 workspace.set_panel_size_state::<AgentPanel>(
                     PanelSizeState {
-                        size: Some(px(layout_width.unwrap_or(420.))),
+                        size: Some(px(layout_width.or(mixed_width).unwrap_or(420.))),
                         flex: None,
                     },
                     window,
@@ -464,6 +530,347 @@ pub(super) fn run(
         .read(|cx| panel.read(cx).active_thread_view(cx))
         .context("missing Codex draft")?;
     let thread = cx.read(|cx| view.read(cx).thread.clone());
+    if case == "group-3" {
+        thread.update(cx, |thread, cx| {
+            thread.set_provisional_title("订单校验".into(), cx);
+            thread.upsert_user_message(
+                acp_v2::UserMessage::new("rich-request")
+                    .content(vec!["列出修复方案和检查结果。".into()]),
+                cx,
+            )
+        })?;
+        let message = |key: &str, body: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+            thread.update(cx, |thread, cx| {
+                thread.upsert_assistant_message(
+                    acp_v2::AgentMessage::new(key.to_owned()).content(vec![body.to_owned().into()]),
+                    cx,
+                )
+            })?;
+            cx.run_until_parked();
+            view.update(cx, |view, cx| view.scroll_to_end(cx));
+            Ok(())
+        };
+        message(
+            "prose",
+            r#"## 空订单 · Edge cases
+
+- [x] **校验金额**
+  - 保留 `BigDecimal` 精度 👩🏽‍💻
+- [ ] [核对来源](https://example.invalid/orders)
+
+> 文件位于 `C:\Orders\src\OrderService.java`。
+
+---
+
+[未闭合链接](https://example.invalid/partial"#,
+            cx,
+        )?;
+        recording.frame("prose", 300, cx)?;
+        message(
+            "code",
+            "~~~rust\nfn total(items: &[i32]) -> i32 {\n    items.iter().sum()",
+            cx,
+        )?;
+        recording.frame("draft-fence", 175, cx)?;
+        message(
+            "code",
+            "~~~rust\nfn total(items: &[i32]) -> i32 {\n    items.iter().sum()\n}\n~~~",
+            cx,
+        )?;
+        recording.frame("code", 175, cx)?;
+        let table = r#"| 情况 | 期望值 | Reference | 观察 | 负责人 | 说明 |
+| --- | ---: | --- | --- | --- | --- |
+| 空订单 | 0 | `a\|b` | 已核对 | | 无商品 |
+| BigDecimal | 102.50 | [detail](https://example.invalid/detail) | 等待 | 审核 | 长行不应改变消息区宽度 |
+| 未完成"#;
+        message("table", table, cx)?;
+        recording.frame("table-tail", 200, cx)?;
+        message("table", &format!("{table} | 0 | | | | |"), cx)?;
+        recording.frame("table", 220, cx)?;
+        message(
+            "chart",
+            "~~~mermaid\nflowchart LR\n A[Order] --> B{Empty?}",
+            cx,
+        )?;
+        recording.frame("chart-source", 200, cx)?;
+        message(
+            "chart",
+            "~~~mermaid\nflowchart LR\n A[Order] --> B{Empty?}\n B --> C[Zero]\n B --> D[Sum]\n~~~",
+            cx,
+        )?;
+        recording.frame("chart", 500, cx)?;
+        message("invalid", "~~~mermaid\nbad diagram\n~~~", cx)?;
+        recording.frame("invalid", 450, cx)?;
+        let sample = super::scaled_attachment(60)?;
+        thread.update(cx, |thread, cx| {
+            thread.upsert_assistant_message(
+                acp_v2::AgentMessage::new("media").content(vec![
+                    acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(
+                        visual_attachment()?,
+                        "image/png",
+                    )),
+                    acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(sample, "image/png")),
+                    acp_v2::ContentBlock::Image(acp_v2::ImageContent::new("YWJj", "image/png")),
+                ]),
+                cx,
+            )
+        })?;
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.scroll_to_end(cx));
+        recording.frame("image", 500, cx)?;
+        let previous = cx.update_window(handle.into(), |_, window, cx| window.focused(cx))?;
+        cx.simulate_click(handle.into(), point(px(769.), px(423.)), Modifiers::none());
+        recording.frame("gallery", 150, cx)?;
+        let gallery = cx
+            .read(|cx| {
+                workspace
+                    .read(cx)
+                    .active_modal::<workspace::ImageInspector>(cx)
+            })
+            .context("thumbnail did not open the gallery")?;
+        let position =
+            |cx: &VisualTestAppContext| cx.read(|cx| gallery.read(cx).gallery_position());
+        ensure!(
+            position(cx) == (0, 2, false),
+            "unexpected decoded gallery {:?}",
+            position(cx)
+        );
+        cx.simulate_keystrokes(handle.into(), "right 1");
+        recording.frame("original", 150, cx)?;
+        ensure!(
+            position(cx) == (1, 2, true),
+            "original size did not follow the selected image"
+        );
+        cx.simulate_keystrokes(handle.into(), "left =");
+        recording.frame("zoom", 150, cx)?;
+        ensure!(position(cx) == (0, 2, false) && cx.read(|cx| gallery.read(cx).zoom()) > 1.);
+        cx.simulate_keystrokes(handle.into(), "0 cmd-c");
+        recording.frame("fit", 150, cx)?;
+        ensure!(cx.read(|cx| gallery.read(cx).zoom()) == 1.);
+        ensure!(cx.read_from_clipboard().is_some_and(|item| item.entries().iter().any(|entry| {
+            matches!(entry, gpui::ClipboardEntry::Image(image) if image.bytes().starts_with(b"\x89PNG"))
+        })), "image clipboard did not receive a PNG");
+        cx.simulate_keystrokes(handle.into(), "escape");
+        recording.frame("return", 150, cx)?;
+        ensure!(cx.read(|cx| {
+            workspace
+                .read(cx)
+                .active_modal::<workspace::ImageInspector>(cx)
+                .is_none()
+        }));
+        ensure!(
+            cx.update_window(handle.into(), |_, window, cx| window.focused(cx))? == previous,
+            "gallery did not restore focus"
+        );
+        return Ok(());
+    }
+
+    if case == "group-2" {
+        thread.update(cx, |thread, cx| {
+            thread.set_provisional_title("检查订单逻辑".into(), cx)
+        });
+        let result = thread.update(cx, |thread, cx| {
+            thread.send(vec!["检查订单逻辑与并行任务".into()], cx)
+        });
+        for (number, label) in (1u64..).zip([
+            "navigation",
+            "search",
+            "parallel",
+            "extension",
+            "child-error",
+            "patch",
+        ]) {
+            wait(cx, |cx| {
+                thread
+                    .read(cx)
+                    .token_usage()
+                    .and_then(|usage| usage.used_tokens)
+                    == Some(1000 + number)
+            })
+            .with_context(|| format!("missing {label}"))?;
+            recording.frame(label, 150, cx)?;
+            if number == 1 || number == 2 || number == 4 || number == 5 {
+                let key = match number {
+                    1 => "read-0",
+                    2 => "find",
+                    4 => "code-index",
+                    _ => "beta",
+                };
+                recording.click_row(key, 14., cx)?;
+                recording.frame(&format!("{label}-details"), 120, cx)?;
+                recording.click_row(key, 14., cx)?;
+                cx.run_until_parked();
+            }
+            fs::write(gate(number)?, [])?;
+        }
+        wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle)?;
+        use futures::FutureExt as _;
+        result.now_or_never().context("tool fixture receipt")??;
+        let tools = cx
+            .read(|cx| agent_servers::SessionTools::for_thread(&thread, cx))
+            .context("session tools")?;
+        tools.facts.with(|facts| -> Result<()> {
+            use agent_servers::session::ToolKind;
+            ensure!(matches!(facts.tool("beta").map(|tool|&tool.kind), Some(ToolKind::Subagent{children,..}) if children.iter().any(|(_,state)|state=="failed")));
+            ensure!(facts.tool("broken").and_then(|tool|tool.exit_code)==Some(17));
+            ensure!(facts.tool("find").and_then(|tool|tool.result_count)==Some(2));
+            let structured = format!("{:?}",facts.tool("code-index").context("structured result")?);
+            ensure!(!structured.contains("private-test-value") && !structured.contains("not-to-be-rendered"),"unmasked structured field");
+            Ok(())
+        })?;
+        recording.click_row("broken", 14., cx)?;
+        recording.frame("failed-output", 150, cx)?;
+        view.update(cx, |view, cx| view.scroll_to_end(cx));
+        recording.frame("targets", 150, cx)?;
+        recording.click_row("patch", 14., cx)?;
+        recording.frame("hunks", 150, cx)?;
+        for (offset, line) in [(38., 12), (60., 21)] {
+            recording.click_row("patch", offset, cx)?;
+            wait(cx, |cx| {
+                use language::ToPointUtf16 as _;
+                let Some(editor) = workspace.read(cx).active_item_as::<editor::Editor>(cx) else {
+                    return false;
+                };
+                let editor = editor.read(cx);
+                editor
+                    .buffer()
+                    .read(cx)
+                    .text_anchor_for_position(editor.selections.newest_anchor().start, cx)
+                    .is_some_and(|(buffer, anchor)| {
+                        anchor.to_point_utf16(buffer.read(cx)).row + 1 == line
+                    })
+            })
+            .with_context(|| format!("select hunk line {line}"))?;
+            recording.frame(&format!("line-{line}"), 150, cx)?;
+        }
+        return Ok(());
+    }
+    if case == "group-1" {
+        let submit = |id: &str, text: String, cx: &mut VisualTestAppContext| {
+            thread.update(cx, |thread, cx| {
+                thread.upsert_user_message(
+                    acp_v2::UserMessage::new(id.to_string()).content(vec![text.into()]),
+                    cx,
+                )
+            })
+        };
+        let plan = |advance: bool, cx: &mut VisualTestAppContext| {
+            thread.update(cx, |thread, cx| {
+                use acp_v2::{PlanEntryPriority::Medium, PlanEntryStatus::*};
+                thread.upsert_plan_items(
+                    acp_v2::PlanItems::new(
+                        "order-plan",
+                        vec![
+                            acp_v2::PlanEntry::new(
+                                "核对订单逻辑",
+                                Medium,
+                                if advance { Completed } else { InProgress },
+                            ),
+                            acp_v2::PlanEntry::new(
+                                "补空订单断言",
+                                Medium,
+                                if advance { InProgress } else { Pending },
+                            ),
+                            acp_v2::PlanEntry::new("执行单元测试并核对退出码", Medium, Pending),
+                        ],
+                    ),
+                    None,
+                    cx,
+                );
+            })
+        };
+        thread.update(cx, |thread, cx| {
+            thread.set_provisional_title("检查空订单".into(), cx)
+        });
+        submit("orders", PROMPT.into(), cx)?;
+        cx.run_until_parked();
+        recording.frame("prompt", 350, cx)?;
+        thread.update(cx, |thread, cx| {
+            thread.upsert_thought(
+                acp_v2::AgentThought::new("public")
+                    .content(vec!["核对公开的测试失败摘要与空订单分支。".into()]),
+                cx,
+            )
+        })?;
+        recording.frame("summary", 175, cx)?;
+        cx.simulate_click(handle.into(), point(px(720.), px(221.)), Modifiers::none());
+        recording.frame("public-summary", 150, cx)?;
+        cx.simulate_click(handle.into(), point(px(720.), px(221.)), Modifiers::none());
+        cx.run_until_parked();
+        thread.update(cx, |thread, cx| {
+            thread.upsert_assistant_message(
+                acp_v2::AgentMessage::new("reply").content(vec![
+                    "空订单需要返回 **0**。\n\n先核对现有断言，再运行测试。".into(),
+                ]),
+                cx,
+            )
+        })?;
+        plan(false, cx);
+        recording.frame("answer", 200, cx)?;
+        cx.simulate_click(handle.into(), point(px(720.), px(679.)), Modifiers::none());
+        recording.frame("plan-open", 150, cx)?;
+        plan(true, cx);
+        recording.frame("plan-updated", 200, cx)?;
+        ensure!(
+            cx.read(|cx| view.read(cx).plan_expanded),
+            "plan disclosure did not survive an update"
+        );
+        cx.simulate_click(handle.into(), point(px(1018.), px(590.)), Modifiers::none());
+        cx.run_until_parked();
+        let copy = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .context("missing copied plan")?;
+        ensure!(
+            copy.contains("[x] 核对订单逻辑") && copy.contains("[>] 补空订单断言"),
+            "plan copy did not use live state"
+        );
+        recording.frame("copied-plan", 125, cx)?;
+        submit(
+            "long",
+            "复核各个渠道的空值策略、精度与四舍五入逻辑。".repeat(32),
+            cx,
+        )?;
+        view.update(cx, |view, cx| view.scroll_to_end(cx));
+        recording.frame("long-input", 300, cx)?;
+        let last_bounds = |cx: &VisualTestAppContext| {
+            cx.read(|cx| {
+                let list = &view.read(cx).list_state;
+                list.bounds_for_item(thread.read(cx).entries().len().checked_sub(1)?)
+            })
+            .context("long input was not measured")
+        };
+        let folded = last_bounds(cx)?;
+        cx.simulate_click(
+            handle.into(),
+            point(px(934.), folded.bottom() - px(51.)),
+            Modifiers::none(),
+        );
+        recording.frame("unfolded-input", 150, cx)?;
+        ensure!(
+            last_bounds(cx)?.size.height > folded.size.height,
+            "disclosure did not expand"
+        );
+        view.update(cx, |view, cx| view.scroll_to_end(cx));
+        cx.run_until_parked();
+        cx.simulate_click(
+            handle.into(),
+            point(px(934.), last_bounds(cx)?.bottom() - px(51.)),
+            Modifiers::none(),
+        );
+        recording.frame("refolded-input", 150, cx)?;
+        ensure!(
+            last_bounds(cx)?.size.height == folded.size.height,
+            "input height not restored"
+        );
+        ensure!(cx.read(|cx| {
+            thread
+                .read(cx)
+                .plan()
+                .is_some_and(|plan| plan.stats().completed == 1)
+        }));
+        return Ok(());
+    }
     if layout_width.is_some() {
         recording.frame("empty", 400, cx)?;
         for open in [true, false] {
@@ -750,7 +1157,7 @@ pub(super) fn run(
         if number == 1 && !case.starts_with("wide-") {
             let width = cx.read(|cx| view.read(cx).list_state.viewport_bounds().size.width);
             ensure!(
-                (f32::from(width) - 420.).abs() <= 2.,
+                (f32::from(width) - mixed_width.unwrap_or(420.)).abs() <= 2.,
                 "sidebar width {width:?}"
             );
         }
@@ -805,6 +1212,77 @@ pub(super) fn run(
     }
     wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle).context("finish")?;
     recording.frame("complete", 450, cx)?;
+    if case == "group-4" {
+        for (target, x) in [("patch", 887.), ("maven", 693.)] {
+            cx.simulate_click(handle.into(), point(px(x), px(652.)), Modifiers::none());
+            recording.frame(&format!("review-{target}"), 175, cx)?;
+            ensure!(
+                cx.read(|cx| {
+                    let view = view.read(cx);
+                    thread
+                        .read(cx)
+                        .tool_call(&acp_v2::ToolCallId::new(target.to_owned()))
+                        .is_some_and(|(index, _)| {
+                            view.list_state
+                                .bounds_for_item(index)
+                                .is_some_and(|bounds| {
+                                    bounds.size.height > px(85.)
+                                        && bounds.top() < view.list_state.viewport_bounds().bottom()
+                                })
+                        })
+                }),
+                "turn action did not reveal {target}"
+            );
+            view.update(cx, |view, cx| view.scroll_to_end(cx));
+            cx.run_until_parked();
+        }
+        for status in [
+            acp_v2::CompactionStatus::InProgress,
+            acp_v2::CompactionStatus::Completed,
+        ] {
+            let completed = status == acp_v2::CompactionStatus::Completed;
+            thread.update(cx, |thread, cx| {
+                let mut change = acp_v2::CompactionUpdate::new("context").status(status);
+                if completed {
+                    change = change.summary(vec!["保留订单校验逻辑与测试结论。".into()]);
+                }
+                thread.upsert_context_compaction_update(change, cx);
+            });
+            view.update(cx, |view, cx| view.scroll_to_end(cx));
+            recording.frame(if completed { "compacted" } else { "compacting" }, 175, cx)?;
+        }
+        let last = cx
+            .read(|cx| {
+                let thread = thread.read(cx);
+                let view = view.read(cx);
+                view.list_state
+                    .bounds_for_item(thread.entries().len().checked_sub(1)?)
+            })
+            .context("missing compaction")?;
+        cx.simulate_click(
+            handle.into(),
+            point(last.center().x, last.top() + px(17.)),
+            Modifiers::none(),
+        );
+        recording.frame("summary", 175, cx)?;
+        ensure!(
+            cx.read(|cx| {
+                let thread = thread.read(cx);
+                thread
+                    .entries()
+                    .iter()
+                    .filter(|entry| matches!(entry, AgentThreadEntry::ContextCompaction(_)))
+                    .count()
+                    == 1
+                    && view
+                        .read(cx)
+                        .list_state
+                        .bounds_for_item(thread.entries().len() - 1)
+                        .is_some_and(|bounds| bounds.size.height > last.size.height)
+            }),
+            "summary not opened"
+        );
+    }
     let tools = cx
         .read(|cx| agent_servers::SessionTools::for_thread(&thread, cx))
         .context("no session facts")?;
@@ -971,6 +1449,57 @@ pub(super) fn run(
             .is_some_and(|view| view.read(cx).has_saved_input())),
         "disconnect before confirmation must preserve the submitted draft"
     );
+    if case == "group-4" {
+        cx.simulate_click(handle.into(), point(px(985.), px(100.)), Modifiers::none());
+        recording.frame("offline-history", 150, cx)?;
+        ensure!(
+            cx.read(|cx| workspace
+                .read(cx)
+                .active_item_as::<editor::Editor>(cx)
+                .is_some_and(|editor| {
+                    let editor = editor.read(cx);
+                    editor.read_only(cx)
+                        && editor.text(cx).contains(RESULT)
+                        && !editor.text(cx).contains("disconnect")
+                })),
+            "missing read-only public responses"
+        );
+        cx.simulate_click(handle.into(), point(px(1047.), px(706.)), Modifiers::none());
+        recording.frame("diagnostic", 150, cx)?;
+        let message = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .context("no diagnostic")?;
+        ensure!(
+            message.starts_with("Luma Agent\ncategory=")
+                && !message.contains("orders")
+                && !message.contains("disconnect\n"),
+            "expected safe diagnostic"
+        );
+        cx.simulate_click(handle.into(), point(px(1004.), px(706.)), Modifiers::none());
+        wait(cx, |cx| {
+            panel.read(cx).active_agent_thread(cx).is_some_and(|live| {
+                live != current && live.read(cx).tool_call(&"maven".into()).is_some()
+            })
+        })
+        .context("reconnect")?;
+        recording.frame("reconnected", 300, cx)?;
+        ensure!(
+            cx.read(
+                |cx| panel.read(cx).active_agent_thread(cx).is_some_and(|live| {
+                    let thread = live.read(cx);
+                    thread.status() == ThreadStatus::Idle
+                        && thread
+                            .entries()
+                            .iter()
+                            .filter(|entry| entry.user_message().is_some())
+                            .count()
+                            == 1
+                })
+            ),
+            "unconfirmed message sent on recovery"
+        );
+    }
     Ok(())
 }
 

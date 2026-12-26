@@ -8,14 +8,17 @@ import { DatabaseSync } from "node:sqlite";
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const args = process.argv.slice(2);
 const workspace = args[0] === "--phase=03";
-const current = workspace || args[0] === "--phase=02";
+const blocks = args[0] === "--phase=04";
+const current = blocks || workspace || args[0] === "--phase=02";
 if (current) args.shift();
-const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), workspace ? "03-workspace" : current ? "02-codex" : "01-baseline");
+const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), blocks ? "04-blocks" : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline");
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
     "history", "burst", "output", "parallel", "stream", "cancel", "switch"];
 if (current) scenarios.push("wide-native");
 if (workspace) scenarios.push(...["420-dark", "420-light", "420-login", "320-dark", "640-dark",
     "960-light", "420-en", "320-zoom", "420-luma", "320-luma"].map(name => "layout-" + name));
+if (blocks) scenarios.push("group-1","group-2","group-3","group-4",
+    "mixed-320-zoom", "mixed-420-luma", "mixed-640-en", "mixed-960-light");
 const requested = args;
 assert.equal(new Set(requested).size, requested.length, "Duplicate case");
 assert(requested.every(name => name === "fixtures" || (current && name === "recorded") || scenarios.includes(name)), "Unknown replay");
@@ -112,6 +115,19 @@ function measure(directory, scenario, log) {
         assert(frame, "Missing " + name);
         return frame;
     };
+    if (scenario.startsWith("group-") && scenario !== "group-4") {
+        const labels = {
+            "group-1": ["prompt", "summary", "answer", "plan-open", "plan-updated", "long-input"],
+            "group-2": ["navigation-details", "search-details", "parallel", "extension-details",
+                "child-error-details", "failed-output", "hunks", "line-12", "line-21"],
+            "group-3": ["draft-fence", "code", "table", "chart-source", "chart", "invalid", "image",
+                "gallery", "original", "zoom", "fit", "return"],
+        };
+        for (const label of labels[scenario]) at(label);
+        summary.width = frames.at(-1).state.width;
+        assert.equal(summary.width, 420);
+        return summary;
+    }
     if (scenario.startsWith("layout-")) {
         const login = scenario.endsWith("login");
         const width = Number(scenario.split("-")[1]);
@@ -137,6 +153,12 @@ function measure(directory, scenario, log) {
         for (const name of ["ide-approval", "ide-revoke", "edit-approval", "tiers", "overview", "ask-again",
             "revoke-control", "operations", "history-picker", "usage", "refreshed"]) at(name);
     }
+    if (scenario === "group-4") {
+        for (const label of ["review-patch", "review-maven", "compacting", "compacted", "summary",
+            "diagnostic", "reconnected"]) at(label);
+        assert.equal(at("reconnected").state.entries, at("reopened").state.entries);
+        assert.equal(at("compacted").state.entries, at("compacting").state.entries);
+    }
     const reading = frames.filter(frame => frame.script_ms >= at("scroll-up").script_ms
         && frame.script_ms <= at("late-image").script_ms);
     const positions = reading.map(frame => {
@@ -146,6 +168,8 @@ function measure(directory, scenario, log) {
         return anchor[3];
     });
     summary.width = at("first").state.width;
+    if (scenario.startsWith("mixed-")) assert(Math.abs(summary.width - Number(scenario.split("-")[1])) < 2);
+    if (blocks) assert.equal(at("error").state, null, "expected disconnect view");
     summary.anchorDriftPx = Math.max(...positions) - Math.min(...positions);
     assert(at("bottom").state.following, "Did not resume following the tail");
     return summary;
@@ -182,7 +206,7 @@ for (const scenario of requested.length ? requested : scenarios) {
         env: { HOME: output, TMPDIR: temporary, USER: "test", LOGNAME: "test",
             LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin", SEED: "1", ZED_STATELESS: "1",
             LUMA_NATIVE_VISUAL: output, LUMA_NATIVE_REPLAY: scenario,
-            ...(scenario.endsWith("luma") ? { LUMA_NATIVE_DARK: "1" } : {}),
+            ...(scenario.endsWith("luma") || scenario.startsWith("group-") ? { LUMA_NATIVE_DARK: "1" } : {}),
             ...(scenario.endsWith("login") ? { LUMA_NATIVE_SIGNED_OUT: "1" } : {}),
             ...(scenario.endsWith("light") ? { LUMA_NATIVE_LIGHT: "1" } : {}) },
     });

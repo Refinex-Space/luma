@@ -215,11 +215,13 @@ impl RenderOnce for ChoiceCard {
                     .gap_0p5()
                     .child(Label::new(self.label).size(LabelSize::Small))
                     .when_some(self.description, |this, description| {
-                        this.child(
-                            Label::new(description)
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        )
+                        this.child(Label::new(description).size(LabelSize::Small).color(
+                            Color::Custom(crate::utils::ensure_minimum_contrast(
+                                colors.text_muted,
+                                background,
+                                70.,
+                            )),
+                        ))
                     }),
             )
     }

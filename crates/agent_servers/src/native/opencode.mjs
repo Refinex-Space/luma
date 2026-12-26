@@ -217,7 +217,7 @@ function* replay(message, limits) {
       if (message.text) content.push({ type: "text", text: message.text });
       yield { type: "message", id: message.id, role: "user", content };
     } else {
-      yield { type: "user", text: message.text ?? "" };
+      yield { type: "user", text: message.text ?? "", id: message.id };
     }
   } else if (message.type === "assistant") {
     for (const [index, item] of message.content.entries()) {

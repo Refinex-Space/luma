@@ -6447,6 +6447,109 @@ impl AgentPanel {
         menu
     }
 
+    pub(crate) fn branch_from_entry(
+        &mut self,
+        thread_id: ThreadId,
+        original: Entity<AcpThread>,
+        index: usize,
+        draft: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.active_conversation_view() else {
+            return;
+        };
+        let source = source.read(cx);
+        let agent = source.agent_key().clone();
+        if source.parent_id() != thread_id
+            || source.root_thread(cx).as_ref() != Some(&original)
+            || agent.is_native()
+            || agent
+                .unavailable_reason(self.project.read(cx), cx)
+                .is_some()
+            || original.read(cx).project() != &self.project
+            || ai_disabled(self.project.read(cx), cx)
+        {
+            return;
+        }
+        if let Some(text) = draft {
+            if text.len() > HANDOFF_TEXT_LIMIT {
+                Self::show_deferred_toast(
+                    &self.workspace,
+                    ui::t("This draft is too large to hand off. Shorten it to 16 KiB or less."),
+                    cx,
+                );
+                return;
+            }
+            let folders = original.read(cx).work_dirs().cloned();
+            let content = AgentInitialContent::ContentBlock {
+                blocks: vec![text.into()],
+                auto_submit: false,
+            };
+            let connection = original.read(cx).connection().clone();
+            let session = original.read(cx).session_id().clone();
+            if matches!(agent, Agent::Custom { .. })
+                && connection.supports_session_fork(&session)
+                && let Some(cursor) = original.read(cx).fork_cursor_before_entry(index)
+            {
+                let roots = self.project.read(cx).default_path_list(cx);
+                let dirs = folders.unwrap_or_else(|| roots.clone());
+                let fork = connection.fork_session(
+                    session.clone(),
+                    Some(cursor),
+                    self.project.clone(),
+                    dirs.clone(),
+                    cx,
+                );
+                let workspace = self.workspace.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let forked = fork.await?;
+                    this.update_in(cx, |this, window, cx| {
+                        anyhow::ensure!(
+                            forked != session
+                                && this.active_agent_thread(cx).as_ref() == Some(&original)
+                                && this.project.read(cx).default_path_list(cx) == roots
+                                && agent
+                                    .unavailable_reason(this.project.read(cx), cx)
+                                    .is_none(),
+                            ui::t("The selected project or agent is no longer available.")
+                        );
+                        let next = this.create_agent_thread_with_server_for_external_session(
+                            agent,
+                            None,
+                            forked,
+                            Some(dirs),
+                            None,
+                            Some(content),
+                            AgentThreadSource::AgentPanel,
+                            window,
+                            cx,
+                        );
+                        this.set_base_view(next.into(), true, window, cx);
+                        anyhow::Ok(())
+                    })?
+                })
+                .detach_and_notify_err(workspace, window, cx);
+            } else {
+                self.external_thread(
+                    Some(agent),
+                    None,
+                    folders,
+                    None,
+                    Some(content),
+                    true,
+                    AgentThreadSource::Handoff,
+                    window,
+                    cx,
+                );
+            }
+        } else if original.read(cx).entries().len() == index + 1
+            && original.read(cx).status() == acp_thread::ThreadStatus::Idle
+        {
+            self.fork_thread(thread_id, window, cx);
+        }
+    }
+
     fn fork_thread(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conversation_view) = self.conversation_view_for_id(&thread_id, cx) else {
             return;

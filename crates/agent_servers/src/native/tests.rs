@@ -651,7 +651,9 @@ fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
                 false,
             )
             .await?;
-            assert!(matches!(&info.history[..],[Event::User{text,..}] if text=="saved"));
+            assert!(
+                matches!(&info.history[..],[Event::User{text,id:Some(key)}] if text=="saved" && !key.is_empty())
+            );
             let journal = driver.journal.clone();
             let config = Config::new(NativeProvider::Claude, info);
             let (commands, receiver) = async_channel::bounded(16);

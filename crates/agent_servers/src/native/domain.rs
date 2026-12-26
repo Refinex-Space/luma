@@ -53,6 +53,8 @@ pub(super) enum Event {
         title: String,
         kind: String,
         status: String,
+        #[serde(skip)]
+        input: Option<Value>,
         output: Option<String>,
         path: Option<String>,
         #[serde(skip)]
@@ -171,6 +173,7 @@ impl Event {
                 title,
                 kind,
                 status,
+                input,
                 output,
                 path,
                 additional_paths,
@@ -189,10 +192,15 @@ impl Event {
                     "cancelled" | "declined" => acp::ToolCallStatus::Cancelled,
                     _ => acp::ToolCallStatus::Failed,
                 };
+                let has_locations = path.is_some() || kind == acp::ToolKind::Edit;
                 let mut tool = acp::ToolCallUpdate::new(id)
                     .title(title)
                     .kind(kind)
                     .status(status);
+                if let Some(input) = input {
+                    tool = tool.raw_input(input);
+                }
+                let replace_output = output.is_some();
                 let content = output
                     .filter(|text| !text.is_empty())
                     .map(acp::ContentBlock::from)
@@ -200,34 +208,25 @@ impl Event {
                     .chain(media.0)
                     .map(|block| acp::ToolCallContent::Content(Box::new(acp::Content::new(block))))
                     .collect::<Vec<_>>();
-                if !content.is_empty() {
+                if replace_output || !content.is_empty() {
                     tool = tool.content(content);
                 }
-                if let Some(path) = path {
-                    let mut locations = vec![acp::ToolCallLocation::new(path)];
-                    // Absolute locations are resolved eagerly. Keep extra patch targets
-                    // worktree-relative so replay alone cannot open additional files.
-                    for target in additional_paths {
-                        let target = std::path::Path::new(&target);
-                        let relative = if target.is_absolute() {
-                            let Some([root]) = thread.work_dirs().map(|dirs| dirs.paths()) else {
-                                continue;
-                            };
-                            let Ok(relative) = target.strip_prefix(root) else {
-                                continue;
-                            };
-                            relative
-                        } else {
-                            target
-                        };
-                        if !relative.as_os_str().is_empty()
-                            && relative
-                                .components()
-                                .all(|part| matches!(part, std::path::Component::Normal(_)))
-                        {
-                            locations.push(acp::ToolCallLocation::new(relative));
-                        }
-                    }
+                if has_locations {
+                    // Even the first absolute location would eagerly open a buffer during
+                    // replay. Only the UI can resolve these relative hints on explicit click.
+                    let root = match thread.work_dirs().map(|dirs| dirs.paths()) {
+                        Some([root]) => Some(root.as_path()),
+                        _ => None,
+                    };
+                    let locations = path
+                        .into_iter()
+                        .chain(additional_paths)
+                        .filter_map(|target| {
+                            let relative =
+                                crate::session::relative_tool_path(target.as_ref(), root)?;
+                            Some(acp::ToolCallLocation::new(relative))
+                        })
+                        .collect::<Vec<_>>();
                     tool = tool.locations(locations);
                 }
                 return thread.upsert_local_tool_call(tool, cx);
