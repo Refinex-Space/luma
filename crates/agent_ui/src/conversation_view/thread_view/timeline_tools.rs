@@ -349,11 +349,19 @@ impl ThreadView {
                             .w_full()
                             .min_w_0()
                             .gap_1()
-                            .child(div().flex_1().min_w_0().child(output_scroll(
-                                "tool-command",
-                                command.clone(),
-                                cx,
-                            )))
+                            .child(div().flex_1().min_w_0().child(
+                                // Wrap the command independently of its output. Keep very
+                                // large scripts in a local scroller so they cannot hide logs.
+                                if command.len() <= 512 {
+                                    div().id("tool-command").w_full().min_w_0().child(
+                                        Label::new(command.clone())
+                                            .buffer_font(cx)
+                                            .size(LabelSize::Small),
+                                    )
+                                } else {
+                                    output_scroll("tool-command", command.clone(), cx)
+                                },
+                            ))
                             .child(
                                 CopyButton::new("tool-copy-command", command)
                                     .tooltip_label(ui::t("Copy Command")),

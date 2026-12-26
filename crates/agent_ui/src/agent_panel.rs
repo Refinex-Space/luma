@@ -1176,6 +1176,7 @@ pub(crate) struct AgentThread {
 }
 
 struct AgentTerminal {
+    pairing: Option<(String, Task<()>)>,
     provider: Option<NativeProvider>,
     target: Option<terminal_entry::TerminalTarget>,
     exit_status: Option<SharedString>,
@@ -2575,6 +2576,7 @@ impl AgentPanel {
         let target =
             provider.and_then(|_| terminal_entry::TerminalTarget::snapshot(&self.project, cx));
         let mut terminal = AgentTerminal {
+            pairing: None,
             provider,
             target,
             exit_status: None,
@@ -7940,24 +7942,66 @@ impl Render for AgentPanel {
                             .active_terminal_id()
                             .and_then(|terminal_id| self.terminals.get(&terminal_id))
                             .and_then(|terminal| terminal.search_bar.clone());
-                        let terminal_content = v_flex()
-                            .size_full()
-                            .when_some(search_bar, |this, search_bar| {
-                                this.when(!search_bar.read(cx).is_dismissed(), |this| {
+                        let paired = self.active_terminal_id().and_then(|id| {
+                            self.terminals
+                                .get(&id)?
+                                .pairing
+                                .as_ref()
+                                .map(|(label, _)| (id, label.clone()))
+                        });
+                        let terminal_content =
+                            v_flex()
+                                .size_full()
+                                .when_some(paired, |this, (id, label)| {
                                     this.child(
-                                        v_flex()
-                                            .group("toolbar")
-                                            .relative()
-                                            .py(DynamicSpacing::Base06.rems(cx))
-                                            .px(DynamicSpacing::Base08.rems(cx))
-                                            .border_b_1()
-                                            .border_color(cx.theme().colors().border_variant)
-                                            .bg(cx.theme().colors().toolbar_background)
-                                            .child(search_bar),
+                                        h_flex()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .px_2()
+                                            .py_1()
+                                            .gap_1()
+                                            .child(
+                                                Label::new(format!(
+                                                    "{} · {label}",
+                                                    ui::t("IDE overview · Ask every time")
+                                                ))
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                            )
+                                            .child(
+                                                Button::new(
+                                                    "revoke-claude-terminal",
+                                                    ui::t("Revoke pairing"),
+                                                )
+                                                .size(ButtonSize::Compact)
+                                                .tab_index(0isize)
+                                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                                    if let Some(terminal) =
+                                                        panel.terminals.get_mut(&id)
+                                                    {
+                                                        terminal.pairing.take();
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            ),
                                     )
                                 })
-                            })
-                            .child(terminal_view.clone());
+                                .when_some(search_bar, |this, search_bar| {
+                                    this.when(!search_bar.read(cx).is_dismissed(), |this| {
+                                        this.child(
+                                            v_flex()
+                                                .group("toolbar")
+                                                .relative()
+                                                .py(DynamicSpacing::Base06.rems(cx))
+                                                .px(DynamicSpacing::Base08.rems(cx))
+                                                .border_b_1()
+                                                .border_color(cx.theme().colors().border_variant)
+                                                .bg(cx.theme().colors().toolbar_background)
+                                                .child(search_bar),
+                                        )
+                                    })
+                                })
+                                .child(terminal_view.clone());
 
                         parent
                             .child(terminal_content)

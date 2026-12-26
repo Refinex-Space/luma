@@ -2,8 +2,10 @@ mod acp;
 mod custom;
 mod native;
 pub mod session;
-pub use native::catalog::{NativeCatalog, QuotaSnapshot};
+pub use native::catalog::{ClaudeAccounting, ClaudeUsage, NativeCatalog, QuotaSnapshot};
 pub use native::ide::SessionTools;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use native::ide::terminal::ClaudePairing;
 pub use native::operations as session_operations;
 
 pub use native::{

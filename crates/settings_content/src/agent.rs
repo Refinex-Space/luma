@@ -346,6 +346,9 @@ pub struct AgentSettingsContent {
 
     /// Predict one editable follow-up in the empty composer without sending it.
     pub prompt_predictions: Option<PromptPredictionSettings>,
+    /// Allow new Claude SDK sessions to use the dedicated API identity's user
+    /// configuration (including executable hooks). Ignored in project settings.
+    pub claude_sdk_user_config: Option<bool>,
     /// Include relevant local project hints and short same-provider follow-ups
     /// when enhancing a draft. Defaults to true.
     pub prompt_enhancer_context: Option<bool>,

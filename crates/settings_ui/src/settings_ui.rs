@@ -8314,6 +8314,14 @@ pub mod test {
         ] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
         }
+        cx.simulate_resize(gpui::size(px(1120.), px(1300.)));
+        cx.run_until_parked();
+        assert!(!cx.read(agent_servers::NativeProvider::claude_user_config));
+        click_catalog_control(cx, "claude-configuration");
+        assert!(cx.cx.has_pending_prompt());
+        cx.cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        assert!(!cx.read(agent_servers::NativeProvider::claude_user_config));
         click_catalog_control(cx, "refresh-native-runtimes");
         assert!(cx.debug_bounds("refresh-native-runtimes").is_some());
     }

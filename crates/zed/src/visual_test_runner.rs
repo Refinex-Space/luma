@@ -135,6 +135,13 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--claude-fixture") {
+        if let Err(error) = agent_replay::claude::fixture() {
+            eprintln!("Claude replay fixture failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("app-server") {
         if let Err(error) = native_runtime_fixture() {
             eprintln!("Native fixture failed: {error}");
@@ -5459,6 +5466,18 @@ fn run_native_runtime_preview(
         })?;
     }
     let replay = std::env::var("LUMA_NATIVE_REPLAY").ok();
+    let provider = if replay
+        .as_deref()
+        .is_some_and(|case| case.starts_with("claude-"))
+    {
+        NativeProvider::use_claude_fixture(
+            std::env::current_exe()?,
+            vec!["--claude-fixture".into(), std::env::var("HOME")?],
+        )?;
+        NativeProvider::Claude
+    } else {
+        NativeProvider::Codex
+    };
     let root = if replay.as_deref() == Some("wide-native") {
         project_path.join("orders-native")
     } else if logged_out {
@@ -5474,10 +5493,14 @@ fn run_native_runtime_preview(
     };
     std::fs::create_dir_all(output)?;
     std::fs::create_dir_all(&root)?;
+    if provider == NativeProvider::Claude {
+        std::fs::File::create_new(root.join("Order.java"))?;
+        std::fs::File::create_new(root.join("pom.xml"))?;
+    }
     if replay.is_some() {
         for file in ["OrderService.java", "OrderServiceTest.java"] {
             let mut marker = std::fs::File::create_new(root.join(file))?;
-            if replay.as_deref() == Some("group-2") {
+            if replay.as_deref() == Some("group-2") || provider == NativeProvider::Claude {
                 use std::io::Write as _;
                 let (line, text) = if file == "OrderService.java" {
                     (12, "return empty ? ZERO : amount;")
@@ -5533,7 +5556,7 @@ fn run_native_runtime_preview(
         1440.
     } else if matches!(
         replay.as_deref(),
-        Some("layout-960-light" | "mixed-960-light")
+        Some("layout-960-light" | "mixed-960-light" | "claude-960-light")
     ) {
         1720.
     } else if gallery {
@@ -5569,7 +5592,13 @@ fn run_native_runtime_preview(
         use gpui::UpdateGlobal as _;
         if matches!(
             replay.as_deref(),
-            Some("layout-320-zoom" | "mixed-320-zoom" | "motion-reduced" | "meter-reduced")
+            Some(
+                "layout-320-zoom"
+                    | "mixed-320-zoom"
+                    | "claude-320-zoom"
+                    | "motion-reduced"
+                    | "meter-reduced"
+            )
         ) {
             cx.set_reduce_motion(true);
         }
@@ -5580,7 +5609,7 @@ fn run_native_runtime_preview(
                 }
                 if matches!(
                     replay.as_deref(),
-                    Some("layout-320-zoom" | "mixed-320-zoom")
+                    Some("layout-320-zoom" | "mixed-320-zoom" | "claude-320-zoom")
                 ) {
                     content.theme.ui_font_size = Some(19.0.into());
                     content.theme.agent_ui_font_size = Some(19.0.into());
@@ -5684,7 +5713,7 @@ fn run_native_runtime_preview(
     } else {
         cx.update_window(handle.into(), |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
-                NewThreadChoice::NativeRuntime(NativeProvider::Codex).open(
+                NewThreadChoice::NativeRuntime(provider).open(
                     workspace,
                     AgentThreadSource::AgentPanel,
                     window,

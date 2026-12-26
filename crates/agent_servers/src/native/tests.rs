@@ -616,7 +616,7 @@ fn claude_suggestions_follow_settlement_without_entering_the_event_journal() -> 
 }
 
 #[test]
-fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
+fn sdk_host_keeps_only_event_classes_and_rejects_late_decisions() -> Result<()> {
     smol::block_on(smol::future::or(
         async {
             let source = r#"
@@ -707,10 +707,9 @@ fn sdk_host_keeps_native_metadata_and_rejects_late_decisions() -> Result<()> {
                 journal
                     .snapshot()
                     .iter()
-                    .any(
-                        |event| event.payload["params"]["nativeTurnId"] == "original"
-                            && event.payload["params"]["raw"]["extension"] == 123
-                    )
+                    .any(|event| event.payload["type"] == "text"
+                        && event.payload.get("params").is_none()
+                        && event.turn_id.is_some())
             );
             drop(commands);
             worker.await
@@ -2155,3 +2154,18 @@ fn diagnostic_window_never_contains_reasoning_bodies_or_tool_payloads() {
             .all(|event| !event.payload.to_string().contains("private"))
     );
 }
+
+#[test]
+fn claude_journal_never_retains_tool_payloads_or_prompts() {
+    let journal = domain::Journal::new(NativeProvider::Claude, "test".into());
+    journal.record(Some("one"), &json!({"method":"event","params":{
+        "type":"tool","output":"private marker","raw":{"message":"private marker"},"command":"private marker"
+    }}));
+    let events = journal.snapshot();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["type"], "tool");
+    assert!(!events[0].payload.to_string().contains("private marker"));
+}
+
+#[cfg(all(target_os = "macos", feature = "e2e"))]
+mod claude_ide;

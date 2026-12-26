@@ -1141,6 +1141,64 @@ impl ThreadView {
                 }));
             }
         }
+        if let Some(claude) = agent_servers::NativeCatalog::for_thread(&self.thread, cx)
+            .and_then(|catalog| catalog.claude)
+        {
+            let servers = claude
+                .mcp
+                .iter()
+                .map(|server| {
+                    let status = match server.status.as_str() {
+                        "connected" => ui::t("Connected"),
+                        "failed" => ui::t("Failed"),
+                        "needs-auth" => ui::t("Authentication Required"),
+                        "pending" => ui::t("Pending"),
+                        "disabled" => ui::t("Disabled"),
+                        _ => server.status.as_str(),
+                    };
+                    format!("{} · {status}", server.name)
+                })
+                .collect::<Vec<_>>();
+            for (id, title, names) in [
+                ("claude-agents", ui::t("Subagents"), &claude.agents),
+                ("claude-skills", ui::t("Skills"), &claude.skills),
+                ("claude-plugins", ui::t("Plugins"), &claude.plugins),
+                ("claude-mcp", ui::t("MCP Servers"), &servers),
+            ] {
+                let mut results = names
+                    .iter()
+                    .filter(|name| matches(name) || matches(title))
+                    .peekable();
+                if results.peek().is_none() {
+                    continue;
+                }
+                found = true;
+                area = area.child(
+                    v_flex()
+                        .id(id)
+                        .min_w_0()
+                        .flex_none()
+                        .role(gpui::Role::Group)
+                        .aria_label(title)
+                        .child(Self::section_heading(title, cx))
+                        .children(results.enumerate().map(|(index, name)| {
+                            div()
+                                .id(("claude-resource", index))
+                                .px_1p5()
+                                .py_0p5()
+                                .min_w_0()
+                                .role(gpui::Role::Label)
+                                .aria_label(name.clone())
+                                .tooltip(Tooltip::text(name.clone()))
+                                .child(
+                                    Label::new(name.clone())
+                                        .size(LabelSize::Small)
+                                        .truncate_middle(),
+                                )
+                        })),
+                );
+            }
+        }
         if searching {
             return area.when(!found, |panel| {
                 panel.child(

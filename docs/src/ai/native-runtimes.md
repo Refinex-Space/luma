@@ -40,7 +40,7 @@ Choose the model name to search the catalog. Reasoning, response speed and varia
 | Approve for me   | Edit the workspace and route approval requests to the Codex reviewer for risk assessment.                                        |
 | Full access      | Run commands, change files outside the workspace and access the network. You must confirm the warning before enabling this mode. |
 
-Availability depends on the installed server and managed policies. A change applies to new turns in this session. Select **Read-only** to return to the initial policy. Claude Code and OpenCode show who manages their permissions. Review their individual approval requests in the conversation.
+Availability depends on the installed server and managed policies. A change applies to new turns in this session. Select **Read-only** to return to the initial policy. Claude Code has a separate permission menu. OpenCode shows who manages its permissions. Review their individual approval requests in the conversation.
 
 When you reopen or fork a Codex thread, Luma restores the model and reasoning effort saved by Codex if the current model catalog supports them. If either value is unavailable, check the notice and the selections in the composer before sending. Permission changes apply only to the open session.
 
@@ -58,7 +58,15 @@ A final answer can appear before Codex finishes a hook or starts a follow-up ste
 
 Start Luma with `ANTHROPIC_API_KEY` available in its environment. Keep the value out of project files and terminal history. Choose **Claude Code → Chat**. If you have a personal subscription, choose **New terminal session** to use your Claude CLI login. The first connection uses Luma's managed Node and npm setup to install the pinned [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview). The SDK runs its own Claude Code process. This integration requires an API key and does not offer Claude subscription sign-in.
 
-Luma supplies a dedicated `CLAUDE_CONFIG_DIR` in `external_agents/native/claude-config` under its application data directory. The SDK loads user settings from that directory. Your regular Claude CLI login, project settings and local overrides are separate. Configure trusted user hooks, MCP servers, skills and subagents for this SDK environment. Native default permission rules still apply. Available reasoning levels and speed controls depend on the SDK's model and account response.
+Open **Settings → Native Runtimes → Claude Code → SDK configuration**. **Isolated** is the default. **Dedicated user settings** lets new connections load the rules, skills, plugins, hooks, MCP servers and subagents configured for this API profile. Hooks and plugins can execute commands. Enable this option only for configuration you trust. Project and local settings stay excluded. The user setting is `agent.claude_sdk_user_config`.
+
+Each API key gets a separate folder under `external_agents/native/claude-config` in Luma’s application data. Changing keys starts a new profile. Earlier histories without verified ownership stay in their original folders. To resume or fork a chat, use the original profile and project folder.
+
+Pick a model and an available effort or speed in the composer. The permission menu applies to the next turn. Review a rejected choice before resending. **Session details → Usage** separates the latest main loop from cumulative model usage, cache counts and reported cost. Rate notifications describe observed limits. They cannot tell you how much personal subscription usage remains.
+
+Claude can request **IDE project overview** through its built-in MCP connection. An SDK approval does not grant IDE access. Each IDE request shares only the indexed file count after confirmation. Revoke access under **Tools** to cancel a pending request and block further reads.
+
+On macOS or Linux with a compatible `/usr/bin/nc` and a CLI that supports `--mcp-config` and `--session-id`, choose **New terminal with IDE pairing** to pair a fresh terminal session. Confirm each read separately. Choose **Revoke pairing** or close the terminal to end the connection. A regular **New terminal session** starts the CLI without pairing.
 
 ## OpenCode {#opencode}
 

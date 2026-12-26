@@ -7609,3 +7609,38 @@ Reverted	已撤销
 Showing the end of the output	仅显示末尾输出
 Back to latest	回到最新
 New output · Back to latest	有新内容 · 回到最新
+Unavailable on this plan	当前套餐不支持
+Disabled in preferences	偏好设置已禁用
+Extra usage is disabled	额外用量已禁用
+Network error	网络错误
+Requires a first-party API account	需要官方 API 账号
+Disabled by the runtime environment	运行环境已禁用
+Unavailable for this model	当前模型不支持
+SDK opt-in required	需在 SDK 中显式启用
+Checking availability	正在检查可用性
+Cooling down after a rate limit	触发限流，正在冷却
+Accept edits	自动接受编辑
+Deny unapproved	拒绝未批准操作
+Use Claude Code rules and ask before sensitive actions.	遵循 Claude Code 规则，执行敏感操作前询问。
+Explore and plan before making changes.	先查看项目并制定计划，暂不修改。
+Allow file edits without individual prompts.	允许修改文件，无需逐次确认。
+Deny actions that would need approval.	直接拒绝需要审批的操作。
+Let Claude Code review permission requests automatically.	由 Claude Code 自动审核权限请求。
+Claude Code has not reported any available permission modes.	Claude Code 未报告可用的权限模式。
+Reported cost	已报告费用
+Latest turn	最近一轮
+Usage by model	各模型用量
+Observed rate limit	最近观测到的限流状态
+Allowed with warning	允许使用，已触发预警
+Only reported events are shown. Personal subscription balances cannot be queried.	仅显示已上报的事件。无法查询个人订阅剩余额度。
+Claude did not submit your message. Check the model and permissions before retrying.	Claude 未发送消息。请检查模型和权限后再试。
+Dedicated user settings	专用用户设置
+Isolated	隔离
+SDK configuration	SDK 配置
+Choose which settings new Claude chats load.	选择新 Claude 对话加载的配置。
+Choose the configuration for new Claude chats	选择新 Claude 对话的配置
+Isolated ignores user and project settings. Dedicated user settings can run hooks, plugins and MCP servers, and load rules, skills and subagents from this API profile. Only enable configurations you trust. Existing chats and Terminal keep their settings.	隔离模式忽略用户和项目设置。专用用户设置可以运行钩子、插件和 MCP 服务器，也能加载此 API 身份下的规则、技能和子智能体。请只启用可信配置。已有对话和终端保持原设置。
+New terminal with IDE pairing	新建终端并配对 IDE
+IDE overview · Ask every time	IDE 概览 · 逐次询问
+Revoke pairing	撤销配对
+Share the indexed file count with Claude Terminal?	允许向 Claude 终端提供索引文件数吗？

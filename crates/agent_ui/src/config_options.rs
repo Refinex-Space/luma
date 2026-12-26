@@ -186,6 +186,19 @@ impl ConfigOptionsView {
                 if toolbar_category(option) != Some(&category) {
                     return None;
                 }
+                if let acp::SessionConfigKind::Boolean(speed) = &option.kind
+                    && category == acp::SessionConfigOptionCategory::Speed
+                    && self.agent_server.agent_id() == agent_servers::NativeProvider::Claude.id()
+                {
+                    return Some(
+                        if speed.current_value {
+                            ui::t("Fast mode")
+                        } else {
+                            ui::t("Standard")
+                        }
+                        .to_owned(),
+                    );
+                }
                 let acp::SessionConfigKind::Select(select) = &option.kind else {
                     return None;
                 };
@@ -831,6 +844,16 @@ impl Render for ConfigOptionSelector {
                 let trigger = if self.model_panel && window.rem_size() > px(17.) {
                     // At increased type sizes the repeated logo would squeeze
                     // away the suffix distinguishing models in the same family.
+                    let value_name = if self.agent_server.agent_id()
+                        == agent_servers::NativeProvider::Claude.id()
+                    {
+                        value_name
+                            .strip_prefix("Claude ")
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or(value_name)
+                    } else {
+                        value_name
+                    };
                     ui::ButtonLike::new(id.clone())
                         .size(ButtonSize::None)
                         .height(px(28.).into())
@@ -1125,9 +1148,12 @@ impl ConfigOptionPickerDelegate {
     fn settings_header(&self, cx: &mut Context<Picker<Self>>) -> AnyElement {
         let agent = crate::Agent::from(self.agent_server.agent_id()).label();
         let options = self.config_options.config_options();
+        let claude = self.agent_server.agent_id() == agent_servers::NativeProvider::Claude.id();
         let settings = options.into_iter().filter(model_setting).map(|option| {
             let id = option.config_id;
-            let active = id == self.config_id;
+            let toggle = claude && matches!(option.kind, acp::SessionConfigKind::Boolean(_));
+            let active = id == self.config_id
+                || toggle && matches!(&option.kind, acp::SessionConfigKind::Boolean(state) if state.current_value);
             let value = match option.kind {
                 acp::SessionConfigKind::Select(select) => {
                     find_option_name(&select.options, &select.current_value)
@@ -1146,6 +1172,8 @@ impl ConfigOptionPickerDelegate {
             let description = format!("{} · {value}", option.name);
             let title = if option.category == Some(acp::SessionConfigOptionCategory::Model) {
                 ui::t("Model").to_owned()
+            } else if toggle {
+                description.clone()
             } else {
                 option.name
             };
@@ -2212,6 +2240,62 @@ mod tests {
             &[(
                 "variant".into(),
                 acp::SessionConfigOptionValue::id("upstream:variant-7")
+            )]
+        );
+    }
+
+    #[gpui::test]
+    fn claude_speed_tracks_the_catalog_and_drops_withdrawn_choices(cx: &mut TestAppContext) {
+        use acp::SessionConfigOptionCategory::{Model, Speed};
+
+        cx.update(init_test_ui);
+        let model = acp::SessionConfigOption::select(
+            "model",
+            ui::t("Model"),
+            "fixture",
+            vec![acp::SessionConfigSelectOption::new("fixture", "Sample")],
+        )
+        .category(Model);
+        let config = Rc::new(TestSessionConfigOptions::new(vec![
+            model.clone(),
+            acp::SessionConfigOption::boolean("fast", ui::t("Fast mode"), false).category(Speed),
+        ]));
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let (view, cx) = cx.add_window_view({
+            let config = config.clone();
+            move |window, cx| {
+                ConfigOptionsView::new(
+                    config,
+                    Rc::new(agent_servers::NativeProvider::Claude),
+                    fs,
+                    window,
+                    cx,
+                )
+            }
+        });
+        cx.run_until_parked();
+        let speed =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.selected_label(Speed));
+        assert_eq!(speed(cx).as_deref(), Some(ui::t("Standard")));
+        let model_trigger = cx
+            .debug_bounds("selector-trigger-config-option-model")
+            .expect("model button");
+        cx.simulate_click(model_trigger.center(), Modifiers::none());
+        draw_menu_frames(cx);
+        let fast = cx.debug_bounds("model-setting-fast").expect("Fast toggle");
+        cx.simulate_click(fast.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(speed(cx).as_deref(), Some(ui::t("Fast mode")));
+        config.replace_options(vec![model]);
+        cx.run_until_parked();
+        assert_eq!(speed(cx), None);
+        view.update_in(cx, |view, window, cx| view.toggle_fast_mode(window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            config.set_values.borrow().as_slice(),
+            &[(
+                "fast".to_owned(),
+                acp::SessionConfigOptionValue::boolean(true)
             )]
         );
     }

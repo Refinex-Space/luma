@@ -9,21 +9,27 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const args = process.argv.slice(2);
 const workspace = args[0] === "--phase=03";
 const blocks = args[0] === "--phase=04";
-const motion = args[0] === "--phase=05";
+const claude = args[0] === "--phase=06";
+const motion = claude || args[0] === "--phase=05";
 const current = motion || blocks || workspace || args[0] === "--phase=02";
 if (current) args.shift();
-const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), motion ? "05-motion" : blocks ? "04-blocks" : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline");
+const phase = claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
+    : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline";
+const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), phase);
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
     "history", "burst", "output", "parallel", "stream", "cancel", "switch"];
 if (current) scenarios.push("wide-native");
-if (workspace) scenarios.push(...["420-dark", "420-light", "420-login", "320-dark", "640-dark",
-    "960-light", "420-en", "320-zoom", "420-luma", "320-luma"].map(name => "layout-" + name));
+const layouts = ["420-dark", "420-light", "420-login", "320-dark", "640-dark",
+    "960-light", "420-en", "320-zoom", "420-luma", "320-luma"].map(name => "layout-" + name);
+if (workspace) scenarios.push(...layouts);
 if (blocks || motion) scenarios.push("group-1","group-2","group-3","group-4",
     "mixed-320-zoom", "mixed-420-luma", "mixed-640-en", "mixed-960-light");
 if (motion) scenarios.push("meter-normal", "meter-reduced", "motion-normal", "motion-reduced");
+if (claude) scenarios.push("claude-420");
+const available = claude ? [...scenarios, ...layouts, "claude-320-zoom", "claude-640-en", "claude-960-light"] : scenarios;
 const requested = args;
 assert.equal(new Set(requested).size, requested.length, "Duplicate case");
-assert(requested.every(name => name === "fixtures" || (current && name === "recorded") || scenarios.includes(name)), "Unknown replay");
+assert(requested.every(name => name === "fixtures" || (current && name === "recorded") || available.includes(name)), "Unknown replay");
 mkdirSync(root, { recursive: true });
 const run = mkdtempSync(join(root, "run-"));
 console.log(run);
@@ -200,8 +206,27 @@ function measure(directory, scenario, log) {
         }
         return summary;
     }
+    const isClaude = scenario.startsWith("claude-");
     for (const label of ["input", "working", "changes", "expanded", "approval", "command",
-        "stream", "scroll-up", "late-image", "bottom", "complete", "reopened", "error"]) at(label);
+        "stream", "scroll-up", "late-image", "bottom", "complete"]) at(label);
+    if (isClaude) {
+        summary.source = "Claude host protocol fixture";
+        for (const label of ["models", "selected", "efforts", "effort-selected", "fast", "permissions", "mode-selected"]) {
+            assert(Math.abs(at(label).state.width - Number(scenario.split("-")[1])) < 2, "Unexpected width at " + label);
+        }
+        at("usage");
+        at("usage-limits");
+        assert.equal(at("mode-selected").state.entries, 0, "Changing settings sent the draft");
+        assert.equal(at("reads").state.tools.filter(t => t[2] === "Read").length, 4);
+        assert.equal(at("changes").state.tools.filter(t => t[2] === "Edit").length, 2);
+        if (scenario === "claude-420") {
+            for (const label of ["OrderService.java", "OrderServiceTest.java", "ide-approval", "ide-read", "ide-result",
+                "ide-tools", "ide-revoke", "ide-denied"]) at(label);
+            summary.ide = "Native IDE project overview approved, revoked, then denied";
+        }
+    } else {
+        for (const label of ["reopened", "error"]) at(label);
+    }
     if (scenario === "wide-native") {
         for (const name of ["ide-approval", "ide-revoke", "edit-approval", "tiers", "overview", "ask-again",
             "revoke-control", "operations", "history-picker", "usage", "refreshed"]) at(name);
@@ -221,9 +246,10 @@ function measure(directory, scenario, log) {
         return anchor[3];
     });
     summary.width = at("first").state.width;
-    if (scenario.startsWith("mixed-")) assert(Math.abs(summary.width - Number(scenario.split("-")[1])) < 2);
+    if (scenario.startsWith("mixed-") || isClaude) assert(Math.abs(summary.width - Number(scenario.split("-")[1])) < 2);
     if (blocks) assert.equal(at("error").state, null, "expected disconnect view");
     summary.anchorDriftPx = Math.max(...positions) - Math.min(...positions);
+    if (isClaude) assert(summary.anchorDriftPx <= 2, "Claude reader anchor moved while detached");
     assert(at("bottom").state.following, "Did not resume following the tail");
     return summary;
 }
@@ -260,7 +286,7 @@ for (const scenario of requested.length ? requested : scenarios) {
             LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin", SEED: "1", ZED_STATELESS: "1",
             LUMA_NATIVE_VISUAL: output, LUMA_NATIVE_REPLAY: scenario,
             ...(motion ? { LUMA_CAPTURE_FRAME_TIMES: "1" } : {}),
-            ...(scenario.endsWith("luma") || scenario.startsWith("group-") ? { LUMA_NATIVE_DARK: "1" } : {}),
+            ...(scenario.endsWith("luma") || scenario.startsWith("group-") || scenario.startsWith("claude-") ? { LUMA_NATIVE_DARK: "1" } : {}),
             ...(scenario.endsWith("login") ? { LUMA_NATIVE_SIGNED_OUT: "1" } : {}),
             ...(scenario.endsWith("light") ? { LUMA_NATIVE_LIGHT: "1" } : {}) },
     });

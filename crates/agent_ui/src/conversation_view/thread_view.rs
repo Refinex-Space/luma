@@ -1707,6 +1707,12 @@ impl ThreadView {
     pub fn current_mode_id(&self, cx: &App) -> Option<Arc<str>> {
         if let Some(thread) = self.as_native_thread(cx) {
             Some(thread.read(cx).profile().0.clone())
+        } else if agent_servers::NativeProvider::from_id(&self.agent_id)
+            == Some(agent_servers::NativeProvider::Claude)
+        {
+            agent_servers::NativeCatalog::for_thread(&self.thread, cx)?
+                .claude_mode
+                .map(Into::into)
         } else {
             let mode_selector = self.mode_selector.as_ref()?;
             Some(mode_selector.read(cx).mode().0)

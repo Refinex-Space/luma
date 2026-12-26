@@ -215,6 +215,23 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_agent_terminal(provider, false, source, window, cx);
+    }
+
+    pub(super) fn start_agent_terminal(
+        &mut self,
+        provider: NativeProvider,
+        paired: bool,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paired
+            && (provider != NativeProvider::Claude
+                || !cfg!(any(target_os = "macos", target_os = "linux")))
+        {
+            return;
+        }
         let target = match TerminalTarget::capture(&self.project, cx) {
             Ok(target) => target,
             Err(error) => {
@@ -231,6 +248,16 @@ impl AgentPanel {
                 let command = cx
                     .background_spawn(async move { provider.terminal_command(&root) })
                     .await?;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let (command, pairing) = cx
+                    .background_spawn(async move {
+                        let mut command = command;
+                        let pairing = paired
+                            .then(|| agent_servers::ClaudePairing::prepare(&mut command))
+                            .transpose()?;
+                        anyhow::Ok((command, pairing))
+                    })
+                    .await?;
                 let (builder, exit) = this.update(cx, |panel, cx| {
                     anyhow::ensure!(
                         panel.pending_terminal_spawn == Some(id)
@@ -246,6 +273,31 @@ impl AgentPanel {
                         ui::t("The project changed. Open the agent terminal again.")
                     );
                     let terminal = cx.new(|cx| builder.subscribe(cx));
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    let pairing = pairing
+                        .map(|pairing| {
+                            let label = pairing.label();
+                            let owner = cx.weak_entity();
+                            let lifetime = pairing.start(
+                                &panel.project,
+                                &target.path,
+                                &terminal,
+                                window,
+                                cx,
+                                move |cx| {
+                                    owner
+                                        .update(cx, |panel, cx| {
+                                            if let Some(terminal) = panel.terminals.get_mut(&id) {
+                                                terminal.pairing.take();
+                                            }
+                                            cx.notify();
+                                        })
+                                        .log_err();
+                                },
+                            )?;
+                            anyhow::Ok((label, lifetime))
+                        })
+                        .transpose()?;
                     let view = cx.new(|cx| {
                         let mut view = TerminalView::new(
                             terminal,
@@ -277,6 +329,10 @@ impl AgentPanel {
                         window,
                         cx,
                     );
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if let Some(terminal) = panel.terminals.get_mut(&id) {
+                        terminal.pairing = pairing;
+                    }
                     anyhow::Ok(())
                 })??;
                 anyhow::Ok(exit)
@@ -299,6 +355,7 @@ impl AgentPanel {
             if let Ok(status) = exit.recv().await {
                 this.update(cx, |panel, cx| {
                     if let Some(terminal) = panel.terminals.get_mut(&id) {
+                        terminal.pairing.take();
                         terminal.exit_status =
                             Some(match status.and_then(|status| status.code()) {
                                 Some(code) => ui::t("Exited with code {code}")

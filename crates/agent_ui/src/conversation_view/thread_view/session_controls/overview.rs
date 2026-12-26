@@ -181,7 +181,12 @@ impl ThreadView {
                 .and_then(|config| config.read(cx).selected_label(category))
         };
         let capabilities = self.session_capabilities.read();
+        let catalog = agent_servers::NativeCatalog::for_thread(&self.thread, cx);
         let mode = selected(acp_v2::SessionConfigOptionCategory::Mode)
+            .or_else(|| {
+                let mode = catalog.as_ref()?.claude_mode.as_deref()?;
+                Some(agent_servers::NativeCatalog::claude_mode_label(mode).to_owned())
+            })
             .or_else(|| self.current_mode_id(cx).map(|mode| mode.to_string()));
         let pending = self.message_queue.len();
         let mut panel = content
@@ -249,18 +254,15 @@ impl ThreadView {
                 selected(acp_v2::SessionConfigOptionCategory::Speed),
                 |panel, speed| panel.child(Self::session_row(ui::t("Response speed"), speed)),
             )
-            .when_some(
-                agent_servers::NativeCatalog::for_thread(&self.thread, cx),
-                |panel, catalog| {
-                    panel.child(
-                        div()
-                            .px_1p5()
-                            .text_ui_sm(cx)
-                            .text_color(cx.theme().colors().text_muted)
-                            .child(gpui::text!(catalog.configuration)),
-                    )
-                },
-            )
+            .when_some(catalog, |panel, catalog| {
+                panel.child(
+                    div()
+                        .px_1p5()
+                        .text_ui_sm(cx)
+                        .text_color(cx.theme().colors().text_muted)
+                        .child(gpui::text!(catalog.configuration)),
+                )
+            })
             .children(self.session_operations(&details.operations, cx))
             .when(pending > 0, |panel| {
                 panel.child(

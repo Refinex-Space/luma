@@ -1,5 +1,5 @@
 use super::*;
-use agent_servers::{NativeCatalog, QuotaSnapshot};
+use agent_servers::{ClaudeAccounting, ClaudeUsage, NativeCatalog, QuotaSnapshot};
 use ui::utils::format_number_with_commas;
 
 pub(super) fn local_time(seconds: i64) -> String {
@@ -525,6 +525,153 @@ impl ThreadView {
         }
     }
 
+    fn claude_counts(usage: &ClaudeUsage) -> Div {
+        let counts = [
+            (ui::t("Input"), usage.input.map(tokens)),
+            (ui::t("Output"), usage.output.map(tokens)),
+            (ui::t("Cached input"), usage.cache_read.map(tokens)),
+            (ui::t("Cache writes"), usage.cache_write.map(tokens)),
+            (
+                ui::t("Reported cost"),
+                usage.cost_usd.map(|amount| format!("{amount} USD")),
+            ),
+        ];
+        let fields = counts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (name, value))| {
+                let value = value?;
+                let label = format!("{name} · {value}");
+                Some(
+                    h_flex()
+                        .id(("claude-count", index))
+                        .role(gpui::Role::Label)
+                        .aria_label(label.clone())
+                        .tooltip(Tooltip::text(label))
+                        .gap_1()
+                        .min_w_0()
+                        .child(Label::new(name).color(Color::Muted).size(LabelSize::Small))
+                        .child(Label::new(value).size(LabelSize::Small).truncate()),
+                )
+            });
+        h_flex()
+            .w_full()
+            .px_1p5()
+            .gap_x_3()
+            .gap_y_1()
+            .flex_wrap()
+            .children(fields)
+    }
+
+    fn claude_usage(accounting: &ClaudeAccounting, cx: &App) -> Div {
+        let section = |id: &'static str, title: &'static str| {
+            v_flex()
+                .id(id)
+                .debug_selector(move || id.to_owned())
+                .role(gpui::Role::Group)
+                .aria_label(title)
+                .w_full()
+                .flex_none()
+                .child(Self::section_heading(title, cx))
+        };
+        let totals = [
+            ("claude-turn-usage", ui::t("Latest turn"), &accounting.turn),
+            (
+                "claude-cumulative-usage",
+                ui::t("Session total"),
+                &accounting.cumulative,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(id, title, usage)| {
+            Some(section(id, title).child(Self::claude_counts(usage.as_ref()?)))
+        });
+        let models = accounting
+            .models
+            .iter()
+            .enumerate()
+            .map(|(index, (name, usage))| {
+                v_flex()
+                    .id(("claude-usage", index))
+                    .w_full()
+                    .min_w_0()
+                    .py_1()
+                    .gap_1()
+                    .role(gpui::Role::Group)
+                    .aria_label(name.clone())
+                    .child(
+                        div()
+                            .px_1p5()
+                            .id("model-name")
+                            .tooltip(Tooltip::text(name.clone()))
+                            .child(
+                                Label::new(name.clone())
+                                    .size(LabelSize::Small)
+                                    .truncate_middle(),
+                            ),
+                    )
+                    .child(Self::claude_counts(usage))
+            });
+        let mut observed = section("claude-limit", ui::t("Observed rate limit"));
+        if let Some(limit) = &accounting.limit {
+            let status = match limit.status.as_str() {
+                "allowed" => ui::t("Allowed"),
+                "allowed_warning" => ui::t("Allowed with warning"),
+                "rejected" => ui::t("Declined"),
+                _ => limit.status.as_str(),
+            };
+            observed = observed
+                .child(Self::session_row(ui::t("Status"), status.to_owned()))
+                .when_some(limit.rate_limit_type.as_deref(), |group, kind| {
+                    let window = match kind {
+                        "five_hour" => ui::t("5 hours").to_owned(),
+                        "seven_day" => ui::t("Weekly").to_owned(),
+                        _ => kind.replace('_', " "),
+                    };
+                    group.child(Self::session_row(ui::t("Usage window"), window))
+                })
+                .when_some(limit.utilization, |group, ratio| {
+                    let value = format!("{:.2}", ratio * 100.);
+                    let value = format!("{}%", value.trim_end_matches('0').trim_end_matches('.'));
+                    group.child(
+                        Self::session_row(ui::t("Used"), value.clone())
+                            .id("observed-rate")
+                            .role(gpui::Role::Label)
+                            .aria_label(format!("{} · {value}", ui::t("Used"))),
+                    )
+                })
+                .when_some(limit.resets_at, |group, seconds| {
+                    group.child(Self::session_row(ui::t("Resets"), local_time(seconds)))
+                });
+        } else {
+            observed = observed.child(
+                div()
+                    .px_1p5()
+                    .child(Label::new(ui::t("Not reported")).size(LabelSize::Small)),
+            );
+        }
+        let note = ui::t(
+            "Only reported events are shown. Personal subscription balances cannot be queried.",
+        );
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .children(totals)
+            .when(!accounting.models.is_empty(), |panel| {
+                panel.child(section("claude-model-usage", ui::t("Usage by model")).children(models))
+            })
+            .child(observed)
+            .child(
+                div()
+                    .px_1p5()
+                    .py_1()
+                    .text_ui_sm(cx)
+                    .text_color(cx.theme().colors().text_muted)
+                    .child(note),
+            )
+    }
+
     pub(super) fn render_usage(
         &self,
         content: Stateful<Div>,
@@ -604,7 +751,7 @@ impl ThreadView {
                 });
         let usage_details = agent_servers::SessionTools::for_thread(&self.thread, cx)
             .and_then(|tools| tools.facts.with(|state| state.turns.last()?.usage.clone()));
-        content
+        let content = content
             .child(self.session_identity(cx))
             .when_some(catalog.as_ref(), |panel, catalog| {
                 panel.child(
@@ -665,7 +812,14 @@ impl ThreadView {
                         this.scroll_to_entry(index, cx);
                     })),
                 )
-            })
+            });
+        if let Some(accounting) = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.accounting.as_deref())
+        {
+            return content.child(Self::claude_usage(accounting, cx));
+        }
+        content
             .when_some(usage_details, |panel, stats| {
                 panel.children(
                     [
@@ -854,6 +1008,61 @@ mod tests {
     use gpui::TestAppContext;
 
     struct TestUsage(QuotaSnapshot, bool);
+
+    struct TestClaudeUsage(agent_servers::ClaudeAccounting);
+
+    impl Render for TestClaudeUsage {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            ThreadView::claude_usage(&self.0, cx)
+        }
+    }
+
+    #[gpui::test]
+    fn claude_usage_separates_reported_counts_cost_and_rate_limit(cx: &mut TestAppContext) {
+        crate::conversation_view::tests::init_test(cx);
+        let usage = serde_json::from_value(serde_json::json!({
+            "turn":{"input":12,"output":2,"cacheRead":321},
+            "cumulative":{"input":170,"costUsd":0.0123},
+            "models":{"first":{"cacheWrite":78},"second":{"costUsd":0.000004}},
+            "limit":{"status":"allowed_warning","utilization":0.83,"rateLimitType":"five_hour"}
+        }))
+        .expect("valid Claude accounting fixture");
+        let (view, cx) = cx.add_window_view(|_, _| TestClaudeUsage(usage));
+        cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let turn = cx.debug_bounds("claude-turn-usage").expect("turn");
+        let total = cx.debug_bounds("claude-cumulative-usage").expect("session");
+        let models = cx.debug_bounds("claude-model-usage").expect("models");
+        let limit = cx.debug_bounds("claude-limit").expect("observation");
+        assert!(
+            turn.bottom() <= total.top()
+                && total.bottom() <= models.top()
+                && models.bottom() <= limit.top()
+        );
+        assert!(models.right() <= px(320.));
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().expect("accounting"));
+        for label in [
+            "321",
+            "78",
+            "0.0123 USD",
+            "0.000004 USD",
+            "first",
+            "second",
+            "83%",
+        ] {
+            assert!(tree.contains(label), "missing {label} in {tree}");
+        }
+        assert!(!tree.contains("17%") && !tree.contains("Unlimited"));
+        view.update(cx, |view, cx| {
+            view.0 = Default::default();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let empty = cx.update(|window, _| window.debug_a11y_tree_json().expect("empty"));
+        assert!(!empty.contains("USD") && !empty.contains('%'));
+        assert!(cx.debug_bounds("claude-turn-usage").is_none());
+    }
 
     impl Render for TestUsage {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

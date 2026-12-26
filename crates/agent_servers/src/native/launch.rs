@@ -113,6 +113,75 @@ fn verify(project: &Entity<Project>, root: &Path, cx: &mut App) -> Result<Entity
     Ok(tree.entity_id())
 }
 
+#[cfg(feature = "test-support")]
+static CLAUDE_FIXTURE: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
+
+impl NativeProvider {
+    #[cfg(feature = "test-support")]
+    pub fn use_claude_fixture(program: PathBuf, args: Vec<String>) -> Result<()> {
+        ensure!(
+            program.is_absolute() && program.is_file(),
+            "Missing fixture"
+        );
+        CLAUDE_FIXTURE
+            .set((program, args))
+            .map_err(|_| anyhow!("Fixture already installed"))
+    }
+
+    pub fn claude_user_config(cx: &App) -> bool {
+        use gpui::ReadGlobal as _;
+        settings::SettingsStore::global(cx)
+            .raw_user_settings()
+            .and_then(|user| user.content.agent.as_ref())
+            .and_then(|agent| agent.claude_sdk_user_config)
+            .unwrap_or(false)
+    }
+}
+
+pub(super) fn claude_identity(key: &OsStr) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    Sha256::new()
+        .chain_update(b"luma-sdk-profile-v1")
+        .chain_update(key.as_encoded_bytes())
+        .finalize()
+        .into()
+}
+
+fn claude_config(base: &Path, cwd: &Path, key: &OsStr) -> Result<PathBuf> {
+    use std::fmt::Write as _;
+    let mut profile = String::new();
+    for byte in claude_identity(key) {
+        write!(&mut profile, "{byte:02x}")?;
+    }
+    std::fs::create_dir_all(base)?;
+    let base = base.canonicalize()?;
+    ensure!(
+        !base.starts_with(cwd),
+        "Claude configuration must be outside the project"
+    );
+    // Never fall back to a shared history, even if the previous account used the same workspace.
+    let mut current = base;
+    for name in ["claude-config", profile.as_str()] {
+        current.push(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        if let Err(error) = builder.create(&current)
+            && error.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
+        ensure!(
+            current.symlink_metadata()?.is_dir() && current.canonicalize()? == current,
+            "Untrusted Claude configuration directory"
+        );
+    }
+    Ok(current)
+}
+
 pub(super) struct Launch {
     pub executor: gpui::BackgroundExecutor,
     pub command: Command,
@@ -134,6 +203,18 @@ pub(super) async fn open(
     smol::future::or(async {
         let root = trust.root.clone();
         let cwd = cx.background_spawn(async move { smol::fs::canonicalize(root).await }).await?;
+        #[cfg(feature = "test-support")]
+        if provider == NativeProvider::Claude && let Some((program, args)) = CLAUDE_FIXTURE.get() {
+            cx.update(|cx| trust.check(cx))?;
+            let executor = cx.background_executor().clone();
+            let mut command = Command::new(program);
+            command.env_clear().env("LUMA_CLAUDE_FIXTURE", "1").env("PATH", "/usr/bin:/bin").args(args).current_dir(&cwd);
+            let launch = Launch { executor: executor.clone(), command, cwd, executable: None, module: None };
+            return cx.background_spawn(async move {
+                Driver::open(provider, launch, session, fork, version, false).await
+            }).await;
+        }
+        let user_config = provider == NativeProvider::Claude && cx.update(|cx| NativeProvider::claude_user_config(cx));
         let sdk = match provider {
             NativeProvider::Codex => None,
             NativeProvider::Claude | NativeProvider::OpenCode => {
@@ -152,7 +233,10 @@ pub(super) async fn open(
         let revoked = trust.revoked.clone();
         let executor = cx.background_executor().clone();
         cx.background_spawn(async move {
-            let launch = prepare(provider, cwd, sdk, executor.clone())?;
+            let mut launch = prepare(provider, cwd, sdk, executor.clone())?;
+            if user_config {
+                launch.command.env("LUMA_CLAUDE_SDK_CONFIG", "user");
+            }
             ensure!(!revoked.is_closed(), "Project access was revoked");
             smol::future::or(Driver::open(provider, launch, session, fork, version, prompt_suggestions), async {
                 executor.timer(Duration::from_secs(60)).await;
@@ -178,10 +262,11 @@ struct SdkPackage {
     source: &'static str,
 }
 
+pub(super) const CLAUDE_SDK_VERSION: &str = CLAUDE_SDK.version;
 const CLAUDE_SDK: SdkPackage = SdkPackage {
     provider: NativeProvider::Claude,
     name: "@anthropic-ai/claude-agent-sdk",
-    version: "0.3.353",
+    version: "0.3.358",
     source: include_str!("claude.mjs"),
 };
 const OPENCODE_CLIENT: SdkPackage = SdkPackage {
@@ -380,11 +465,77 @@ pub(super) async fn prepare_sdk(
                 .is_some_and(|actual| actual.to_string() == version),
         "Missing or mismatched native SDK"
     );
+    if provider == NativeProvider::Claude {
+        let installed = directory.clone();
+        cx.background_spawn(async move { verify_claude_package(&installed) })
+            .await?;
+    }
     Ok(Sdk {
         node,
         directory,
         source,
     })
+}
+
+pub(super) fn verify_claude_package(directory: &Path) -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+    let os = match env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        "linux" => "linux",
+        _ => anyhow::bail!("Unsupported Claude SDK platform"),
+    };
+    let arch = match env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        _ => anyhow::bail!("Unsupported Claude SDK architecture"),
+    };
+    let suffix = if cfg!(target_env = "musl") {
+        "-musl"
+    } else {
+        ""
+    };
+    let platform = format!("{os}-{arch}{suffix}");
+    let package = directory.join("node_modules").join(CLAUDE_SDK.name);
+    let metadata = |file: PathBuf| -> Result<serde_json::Value> {
+        ensure!(
+            file.canonicalize()?.starts_with(directory),
+            "Invalid Claude package location"
+        );
+        Ok(serde_json::from_slice(&std::fs::read(file)?)?)
+    };
+    let manifest = metadata(package.join("manifest.json"))?;
+    let target = &manifest["platforms"][&platform];
+    let module = directory
+        .join("node_modules")
+        .join(format!("{}-{platform}", CLAUDE_SDK.name));
+    let binary = module.join(if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    });
+    ensure!(
+        manifest["version"] == "2.1.358"
+            && metadata(module.join("package.json"))?["version"] == CLAUDE_SDK.version
+            && package
+                .join("sdk.mjs")
+                .canonicalize()?
+                .starts_with(directory)
+            && binary.canonicalize()?.starts_with(directory),
+        "Missing or mismatched Claude Code executable"
+    );
+    let mut input = std::fs::File::open(binary)?;
+    ensure!(
+        target["size"] == input.metadata()?.len(),
+        "Truncated Claude Code executable"
+    );
+    let mut actual = Sha256::new();
+    std::io::copy(&mut input, &mut actual)?;
+    ensure!(
+        target["checksum"] == format!("{:x}", actual.finalize()),
+        "Invalid Claude Code executable"
+    );
+    Ok(())
 }
 
 fn program(path: PathBuf, cwd: &Path) -> Result<PathBuf> {
@@ -496,6 +647,10 @@ impl NativeProvider {
         command.current_dir(cwd).env("PATH", path);
         if self == Self::Codex {
             command.env("CODEX_HOME", codex_home(cwd, &codex_home_path())?);
+        } else if self == Self::Claude {
+            // The PTY inherits its parent's environment and has only an
+            // override map. env_remove here would silently restore Chat billing.
+            command.env("ANTHROPIC_API_KEY", "");
         }
         Ok(command)
     }
@@ -562,16 +717,12 @@ pub(super) fn prepare(
             command.env("CODEX_HOME", codex_home(&cwd, &codex_home_path())?);
         }
         NativeProvider::Claude => {
-            let directory = paths::external_agents_dir().join("native/claude-config");
-            std::fs::create_dir_all(&directory)?;
-            ensure!(
-                !directory.canonicalize()?.starts_with(&cwd),
-                "Claude configuration must be outside the project"
-            );
-            command.env("CLAUDE_CONFIG_DIR", directory).env(
-                "ANTHROPIC_API_KEY",
-                env::var_os("ANTHROPIC_API_KEY").context("Claude API key unavailable")?,
-            );
+            let key = env::var_os("ANTHROPIC_API_KEY").context("Claude API key unavailable")?;
+            let directory =
+                claude_config(&paths::external_agents_dir().join("native"), &cwd, &key)?;
+            command
+                .env("CLAUDE_CONFIG_DIR", directory)
+                .env("ANTHROPIC_API_KEY", key);
         }
         NativeProvider::OpenCode => executable = Some(resolve("opencode", &path, Some(&cwd))?),
     }
@@ -731,6 +882,37 @@ mod tests {
             assert_eq!(command.get_program(), program.as_os_str());
             assert_eq!(command.get_current_dir(), Some(cwd.as_path()));
             assert_eq!(command.get_args().len(), 0);
+            let key = command
+                .get_envs()
+                .find(|(key, _)| *key == "ANTHROPIC_API_KEY");
+            assert_eq!(key.is_some(), provider == NativeProvider::Claude);
+            if let Some((_, value)) = key {
+                assert_eq!(value, Some(OsStr::new("")));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn claude_history_does_not_follow_another_identity_or_a_symlink() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let base = temp.path().join("native");
+        let first = claude_config(&base, &project, OsStr::new("fixture-a"))?;
+        let second = claude_config(&base, &project, OsStr::new("fixture-b"))?;
+        assert_ne!(first, second);
+        std::fs::write(first.join("history"), "session")?;
+        assert!(!second.join("history").exists());
+        assert_eq!(
+            first,
+            claude_config(&base, &project, OsStr::new("fixture-a"))?
+        );
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::fs::create_dir(&alias)?;
+            std::os::unix::fs::symlink(&first, alias.join("claude-config"))?;
+            assert!(claude_config(&alias, &project, OsStr::new("fixture-b")).is_err());
         }
         Ok(())
     }

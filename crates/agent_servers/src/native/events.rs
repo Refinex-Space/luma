@@ -1,3 +1,4 @@
+mod claude;
 use super::{
     codex::string,
     domain::Event,
@@ -31,6 +32,8 @@ pub(super) struct Projection {
     aliases: HashMap<String, String>,
     phases: HashMap<String, MessageKind>,
     hidden_progress: HashSet<String>,
+    background: HashMap<(String, String), String>,
+    ide_calls: HashMap<String, Option<String>>,
 }
 
 #[cfg(test)]
@@ -46,9 +49,27 @@ impl Default for Projection {
 
 impl Projection {
     pub fn new(instance: Uuid, cwd: &Path, session: &str, parent: Option<String>) -> Self {
+        Self::scoped(
+            instance,
+            cwd,
+            session,
+            parent,
+            "luma.native.codex",
+            "openai",
+        )
+    }
+
+    fn scoped(
+        instance: Uuid,
+        cwd: &Path,
+        session: &str,
+        parent: Option<String>,
+        agent: &str,
+        profile: &str,
+    ) -> Self {
         let scope = Scope {
-            agent: "luma.native.codex".into(),
-            profile: "openai".into(),
+            agent: agent.into(),
+            profile: profile.into(),
             surface: Surface::Chat,
             project: cwd.to_owned(),
             host_entities: None,
@@ -69,6 +90,8 @@ impl Projection {
             aliases: Default::default(),
             phases: Default::default(),
             hidden_progress: Default::default(),
+            background: Default::default(),
+            ide_calls: Default::default(),
         }
     }
 
@@ -81,6 +104,7 @@ impl Projection {
         self.patches.clear();
         self.patch_revisions.clear();
         self.aliases.clear();
+        self.ide_calls.clear();
         self.phases.clear();
         self.hidden_progress.clear();
         self.cursor = None;

@@ -34,10 +34,17 @@ impl ThreadView {
             .into_iter()
             .flatten()
             .join(" · ");
-            let quota = agent_servers::NativeCatalog::for_thread(&self.thread, cx)
+            let catalog = agent_servers::NativeCatalog::for_thread(&self.thread, cx);
+            let quota = catalog
+                .as_ref()
                 .is_some_and(|catalog| catalog.can_refresh || catalog.quota.is_some());
-            return (quota || !label.is_empty()).then(|| {
-                let title = if label.is_empty() {
+            let accounting = catalog
+                .as_ref()
+                .is_some_and(|catalog| catalog.accounting.is_some());
+            return (quota || accounting || !label.is_empty()).then(|| {
+                let title = if label.is_empty() && accounting {
+                    ui::t("Usage").to_owned()
+                } else if label.is_empty() {
                     ui::t("Account quota").to_owned()
                 } else {
                     label
@@ -104,9 +111,16 @@ impl ThreadView {
             let color = if ratio >= 0.85 {
                 cx.theme().status().warning
             } else {
-                cx.theme().colors().text_muted
+                cx.theme().colors().icon_accent
             };
+            // At low usage the track itself is the only visible target.
+            let track = ui::utils::ensure_minimum_contrast(
+                cx.theme().colors().text_muted,
+                cx.theme().colors().editor_background,
+                45.0,
+            );
             CircularProgress::new(ratio.clamp(0., 1.), 1., px(16.), cx)
+                .bg_color(track)
                 .stroke_width(px(2.))
                 .progress_color(color)
         };

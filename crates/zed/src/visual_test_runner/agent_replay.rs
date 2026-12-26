@@ -1,5 +1,8 @@
-//! Drive the same isolated Codex process as the gallery. Token usage is an ordered
+//! Drive isolated native protocol fixtures. Token usage is an ordered
 //! fence so a slow GPU cannot race ahead of the requested protocol snapshot.
+#[path = "agent_replay/claude.rs"]
+pub(super) mod claude;
+
 use super::{acp_v2, visual_attachment};
 use acp_thread::{AcpThread, AgentThreadEntry, MessageKind, ThreadStatus};
 use agent_servers::NativeProvider;
@@ -109,7 +112,10 @@ fn fence(number: u64) -> Result<()> {
         json!({"tokenUsage":{"last":{"totalTokens":1000+number,
         "inputTokens":1000,"outputTokens":number},"modelContextWindow":64000}}),
     );
-    let path = gate(number)?;
+    wait_for_advance(gate(number)?, number)
+}
+
+fn wait_for_advance(path: PathBuf, number: u64) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(45);
     while !path.try_exists()? {
         ensure!(Instant::now() < deadline, "replay fence {number} timed out");
@@ -452,14 +458,35 @@ impl Recording<'_> {
             let list = &view.list_state;
             let top = list.logical_scroll_top();
             let thread = view.thread.read(cx);
-            let tools = thread.entries().iter().enumerate().filter_map(|(index, entry)| {
-                let AgentThreadEntry::ToolCall(tool) = entry else { return None };
-                let top = list.bounds_for_item(index).map(|bounds| f32::from(bounds.top()));
-                Some(json!([index, tool.id.0, format!("{:?}", tool.kind()), top]))
-            }).collect::<Vec<_>>();
+            // A draft has no transcript list yet. The composer uses the dock's
+            // size until the first message is laid out.
+            let width = if thread.entries().is_empty() {
+                view.workspace
+                    .upgrade()
+                    .and_then(|workspace| {
+                        workspace.read(cx).panel_size_state::<AgentPanel>(cx)?.size
+                    })
+                    .unwrap_or_else(|| list.viewport_bounds().size.width)
+            } else {
+                list.viewport_bounds().size.width
+            };
+            let tools = thread
+                .entries()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    let AgentThreadEntry::ToolCall(tool) = entry else {
+                        return None;
+                    };
+                    let top = list
+                        .bounds_for_item(index)
+                        .map(|bounds| f32::from(bounds.top()));
+                    Some(json!([index, tool.id.0, format!("{:?}", tool.kind()), top]))
+                })
+                .collect::<Vec<_>>();
             Some(json!({
                 "entries": thread.entries().len(), "views": view.timeline_renders,
-                "rows": view.entry_renders.get(), "width": f32::from(list.viewport_bounds().size.width),
+                "rows": view.entry_renders.get(), "width": f32::from(width),
                 "item": top.item_ix, "offset": f32::from(top.offset_in_item),
                 "following": list.is_following_tail(), "tools": tools
             }))
@@ -530,10 +557,12 @@ pub(super) fn run(
         .and_then(|rest| rest.split_once('-'))
         .map(|(width, _)| width.parse::<f32>())
         .transpose()?;
+    let is_claude = case.starts_with("claude-");
     let mixed_width = case
         .strip_prefix("mixed-")
-        .and_then(|suffix| suffix.split_once('-'))
-        .map(|(width, _)| width.parse::<f32>())
+        .or_else(|| case.strip_prefix("claude-"))
+        .and_then(|suffix| suffix.split('-').next())
+        .map(|width| width.parse::<f32>())
         .transpose()?;
     if !case.starts_with("wide-") {
         cx.update_window(handle.into(), |_, window, cx| {
@@ -574,7 +603,7 @@ pub(super) fn run(
     }
     let view = cx
         .read(|cx| panel.read(cx).active_thread_view(cx))
-        .context("missing Codex draft")?;
+        .context("missing native draft")?;
     let thread = cx.read(|cx| view.read(cx).thread.clone());
     if case.starts_with("meter-") {
         return measure_motion(case.ends_with("reduced"), &thread, &mut recording, cx);
@@ -1125,6 +1154,9 @@ pub(super) fn run(
         })
     })?;
     recording.frame("input", 300, cx)?;
+    if is_claude {
+        claude::select_settings(&mut recording, cx)?;
+    }
     cx.update_window(handle.into(), |_, window, cx| {
         view.update(cx, |view, cx| view.send(window, cx))
     })?;
@@ -1184,15 +1216,19 @@ pub(super) fn run(
             })
             .context("approval")?;
             recording.frame("approval", 200, cx)?;
-            thread.update(cx, |thread, cx| -> Result<()> {
-                let id = thread
-                    .pending_permission_requests()
-                    .next()
-                    .context("no request")?
-                    .id;
-                thread.select_permission_option(id, "allow".into(), cx);
-                Ok(())
-            })?;
+            if case == "claude-420" {
+                claude::allow_once(&recording, cx)?;
+            } else {
+                thread.update(cx, |thread, cx| -> Result<()> {
+                    let id = thread
+                        .pending_permission_requests()
+                        .next()
+                        .context("no request")?
+                        .id;
+                    thread.select_permission_option(id, "allow".into(), cx);
+                    Ok(())
+                })?;
+            }
         }
         wait(cx, |cx| {
             thread
@@ -1214,9 +1250,14 @@ pub(super) fn run(
             recording.click_row("read-0", 16., cx)?;
             recording.frame("expand", 50, cx)?;
             recording.frame("expanded", 125, cx)?;
-            if case == "narrow-targets" {
-                for (offset, name) in [(38., "OrderService.java"), (60., "OrderServiceTest.java")] {
-                    recording.click_row("patch", offset, cx)?;
+            if case == "narrow-targets" || case == "claude-420" {
+                let changes = if is_claude {
+                    [("edit-0", 38.), ("edit-1", 38.)]
+                } else {
+                    [("patch", 38.), ("patch", 60.)]
+                };
+                for ((key, offset), name) in changes.into_iter().zip(FILES) {
+                    recording.click_row(key, offset, cx)?;
                     wait(cx, |cx| {
                         let workspace = workspace.read(cx);
                         let expected = workspace.project().read(cx).find_project_path(name, cx);
@@ -1254,7 +1295,7 @@ pub(super) fn run(
             recording.frame("scroll-up", 100, cx)?;
         }
         if number == 14 {
-            if recording.continuous || case == "narrow-targets" {
+            if recording.continuous || case == "narrow-targets" || is_claude {
                 let bounds = cx.read(|cx| view.read(cx).list_state.viewport_bounds());
                 let focused =
                     cx.update_window(handle.into(), |_, window, cx| window.focused(cx))?;
@@ -1281,6 +1322,9 @@ pub(super) fn run(
     }
     wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle).context("finish")?;
     recording.frame("complete", 450, cx)?;
+    if is_claude {
+        return claude::verify(case, &thread, &mut recording, cx);
+    }
     if case == "group-4" {
         for (target, x) in [("patch", 887.), ("maven", 693.)] {
             cx.simulate_click(handle.into(), point(px(x), px(652.)), Modifiers::none());

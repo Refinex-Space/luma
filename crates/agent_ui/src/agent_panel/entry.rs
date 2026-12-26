@@ -7,6 +7,7 @@ pub enum NewThreadChoice {
     Native,
     NativeRuntime(NativeProvider),
     AgentTerminal(NativeProvider),
+    PairedClaudeTerminal,
     Terminal,
     External(AgentId),
     AddMoreAgents,
@@ -145,6 +146,18 @@ impl NewThreadChoice {
                                 .disabled(restriction.is_some())
                                 .handler(choose(Self::AgentTerminal(provider))),
                         );
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        if provider == NativeProvider::Claude
+                            && terminal_available
+                            && agent_servers::ClaudePairing::available()
+                        {
+                            menu = menu.item(
+                                ContextMenuEntry::new(ui::t("New terminal with IDE pairing"))
+                                    .icon(IconName::Terminal)
+                                    .disabled(restriction.is_some())
+                                    .handler(choose(Self::PairedClaudeTerminal)),
+                            );
+                        }
                         if !terminal_available {
                             menu = menu.label(ui::t("Install the CLI to use Terminal."));
                         }
@@ -298,6 +311,10 @@ impl NewThreadChoice {
         match self {
             Self::Native => false,
             Self::AddMoreAgents | Self::Settings => true,
+            Self::PairedClaudeTerminal => {
+                cfg!(any(target_os = "macos", target_os = "linux"))
+                    && native_runtime_available(project, cx)
+            }
             Self::NativeRuntime(_) | Self::AgentTerminal(_) => {
                 native_runtime_available(project, cx)
             }
@@ -333,6 +350,9 @@ impl NewThreadChoice {
                     panel.choose_chat(Agent::NativeRuntime(provider), source, window, cx)
                 }
                 Self::External(id) => panel.choose_chat(Agent::Custom { id }, source, window, cx),
+                Self::PairedClaudeTerminal => {
+                    panel.start_agent_terminal(NativeProvider::Claude, true, source, window, cx)
+                }
                 Self::AgentTerminal(provider) => {
                     panel.new_agent_terminal(provider, source, window, cx)
                 }

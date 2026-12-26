@@ -42,6 +42,7 @@ visual-tests = [
     "dep:tempfile",
     "dep:action_log",
     "dep:agent_servers",
+    "agent_servers/test-support",
     "dep:env_logger",
     "workspace/test-support",
     "project/test-support",

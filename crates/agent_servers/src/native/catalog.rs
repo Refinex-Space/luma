@@ -1,3 +1,5 @@
+mod claude;
+
 use super::{
     Connection, NativeProvider,
     domain::Event,
@@ -8,13 +10,16 @@ use super::{
 use acp_thread::{AcpThread, AgentSessionConfigOptions};
 use agent_client_protocol::v2::schema as acp;
 use anyhow::{Context as _, Result, bail, ensure};
+use claude::ClaudeInfo;
+pub use claude::{ClaudeAccounting, ClaudeUsage};
 use gpui::{App, Entity, SharedString, Task, WeakEntity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, Ref, RefCell},
     collections::BTreeMap,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -35,6 +40,8 @@ pub(super) struct Model {
     pub default_effort: Option<String>,
     #[serde(default)]
     pub fast: bool,
+    #[serde(default)]
+    auto_mode: bool,
     #[serde(default)]
     pub image: Option<bool>,
     #[serde(skip)]
@@ -71,6 +78,7 @@ pub(super) struct SessionInfo {
     pub models: Vec<Model>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub(super) claude: Option<Arc<ClaudeInfo>>,
     #[serde(skip)]
     pub service_tier: Option<Option<String>>,
     pub plan: Option<String>,
@@ -108,6 +116,8 @@ struct Selection {
     effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fast: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claude_mode: Option<String>,
     #[serde(skip)]
     speed: Speed,
 }
@@ -117,6 +127,8 @@ pub(super) struct Settings {
     model: Option<String>,
     effort: Option<Option<String>>,
     tier: Option<Option<String>>,
+    fast: Option<bool>,
+    claude_mode: Option<String>,
 }
 
 pub(super) enum ConfigurationEvent {
@@ -137,6 +149,7 @@ impl ConfigurationEvent {
             model: identifier(&value["model"]),
             effort: nullable("effort"),
             tier: nullable("serviceTier"),
+            ..Default::default()
         })
     }
 }
@@ -164,7 +177,7 @@ struct Configuration {
 
 pub(super) struct Config {
     provider: NativeProvider,
-    info: SessionInfo,
+    info: RefCell<SessionInfo>,
     pub(super) plan: RefCell<Option<String>>,
     pub(super) prediction_submission: Cell<Option<acp_thread::SubmissionId>>,
     pub(super) permissions: SessionPermissions,
@@ -172,6 +185,8 @@ pub(super) struct Config {
     configuration: RefCell<Configuration>,
     closed: Cell<bool>,
     quota: RefCell<Option<Rc<QuotaSnapshot>>>,
+    accounting: RefCell<Rc<ClaudeAccounting>>,
+    revision: Cell<u64>,
     capabilities: RefCell<watch::Sender<acp::PromptCapabilities>>,
     changes: RefCell<watch::Sender<()>>,
 }
@@ -198,8 +213,7 @@ impl Config {
 
     pub fn new(provider: NativeProvider, mut info: SessionInfo) -> Self {
         let commands = std::mem::take(&mut info.commands);
-        let mut seen = collections::HashSet::default();
-        info.models.retain(|model| seen.insert(model.id.clone()));
+        info.prepare_catalog(provider);
         if info.model.is_none() && provider == NativeProvider::Codex {
             info.model = info
                 .models
@@ -207,14 +221,21 @@ impl Config {
                 .find(|model| model.default)
                 .map(|model| model.id.clone());
         }
+        let claude = info.claude.as_deref();
+        let claude_mode = claude.and_then(|claude| claude.mode.clone());
+        let fast = claude.and_then(|claude| claude.fast);
         let selected = Selection {
             model: info.model.clone(),
             effort: info.effort.clone(),
-            fast: (provider != NativeProvider::Codex).then_some(false),
+            fast: (provider != NativeProvider::Codex).then_some(fast.unwrap_or_default()),
+            claude_mode: claude_mode.clone(),
             speed: Speed::Inherit,
         };
         let configuration = Configuration {
-            state: if provider == NativeProvider::Codex && info.service_tier.is_none() {
+            state: if provider == NativeProvider::Codex && info.service_tier.is_none()
+                || provider == NativeProvider::Claude
+                    && (info.model.is_none() || claude_mode.is_none())
+            {
                 ApplyState::Unconfirmed
             } else {
                 ApplyState::Confirmed
@@ -223,6 +244,8 @@ impl Config {
                 model: info.model.clone(),
                 effort: Some(info.effort.clone()),
                 tier: info.service_tier.take(),
+                fast,
+                claude_mode,
             },
             selected,
             ..Default::default()
@@ -232,10 +255,12 @@ impl Config {
             plan: RefCell::new(info.plan.take()),
             prediction_submission: Cell::new(None),
             permissions: SessionPermissions::new(info.permissions),
-            info,
+            info: RefCell::new(info),
             commands: RefCell::default(),
             configuration: RefCell::new(configuration),
             quota: RefCell::default(),
+            accounting: RefCell::default(),
+            revision: Cell::default(),
             closed: Cell::default(),
             capabilities: RefCell::new(watch::channel(acp::PromptCapabilities::new()).0),
             changes: RefCell::new(watch::channel(()).0),
@@ -267,35 +292,42 @@ impl Config {
     }
 
     pub fn supports(&self, key: &str) -> bool {
-        !self.closed.get() && self.info.capabilities.iter().any(|item| item == key)
+        !self.closed.get()
+            && self
+                .info
+                .borrow()
+                .capabilities
+                .iter()
+                .any(|item| item == key)
     }
 
     pub fn can_steer(&self) -> bool {
         self.supports("steer")
     }
 
-    fn current(&self) -> Option<&Model> {
+    fn current(&self) -> Option<Ref<'_, Model>> {
         let selected = &self.configuration.borrow().selected;
         self.lookup(selected.model.as_deref())
     }
 
-    fn lookup(&self, id: Option<&str>) -> Option<&Model> {
+    fn lookup(&self, id: Option<&str>) -> Option<Ref<'_, Model>> {
         if self.closed.get() {
             return None;
         }
-        self.info
-            .models
-            .iter()
-            .find(|item| Some(item.id.as_str()) == id)
+        Ref::filter_map(self.info.borrow(), |info| {
+            info.models.iter().find(|item| Some(item.id.as_str()) == id)
+        })
+        .ok()
     }
 
     fn image(&self) -> bool {
         self.current()
             .and_then(|model| model.image)
-            .unwrap_or_else(|| self.supports("image"))
+            .unwrap_or_else(|| self.provider != NativeProvider::Claude && self.supports("image"))
     }
 
     fn refresh(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
         let mut caps = acp::PromptCapabilities::new()
             .embedded_context(acp::PromptEmbeddedContextCapabilities::new());
         if self.image() {
@@ -319,11 +351,15 @@ impl Config {
         let features = [
             (self.supports("model"), ui::t("Model")),
             (
-                model.is_some_and(|model| !model.efforts.is_empty()),
+                model
+                    .as_ref()
+                    .is_some_and(|model| !model.efforts.is_empty()),
                 ui::t("Reasoning"),
             ),
             (
-                model.is_some_and(|model| model.fast || model.tiers.is_some()),
+                model
+                    .as_ref()
+                    .is_some_and(|model| model.fast || model.tiers.is_some()),
                 ui::t("Response speed"),
             ),
             (self.supports("approval"), ui::t("Approvals")),
@@ -343,11 +379,26 @@ impl Config {
             (self.supports("usage"), ui::t("Token usage")),
             (self.supports("extensions"), ui::t("Native extensions")),
         ];
-        let mut lines = vec![format!("{} · {}", self.provider.label(), self.info.version)];
+        let info = self.info.borrow();
+        let runtime = if self.provider == NativeProvider::Claude {
+            format!(
+                "{} {} · CLI {}",
+                self.provider.label(),
+                super::launch::CLAUDE_SDK_VERSION,
+                info.version
+            )
+        } else {
+            format!("{} · {}", self.provider.label(), info.version)
+        };
+        let mut lines = vec![runtime];
         if let Some(plan) = self.plan.borrow().as_deref() {
             lines.push(format!("ChatGPT · {plan}"));
         }
-        if self.provider == NativeProvider::Codex && !self.closed.get() {
+        if matches!(
+            self.provider,
+            NativeProvider::Codex | NativeProvider::Claude
+        ) && !self.closed.get()
+        {
             lines.push(self.configuration_status());
         }
         for (available, heading) in [(true, ui::t("Supported")), (false, ui::t("Unavailable"))] {
@@ -363,7 +414,7 @@ impl Config {
     }
 
     fn turn_speed_supported(&self) -> bool {
-        super::codex::at_least(&self.info.version, 179)
+        super::codex::at_least(&self.info.borrow().version, 179)
     }
 
     fn configuration_status(&self) -> String {
@@ -377,12 +428,29 @@ impl Config {
             ApplyState::Adjusted => ui::t("Adjusted by the runtime"),
         };
         let mut lines = vec![label.to_owned()];
-        if let Some(request) = &state.requested
-            && matches!(state.state, ApplyState::Requested | ApplyState::Unconfirmed)
-        {
+        let request = match state.state {
+            ApplyState::Requested | ApplyState::Unconfirmed => state.requested.as_ref(),
+            ApplyState::NextTurn if self.provider == NativeProvider::Claude => {
+                Some(&state.selected)
+            }
+            _ => None,
+        };
+        if let Some(request) = request {
             let mut requested = vec![request.model.as_deref().unwrap_or_else(|| ui::t("Default"))];
             if let Some(effort) = &request.effort {
                 requested.push(effort);
+            }
+            if self.provider == NativeProvider::Claude {
+                if let Some(mode) = &request.claude_mode {
+                    requested.push(NativeCatalog::claude_mode_label(mode));
+                }
+                if let Some(fast) = request.fast {
+                    requested.push(if fast {
+                        ui::t("Fast mode")
+                    } else {
+                        ui::t("Standard")
+                    });
+                }
             }
             match &request.speed {
                 Speed::Inherit => {}
@@ -401,6 +469,16 @@ impl Config {
         if let Some(tier) = &state.applied.tier {
             effective.push(tier.as_deref().unwrap_or_else(|| ui::t("Default")));
         }
+        if let Some(mode) = &state.applied.claude_mode {
+            effective.push(NativeCatalog::claude_mode_label(mode));
+        }
+        if let Some(fast) = state.applied.fast {
+            effective.push(if fast {
+                ui::t("Fast mode")
+            } else {
+                ui::t("Standard")
+            });
+        }
         if !effective.is_empty() {
             lines.push(format!(
                 "{} · {}",
@@ -414,11 +492,24 @@ impl Config {
         if state.invalidated_choices {
             lines.push(ui::t("Some choices were reset for this model.").to_owned());
         }
+        if let Some(reason) = self
+            .info
+            .borrow()
+            .claude
+            .as_ref()
+            .and_then(|info| info.fast_disabled.as_deref())
+        {
+            lines.push(format!(
+                "{} · {}",
+                ui::t("Fast mode"),
+                claude::disabled_reason(reason)
+            ));
+        }
         lines.join("\n")
     }
 
     pub(super) fn requested(&self) {
-        if self.provider != NativeProvider::Codex || self.closed.get() {
+        if self.provider == NativeProvider::OpenCode || self.closed.get() {
             return;
         }
         let request = self.for_request();
@@ -431,6 +522,12 @@ impl Config {
     }
 
     pub(super) fn observe(&self, event: ConfigurationEvent) {
+        if self.provider == NativeProvider::Claude {
+            if matches!(event, ConfigurationEvent::Rejected) && !self.closed.get() {
+                self.reject_claude();
+            }
+            return;
+        }
         if self.provider != NativeProvider::Codex || self.closed.get() {
             return;
         }
@@ -530,6 +627,7 @@ impl Config {
             // The effective value already belongs to the thread. Do not re-send a paid override.
             speed: Speed::Inherit,
             fast: None,
+            claude_mode: None,
         }
     }
 
@@ -561,6 +659,8 @@ impl Config {
         self.clear_quota();
         self.plan.take();
         self.commands.take();
+        self.accounting.take();
+        self.info.borrow_mut().claude.take();
         self.configuration.take();
         self.refresh();
     }
@@ -601,8 +701,13 @@ impl Config {
                     }
                     state.invalidated_choices = unsupported_effort || unsupported_tier;
                 } else {
+                    state.invalidated_choices =
+                        selected.effort.is_some() || selected.fast == Some(true);
                     selected.effort = None;
                     selected.fast = Some(false);
+                    if self.provider == NativeProvider::Claude {
+                        state.invalidated_choices |= self.info.borrow().reconcile(&mut selected);
+                    }
                 }
             }
             ("effort", acp::SessionConfigOptionValue::Id { value }) => {
@@ -629,9 +734,19 @@ impl Config {
             }
             ("fast", acp::SessionConfigOptionValue::Boolean { value })
                 if self.provider != NativeProvider::Codex
-                    && current.is_some_and(|model| model.fast) =>
+                    && current.as_deref().is_some_and(|model| model.fast) =>
             {
                 selected.fast = Some(value)
+            }
+            ("claudeMode", acp::SessionConfigOptionValue::Id { value })
+                if self.provider == NativeProvider::Claude =>
+            {
+                let mode = value.0.to_string();
+                ensure!(
+                    self.info.borrow().supports_mode(&mode, current.as_deref()),
+                    "Unsupported Claude permission mode"
+                );
+                selected.claude_mode = Some(mode);
             }
             _ => bail!("Unsupported native configuration option"),
         }
@@ -748,9 +863,9 @@ impl AgentSessionConfigOptions for Config {
         let state = self.configuration.borrow();
         let selected = &state.selected;
         let mut options = Vec::new();
-        if self.supports("model") && !self.info.models.is_empty() {
-            let mut choices = self
-                .info
+        let info = self.info.borrow();
+        if self.supports("model") && !info.models.is_empty() {
+            let mut choices = info
                 .models
                 .iter()
                 .map(|model| {
@@ -770,13 +885,13 @@ impl AgentSessionConfigOptions for Config {
                     "model",
                     ui::t("Model"),
                     self.current()
-                        .map_or("provider-default", |model| model.id.as_str())
-                        .to_owned(),
+                        .map_or_else(|| "provider-default".to_owned(), |model| model.id.clone()),
                     choices,
                 )
                 .category(Category::Model)
                 .description(
-                    (self.provider == NativeProvider::Codex).then(|| self.configuration_status()),
+                    (self.provider != NativeProvider::OpenCode)
+                        .then(|| self.configuration_status()),
                 ),
             );
         }
@@ -852,6 +967,12 @@ impl AgentSessionConfigOptions for Config {
         value: acp::SessionConfigOptionValue,
         _: &mut App,
     ) -> Task<Result<Vec<acp::SessionConfigOption>>> {
+        // The runtime permissions menu checks the live session and the composer queue first.
+        if id.0.as_ref() == "claudeMode" {
+            return Task::ready(Err(anyhow::anyhow!(ui::t(
+                "This session changed. Open the permissions menu again."
+            ))));
+        }
         Task::ready(
             self.set(id.0.as_ref(), value)
                 .map(|()| self.config_options()),
@@ -1475,8 +1596,15 @@ impl RateLimits {
     }
 }
 
+#[derive(Clone)]
 pub struct NativeCatalog {
     thread: WeakEntity<AcpThread>,
+    submission: Option<acp_thread::SubmissionId>,
+    revision: u64,
+    auto_mode: bool,
+    pub claude: Option<Arc<ClaudeInfo>>,
+    pub claude_mode: Option<String>,
+    pub accounting: Option<Rc<ClaudeAccounting>>,
     pub quota: Option<Rc<QuotaSnapshot>>,
     pub can_refresh: bool,
     pub configuration: String,
@@ -1488,7 +1616,7 @@ impl NativeCatalog {
         let connection = state.connection().clone().downcast::<Connection>()?;
         let sessions = connection.sessions.borrow();
         let session = sessions.get(state.session_id())?;
-        if connection.provider != NativeProvider::Codex
+        if connection.provider == NativeProvider::OpenCode
             || connection.closed.get()
             || connection.project != state.project().downgrade()
             || session.thread.entity_id() != thread.entity_id()
@@ -1500,8 +1628,25 @@ impl NativeCatalog {
         }
         Some(Self {
             thread: thread.downgrade(),
+            submission: state.latest_submission_id(),
+            revision: session.config.revision.get(),
+            auto_mode: session
+                .config
+                .current()
+                .is_some_and(|model| model.auto_mode),
+            claude: session.config.info.borrow().claude.clone(),
+            claude_mode: session
+                .config
+                .configuration
+                .borrow()
+                .selected
+                .claude_mode
+                .clone(),
+            accounting: (connection.provider == NativeProvider::Claude)
+                .then(|| session.config.accounting.borrow().clone()),
             quota: session.config.quota.borrow().clone(),
-            can_refresh: session.config.supports("rate-limits"),
+            can_refresh: connection.provider == NativeProvider::Codex
+                && session.config.supports("rate-limits"),
             configuration: session.config.configuration_status(),
         })
     }
@@ -1519,6 +1664,7 @@ impl NativeCatalog {
         let session = sessions.get(state.session_id()).context(message)?;
         ensure!(
             session.thread.entity_id() == thread.entity_id()
+                && connection.provider == NativeProvider::Codex
                 && session.config.supports("rate-limits")
                 && !connection.closed.get(),
             message
@@ -1617,6 +1763,78 @@ mod tests {
         Ok(serde_json::to_value(input)?)
     }
 
+    fn claude_config() -> Result<Config> {
+        let info = serde_json::from_value(json!({
+            "sessionId":"fixture", "version":"2.1", "capabilities":["model","image","fast"],
+            "models":[
+                {"id":"default", "name":"Default", "efforts":["low","high"], "fast":true},
+                {"id":"other", "name":"Other", "image":true}
+            ],
+            "model":"default", "effort":"low",
+            "claude":{
+                "modes":["default","plan","dontAsk","acceptEdits","bypassPermissions","unknown"],
+                "mode":"default", "fast":false, "agents":["reviewer"], "skills":["verify"],
+                "mcp":[{"name":"luma","status":"connected"}], "plugins":["example"]
+            }
+        }))?;
+        Ok(Config::new(NativeProvider::Claude, info))
+    }
+
+    #[test]
+    fn claude_mode_is_session_local_and_restored_on_rejection() -> Result<()> {
+        let config = claude_config()?;
+        assert!(
+            config
+                .summary()
+                .contains(super::super::launch::CLAUDE_SDK_VERSION)
+        );
+        assert!(config.summary().contains("CLI 2.1"));
+        assert_eq!(prompt(&config)?["claudeMode"], "default");
+        for mode in ["unknown", "bypassPermissions"] {
+            assert!(select(&config, "claudeMode", mode).is_err());
+        }
+        select(&config, "claudeMode", "plan")?;
+        select(&config, "effort", "high")?;
+        config.set("fast", acp::SessionConfigOptionValue::boolean(true))?;
+        assert_eq!(config.configuration.borrow().state, ApplyState::NextTurn);
+        assert_eq!(prompt(&config)?["claudeMode"], "plan");
+        config.requested();
+        assert_eq!(config.configuration.borrow().state, ApplyState::Requested);
+        config.observe(ConfigurationEvent::Rejected);
+        assert_eq!(config.configuration.borrow().state, ApplyState::Rejected);
+        let input = prompt(&config)?;
+        assert_eq!(input["claudeMode"], "default");
+        assert_eq!(input["effort"], "low");
+        assert_eq!(input["fast"], false);
+        assert!(input.get("permissionMode").is_none());
+        assert_eq!(prompt(&claude_config()?)?, input);
+        assert!(
+            prompt(&sample_config("0.179.0"))?
+                .get("claudeMode")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn claude_requires_model_specific_image_and_resets_incompatible_options() -> Result<()> {
+        let config = claude_config()?;
+        assert!(!config.image());
+        config.set("fast", acp::SessionConfigOptionValue::boolean(true))?;
+        select(&config, "model", "other")?;
+        assert!(config.image());
+        assert!(config.configuration.borrow().invalidated_choices);
+        assert!(prompt(&config)?["effort"].is_null());
+        assert_eq!(prompt(&config)?["fast"], false);
+        assert!(select(&config, "effort", "high").is_err());
+        assert!(
+            config
+                .set("fast", acp::SessionConfigOptionValue::boolean(true))
+                .is_err()
+        );
+        Ok(())
+    }
+
     fn speeds(config: &Config) -> Result<Vec<acp::SessionConfigSelectOption>> {
         config
             .config_options()
@@ -1636,9 +1854,144 @@ mod tests {
     }
 
     #[test]
+    fn claude_receipts_do_not_override_later_edits_or_replay_stale_settings() -> Result<()> {
+        let config = claude_config()?;
+        select(&config, "claudeMode", "plan")?;
+        config.requested();
+        config
+            .observe_claude(json!({"type":"configuration","state":"confirmed","model":"default"}));
+        assert_eq!(config.configuration.borrow().state, ApplyState::Unconfirmed);
+        config.observe_claude(
+            json!({"type":"configuration","state":"confirmed","mode":"plan","model":"default"}),
+        );
+        assert_eq!(config.configuration.borrow().state, ApplyState::Confirmed);
+        config.observe_claude(
+            json!({"type":"configuration","state":"adjusted","mode":"default","model":"routed"}),
+        );
+        assert_eq!(config.configuration.borrow().state, ApplyState::Adjusted);
+        assert!(config.configuration_status().contains("routed"));
+        assert_eq!(prompt(&config)?["model"], "default");
+        assert_eq!(prompt(&config)?["claudeMode"], "default");
+        config.requested();
+        select(&config, "model", "other")?;
+        config
+            .observe_claude(json!({"type":"configuration","state":"confirmed","model":"default"}));
+        assert_eq!(config.configuration.borrow().state, ApplyState::NextTurn);
+        assert_eq!(prompt(&config)?["model"], "other");
+        config.requested();
+        config.observe_claude(json!({"type":"configuration","state":"rejected"}));
+        assert_eq!(prompt(&config)?["model"], "default");
+        config.observe_claude(json!({"type":"configuration","state":"confirmed","model":"other"}));
+        assert_eq!(config.configuration.borrow().state, ApplyState::Rejected);
+        Ok(())
+    }
+
+    #[test]
+    fn claude_auto_mode_is_bound_to_the_model_and_never_inherited_on_downgrade() -> Result<()> {
+        let config = claude_config()?;
+        let update = json!({
+            "type":"catalog","capabilities":["model"],"model":"default",
+            "models":[
+                {"id":"default","name":"Supported","autoMode":true},
+                {"id":"other","name":"Unsupported"}
+            ],
+            "claude":{"mode":"default","modes":["default","plan","auto"]}
+        });
+        config.observe_claude(update);
+        select(&config, "claudeMode", "auto")?;
+        assert_eq!(prompt(&config)?["claudeMode"], "auto");
+        select(&config, "model", "other")?;
+        assert_eq!(prompt(&config)?["claudeMode"], "default");
+        assert!(select(&config, "claudeMode", "auto").is_err());
+        select(&config, "model", "default")?;
+        assert_eq!(prompt(&config)?["claudeMode"], "default");
+        Ok(())
+    }
+
+    #[test]
+    fn claude_catalog_refresh_revokes_choices_and_clears_unsupported_inputs() -> Result<()> {
+        let config = claude_config()?;
+        config.set("fast", acp::SessionConfigOptionValue::boolean(true))?;
+        select(&config, "claudeMode", "acceptEdits")?;
+        let update = json!({
+            "type":"catalog","capabilities":["model","usage"],"model":"default",
+            "models":[{"id":"default","name":"Supported","fast":true,"image":true}],
+            "claude":{"mode":"default","modes":["default","plan"],"fastDisabled":"sdk_opt_in_required"}
+        });
+        config.observe_claude(update.clone());
+        assert!(config.image());
+        assert!(config.supports("usage"));
+        assert_eq!(prompt(&config)?["claudeMode"], "default");
+        assert_eq!(prompt(&config)?["fast"], false);
+        assert!(prompt(&config)?["effort"].is_null());
+        assert!(
+            config
+                .configuration_status()
+                .contains(ui::t("SDK opt-in required"))
+        );
+        assert!(select(&config, "model", "other").is_err());
+        assert!(select(&config, "claudeMode", "acceptEdits").is_err());
+        assert!(
+            config
+                .set("fast", acp::SessionConfigOptionValue::boolean(true))
+                .is_err()
+        );
+        assert_eq!(config.config_options().len(), 1);
+        config.invalidate();
+        config.observe_claude(update);
+        assert!(config.config_options().is_empty());
+        assert!(config.info.borrow().claude.is_none());
+        assert!(prompt(&config).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_accounting_snapshots_do_not_sum_results_or_guess_quota() -> Result<()> {
+        let config = claude_config()?;
+        let result = json!({
+            "type":"accounting", "turn":{"input":23,"cacheRead":7,"cacheWrite":3},
+            "cumulative":{"input":58,"costUsd":0.025},
+            "models":{"alpha":{"costUsd":0.015},"beta":{"costUsd":0.01}}
+        });
+        config.observe_claude(result.clone());
+        config.observe_claude(result.clone());
+        config.observe_claude(
+            json!({"type":"accounting","limit":{"status":"allowed_warning","utilization":0.8}}),
+        );
+        let usage = config.accounting.borrow().clone();
+        let turn = usage.turn.as_ref().context("turn usage")?;
+        assert_eq!(turn.input, Some(23));
+        assert_eq!(turn.output, None);
+        assert_eq!(turn.cache_read, Some(7));
+        assert_eq!(turn.cache_write, Some(3));
+        assert_eq!(
+            usage.cumulative.as_ref().and_then(|total| total.cost_usd),
+            Some(0.025)
+        );
+        assert_eq!(usage.models.len(), 2);
+        assert_eq!(
+            usage.limit.as_ref().and_then(|limit| limit.utilization),
+            Some(0.8)
+        );
+        assert!(config.quota.borrow().is_none());
+        config.observe_claude(
+            json!({"type":"accounting","turn":{"output":0},"cumulative":{"input":94}}),
+        );
+        let update = config.accounting.borrow().clone();
+        assert_eq!(update.turn.as_ref().and_then(|turn| turn.output), Some(0));
+        assert!(update.models.is_empty());
+        assert!(update.limit.is_some());
+        config.invalidate();
+        config.observe_claude(result);
+        assert!(config.accounting.borrow().turn.is_none());
+        assert!(config.accounting.borrow().limit.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn codex_fast_mode_recognizes_the_priority_tier() -> Result<()> {
         let config = sample_config("0.179.0");
-        assert_eq!(config.info.models.len(), 3);
+        assert_eq!(config.info.borrow().models.len(), 3);
         assert!(config.image());
         let choices = speeds(&config)?;
         let ids = choices

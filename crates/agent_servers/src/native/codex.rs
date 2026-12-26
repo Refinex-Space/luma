@@ -430,6 +430,7 @@ pub(super) async fn open(
         .map(|tier| tier.as_str().map(str::to_owned));
     let permissions = super::permissions::load(wire, cwd, &session_id).await?;
     let info = SessionInfo {
+        claude: None,
         permissions,
         service_tier,
         commands,

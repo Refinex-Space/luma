@@ -1,5 +1,7 @@
 //! The transport advertises a schema, never a grant. The host reads only an
 //! in-memory count from the exact project entity that opened this instance.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod terminal;
 use super::{Connection, launch::Trust, runtime::Command};
 use crate::session::Reader;
 use acp_thread::AcpThread;
@@ -43,7 +45,19 @@ pub(super) fn validate(params: &Value) -> Result<String> {
 }
 
 #[derive(Clone)]
+enum Identity {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Terminal,
+    Codex(u64),
+    Claude([u8; 32]),
+    #[cfg(any(test, feature = "test-support"))]
+    Fixture,
+    Unavailable,
+}
+
+#[derive(Clone)]
 pub(super) struct Authority {
+    identity: Identity,
     instance: Uuid,
     epoch: Arc<AtomicU64>,
     last_read: Arc<AtomicU64>,
@@ -53,7 +67,6 @@ pub(super) struct Authority {
 pub(super) struct Permit {
     authority: Authority,
     revision: u64,
-    identity: u64,
     structured: bool,
     cancelled: Arc<AtomicBool>,
     pub deadline: Instant,
@@ -63,19 +76,53 @@ impl Authority {
     pub fn new(instance: Uuid) -> Self {
         Self {
             instance,
+            identity: Identity::Codex(super::auth::identity_epoch()),
             epoch: Arc::default(),
             last_read: Arc::default(),
         }
     }
+    pub fn claude(instance: Uuid, key: Option<[u8; 32]>) -> Self {
+        let identity = match key {
+            Some(key) => Identity::Claude(key),
+            None => Identity::Unavailable,
+        };
+        Self {
+            identity,
+            ..Self::new(instance)
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture(instance: Uuid) -> Self {
+        Self {
+            identity: Identity::Fixture,
+            ..Self::new(instance)
+        }
+    }
+
+    pub fn is_current(&self) -> bool {
+        match self.identity {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Identity::Terminal => true,
+            Identity::Codex(epoch) => {
+                epoch.is_multiple_of(2) && epoch == super::auth::identity_epoch()
+            }
+            Identity::Claude(expected) => std::env::var_os("ANTHROPIC_API_KEY")
+                .is_some_and(|key| super::launch::claude_identity(&key) == expected),
+            #[cfg(any(test, feature = "test-support"))]
+            Identity::Fixture => true,
+            Identity::Unavailable => false,
+        }
+    }
+
     fn revision(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
     pub fn issue(&self) -> Option<Permit> {
         let revision = self.revision();
-        (revision % 2 == 0).then(|| Permit {
+        (self.is_current() && revision.is_multiple_of(2)).then(|| Permit {
             authority: self.clone(),
             revision,
-            identity: super::auth::identity_epoch(),
             structured: false,
             cancelled: Arc::default(),
             deadline: Instant::now() + TIMEOUT,
@@ -111,8 +158,7 @@ impl Permit {
 
     pub fn valid(&self, instance: Uuid) -> bool {
         !self.cancelled.load(Ordering::Acquire)
-            && self.identity % 2 == 0
-            && self.identity == super::auth::identity_epoch()
+            && self.authority.is_current()
             && self.authority.instance == instance
             && self.authority.revision() == self.revision
             && Instant::now() < self.deadline

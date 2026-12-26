@@ -304,7 +304,10 @@ impl Journal {
     }
 
     pub fn record(&self, turn: Option<&str>, frame: &Value) {
-        let mut payload = if self.provider == NativeProvider::Codex {
+        let mut payload = if matches!(
+            self.provider,
+            NativeProvider::Claude | NativeProvider::Codex
+        ) {
             // Diagnostic consumers need ordering and event class, never the
             // text, arguments, command, device code or model-internal fields.
             let label = |value: &Value| {
@@ -322,7 +325,12 @@ impl Journal {
             if method.as_deref() == Some("item/reasoning/textDelta") {
                 return;
             }
-            serde_json::json!({"method":method,"type":label(&frame["params"]["item"]["type"]).or_else(||label(&frame["type"]))})
+            let kind = if self.provider == NativeProvider::Claude {
+                label(&frame["params"]["type"])
+            } else {
+                label(&frame["params"]["item"]["type"]).or_else(|| label(&frame["type"]))
+            };
+            serde_json::json!({"method":method,"type":kind})
         } else {
             frame.clone()
         };

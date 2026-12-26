@@ -35,6 +35,7 @@ pub(crate) fn render_native_runtimes_page(
                 checking: None,
                 testing: None,
                 reports: HashMap::default(),
+                _settings: cx.observe_global::<SettingsStore>(|_, cx| cx.notify()),
                 _activity: cx.observe_global::<NativeRuntimeActivity>(|page, cx| page.refresh(cx)),
             };
             page.refresh(cx);
@@ -51,6 +52,7 @@ struct NativeRuntimesPage {
     testing: Option<(NativeProvider, Task<()>)>,
     reports: HashMap<NativeProvider, Result<NativeConnectionReport, NativeConnectionError>>,
     _activity: Subscription,
+    _settings: Subscription,
 }
 
 impl NativeRuntimesPage {
@@ -97,6 +99,79 @@ impl NativeRuntimesPage {
             }),
         ));
         cx.notify();
+    }
+
+    fn claude_configuration(&self, cx: &Context<Self>) -> Div {
+        let scope = if NativeProvider::claude_user_config(cx) {
+            ui::t("Dedicated user settings")
+        } else {
+            ui::t("Isolated")
+        };
+        h_flex()
+            .min_w_0()
+            .flex_wrap()
+            .justify_between()
+            .gap_1()
+            .child(
+                Label::new(ui::t("SDK configuration"))
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "claude-configuration".to_owned())
+                    .child(
+                        Button::new("claude-configuration", scope)
+                            .tab_index(0isize)
+                            .size(ButtonSize::Compact)
+                            .style(ButtonStyle::OutlinedGhost)
+                            .tooltip(Tooltip::text(ui::t(
+                                "Choose which settings new Claude chats load.",
+                            )))
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                page.choose_claude_source(window, cx)
+                            })),
+                    ),
+            )
+    }
+
+    fn choose_claude_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = NativeProvider::claude_user_config(cx);
+        let choose = window.prompt(
+            gpui::PromptLevel::Warning,
+            ui::t("Choose the configuration for new Claude chats"),
+            Some(ui::t("Isolated ignores user and project settings. Dedicated user settings can run hooks, plugins and MCP servers, and load rules, skills and subagents from this API profile. Only enable configurations you trust. Existing chats and Terminal keep their settings.")),
+            &[
+                gpui::PromptButton::cancel(ui::t("Cancel")),
+                gpui::PromptButton::new(ui::t("Isolated")),
+                gpui::PromptButton::new(ui::t("Dedicated user settings")),
+            ],
+            cx,
+        );
+        cx.spawn(async move |page, cx| {
+            let choice = match choose.await {
+                Ok(1) => false,
+                Ok(2) => true,
+                _ => return,
+            };
+            page.update(cx, |page, cx| {
+                if previous != choice && previous == NativeProvider::claude_user_config(cx) {
+                    settings::update_settings_file(
+                        <dyn fs::Fs>::global(cx),
+                        cx,
+                        move |settings, _| {
+                            settings
+                                .agent
+                                .get_or_insert_default()
+                                .claude_sdk_user_config = Some(choice);
+                        },
+                    );
+                    page.refresh(cx);
+                }
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn runtime(&self, provider: NativeProvider, cx: &Context<Self>) -> AnyElement {
@@ -239,6 +314,9 @@ impl NativeRuntimesPage {
                             Some(report) if report.supports_project_overview => {
                                 ui::t("Project overview · Approve each request in Chat")
                             }
+                            _ if provider == NativeProvider::Claude => {
+                                ui::t("Check support on connection")
+                            }
                             None if provider == NativeProvider::Codex => {
                                 ui::t("Check support on connection")
                             }
@@ -284,7 +362,7 @@ impl NativeRuntimesPage {
                     ));
                 }
                 if provider == NativeProvider::Claude {
-                    details = details.child(detail(
+                    details = details.child(self.claude_configuration(cx)).child(detail(
                         ui::t("Personal subscription"),
                         ui::t("Use Claude Code in Terminal"),
                         Color::Muted,
