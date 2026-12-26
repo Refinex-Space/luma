@@ -124,10 +124,20 @@ A separate **Needs approval** prompt controls tool execution. Answering a questi
 
 Keep passwords, private keys and one-time codes out of the conversation. Luma rejects unsupported or explicitly sensitive forms. Use the provider's own trusted client for authentication, external URL prompts and dialogs that have no supported renderer. OpenCode global forms are outside an individual session.
 
+## Other agents and IDE access {#acp-ide-tools}
+
+Choose an installed agent from **New Thread**. For a second connection to Codex, Claude Code or OpenCode, check **Advanced connections** or **Custom connections**. A shared name does not link two connections' sign-ins or history.
+
+In **Settings → External Agents**, choose **Test Connection** to check the protocol version, history and transport capabilities. The check does not create a thread or call a model. The agent supplies the available models, speed and other options. If a change fails or times out, select again or choose **Use current settings**. Your draft stays in the editor.
+
+In a trusted local folder, open **Session details → Tools**. An agent that discovers **IDE project overview** can ask for the indexed file count. Each read needs your approval. Discovery alone grants no access. The connection must identify the requesting session. If the agent omits that information or cannot connect, preview and attach the context yourself. **Revoke access** withdraws pending requests. **Ask again** lets the agent request a new approval.
+
+On supported macOS and Linux installations, **New terminal with IDE pairing** starts a separate Codex, Claude Code or OpenCode process. Check the project and pairing label before approving a read. Codex pairs with the first verified root thread, OpenCode with the new session, and Claude with the paired CLI process. Revoke the pairing before switching accounts. A regular shell and a new unpaired terminal have no access through this channel.
+
 ## Work across agents {#handoff}
 
-- In the thread menu choose **Create handoff draft**, then select a project and agent. Review the text before connecting and sending. The draft includes up to about 16 KiB of the latest user message and visible assistant reply. It excludes tool output, reasoning, attachments, pending permissions and unsent input. Restored input that combines text with attachments is omitted. Add any missing instructions before you send.
-- Choose **Fork Thread** where available to branch from the end of the native session. Reopen a saved thread from the sidebar to load its provider history. Moving or deleting that history can prevent recovery. Closing the thread ends the local runtime without signing you out.
+- In the thread menu choose **Create handoff draft**, then select a project and agent. Check the recipient and folder in the draft header. Edit or remove text before connecting. Send only when you are ready. The draft includes up to about 16 KiB of the latest user message and visible assistant reply. It excludes tool output, reasoning, attachments, pending permissions and unsent input. Restored input that combines text with attachments is omitted. Add any missing instructions before you send.
+- Choose **Fork Thread** where available. Check the fork point and folder. The same agent creates the branch. Reopen a saved thread from the sidebar to load its provider history. Moving or deleting that history can prevent recovery. Closing the thread ends the local runtime without signing you out.
 - After a disconnect, reconnect to the original provider, project and thread. The reconnect view keeps the draft and queued messages in memory until you leave it. Check any unconfirmed item against the provider history before retrying. Luma never automatically retries an interrupted tool call. Review the project before restoring lost trust.
 
 [Runtime internals](../development/agent-runtimes.md) describes the protocol boundaries and offline checks.

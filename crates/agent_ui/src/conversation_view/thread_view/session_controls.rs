@@ -4,6 +4,27 @@ mod overview;
 mod permissions;
 mod usage;
 
+#[derive(Clone)]
+enum ProjectAccess {
+    Native(agent_servers::SessionTools),
+    Acp(agent_servers::AcpIdeTools),
+}
+
+impl ProjectAccess {
+    fn verify(&self, cx: &mut App) -> Result<()> {
+        match self {
+            Self::Native(tools) => tools.verify(cx),
+            Self::Acp(tools) => tools.verify(cx),
+        }
+    }
+    fn toggle(&self, cx: &mut App) -> Result<()> {
+        match self {
+            Self::Native(tools) => tools.toggle(cx),
+            Self::Acp(tools) => tools.toggle(cx),
+        }
+    }
+}
+
 pub(super) struct ResizeDetails;
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -1956,31 +1977,96 @@ impl ThreadView {
                 },
             )
             .child(Self::section_heading(ui::t("IDE tools"), cx));
-        let Some(tools) = tools.filter(|tools| tools.available) else {
-            return Some(area.child(Self::session_row(
+        use agent_servers::AcpIdeStatus;
+        let (tools, status, revoked, last_read) = if let Some(tools) =
+            tools.filter(|tools| tools.available)
+        {
+            let awaiting = tools.facts.with(|facts| {
+                facts
+                    .pending
+                    .values()
+                    .any(|request| request.kind == agent_servers::session::RequestKind::IdeRead)
+            });
+            let status = if tools.revoked() {
+                ui::t("Revoked")
+            } else if awaiting {
+                ui::t("Awaiting approval")
+            } else {
+                ui::t("Ask each time")
+            };
+            let revoked = tools.revoked();
+            let last_read = tools.last_read();
+            (ProjectAccess::Native(tools), status, revoked, last_read)
+        } else if let Some(tools) = agent_servers::AcpIdeTools::for_thread(&self.thread, cx) {
+            let state = tools.status();
+            let status = match state {
+                AcpIdeStatus::NotDiscovered => ui::t("Not discovered"),
+                AcpIdeStatus::UnverifiedSource => ui::t("Unknown session"),
+                AcpIdeStatus::AwaitingApproval => ui::t("Awaiting approval"),
+                AcpIdeStatus::Revoked => ui::t("Revoked"),
+                AcpIdeStatus::Disconnected => ui::t("Disconnected"),
+                AcpIdeStatus::Restricted => ui::t("Project access restricted"),
+                AcpIdeStatus::Discovered if tools.last_read().is_some() => ui::t("Ask each time"),
+                AcpIdeStatus::Discovered => ui::t("Discovered"),
+            };
+            let reason = match state {
+                AcpIdeStatus::NotDiscovered => Some(ui::t(
+                    "The agent has not discovered this tool. You can preview and attach context instead.",
+                )),
+                AcpIdeStatus::UnverifiedSource => Some(ui::t(
+                    "The agent did not identify the calling session. Preview and attach context instead.",
+                )),
+                AcpIdeStatus::Disconnected | AcpIdeStatus::Restricted => Some(ui::t(
+                    "Reopen this session in a trusted local folder to reconnect.",
+                )),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                area = area.child(
+                    div().px_1p5().child(
+                        Label::new(reason)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+                );
+            }
+            if matches!(state, AcpIdeStatus::Disconnected | AcpIdeStatus::Restricted) {
+                return Some(area.child(Self::session_row(
+                    ui::t("IDE project overview"),
+                    status.to_owned(),
+                )));
+            }
+            let last_read = tools.last_read();
+            (
+                ProjectAccess::Acp(tools),
+                status,
+                state == AcpIdeStatus::Revoked,
+                last_read,
+            )
+        } else {
+            area = area.child(Self::session_row(
                 ui::t("IDE project overview"),
                 ui::t("Not supported").to_owned(),
-            )));
-        };
-        let awaiting = tools.facts.with(|facts| {
-            facts
-                .pending
-                .values()
-                .any(|request| request.kind == agent_servers::session::RequestKind::IdeRead)
-        });
-        let status = if tools.revoked() {
-            ui::t("Revoked")
-        } else if awaiting {
-            ui::t("Awaiting approval")
-        } else {
-            ui::t("Ask each time")
+            ));
+            if connection.protocol_version().is_some() {
+                area = area.child(
+                    div().px_1p5().child(
+                        Label::new(ui::t(
+                            "No compatible IDE connection. Preview and attach context instead.",
+                        ))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                    ),
+                );
+            }
+            return Some(area);
         };
         area = area.child(Self::session_row(ui::t("IDE project overview"), status.to_string()))
             .child(div().px_1p5().child(Label::new(ui::t("Only the indexed file count can be shared. Each read needs approval, even with Full Access.")).size(LabelSize::Small).color(Color::Muted)))
-            .when_some(tools.last_read(), |area, seconds| {
+            .when_some(last_read, |area, seconds| {
                 area.child(Self::session_row(ui::t("Last approved read"), usage::local_time(seconds)))
             });
-        let label = if tools.revoked() {
+        let label = if revoked {
             ui::t("Ask again")
         } else {
             ui::t("Revoke access")
@@ -2013,6 +2099,9 @@ impl ThreadView {
                                 "Each read requires approval. Access ends when the session closes.",
                             )))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(details) = &mut this.details {
+                                    details.ide_checked = None;
+                                }
                                 if let Err(error) = tools.toggle(cx) {
                                     this.handle_thread_error(error, cx);
                                 }
@@ -2030,7 +2119,7 @@ impl ThreadView {
                         if available {
                             ui::t("Connected")
                         } else {
-                            ui::t("Project access restricted")
+                            ui::t("Not connected")
                         }
                         .to_owned(),
                     ))

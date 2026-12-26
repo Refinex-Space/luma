@@ -23,7 +23,7 @@ use std::{
 };
 use util::path_list::PathList;
 
-pub(super) struct Trust {
+pub(crate) struct Trust {
     project: WeakEntity<Project>,
     root: PathBuf,
     tree: EntityId,
@@ -311,7 +311,6 @@ async fn open_code_client(
 ) -> Result<(PathBuf, &'static str)> {
     let path = search_path(Some(cwd))?;
     let executable = resolve("opencode", &path, Some(cwd))?;
-    validate_terminal_program(&executable, cfg!(windows))?;
     // The probe runs outside the project without loading the session's login,
     // provider configuration or project plugins.
     let home = tempfile::tempdir()?;
@@ -445,11 +444,8 @@ impl NativeRuntimeDependencies {
             let cwd = root.and_then(|path| path.canonicalize().ok());
             let cwd = cwd.as_deref();
             let search = search_path(cwd).ok();
-            let terminal_programs = NativeProvider::ALL.map(|provider| {
-                let program = resolve(provider.cli(), search.as_ref()?, cwd).ok()?;
-                validate_terminal_program(&program, cfg!(windows)).ok()?;
-                Some(program)
-            });
+            let terminal_programs = NativeProvider::ALL
+                .map(|provider| resolve(provider.cli(), search.as_ref()?, cwd).ok());
             let [codex, _, opencode] = &terminal_programs;
             let home = codex_home_path();
             Self {
@@ -715,10 +711,114 @@ fn search_path(cwd: Option<&Path>) -> Result<OsString> {
 fn resolve(name: &str, path: &OsStr, cwd: Option<&Path>) -> Result<PathBuf> {
     let binary = which::which_in(name, Some(path), cwd.unwrap_or_else(|| paths::home_dir()))
         .with_context(|| format!("Install {name} and make it available on PATH"))?;
-    match cwd {
-        Some(cwd) => program(binary, cwd),
-        None => Ok(binary),
+    resolve_installed_program(name, binary, cwd, cfg!(windows))
+}
+
+fn resolve_installed_program(
+    name: &str,
+    binary: PathBuf,
+    cwd: Option<&Path>,
+    windows: bool,
+) -> Result<PathBuf> {
+    let binary = match cwd {
+        Some(cwd) => program(binary, cwd)?,
+        None if windows => binary.canonicalize()?,
+        None => binary,
+    };
+    if validate_terminal_program(&binary, windows).is_ok() {
+        return Ok(binary);
     }
+    let native = windows_npm_executable(name, &binary, cwd).context(ui::t(
+        "This Windows launcher is not supported. Install the agent's native .exe on PATH.",
+    ))?;
+    validate_terminal_program(&native, true)?;
+    Ok(native)
+}
+
+fn windows_npm_executable(name: &str, shim: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    // Never interpret a command script or take a path from it. Only the
+    // fixed native entries from the CLI packages may go directly to ConPTY.
+    if !shim.file_stem()?.eq_ignore_ascii_case(name)
+        || !["cmd", "ps1"].iter().any(|extension| {
+            shim.extension()
+                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+        })
+    {
+        return None;
+    }
+    let directory = shim.parent()?;
+    let modules = if directory.ends_with(".bin") && directory.parent()?.ends_with("node_modules") {
+        directory.parent()?.to_owned()
+    } else {
+        directory.join("node_modules")
+    };
+    let (package, entry) = match name {
+        "codex" => ("@openai/codex", "bin/codex.js"),
+        "claude" => ("@anthropic-ai/claude-code", "bin/claude.exe"),
+        "opencode" => {
+            let package = match (
+                modules.join("@opencode/cli").try_exists().ok()?,
+                modules.join("opencode-ai").try_exists().ok()?,
+            ) {
+                (true, false) => "@opencode/cli",
+                (false, true) => "opencode-ai",
+                // Both package generations own the same shim name.
+                _ => return None,
+            };
+            (package, "bin/opencode.exe")
+        }
+        _ => return None,
+    };
+    let installed = |path: &Path| {
+        path.canonicalize().is_ok_and(|resolved| {
+            resolved == path
+                && resolved.is_file()
+                && !cwd.is_some_and(|root| resolved.starts_with(root))
+        })
+    };
+    let manifest = |directory: &Path| -> Option<serde_json::Value> {
+        let path = directory.join("package.json");
+        if !installed(&path) || path.metadata().ok()?.len() > 1024 * 1024 {
+            return None;
+        }
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    };
+    let folder = modules.join(package);
+    let cli = manifest(&folder)?;
+    if cli["name"] != package || cli["bin"][name] != entry {
+        return None;
+    }
+    let native = if name == "codex" {
+        let (arch, triple) = match env::consts::ARCH {
+            "x86_64" => ("x64", "x86_64-pc-windows-msvc"),
+            "aarch64" => ("arm64", "aarch64-pc-windows-msvc"),
+            _ => return None,
+        };
+        let dependency = format!("@openai/codex-win32-{arch}");
+        let version = format!("{}-win32-{arch}", cli["version"].as_str()?);
+        if cli["optionalDependencies"][&dependency] != format!("npm:@openai/codex@{version}") {
+            return None;
+        }
+        let nested = folder.join("node_modules").join(&dependency);
+        let platform = if nested.exists() {
+            nested
+        } else {
+            modules.join(dependency)
+        };
+        let target = manifest(&platform)?;
+        if target["name"] != package || target["version"] != version {
+            return None;
+        }
+        platform.join("vendor").join(triple).join("bin/codex.exe")
+    } else {
+        folder.join(entry)
+    };
+    if !installed(&native) {
+        return None;
+    }
+    let mut signature = [0; 2];
+    std::io::Read::read_exact(&mut std::fs::File::open(&native).ok()?, &mut signature).ok()?;
+    (signature == *b"MZ").then_some(native)
 }
 
 fn validate_terminal_program(program: &Path, windows: bool) -> Result<()> {
@@ -760,7 +860,6 @@ impl NativeProvider {
 
     fn terminal_command_on_path(self, cwd: &Path, path: &OsStr) -> Result<Command> {
         let program = resolve(self.cli(), path, Some(cwd))?;
-        validate_terminal_program(&program, cfg!(windows))?;
         let mut command = Command::new(program);
         command.current_dir(cwd).env("PATH", path);
         if self == Self::Codex {
@@ -981,6 +1080,102 @@ pub(super) fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_npm_shims_resolve_only_the_named_native_package() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let cwd = root.join("project 工作树");
+        std::fs::create_dir(&cwd)?;
+        for (name, package) in [
+            ("claude", "@anthropic-ai/claude-code"),
+            ("opencode", "opencode-ai"),
+            ("opencode", "@opencode/cli"),
+        ] {
+            let tools = root.join("Tools & CLI (稳定)").join(package);
+            std::fs::create_dir_all(&tools)?;
+            let shim = tools.join(format!("{name}.cmd"));
+            std::fs::write(&shim, b"@echo off")?;
+            let resolve = || resolve_installed_program(name, shim.clone(), Some(&cwd), true);
+            assert!(resolve().is_err());
+            let folder = tools.join("node_modules").join(package);
+            std::fs::create_dir_all(folder.join("bin"))?;
+            let manifest = folder.join("package.json");
+            let entry = format!("bin/{name}.exe");
+            let binary = folder.join(&entry);
+            std::fs::write(&binary, b"MZ fixture")?;
+            for invalid in [
+                serde_json::json!({"name":"wrong","bin":{(name):entry}}),
+                serde_json::json!({"name":package,"bin":{(name):"../other.exe"}}),
+            ] {
+                std::fs::write(&manifest, invalid.to_string())?;
+                assert!(resolve().is_err());
+            }
+            std::fs::write(
+                &manifest,
+                serde_json::json!({"name":package,"bin":{(name):entry}}).to_string(),
+            )?;
+            assert_eq!(resolve()?, binary.canonicalize()?);
+            if package == "@opencode/cli" {
+                std::fs::create_dir_all(tools.join("node_modules/opencode-ai"))?;
+                assert!(resolve().is_err());
+            }
+            #[cfg(unix)]
+            {
+                let unsafe_binary = cwd.join(format!("{name}-{}.exe", package.len()));
+                std::fs::rename(&binary, &unsafe_binary)?;
+                std::os::unix::fs::symlink(unsafe_binary, &binary)?;
+                assert!(resolve().is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn windows_codex_resolves_a_matching_native_dependency_without_running_node() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let cwd = root.join("project");
+        let tools = root.join("npm 工具 & scripts");
+        let modules = tools.join("node_modules");
+        let package = modules.join("@openai/codex");
+        std::fs::create_dir(&cwd)?;
+        std::fs::create_dir_all(&package)?;
+        let shim = tools.join("codex.ps1");
+        std::fs::write(&shim, b"exit 1")?;
+        let (arch, triple) = if cfg!(target_arch = "aarch64") {
+            ("arm64", "aarch64-pc-windows-msvc")
+        } else {
+            ("x64", "x86_64-pc-windows-msvc")
+        };
+        let dependency = format!("@openai/codex-win32-{arch}");
+        let version = format!("0.179.0-win32-{arch}");
+        let platform = modules.join(&dependency);
+        let binary = platform.join("vendor").join(triple).join("bin/codex.exe");
+        std::fs::create_dir_all(binary.parent().context("package folder")?)?;
+        std::fs::write(&binary, b"MZ fixture")?;
+        std::fs::write(
+            package.join("package.json"),
+            serde_json::json!({
+                "name":"@openai/codex","version":"0.179.0","bin":{"codex":"bin/codex.js"},
+                "optionalDependencies":{(dependency):format!("npm:@openai/codex@{version}")}
+            })
+            .to_string(),
+        )?;
+        let resolve = || resolve_installed_program("codex", shim.clone(), Some(&cwd), true);
+        let manifest = platform.join("package.json");
+        std::fs::write(&manifest, br#"{"name":"@openai/codex","version":"old"}"#)?;
+        assert!(resolve().is_err());
+        std::fs::write(
+            &manifest,
+            serde_json::json!({"name":"@openai/codex","version":version}).to_string(),
+        )?;
+        assert_eq!(resolve()?, binary.canonicalize()?);
+        std::fs::write(&binary, b"@echo off")?;
+        assert!(resolve().is_err());
+        Ok(())
+    }
 
     #[test]
     fn windows_agent_terminal_requires_a_direct_executable() {

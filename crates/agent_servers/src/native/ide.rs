@@ -1,5 +1,6 @@
 //! The transport advertises a schema, never a grant. The host reads only an
 //! in-memory count from the exact project entity that opened this instance.
+pub(crate) mod acp;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod terminal;
 use super::{Connection, launch::Trust, runtime::Command};
@@ -7,7 +8,9 @@ use crate::session::Reader;
 use acp_thread::AcpThread;
 use anyhow::{Context as _, Result, ensure};
 use gpui::{App, Entity, WeakEntity};
+use project::{DisableAiSettings, Project};
 use serde_json::{Value, json};
+use settings::Settings as _;
 use std::{
     sync::{
         Arc,
@@ -19,6 +22,23 @@ use uuid::Uuid;
 
 const OVERVIEW: &str = "luma_project_overview_v1";
 pub(super) const TIMEOUT: Duration = Duration::from_secs(90);
+
+pub(super) fn allowed(project: &Entity<Project>, cx: &App) -> bool {
+    let project = project.read(cx);
+    let mut trees = project.visible_worktrees(cx);
+    let Some(first) = trees.next() else {
+        return false;
+    };
+    let location = settings::SettingsLocation {
+        worktree_id: first.read(cx).id(),
+        path: util::rel_path::RelPath::empty(),
+    };
+    project.is_local()
+        && !project.is_shared()
+        && trees.next().is_none()
+        && !DisableAiSettings::get_global(cx).disable_ai
+        && !DisableAiSettings::get(Some(location), cx).disable_ai
+}
 
 pub(super) fn definition() -> Value {
     json!({"type":"function","name":OVERVIEW,
@@ -44,10 +64,110 @@ pub(super) fn validate(params: &Value) -> Result<String> {
     Ok(id)
 }
 
+async fn serve_mcp(
+    executor: &gpui::BackgroundExecutor,
+    stream: impl futures::AsyncRead + futures::AsyncWrite + Unpin,
+    mut discovered: impl FnMut(),
+    mut read: impl AsyncFnMut(&Value) -> Result<usize>,
+) -> Result<()> {
+    use futures::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, io::BufReader};
+    let (reader, mut writer) = stream.split();
+    let mut reader = BufReader::new(reader);
+    let mut initialized = false;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let mut line = Vec::new();
+        if (&mut reader)
+            .take(65537)
+            .read_until(b'\n', &mut line)
+            .await?
+            == 0
+        {
+            return Ok(());
+        }
+        ensure!(
+            line.len() <= 65536 && line.last() == Some(&b'\n'),
+            "Invalid MCP frame"
+        );
+        let frame: Value = serde_json::from_slice(&line)?;
+        ensure!(frame["jsonrpc"] == "2.0", "Invalid MCP protocol");
+        let id = &frame["id"];
+        let method = frame["method"].as_str().context("Missing method")?;
+        if frame.get("id").is_none() && method.starts_with("notifications/") {
+            continue;
+        }
+        ensure!(
+            id.is_i64() || id.as_str().is_some_and(|text| text.len() <= 256),
+            "Invalid request"
+        );
+        let params = &frame["params"];
+        let result = match method {
+            "initialize" if !initialized => {
+                let version = match params["protocolVersion"].as_str() {
+                    Some("2025-06-18") => "2025-06-18",
+                    _ => "2025-11-25",
+                };
+                initialized = true;
+                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"luma","version":"1"}})
+            }
+            "tools/list" if initialized => {
+                discovered();
+                let schema = definition();
+                let tool = json!({"name":schema["name"],"description":schema["description"],"inputSchema":schema["inputSchema"],"outputSchema":schema["outputSchema"],
+                    "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}});
+                json!({"tools":[tool]})
+            }
+            "tools/call" if initialized => {
+                let request = json!({"tool":params["name"],"arguments":params["arguments"],"callId":id.to_string()});
+                let answer =
+                    if seen.len() < 256 && seen.insert(id.clone()) && validate(&request).is_ok() {
+                        // Stop on disconnect, cancellation or pipelining. A late
+                        // answer cannot be reused on the next invocation.
+                        smol::future::or(
+                            async {
+                                let mut probe = [0];
+                                reader.read_exact(&mut probe).await?;
+                                anyhow::bail!("MCP request withdrawn")
+                            },
+                            async {
+                                smol::future::or(
+                                    async { Ok(read(&params["_meta"]).await.ok()) },
+                                    async {
+                                        executor.timer(TIMEOUT).await;
+                                        anyhow::bail!("MCP read timed out")
+                                    },
+                                )
+                                .await
+                            },
+                        )
+                        .await?
+                    } else {
+                        None
+                    };
+                if let Some(files) = answer {
+                    let value = json!({"version":1,"indexedFiles":files});
+                    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value})
+                } else {
+                    json!({"isError":true,"content":[{"type":"text","text":"IDE read denied"}]})
+                }
+            }
+            "ping" => json!({}),
+            _ => {
+                let error = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method unavailable"}});
+                writer.write_all(format!("{error}\n").as_bytes()).await?;
+                continue;
+            }
+        };
+        let response = json!({"jsonrpc":"2.0","id":id,"result":result});
+        writer.write_all(format!("{response}\n").as_bytes()).await?;
+    }
+}
+
 #[derive(Clone)]
 enum Identity {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Terminal,
+    Acp,
     Codex(u64),
     Claude([u8; 32]),
     OpenCode,
@@ -118,7 +238,7 @@ impl Authority {
         match self.identity {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Identity::Terminal => true,
-            Identity::OpenCode => true,
+            Identity::OpenCode | Identity::Acp => true,
             Identity::Codex(epoch) => {
                 epoch.is_multiple_of(2) && epoch == super::auth::identity_epoch()
             }

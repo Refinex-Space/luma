@@ -380,7 +380,16 @@ impl Render for AcpTest {
                         info.push(version.clone());
                     }
                     if report.supports_load {
+                        info.push(ui::t("History").to_owned());
+                    }
+                    if report.supports_resume {
                         info.push(ui::t("Resume").to_owned());
+                    }
+                    if report.session_options {
+                        info.push(ui::t("Session options").to_owned());
+                    }
+                    if report.stdio_mcp {
+                        info.push("MCP · stdio".to_owned());
                     }
                     if report.supports_fork {
                         info.push(ui::t("Fork").to_owned());

@@ -7677,3 +7677,23 @@ Choose an available OpenCode agent before sending.	请先选择可用的 OpenCod
 OpenCode did not submit your message. Check the agent, model and variant before retrying.	OpenCode 未发送消息。请检查智能体、模型和变体后再试。
 Share the indexed file count with OpenCode Terminal?	允许向 OpenCode 终端提供索引文件数吗？
 OpenCode configuration is already set. Start an unpaired terminal to keep it.	已设置 OpenCode 配置。请新建普通终端会话以保留原配置。
+Not discovered	未发现
+Discovered	已发现
+Unknown session	会话来源不明
+The agent has not discovered this tool. You can preview and attach context instead.	智能体尚未发现此工具。你可以预览并附加上下文。
+The agent did not identify the calling session. Preview and attach context instead.	无法确认调用方的会话。你可以预览并附加上下文。
+Reopen this session in a trusted local folder to reconnect.	在可信的本地文件夹中重新打开会话即可重连。
+No compatible IDE connection. Preview and attach context instead.	当前连接不支持 IDE 工具。你可以预览并附加上下文。
+Change settings when the session is idle.	会话空闲时可以更改设置。
+Use current settings	使用当前设置
+Review agent settings before sending.	请先核对智能体设置，再发送消息。
+A terminal is already starting.	终端正在启动，请稍候。
+New chat session	新建对话
+Draft for {agent}	草稿发给 {agent}
+Agent chooses the fork point · {folder}	由智能体选择分叉点 · {folder}
+Share the indexed file count with Codex Terminal?	向 Codex 终端共享已索引文件数？
+This Windows launcher is not supported. Install the agent's native .exe on PATH.	无法验证此 Windows 启动器。请安装智能体原生 .exe 并将其所在目录加入 PATH。
+Session options	会话选项
+This session only	仅限本次会话
+IDE pairing is unavailable on this system.	当前系统不支持 IDE 配对。
+The CLI location changed. Open the agent terminal again.	命令行程序路径已更改。请重新打开智能体终端。

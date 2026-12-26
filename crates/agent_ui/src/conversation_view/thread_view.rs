@@ -701,6 +701,7 @@ pub struct ThreadView {
     title_editor_sync_version: Option<(gpui::EntityId, clock::Global)>,
     title_edited: bool,
     pub config_options_view: Option<Entity<ConfigOptionsView>>,
+    acp_setting: Option<Entity<crate::config_options::AcpSettingChange>>,
     codex_session: Option<Rc<CodexSession>>,
     pub mode_selector: Option<Entity<ModeSelector>>,
     pub model_selector: Option<Entity<ModelSelectorPopover>>,
@@ -1264,6 +1265,18 @@ impl ThreadView {
         if let Some(config_options_view) = &config_options_view {
             subscriptions.push(cx.observe(config_options_view, |_, _, cx| cx.notify()));
         }
+        let acp_setting = config_options_view
+            .as_ref()
+            .and_then(|options| options.read(cx).acp_change())
+            .or_else(|| {
+                mode_selector
+                    .as_ref()
+                    .map(|mode| mode.read(cx).change.clone())
+            });
+        if let Some(setting) = &acp_setting {
+            setting.update(cx, |setting, cx| setting.bind(&thread, cx));
+            subscriptions.push(cx.observe(setting, |_, _, cx| cx.notify()));
+        }
 
         // If this thread is backed by a NativeAgent, listen for skill loading
         // issues so we can surface them as banners. The agent emits a single
@@ -1396,6 +1409,7 @@ impl ThreadView {
             title_editor_sync_version,
             title_edited: false,
             config_options_view,
+            acp_setting,
             codex_session,
             mode_selector,
             model_selector,
@@ -2480,6 +2494,12 @@ impl ThreadView {
         self.send_from_editor(true, window, cx);
     }
 
+    fn acp_settings_ready(&self, cx: &App) -> bool {
+        self.acp_setting
+            .as_ref()
+            .is_none_or(|setting| setting.read(cx).can_send())
+    }
+
     fn send_from_editor(&mut self, human: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.message_editor.read(cx).is_composing(cx) {
             return;
@@ -2523,6 +2543,9 @@ impl ThreadView {
             }
         }
 
+        if !self.acp_settings_ready(cx) {
+            return;
+        }
         if is_editor_empty {
             if self.message_queue.can_fast_track()
                 && let Some(id) = self.message_queue.first_id()
@@ -2647,6 +2670,7 @@ impl ThreadView {
 
             this.update_in(cx, |this, window, cx| {
                 if !message_editor.read(cx).matches_draft(&original, cx)
+                    || !this.acp_settings_ready(cx)
                     || message_editor.read(cx).is_composing(cx)
                 {
                     return;
@@ -2691,7 +2715,7 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if message_editor.read(cx).is_composing(cx) {
+        if message_editor.read(cx).is_composing(cx) || !self.acp_settings_ready(cx) {
             return;
         }
         let from_composer = human && message_editor == self.message_editor;
@@ -3606,6 +3630,10 @@ impl ThreadView {
     }
 
     fn validate_outgoing(&self, content: &[acp_v2::ContentBlock], cx: &mut App) -> Result<()> {
+        anyhow::ensure!(
+            self.acp_settings_ready(cx),
+            ui::t("Review agent settings before sending.")
+        );
         anyhow::ensure!(
             !crate::agent_panel::ai_disabled(self.thread.read(cx).project().read(cx), cx),
             ui::t("AI is disabled for this project.")
@@ -5032,7 +5060,24 @@ impl ThreadView {
                     agent_servers::NativeProvider::from_id(&owner.read(cx).connection().agent_id())
                         .is_some()
                 });
-        let source = source.or_else(|| runtime.then(|| self.agent_display_name.to_string()));
+        let source = source.or_else(|| {
+            if runtime {
+                return Some(self.agent_display_name.to_string());
+            }
+            let owner = self.conversation.read(cx).thread(&session_id)?;
+            let connection = owner.read(cx).connection();
+            connection.protocol_version()?;
+            let id = connection.agent_id();
+            // Only a host-issued ticket can carry the IDE attribution. The
+            // remote agent can choose both its display name and the prompt text.
+            if agent_servers::AcpIdeTools::for_thread(owner, cx)
+                .is_some_and(|access| access.is_request(request_id))
+            {
+                Some(format!("Luma IDE → {id} · ACP"))
+            } else {
+                Some(format!("ACP · {id}"))
+            }
+        });
         let pending = self
             .conversation
             .read(cx)
@@ -6521,6 +6566,7 @@ impl ThreadView {
                     .bg(surface)
                     .child(field)
                     .child(tray)
+                    .children(self.acp_setting.clone())
                     .when(!additional.is_empty(), |area| {
                         area.child(
                             h_flex()
@@ -7588,8 +7634,9 @@ impl ThreadView {
             } else {
                 IconName::ArrowUp
             };
+            let settings_ready = self.acp_settings_ready(cx);
             let button = IconButton::new("send-message", send_icon)
-                .disabled(is_editor_empty && !is_generating)
+                .disabled(!settings_ready || (is_editor_empty && !is_generating))
                 .size(ButtonSize::Medium)
                 .width(rems_from_px(28_f32))
                 .tab_index(0isize)
@@ -7597,13 +7644,17 @@ impl ThreadView {
                 .icon_color(Color::Custom(
                     cx.theme().colors().elevated_surface_background,
                 ))
-                .aria_label(if is_generating {
+                .aria_label(if !settings_ready {
+                    ui::t("Review agent settings before sending.")
+                } else if is_generating {
                     ui::t("Queue and Send")
                 } else {
                     ui::t("Send Message")
                 })
                 .tooltip(move |_window, cx| {
-                    if is_editor_empty && !is_generating {
+                    if !settings_ready {
+                        Tooltip::text(ui::t("Review agent settings before sending."))(_window, cx)
+                    } else if is_editor_empty && !is_generating {
                         Tooltip::for_action(ui::t("Type to Send"), &Chat, cx)
                     } else if is_generating {
                         let focus_handle = focus_handle.clone();
@@ -7649,12 +7700,12 @@ impl ThreadView {
                 .rounded_lg()
                 .overflow_hidden()
                 .justify_center()
-                .bg(if is_editor_empty {
+                .bg(if is_editor_empty || !settings_ready {
                     colors.text.opacity(0.07)
                 } else {
                     colors.text
                 })
-                .when(!is_editor_empty, |this| {
+                .when(!is_editor_empty && settings_ready, |this| {
                     this.hover(|s| s.bg(colors.text_accent))
                 })
                 .child(button)
@@ -9344,7 +9395,7 @@ impl ThreadView {
         let can_select = |category| {
             self.config_options_view
                 .as_ref()
-                .is_some_and(|config| config.read(cx).can_select(category))
+                .is_some_and(|config| config.read(cx).can_select(category, cx))
         };
         if idle
             && (self.model_selector.is_some()

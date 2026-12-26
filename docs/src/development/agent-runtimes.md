@@ -56,6 +56,10 @@ The Rust launcher installs exact package versions through Luma's managed npm res
 
 The Claude adapter reads `supportedModels()`, `supportedCommands()`, `supportedAgents()`, `accountInfo()` and `mcpServerStatus()` from the query instance. The model list alone does not prove access. A missing image flag leaves attachment input unavailable. The host acknowledges submission after settings checks and stream insertion. It keeps a bounded map between input UUIDs and host turns so a late task notification cannot settle another turn.
 
+For ACP, the optional [session/options](https://agentclientprotocol.com/announcements/session-options-stabilized) probe validates saved preferences against the available choices before creating a session. Only confirmed model, reasoning and [speed](https://agentclientprotocol.com/announcements/speed-config-category-stabilized) options can become defaults. Restore uses the agent's saved settings. A legacy mode change applies to its current session.
+
+Luma offers a separate stdio server in [ACP v1](https://agentclientprotocol.com/protocol/v1/session-setup) and when [ACP v2](https://agentclientprotocol.com/protocol/v2/session-setup) advertises stdio. The desktop executable handles the relay before opening a window. Each session gets a distinct loopback listener and a one-use environment value. The host matches the session identifier in MCP metadata to the active root thread. OpenCode supplies this as `ai.opencode/sessionID`. A provider with no verifiable identifier can discover the tool but cannot read the index. The host rechecks the project, current turn and permit after approval. Never persist the relay environment, its endpoint or an approval in the thread store.
+
 The SDK MCP server exposes the same empty-argument project overview as Codex. It requires the SDK’s matching tool-use ID, a live IDE permit and the original trusted worktree. Terminal pairing uses a separate stdio MCP configuration and verifies the local socket peer and its parent process. Removing the pairing closes the stream. Neither path grants permission to read file contents.
 
 ## Composer predictions {#predictions}
@@ -175,3 +179,13 @@ env -i HOME="$work" TMPDIR="$work" USER=test LOGNAME=test PATH=/usr/bin:/bin LAN
 ```
 
 Live account consent, paid model access, OAuth refresh, organizational policy and platform-specific process cleanup need separate verification.
+
+## Check ACP interoperability on macOS {#acp-interop}
+
+Install OpenCode 2.4.4 or 2.6.7. The test starts the installed ACP agent, passes the built desktop binary as a stdio server, and uses a loopback model in a temporary home. It checks an approved read, revocation while waiting, a later denial and history reopening. The terminal checks also require Codex CLI and Claude Code.
+
+```sh
+cargo build --locked -p zed --bin zed
+LUMA_TEST_ACP_RELAY="$PWD/target/debug/zed" LUMA_TEST_OPENCODE_EXECUTABLE="$(command -v opencode)" cargo test --locked -p agent_servers --features e2e --lib real_acp -- --ignored --test-threads=1 --nocapture
+LUMA_TEST_OPENCODE_EXECUTABLE="$(command -v opencode)" cargo test --locked -p agent_servers --features e2e --lib native::ide::terminal:: -- --include-ignored --test-threads=1
+```

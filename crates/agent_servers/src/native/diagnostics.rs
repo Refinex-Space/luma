@@ -47,11 +47,28 @@ pub struct AcpConnectionReport {
     pub protocol: &'static str,
     pub version: Option<String>,
     pub supports_load: bool,
+    pub supports_resume: bool,
+    pub session_options: bool,
+    pub stdio_mcp: bool,
     pub supports_fork: bool,
 }
 
 impl AcpConnectionReport {
-    fn from_handshake(connection: &dyn acp_thread::AgentConnection) -> Self {
+    fn from_handshake(connection: std::rc::Rc<dyn acp_thread::AgentConnection>) -> Self {
+        let (session_options, stdio_mcp) =
+            if let Some(v1) = connection.clone().downcast::<crate::AcpConnection>() {
+                (v1.supports_initial_config_options(), true)
+            } else if let Some(v2) = connection.clone().downcast::<crate::AcpV2Connection>() {
+                let session = v2.initialize_response().capabilities.session.as_ref();
+                (
+                    session.is_some_and(|session| session.options.is_some()),
+                    session
+                        .and_then(|session| session.mcp.as_ref())
+                        .is_some_and(|mcp| mcp.stdio.is_some()),
+                )
+            } else {
+                (false, false)
+            };
         Self {
             protocol: match connection.protocol_version() {
                 Some(ProtocolVersion::V1) => "ACP v1",
@@ -63,6 +80,9 @@ impl AcpConnectionReport {
                 .map(|value| value.to_string())
                 .filter(|version| valid_version(version)),
             supports_load: connection.supports_load_session(),
+            supports_resume: connection.supports_resume_session(),
+            session_options,
+            stdio_mcp,
             supports_fork: connection.supports_fork_session(),
         }
     }
@@ -132,7 +152,7 @@ impl CustomAgentServer {
                 ),
             )
             .await?;
-            let report = AcpConnectionReport::from_handshake(connection.as_ref());
+            let report = AcpConnectionReport::from_handshake(connection.clone());
             connection.shutdown();
             cx.update(|cx| {
                 trust.check(cx).map_err(|_| TrustRequired)?;
@@ -321,9 +341,11 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (project, _, _lease) = super::super::tests::trusted_fixture_project(cx).await;
         let harness = crate::connect_fake_acp_connection(project.clone(), cx).await;
-        let report = AcpConnectionReport::from_handshake(harness.connection.as_ref());
+        let report = AcpConnectionReport::from_handshake(harness.connection.clone());
         assert_eq!(report.protocol, "ACP v1");
         assert!(report.supports_load);
+        assert!(report.stdio_mcp);
+        assert!(!report.session_options);
         assert!(!report.supports_fork);
         assert!(report.version.is_none());
         assert_eq!(harness.load_session_count.load(Ordering::SeqCst), 0);

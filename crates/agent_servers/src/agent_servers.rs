@@ -5,9 +5,12 @@ pub mod session;
 pub use native::catalog::{
     ClaudeAccounting, ClaudeUsage, NativeCatalog, OpenCodeInfo, OpenCodeUsage, QuotaSnapshot,
 };
-pub use native::ide::SessionTools;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use native::ide::terminal::{TerminalPairing, TerminalPairing as ClaudePairing};
+pub use native::ide::{
+    SessionTools,
+    acp::{AcpIdeStatus, AcpIdeTools},
+};
 pub use native::operations as session_operations;
 
 pub use native::{
@@ -42,7 +45,7 @@ pub use acp::test_support::{
 pub use acp::{
     AcpConnection, AcpDebugMessage, AcpDebugMessageContent, AcpDebugMessageDirection,
     AcpV2Connection, DecodedTerminalNotification, DecodedTerminalUpdate,
-    GEMINI_TERMINAL_AUTH_METHOD_ID, v2_terminal_client_builder,
+    GEMINI_TERMINAL_AUTH_METHOD_ID, acp_preference_allowed, v2_terminal_client_builder,
 };
 
 pub struct AgentServerDelegate {

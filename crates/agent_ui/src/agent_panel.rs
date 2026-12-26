@@ -82,7 +82,7 @@ use cloud_api_types::Plan;
 use collections::HashMap;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
-use feature_flags::{AcpBetaFeatureFlag, CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
+use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 
 use fs::Fs;
 use futures::FutureExt as _;
@@ -452,24 +452,30 @@ pub enum ThreadTitleRegenerationResult {
 fn handoff_content(thread: &AcpThread) -> Option<AgentInitialContent> {
     // Send only the last exchange as editable text. Never copy tool I/O, reasoning,
     // attachments, permission requests or an unsent draft to a different runtime.
+    if thread.status() != acp_thread::ThreadStatus::Idle {
+        return None;
+    }
     let entries = thread.entries();
     let start = entries
         .iter()
         .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))?;
     let mut content = String::new();
+    let mut task_heading = Some(ui::t("Task"));
+    let mut response_heading = Some(ui::t("Previous response"));
     for entry in entries.get(start..)? {
         match entry {
             AgentThreadEntry::UserMessage(message)
-                if !message.meta.as_ref().is_some_and(|meta| {
-                    meta.get("luma.dev/replayed-input") == Some(&serde_json::Value::Bool(true))
-                }) =>
+                if !message
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.contains_key("luma.dev/replayed-input")) =>
             {
-                append_handoff_text(&mut content, ui::t("Task"), &message.content);
+                append_handoff_text(&mut content, &mut task_heading, &message.content)?;
             }
             AgentThreadEntry::AssistantMessage(message) if !message.is_subagent_output => {
                 for chunk in &message.chunks {
                     if let AssistantMessageChunk::Message { block, .. } = chunk {
-                        append_handoff_text(&mut content, ui::t("Previous response"), block);
+                        append_handoff_text(&mut content, &mut response_heading, block)?;
                     }
                 }
             }
@@ -479,7 +485,7 @@ fn handoff_content(thread: &AcpThread) -> Option<AgentInitialContent> {
             break;
         }
     }
-    if content.is_empty() || agent::prompt_enhancer::is_sensitive(&content) {
+    if content.is_empty() || crate::message_editor::context::check_text(&content).is_err() {
         return None;
     }
     if content.len() > HANDOFF_TEXT_LIMIT {
@@ -496,7 +502,18 @@ fn handoff_content(thread: &AcpThread) -> Option<AgentInitialContent> {
 
 const HANDOFF_TEXT_LIMIT: usize = 16 * 1024;
 
-fn append_handoff_text(output: &mut String, heading: &str, message: &acp_thread::MessageContent) {
+fn visible_handoff_text(text: &acp_v2::TextContent) -> bool {
+    text.annotations
+        .as_ref()
+        .and_then(|annotations| annotations.audience.as_ref())
+        .is_none_or(|audience| audience.contains(&acp_v2::Role::User))
+}
+
+fn append_handoff_text(
+    output: &mut String,
+    heading: &mut Option<&str>,
+    message: &acp_thread::MessageContent,
+) -> Option<()> {
     let mut first = true;
     for block in
         crate::message_editor::MessageEditor::without_editor_context(message.source_blocks())
@@ -504,15 +521,25 @@ fn append_handoff_text(output: &mut String, heading: &str, message: &acp_thread:
         let acp_v2::ContentBlock::Text(text) = block else {
             continue;
         };
-        if text.text.is_empty() || output.len() >= HANDOFF_TEXT_LIMIT {
+        if text.text.is_empty()
+            || output.len() >= HANDOFF_TEXT_LIMIT
+            || !visible_handoff_text(&text)
+        {
             continue;
         }
+        // Check before cutting a block: a partial credential can be shorter
+        // than the detection threshold once the 16 KiB limit is applied.
+        crate::message_editor::context::check_text(&text.text).ok()?;
         if first {
-            if !output.is_empty() {
-                output.push_str("\n\n");
+            if let Some(heading) = heading.take() {
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str(heading);
+                output.push('\n');
+            } else if !output.ends_with('\n') && !text.text.starts_with('\n') {
+                output.push('\n');
             }
-            output.push_str(heading);
-            output.push('\n');
             first = false;
         }
         let remaining = HANDOFF_TEXT_LIMIT.saturating_sub(output.len());
@@ -522,6 +549,7 @@ fn append_handoff_text(output: &mut String, heading: &str, message: &acp_thread:
             break;
         }
     }
+    Some(())
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -1370,6 +1398,7 @@ pub struct AgentPanel {
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
+    directory_generation: u64,
     #[cfg(test)]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1751,6 +1780,16 @@ impl AgentPanel {
         });
 
         let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        // Reinstallation can reuse an id and a label. Keep a revision for
+        // open menus without retaining a copy of the command or its environment.
+        let agent_servers = project.read(cx).agent_server_store().clone();
+        cx.subscribe(
+            &agent_servers,
+            |panel, _, _: &project::AgentServersUpdated, _| {
+                panel.directory_generation += 1;
+            },
+        )
+        .detach();
         let _project_subscription = cx.subscribe_in(
             &project,
             window,
@@ -1759,6 +1798,7 @@ impl AgentPanel {
                 | project::Event::WorktreeRemoved(_)
                 | project::Event::WorktreeOrderChanged
                 | project::Event::WorktreePathsChanged { .. } => {
+                    this.directory_generation += 1;
                     this.check_dependencies(cx);
                     this.update_thread_work_dirs(cx);
                     this.persist_all_terminal_metadata(cx);
@@ -1814,6 +1854,7 @@ impl AgentPanel {
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
+            directory_generation: 0,
             #[cfg(test)]
             test_terminal_spawn_gate: None,
             new_thread_menu_handle: PopoverMenuHandle::default(),
@@ -2058,6 +2099,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_terminal_spawn = None;
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
 
         if let Some(draft) = self.draft_thread.clone() {
@@ -2783,6 +2825,9 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_terminal_spawn == Some(metadata.terminal_id) {
+            return;
+        }
         if self.has_terminal(metadata.terminal_id) {
             self.activate_terminal(metadata.terminal_id, focus, window, cx);
             return;
@@ -4833,6 +4878,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_terminal_spawn = None;
         let old_view = std::mem::replace(&mut self.base_view, new_view);
         if let BaseView::AgentThread { conversation_view } = &old_view
             && let Some(view) = conversation_view.read(cx).active_thread().cloned()
@@ -4851,6 +4897,15 @@ impl AgentPanel {
                 self.selected_agent = thread_agent;
                 self.serialize(cx);
             }
+        } else if let BaseView::Terminal { terminal_id } = &self.base_view
+            && let Some(provider) = self
+                .terminals
+                .get(terminal_id)
+                .and_then(|terminal| terminal.provider)
+        {
+            self.selected_agent = Agent::NativeRuntime(provider);
+            self.terminal_preferences.insert(provider);
+            self.last_created_entry_kind = AgentPanelEntryKind::Thread;
         }
 
         self.refresh_base_view_subscriptions(window, cx);
@@ -6382,15 +6437,28 @@ impl AgentPanel {
             return menu;
         };
         let thread = root.read(cx);
-        if !conversation.has_user_submitted_prompt(cx) {
+        if !conversation.has_user_submitted_prompt(cx)
+            || thread.status() != acp_thread::ThreadStatus::Idle
+            || conversation.agent_key().is_native()
+        {
             return menu;
         }
-        let can_handoff = native_runtime_available(thread.project().read(cx), cx);
-        let can_fork = (matches!(conversation.agent_key(), Agent::NativeRuntime(_))
-            || cx.has_flag::<AcpBetaFeatureFlag>())
-            && thread
-                .connection()
-                .supports_session_fork(thread.session_id());
+        let project = thread.project().read(cx);
+        let roots = project.default_path_list(cx);
+        if conversation
+            .agent_key()
+            .unavailable_reason(project, cx)
+            .is_some()
+            || thread
+                .work_dirs()
+                .is_some_and(|directories| *directories != roots)
+        {
+            return menu;
+        }
+        let can_handoff = native_runtime_available(project, cx);
+        let can_fork = thread
+            .connection()
+            .supports_session_fork(thread.session_id());
         if can_handoff || can_fork {
             menu = menu.separator();
         }
@@ -6411,11 +6479,32 @@ impl AgentPanel {
                 .ordered_paths()
                 .map(|path| path.display().to_string())
                 .join(" · ");
-            let summary = ui::t("Fork from the end · {folder}").replace("{folder}", &folders);
+            let names = work_dirs
+                .ordered_paths()
+                .map(|path| {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                })
+                .join(", ");
+            let cursor = thread.fork_cursor_at_end();
+            let position = if cursor.is_some()
+                || matches!(conversation.agent_key(), Agent::NativeRuntime(_))
+            {
+                ui::t("Fork from the end · {folder}")
+            } else {
+                ui::t("Agent chooses the fork point · {folder}")
+            };
+            let summary = position.replace("{folder}", &folders);
+            let revision = panel
+                .upgrade()
+                .map(|panel| panel.read(cx).directory_generation);
+            let original = root.downgrade();
+            let entries = thread.entries().len();
             let thread_id = conversation.parent_id();
             let source = view.downgrade();
             menu = menu.item(
-                ContextMenuEntry::new(ui::t("Fork Thread"))
+                ContextMenuEntry::new(position.replace("{folder}", &names))
                     .documentation_aside(ui::DocumentationSide::Left, move |_| {
                         div()
                             .p_2()
@@ -6426,11 +6515,29 @@ impl AgentPanel {
                     .icon(IconName::GitBranch)
                     .handler(move |window, cx| {
                         let Some(panel) = panel.upgrade() else { return };
-                        if panel
-                            .read(cx)
-                            .conversation_view_for_id(&thread_id, cx)
-                            .is_none_or(|view| view.entity_id() != source.entity_id())
+                        if revision != Some(panel.read(cx).directory_generation)
+                            || panel
+                                .read(cx)
+                                .conversation_view_for_id(&thread_id, cx)
+                                .is_none_or(|view| {
+                                    view.entity_id() != source.entity_id()
+                                        || view.read(cx).root_thread(cx).is_none_or(|root| {
+                                            let thread = root.read(cx);
+                                            root.entity_id() != original.entity_id()
+                                                || thread.entries().len() != entries
+                                                || thread.fork_cursor_at_end() != cursor
+                                                || !thread
+                                                    .connection()
+                                                    .supports_session_fork(thread.session_id())
+                                        })
+                                })
                         {
+                            let workspace = panel.read(cx).workspace.clone();
+                            Self::show_deferred_toast(
+                                &workspace,
+                                ui::t("The selected project or agent is no longer available."),
+                                cx,
+                            );
                             return;
                         }
                         if let Some(multi) = window.root::<MultiWorkspace>().flatten() {
@@ -6471,6 +6578,7 @@ impl AgentPanel {
         };
         let source = source.read(cx);
         let agent = source.agent_key().clone();
+        let roots = self.project.read(cx).default_path_list(cx);
         if source.parent_id() != thread_id
             || source.root_thread(cx).as_ref() != Some(&original)
             || agent.is_native()
@@ -6478,6 +6586,10 @@ impl AgentPanel {
                 .unavailable_reason(self.project.read(cx), cx)
                 .is_some()
             || original.read(cx).project() != &self.project
+            || original
+                .read(cx)
+                .work_dirs()
+                .is_some_and(|dirs| *dirs != roots)
             || ai_disabled(self.project.read(cx), cx)
         {
             return;
@@ -6502,7 +6614,7 @@ impl AgentPanel {
                 && connection.supports_session_fork(&session)
                 && let Some(cursor) = original.read(cx).fork_cursor_before_entry(index)
             {
-                let roots = self.project.read(cx).default_path_list(cx);
+                let revision = self.directory_generation;
                 let dirs = folders.unwrap_or_else(|| roots.clone());
                 let fork = connection.fork_session(
                     session.clone(),
@@ -6517,8 +6629,13 @@ impl AgentPanel {
                     this.update_in(cx, |this, window, cx| {
                         anyhow::ensure!(
                             forked != session
+                                && this.directory_generation == revision
                                 && this.active_agent_thread(cx).as_ref() == Some(&original)
                                 && this.project.read(cx).default_path_list(cx) == roots
+                                && original
+                                    .read(cx)
+                                    .work_dirs()
+                                    .is_none_or(|folders| *folders == roots)
                                 && agent
                                     .unavailable_reason(this.project.read(cx), cx)
                                     .is_none(),
@@ -6555,6 +6672,10 @@ impl AgentPanel {
             }
         } else if original.read(cx).entries().len() == index + 1
             && original.read(cx).status() == acp_thread::ThreadStatus::Idle
+            && original
+                .read(cx)
+                .connection()
+                .supports_session_fork(original.read(cx).session_id())
         {
             self.fork_thread(thread_id, window, cx);
         }
@@ -6565,38 +6686,67 @@ impl AgentPanel {
             return;
         };
         let conversation_view = conversation_view.read(cx);
-        let Some(thread) = conversation_view.root_thread(cx) else {
+        let Some(original) = conversation_view.root_thread(cx) else {
             return;
         };
         let agent = conversation_view.agent_key().clone();
-        let thread = thread.read(cx);
+        let thread = original.read(cx);
         let connection = thread.connection().clone();
         let session_id = thread.session_id().clone();
-        if agent.is_native()
+        let work_dirs = self.project.read(cx).default_path_list(cx);
+        if agent
+            .unavailable_reason(self.project.read(cx), cx)
+            .is_some()
+            || thread.status() != acp_thread::ThreadStatus::Idle
+            || thread.project() != &self.project
+            || thread
+                .work_dirs()
+                .is_some_and(|folders| *folders != work_dirs)
             || (matches!(agent, Agent::NativeRuntime(_))
                 && !connection.supports_session_fork(&session_id))
         {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("The selected project or agent is no longer available."),
+                cx,
+            );
             return;
         }
         let cursor_id = thread.fork_cursor_at_end();
         let title = thread.title();
-        let work_dirs = thread
-            .work_dirs()
-            .cloned()
-            .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
+        let revision = self.directory_generation;
         let fork = connection.fork_session(
-            session_id,
+            session_id.clone(),
             cursor_id,
             self.project.clone(),
             work_dirs.clone(),
             cx,
         );
         let workspace = self.workspace.clone();
-        cx.spawn_in(window, async move |this, cx| match fork.await {
-            Ok(session_id) => this.update_in(cx, |this, window, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let forked = fork.await?;
+            this.update_in(cx, |this, window, cx| {
+                anyhow::ensure!(
+                    forked != session_id
+                        && this.directory_generation == revision
+                        && this
+                            .conversation_view_for_id(&thread_id, cx)
+                            .is_some_and(|view| view.read(cx).root_thread(cx).as_ref()
+                                == Some(&original)
+                                && view.read(cx).agent_key() == &agent)
+                        && this.project.read(cx).default_path_list(cx) == work_dirs
+                        && original
+                            .read(cx)
+                            .work_dirs()
+                            .is_none_or(|folders| *folders == work_dirs)
+                        && agent
+                            .unavailable_reason(this.project.read(cx), cx)
+                            .is_none(),
+                    ui::t("The selected project or agent is no longer available.")
+                );
                 this.external_thread_by_session(
                     agent,
-                    session_id,
+                    forked,
                     Some(work_dirs),
                     title,
                     true,
@@ -6604,10 +6754,10 @@ impl AgentPanel {
                     window,
                     cx,
                 );
-            }),
-            Err(error) => workspace.update(cx, |workspace, cx| workspace.show_error(error, cx)),
+                anyhow::Ok(())
+            })?
         })
-        .detach_and_log_err(cx);
+        .detach_and_notify_err(workspace, window, cx);
     }
 
     fn handoff_menu(
@@ -6619,10 +6769,11 @@ impl AgentPanel {
         let Some(source_view) = source.upgrade() else {
             return menu;
         };
-        let source_project = source_view
-            .read(cx)
-            .root_thread(cx)
-            .map(|thread| thread.read(cx).project().clone());
+        let Some(origin) = source_view.read(cx).root_thread(cx) else {
+            return menu;
+        };
+        let source_project = origin.read(cx).project().clone();
+        let entry_count = origin.read(cx).entries().len();
         let workspaces = window
             .root::<MultiWorkspace>()
             .flatten()
@@ -6635,7 +6786,7 @@ impl AgentPanel {
             {
                 continue;
             }
-            let dirs = if source_project.as_ref() == Some(workspace.project()) {
+            let dirs = if &source_project == workspace.project() {
                 source_view
                     .read(cx)
                     .root_thread(cx)
@@ -6650,11 +6801,13 @@ impl AgentPanel {
                 .join(" · ");
             let target = target.downgrade();
             let source = source.clone();
+            let origin = origin.downgrade();
             let choices = move |menu, _window: &mut Window, cx: &mut Context<ContextMenu>| {
                 let Some(workspace) = target.upgrade() else {
                     return menu;
                 };
                 let source = source.clone();
+                let origin = origin.clone();
                 let target = target.clone();
                 let dirs = dirs.clone();
                 NewThreadChoice::choices(
@@ -6666,6 +6819,21 @@ impl AgentPanel {
                         let Some(target) = target.upgrade() else {
                             return;
                         };
+                        if source
+                            .upgrade()
+                            .and_then(|view| view.read(cx).root_thread(cx))
+                            .is_none_or(|thread| {
+                                thread.entity_id() != origin.entity_id()
+                                    || thread.read(cx).entries().len() != entry_count
+                            })
+                        {
+                            Self::show_deferred_toast(
+                                &target.downgrade(),
+                                ui::t("The selected project or agent is no longer available."),
+                                cx,
+                            );
+                            return;
+                        }
                         let result =
                             Self::handoff(&source, &target, choice, dirs.clone(), window, cx);
                         if let Err(error) = result {
@@ -6694,6 +6862,7 @@ impl AgentPanel {
             .context(unavailable)?;
         let source = source.upgrade().context(unavailable)?;
         let thread_id = source.read(cx).parent_id();
+        let thread = source.read(cx).root_thread(cx).context(unavailable)?;
         // A sidebar menu may refer to a retained conversation in another open project.
         // Resolve by both the stable id and the original view before moving any text.
         let source_available = multi.read(cx).workspaces().any(|workspace| {
@@ -6702,8 +6871,19 @@ impl AgentPanel {
                 .panel::<AgentPanel>(cx)
                 .is_some_and(|panel| {
                     let panel = panel.read(cx);
+                    let project = panel.project.read(cx);
                     panel.conversation_view_for_id(&thread_id, cx) == Some(&source)
-                        && native_runtime_available(panel.project.read(cx), cx)
+                        && thread.read(cx).project() == &panel.project
+                        && thread
+                            .read(cx)
+                            .work_dirs()
+                            .is_none_or(|dirs| *dirs == project.default_path_list(cx))
+                        && source
+                            .read(cx)
+                            .agent_key()
+                            .unavailable_reason(project, cx)
+                            .is_none()
+                        && native_runtime_available(project, cx)
                 })
         });
         let workspace = target.read(cx);
@@ -6715,11 +6895,7 @@ impl AgentPanel {
                     .workspaces()
                     .any(|workspace| workspace == target)
                 && native_runtime_available(project, cx)
-                && !dirs.is_empty()
-                && dirs
-                    .paths()
-                    .iter()
-                    .all(|path| project.default_path_list(cx).paths().contains(path))
+                && dirs == project.default_path_list(cx)
                 && choice.available_in(workspace, cx),
             unavailable
         );
@@ -6728,7 +6904,6 @@ impl AgentPanel {
             NewThreadChoice::External(id) => Agent::Custom { id },
             _ => return Err(anyhow!(unavailable)),
         };
-        let thread = source.read(cx).root_thread(cx).context(unavailable)?;
         let content = handoff_content(thread.read(cx))
             .context(ui::t("No message text is available to hand off."))?;
         let panel = workspace.panel::<AgentPanel>(cx).context(unavailable)?;
@@ -7184,6 +7359,7 @@ impl AgentPanel {
             let label = store
                 .agent_display_name(&id)
                 .map(Agent::external_label)
+                .map(|label| entry::connection_label(id, label))
                 .unwrap_or_else(|| self.selected_agent.label());
             (icon, label)
         } else {
@@ -7309,6 +7485,25 @@ impl AgentPanel {
             .justify_between();
 
         let empty_thread_title = matches!(mode, ToolbarMode::EmptyThread).then(|| {
+            if self
+                .active_conversation_view()
+                .is_some_and(|view| view.read(cx).has_local_draft(cx))
+                && !self.selected_agent.is_native()
+            {
+                let label = ui::t("Draft for {agent}").replace("{agent}", &selected_agent_label);
+                return div()
+                    .id("handoff-recipient")
+                    .debug_selector(|| "handoff-recipient".into())
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        Label::new(label.clone())
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .truncate_middle(),
+                    )
+                    .tooltip(Tooltip::text(label))
+                    .into_any_element();
+            }
             Label::new(if self.selected_agent.is_native() {
                 ui::t("Choose an agent").into()
             } else {
@@ -7321,6 +7516,11 @@ impl AgentPanel {
         let paths = self
             .active_agent_thread(cx)
             .and_then(|thread| thread.read(cx).work_dirs().cloned())
+            .or_else(|| {
+                self.active_thread_id(cx)
+                    .and_then(|id| self.local_drafts.get(&id))
+                    .map(|draft| PathList::deserialize(&draft.folders))
+            })
             .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
         let path_label = paths
             .ordered_paths()
@@ -9127,6 +9327,254 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn terminal_request_stays_unique_until_resolved(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        trust_fixture(&mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let provider = NativeProvider::Codex;
+            panel.new_agent_terminal(provider, AgentThreadSource::AgentPanel, window, cx);
+            let request = panel.pending_terminal_spawn.expect("first launch");
+            panel.new_agent_terminal(provider, AgentThreadSource::AgentPanel, window, cx);
+            assert_eq!(panel.pending_terminal_spawn, Some(request));
+            // Keep the competing Chat action on GPUI's test executor. A native
+            // Chat would resolve the fake project path on a real filesystem worker.
+            panel.selected_agent = Agent::Stub;
+            panel.activate_new_chat(true, AgentThreadSource::AgentPanel, window, cx);
+            assert!(panel.pending_terminal_spawn.is_none());
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert!(panel.terminals(cx).is_empty());
+            assert!(panel.terminal_preferences.is_empty());
+            assert_eq!(panel.selected_agent(cx), Agent::Stub);
+            assert!(
+                panel
+                    .connection_store
+                    .read(cx)
+                    .entry(&Agent::default())
+                    .is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn handoff_excludes_assistant_only_text_and_rejects_binary_text(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let thread = panel.read_with(&cx, |panel, cx| {
+            panel.active_agent_thread(cx).expect("source")
+        });
+        thread.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("private").content(vec![acp_v2::ContentBlock::Text(
+                        acp_v2::TextContent::new("for the model alone").annotations(
+                            acp_v2::Annotations::new().audience(vec![acp_v2::Role::Assistant]),
+                        ),
+                    )]),
+                    cx,
+                )
+                .expect("assistant only");
+            assert!(handoff_content(thread).is_none());
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("binary").content(vec!["a\0b".into()]),
+                    cx,
+                )
+                .expect("binary");
+            assert!(handoff_content(thread).is_none());
+            let large = "多".repeat(HANDOFF_TEXT_LIMIT);
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("long").content(vec![large.clone().into()]),
+                    cx,
+                )
+                .expect("long visible input");
+            let Some(AgentInitialContent::ContentBlock {
+                blocks,
+                auto_submit: false,
+            }) = handoff_content(thread)
+            else {
+                panic!("expected an editable truncated draft");
+            };
+            let [acp_v2::ContentBlock::Text(block)] = blocks.as_slice() else {
+                panic!("expected plain text");
+            };
+            assert!(block.text.len() <= HANDOFF_TEXT_LIMIT && block.text.ends_with('…'));
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("sensitive")
+                        .content(vec![format!("{large}\npassword=fixture").into()]),
+                    cx,
+                )
+                .expect("sensitive suffix");
+            assert!(handoff_content(thread).is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn selecting_an_open_cli_restores_its_brand_without_restarting_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let first = panel
+                .insert_test_agent_terminal(
+                    Agent::NativeRuntime(NativeProvider::Claude),
+                    "Claude Code",
+                    true,
+                    window,
+                    cx,
+                )
+                .expect("first terminal");
+            panel
+                .insert_test_agent_terminal(
+                    Agent::NativeRuntime(NativeProvider::OpenCode),
+                    "OpenCode",
+                    true,
+                    window,
+                    cx,
+                )
+                .expect("second terminal");
+            panel.activate_terminal(first, true, window, cx);
+            assert_eq!(
+                panel.selected_agent(cx),
+                Agent::NativeRuntime(NativeProvider::Claude)
+            );
+            assert!(panel.terminal_preferences.contains(&NativeProvider::Claude));
+            assert!(
+                panel
+                    .terminals
+                    .get(&first)
+                    .expect("first terminal")
+                    .pairing
+                    .is_none()
+            );
+            assert_eq!(panel.terminals(cx).len(), 2);
+            assert!(panel.pending_terminal_spawn.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn terminal_menu_offers_new_sessions_and_separates_the_advanced_id(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent(agent_servers::CODEX_ID, cx));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx);
+        });
+        cx.run_until_parked();
+        let id = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_agent_terminal(Agent::default(), "Codex", true, window, cx)
+            })
+            .expect("active terminal");
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.active_terminal_id(), Some(id))
+        });
+        let trigger = cx.debug_bounds("MENU_ITEM-Codex").expect("Codex menu");
+        assert!(cx.debug_bounds("MENU_ITEM-codex-acp").is_none());
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        for _ in 0..2 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        for label in if ui::is_chinese() {
+            [
+                "MENU_ITEM-新建对话",
+                "MENU_ITEM-新建终端会话",
+                "MENU_ITEM-ACP · codex-acp",
+            ]
+        } else {
+            [
+                "MENU_ITEM-New chat session",
+                "MENU_ITEM-New terminal session",
+                "MENU_ITEM-ACP · codex-acp",
+            ]
+        } {
+            assert!(cx.debug_bounds(label).is_some(), "{label}");
+        }
+        panel.read_with(&cx, |panel, cx| {
+            let store = panel.connection_store.read(cx);
+            assert!(store.entry(&Agent::default()).is_none());
+            assert!(
+                store
+                    .entry(&Agent::Custom {
+                        id: agent_servers::CODEX_ID.into()
+                    })
+                    .is_none()
+            );
+            assert_eq!(panel.active_terminal_id(), Some(id));
+            assert_eq!(panel.terminals(cx).len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn same_id_reinstalled_while_the_menu_is_open_requires_another_choice(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("company", cx));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let previous = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx);
+            panel.selected_agent(cx)
+        });
+        cx.run_until_parked();
+        let entry = cx
+            .debug_bounds("MENU_ITEM-company")
+            .expect("original agent");
+        cx.update(|_, cx| uninstall_custom_agent("company", cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| install_custom_agent("company", cx));
+        cx.run_until_parked();
+        cx.simulate_click(entry.center(), Modifiers::none());
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.selected_agent(cx), previous);
+            assert!(
+                panel
+                    .connection_store
+                    .read(cx)
+                    .entry(&Agent::Custom {
+                        id: "company".into()
+                    })
+                    .is_none()
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn fork_rejects_an_unrelated_worktree(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("stub", cx));
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let (_, thread_id) =
+            open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .active_agent_thread(cx)
+                .expect("source")
+                .update(cx, |thread, cx| {
+                    thread.set_work_dirs(PathList::new(&["/other-worktree"]), cx);
+                });
+            panel.fork_thread(thread_id, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(connection.fork_session_calls().is_empty());
+        assert_eq!(active_thread_id(&panel, &cx), thread_id);
+    }
+
+    #[gpui::test]
     async fn test_native_runtime_menu_and_legacy_name_collision(cx: &mut TestAppContext) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
         let id = NativeProvider::Codex.id();
@@ -9357,8 +9805,92 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn handoff_to_same_name_acp_is_editable_and_never_reaches_a_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| {
+            install_custom_agent("Test", cx);
+            install_custom_agent("codex", cx);
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.set_agent_mode(true, window, cx)
+        });
+        cx.run_until_parked();
+        let terminal = panel.update_in(&mut cx, |panel, window, cx| {
+            let id = panel
+                .insert_test_agent_terminal(Agent::default(), "Codex", true, window, cx)
+                .expect("terminal");
+            panel
+                .terminals
+                .get(&id)
+                .expect("terminal")
+                .view
+                .read(cx)
+                .terminal()
+                .clone()
+        });
+        let connection = StubAgentConnection::new();
+        open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("visible reply".into()),
+        )]);
+        send_message(&panel, &mut cx);
+        let source = panel.read_with(&cx, |panel, _| {
+            panel.active_conversation_view().expect("source").clone()
+        });
+        let target = Agent::Custom { id: "codex".into() };
+        cx.update(|window, cx| {
+            for choice in [
+                NewThreadChoice::Terminal,
+                NewThreadChoice::AgentTerminal(NativeProvider::Codex),
+                NewThreadChoice::PairedCodexTerminal,
+                NewThreadChoice::External(NativeProvider::Codex.id()),
+            ] {
+                assert!(AgentPanel::test_handoff(&source, &workspace, choice, window, cx).is_err());
+            }
+            AgentPanel::test_handoff(
+                &source,
+                &workspace,
+                NewThreadChoice::External(target.id()),
+                window,
+                cx,
+            )
+            .expect("same-name ACP draft");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("handoff-recipient").is_some());
+        assert!(cx.debug_bounds("agent-worktree").is_some());
+        let editor = panel.read_with(&cx, |panel, cx| {
+            let draft = panel.active_conversation_view().expect("draft").read(cx);
+            assert_eq!(draft.agent_key(), &target);
+            let editor = draft.local_draft_editor().expect("draft editor").clone();
+            assert!(editor.read(cx).text(cx).contains("visible reply"));
+            editor
+        });
+        for text in ["只给选定的接收方", ""] {
+            editor.update_in(&mut cx, |editor, window, cx| {
+                editor.set_text(text, window, cx)
+            });
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, cx| {
+                assert_eq!(editor.read(cx).text(cx), text);
+                assert_eq!(panel.selected_agent(cx), target);
+                let store = panel.connection_store.read(cx);
+                assert!(store.entry(&target).is_none() && store.entry(&Agent::default()).is_none());
+                assert!(panel.active_agent_thread(cx).is_none());
+                assert_eq!(panel.terminals(cx).len(), 1);
+            });
+        }
+        terminal.update(&mut cx, |terminal, _| {
+            assert!(terminal.take_input_log().is_empty())
+        });
+    }
+
+    #[gpui::test]
     async fn test_handoff_keeps_only_visible_text_and_waits_for_user(cx: &mut TestAppContext) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("Test", cx));
         open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
         let (source, thread) = panel.read_with(&cx, |panel, cx| {
             let source = panel.active_conversation_view().expect("source");
@@ -9413,6 +9945,22 @@ mod tests {
                     cx,
                 )
                 .expect("reply");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("hidden").content(vec![acp_v2::ContentBlock::Text(
+                        acp_v2::TextContent::new("private to model").annotations(
+                            acp_v2::Annotations::new().audience(vec![acp_v2::Role::Assistant]),
+                        ),
+                    )]),
+                    cx,
+                )
+                .expect("hidden reply");
+            thread
+                .upsert_assistant_message(
+                    acp_v2::AgentMessage::new("final").content(vec!["and this".into()]),
+                    cx,
+                )
+                .expect("last paragraph");
             let Some(AgentInitialContent::ContentBlock {
                 blocks,
                 auto_submit: false,
@@ -9425,6 +9973,8 @@ mod tests {
             };
             assert!(text.text.contains("new task"));
             assert!(text.text.contains("use this"));
+            assert_eq!(text.text.matches(ui::t("Previous response")).count(), 1);
+            assert!(text.text.contains("use this\nand this"));
             assert!(!text.text.contains("old task"));
             assert!(!text.text.contains("private"));
             assert!(!text.text.contains("hidden.rs"));
@@ -9472,6 +10022,7 @@ mod tests {
     #[gpui::test]
     async fn thread_menu_handoff_requires_the_original_retained_view(cx: &mut TestAppContext) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("Test", cx));
         let connection = StubAgentConnection::new().with_supports_load_session(true);
         open_thread_with_connection(&panel, connection.clone(), &mut cx);
         connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
@@ -11348,6 +11899,7 @@ exit 37
     #[gpui::test]
     async fn thread_menu_forks_the_retained_source_without_retargeting(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("stub", cx));
         let connection = StubAgentConnection::new().with_supports_load_session(true);
         let (source, thread_id) =
             open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
@@ -11363,6 +11915,7 @@ exit 37
     #[gpui::test]
     async fn test_fork_thread_opens_a_fork_at_the_end_cursor(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
+        cx.update(|_, cx| install_custom_agent("stub", cx));
         let connection = StubAgentConnection::new().with_supports_load_session(true);
         open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
         let source_session_id = active_session_id(&panel, &cx);

@@ -2305,10 +2305,7 @@ impl ConversationView {
 
             mode_selector = connection
                 .session_modes(&session_id, cx)
-                .map(|session_modes| {
-                    let fs = self.project.read(cx).fs().clone();
-                    cx.new(|_cx| ModeSelector::new(session_modes, self.agent.clone(), fs))
-                });
+                .map(|session_modes| cx.new(|cx| ModeSelector::new(session_modes, cx)));
         }
 
         let subscriptions = vec![
@@ -10651,6 +10648,7 @@ pub(crate) mod tests {
     #[derive(Clone, Default)]
     struct RestoredAvailableCommandsConnection {
         codex: Option<CodexOptions>,
+        acp: Option<CodexOptions>,
         session_info_update: Option<acp_v1::SessionInfoUpdate>,
         load_response: Arc<Mutex<Option<futures::channel::oneshot::Receiver<()>>>>,
     }
@@ -10671,7 +10669,7 @@ pub(crate) mod tests {
             _: &acp_v2::SessionId,
             _: &App,
         ) -> Option<Rc<dyn acp_thread::AgentSessionConfigOptions>> {
-            Some(Rc::new(self.codex.clone()?))
+            Some(Rc::new(self.codex.as_ref().or(self.acp.as_ref())?.clone()))
         }
 
         fn telemetry_id(&self) -> SharedString {
@@ -10860,6 +10858,82 @@ pub(crate) mod tests {
             drop(selection);
             Task::ready(Ok(self.config_options()))
         }
+    }
+
+    #[gpui::test]
+    async fn acp_failed_config_change_keeps_the_draft_until_review(cx: &mut TestAppContext) {
+        use acp_v2::SessionConfigOptionCategory::Model;
+        init_test(cx);
+        let (release, delay) = futures::channel::oneshot::channel();
+        let server = StubAgentServer::new(RestoredAvailableCommandsConnection {
+            acp: Some(CodexOptions {
+                selection: Arc::new(Mutex::new(("gpt-6.1-sol".into(), "medium".into()))),
+                delay: Arc::new(Mutex::new(Some(delay))),
+                native: false,
+            }),
+            ..Default::default()
+        });
+        let (view, cx) = setup_conversation_view(server, cx).await;
+        add_to_workspace(view.clone(), cx);
+        cx.simulate_resize(gpui::size(px(420.), px(800.)));
+        let composer = active_thread(&view, cx);
+        let (thread, options, editor) = composer.read_with(cx, |view, _| {
+            (
+                view.thread.clone(),
+                view.config_options_view.clone().expect("ACP options"),
+                view.message_editor.clone(),
+            )
+        });
+        let cycle = |cx: &mut VisualTestContext| {
+            options.update_in(cx, |options, window, cx| {
+                options.cycle_category_option(Model, false, window, cx)
+            })
+        };
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Keep this draft", window, cx);
+        });
+        assert!(cycle(cx));
+        assert!(!cycle(cx), "a second write cannot overtake the pending one");
+        composer.update_in(cx, |composer, window, cx| composer.send(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("acp-setting-status").is_some());
+        assert!(cx.debug_bounds("acp-use-current").is_none());
+        drop(release);
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "Keep this draft"
+        );
+        assert!(thread.read_with(cx, |thread, _| thread.latest_submission_id().is_none()));
+        composer.update_in(cx, |composer, window, cx| composer.send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "Keep this draft"
+        );
+        let keep = cx
+            .debug_bounds("acp-use-current")
+            .expect("review current settings");
+        assert!(keep.left() >= px(0.) && keep.right() <= px(420.));
+        cx.simulate_click(keep.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("acp-setting-status").is_none());
+        assert!(thread.read_with(cx, |thread, _| thread.latest_submission_id().is_none()));
+        assert!(cycle(cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("acp-setting-status").is_some());
+        assert!(cx.debug_bounds("acp-use-current").is_none());
+        assert!(thread.read_with(cx, |thread, _| thread.latest_submission_id().is_none()));
+        composer.update_in(cx, |composer, window, cx| composer.send(window, cx));
+        cx.run_until_parked();
+        assert!(thread.read_with(cx, |thread, _| thread.latest_submission_id().is_some()));
+        let running = thread.update(cx, |thread, cx| thread.send_raw("Another turn", cx));
+        assert!(thread.read_with(cx, |thread, _| thread.status() == ThreadStatus::Generating));
+        assert!(!cycle(cx));
+        running.await.expect("complete turn");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("acp-setting-status").is_none());
+        assert!(cycle(cx), "editing resumes when idle");
     }
 
     #[gpui::test]
@@ -11226,6 +11300,7 @@ pub(crate) mod tests {
             let load_response = Arc::new(Mutex::new(Some(load_response)));
             let connection = RestoredAvailableCommandsConnection {
                 codex: None,
+                acp: None,
                 session_info_update: Some(
                     acp_v1::SessionInfoUpdate::new().title(title.map(str::to_owned)),
                 ),

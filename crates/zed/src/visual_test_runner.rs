@@ -87,6 +87,10 @@ mod annotation_processing;
 mod git_workbench;
 
 #[cfg(target_os = "macos")]
+#[path = "acp_relay.rs"]
+mod acp_relay;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/agent_replay.rs"]
 mod agent_replay;
 
@@ -136,7 +140,17 @@ fn main() {
 #[cfg(target_os = "macos")]
 fn main() {
     use agent_servers::NativeProvider;
+    if acp_relay::run_if_requested() {
+        return;
+    }
     let argument = std::env::args().nth(1);
+    if argument.as_deref() == Some("--acp-fixture") {
+        if let Err(error) = agent_replay::acp::fixture() {
+            eprintln!("ACP replay fixture failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let fixture = match argument.as_deref() {
         Some("--claude-fixture") => Some(NativeProvider::Claude),
         Some("--opencode-fixture") => Some(NativeProvider::OpenCode),
@@ -5473,13 +5487,14 @@ fn run_native_runtime_preview(
         })?;
     }
     let replay = std::env::var("LUMA_NATIVE_REPLAY").ok();
-    let provider = match replay.as_deref().and_then(|case| case.split_once('-')) {
+    let native_provider = match replay.as_deref().and_then(|case| case.split_once('-')) {
+        Some(("acp", "420")) => None,
         Some(("claude", _)) => {
             NativeProvider::use_claude_fixture(
                 std::env::current_exe()?,
                 vec!["--claude-fixture".into(), std::env::var("HOME")?],
             )?;
-            NativeProvider::Claude
+            Some(NativeProvider::Claude)
         }
         Some(("opencode", display)) => {
             NativeProvider::use_opencode_fixture(
@@ -5490,9 +5505,20 @@ fn run_native_runtime_preview(
                     display.to_owned(),
                 ],
             )?;
-            NativeProvider::OpenCode
+            Some(NativeProvider::OpenCode)
         }
-        _ => NativeProvider::Codex,
+        _ => Some(NativeProvider::Codex),
+    };
+    let acp_executable = if native_provider.is_none() {
+        let home = std::env::var("HOME")?;
+        anyhow::ensure!(
+            paths::config_dir().starts_with(&home),
+            "expected isolated ACP settings"
+        );
+        std::fs::create_dir_all(paths::config_dir())?;
+        Some((std::env::current_exe()?, home))
+    } else {
+        None
     };
     let root = if replay.as_deref() == Some("wide-native") {
         project_path.join("orders-native")
@@ -5509,14 +5535,16 @@ fn run_native_runtime_preview(
     };
     std::fs::create_dir_all(output)?;
     std::fs::create_dir_all(&root)?;
-    if provider != NativeProvider::Codex {
+    if native_provider != Some(NativeProvider::Codex) {
         std::fs::File::create_new(root.join("Order.java"))?;
         std::fs::File::create_new(root.join("pom.xml"))?;
     }
     if replay.is_some() {
         for file in ["OrderService.java", "OrderServiceTest.java"] {
             let mut marker = std::fs::File::create_new(root.join(file))?;
-            if replay.as_deref() == Some("group-2") || provider != NativeProvider::Codex {
+            if replay.as_deref() == Some("group-2")
+                || native_provider != Some(NativeProvider::Codex)
+            {
                 use std::io::Write as _;
                 let (line, text) = if file == "OrderService.java" {
                     (12, "return empty ? ZERO : amount;")
@@ -5637,20 +5665,40 @@ fn run_native_runtime_preview(
                         .get_or_insert_default()
                         .enabled = Some(true);
                 }
-                content.agent_servers.get_or_insert_default().insert(
-                    "Codex ACP".into(),
-                    settings::CustomAgentServerSettings::Custom {
-                        path: PathBuf::from("/nonexistent/fixture-acp"),
-                        args: Vec::new(),
-                        env: Default::default(),
-                        default_mode: None,
-                        default_config_options: Default::default(),
-                        favorite_config_option_values: Default::default(),
-                    },
-                );
+                let server = |path, args| settings::CustomAgentServerSettings::Custom {
+                    path,
+                    args,
+                    env: Default::default(),
+                    default_mode: None,
+                    default_config_options: Default::default(),
+                    favorite_config_option_values: Default::default(),
+                };
+                let servers = content.agent_servers.get_or_insert_default();
+                if let Some((path, gates)) = acp_executable {
+                    for id in agent_replay::acp::SERVERS {
+                        let args = vec!["--acp-fixture".into(), id.into(), gates.clone()];
+                        servers.insert(id.into(), server(path.clone(), args));
+                    }
+                } else {
+                    servers.insert(
+                        "Codex ACP".into(),
+                        server(PathBuf::from("/nonexistent/fixture-acp"), Vec::new()),
+                    );
+                }
             });
         });
     });
+    if native_provider.is_none() {
+        // A confirmed ACP model is persisted by reloading the settings file.
+        // Keep the same isolated commands, theme and fixed dock width on disk.
+        let file = std::fs::File::create_new(paths::settings_file())?;
+        cx.read(|cx| {
+            serde_json::to_writer(
+                file,
+                &cx.global::<settings::SettingsStore>().raw_user_settings(),
+            )
+        })?;
+    }
     let panel = cx.update_window(handle.into(), |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
@@ -5718,7 +5766,7 @@ fn run_native_runtime_preview(
         cx.dispatch_action(handle.into(), menu::SelectFirst);
         cx.dispatch_action(handle.into(), menu::Confirm);
         cx.run_until_parked();
-    } else {
+    } else if let Some(provider) = native_provider {
         cx.update_window(handle.into(), |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
                 NewThreadChoice::NativeRuntime(provider).open(
@@ -5731,10 +5779,11 @@ fn run_native_runtime_preview(
         })?;
     }
     settle(cx, &|cx| {
-        panel
-            .read(cx)
-            .active_conversation_view()
-            .is_some_and(|view| !view.read(cx).is_loading())
+        native_provider.is_none()
+            || panel
+                .read(cx)
+                .active_conversation_view()
+                .is_some_and(|view| !view.read(cx).is_loading())
     })?;
     if let Some(name) = selected_theme {
         anyhow::ensure!(
@@ -5747,7 +5796,7 @@ fn run_native_runtime_preview(
         cx.read(|cx| cx.theme().name.to_string())
     );
     if let Some(case) = replay {
-        agent_replay::run(&case, provider, output, handle, workspace, panel, cx)?;
+        agent_replay::run(&case, native_provider, output, handle, workspace, panel, cx)?;
         cleanup_sidebar_test_window(handle, cx)?;
         cx.run_until_parked();
         agent_replay::measure_resources("after-window-close")?;

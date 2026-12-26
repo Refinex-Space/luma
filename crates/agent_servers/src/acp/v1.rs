@@ -9,6 +9,7 @@ use super::{
     mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
     terminal_auth_task_id, transport, with_v2_client_ingress, work_dirs_from_session_info,
 };
+use crate::native::ide::acp::Bridge;
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
     AgentSessionListResponse, ElicitationStore,
@@ -56,6 +57,30 @@ use crate::{CURSOR_ID, GEMINI_ID};
 
 pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
+
+// A response can arrive after its caller was dropped. Check ownership on
+// the foreground queue, where another thread may already own the returned ID.
+fn close_unclaimed_session(
+    (id, connection): (acp::SessionId, ConnectionTo<Agent>),
+    _cx: &mut AsyncApp,
+    context: &ClientContext,
+) {
+    if context
+        .sessions
+        .borrow()
+        .contains_key(&acp_v2::SessionId::new(id.0.clone()))
+    {
+        return;
+    }
+    connection
+        .prepare_request(acp::CloseSessionRequest::new(id))
+        .on_receiving_result(async move |result| {
+            result.log_err();
+            Ok(())
+        })
+        .log_err();
+}
+
 async fn close_session_and_drain(
     connection: &ConnectionTo<Agent>,
     session_id: acp_v2::SessionId,
@@ -89,7 +114,7 @@ pub struct AcpConnection {
     agent_version: Option<SharedString>,
     connection: ConnectionTo<Agent>,
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
-    pending_sessions: RefCell<HashMap<acp_v2::SessionId, PendingAcpSession>>,
+    pending_sessions: Rc<RefCell<HashMap<acp_v2::SessionId, PendingAcpSession>>>,
     auth_methods: Vec<acp_v2::AuthMethod>,
     auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
@@ -124,6 +149,7 @@ impl AcpConnectionDefaults {
         }
     }
 
+    #[cfg(test)]
     fn mode(&self) -> Option<acp_v2::SessionConfigValueId> {
         self.mode.borrow().clone()
     }
@@ -132,12 +158,18 @@ impl AcpConnectionDefaults {
         self.config_options.borrow().get(config_id).cloned()
     }
 
-    fn initial_config_options(&self) -> Vec<acp::InitialSessionConfigOption> {
+    fn initial_config_options(
+        &self,
+        offered: &[acp_v2::SessionConfigOption],
+    ) -> Vec<acp::InitialSessionConfigOption> {
         let config_options = self.config_options.borrow();
         let mut entries = config_options.iter().collect::<Vec<_>>();
         entries.sort_by_key(|(config_id, _)| *config_id);
         entries
             .into_iter()
+            .filter(|(config_id, value)| {
+                super::offered_preference(offered, config_id, value).is_some()
+            })
             .map(|(config_id, value)| {
                 let value = match value {
                     AgentConfigOptionValue::ValueId(value_id) => {
@@ -200,6 +232,7 @@ struct PendingAcpSession {
 }
 
 struct SessionConfigResponse {
+    bridge: Option<Bridge>,
     modes: Option<acp::SessionModeState>,
     config_options: Option<Vec<acp::SessionConfigOption>>,
 }
@@ -245,14 +278,17 @@ impl ConfigOptions {
         value: acp_v2::SessionConfigOptionValue,
     ) -> Result<Vec<acp_v2::SessionConfigOption>> {
         let value = acp_thread::config_options::value_to_v1(value)?;
-        let response = connection
-            .send_request(acp::SetSessionConfigOptionRequest::new(
+        let (_applied, gate) = futures::channel::oneshot::channel();
+        let response = ordered_response(
+            connection,
+            acp::SetSessionConfigOptionRequest::new(
                 acp::SessionId::new(session_id.0),
                 acp::SessionConfigId::new(config_id.0),
                 value,
-            ))
-            .block_task()
-            .await?;
+            ),
+            gate,
+        )
+        .await?;
         let config_options = acp_thread::config_options::from_v1(response.config_options)?;
         *self.config_options.borrow_mut() = config_options.clone();
         self.tx.borrow_mut().send(()).ok();
@@ -419,8 +455,6 @@ pub async fn connect(
     .await?;
     Ok(Rc::new(conn) as _)
 }
-
-const MINIMUM_SUPPORTED_VERSION: ProtocolVersion = ProtocolVersion::V1;
 
 pub(super) fn connect_client_future(
     name: &'static str,
@@ -711,7 +745,7 @@ impl AcpConnection {
         let (response, status_fut, drained) =
             runtime::race_startup(initialize_response, status_fut, drained, &debug_log, cx).await?;
 
-        if response.protocol_version < MINIMUM_SUPPORTED_VERSION {
+        if response.protocol_version != ProtocolVersion::V1 {
             return Err(UnsupportedVersion.into());
         }
 
@@ -801,7 +835,7 @@ impl AcpConnection {
             telemetry_id,
             agent_version,
             sessions,
-            pending_sessions: RefCell::new(HashMap::default()),
+            pending_sessions: Rc::default(),
             agent_capabilities: response.agent_capabilities,
             client_capabilities,
             request_elicitations,
@@ -848,7 +882,7 @@ impl AcpConnection {
             agent_version: None,
             connection,
             sessions,
-            pending_sessions: RefCell::new(HashMap::default()),
+            pending_sessions: Rc::default(),
             auth_methods: vec![],
             auth_status: None,
             agent_server_store,
@@ -877,6 +911,37 @@ impl AcpConnection {
     ) -> Result<SessionDirectories> {
         let supports_additional_directories = self.supports_session_additional_directories();
         session_directories_from_work_dirs(work_dirs, supports_additional_directories)
+    }
+
+    pub(crate) fn supports_initial_config_options(&self) -> bool {
+        self.agent_capabilities
+            .session_capabilities
+            .options
+            .is_some()
+    }
+
+    pub(crate) fn ide_controls(&self, id: &acp_v2::SessionId) -> Option<crate::AcpIdeTools> {
+        Some(self.sessions.borrow().get(id)?.ide.as_ref()?.controls())
+    }
+
+    fn prepare_ide(
+        &self,
+        project: &Entity<Project>,
+        dirs: &PathList,
+        servers: &mut Vec<acp::McpServer>,
+        cx: &mut App,
+    ) -> Option<Bridge> {
+        self._child.as_ref()?;
+        let (bridge, advertisement) = Bridge::prepare(
+            project,
+            dirs,
+            self.auth_status
+                .as_ref()
+                .map(|status| status.authorization()),
+            cx,
+        )?;
+        servers.push(advertisement.v1());
+        Some(bridge)
     }
 
     fn mcp_servers_for_project(&self, project: &Entity<Project>, cx: &App) -> Vec<acp::McpServer> {
@@ -911,6 +976,7 @@ impl AcpConnection {
             session_id,
             AcpSession {
                 thread: thread.downgrade(),
+                ide: None,
                 subagent_root: None,
                 replay,
                 suppress_abort_err: false,
@@ -1015,16 +1081,6 @@ impl AcpConnection {
         self.agent_capabilities.session_capabilities.close.is_some()
     }
 
-    /// `session/options` is still a draft, so Zed only uses it with the ACP beta flag.
-    fn agent_supports_initial_config_options(&self, cx: &App) -> bool {
-        cx.has_flag::<AcpBetaFeatureFlag>()
-            && self
-                .agent_capabilities
-                .session_capabilities
-                .options
-                .is_some()
-    }
-
     /// `rpc_call` gets a receiver that resolves once its response has been applied, and
     /// holds the agent's later messages until then (see `ordered_response`). With
     /// `replays_history`, the response ends a history replay.
@@ -1055,6 +1111,23 @@ impl AcpConnection {
         {
             return Task::ready(Err(anyhow!(
                 "Subagent sessions are loaded with their parent"
+            )));
+        }
+        if self
+            .sessions
+            .borrow()
+            .get(&session_id)
+            .and_then(|session| session.thread.upgrade())
+            .is_some_and(|thread| {
+                let current = thread.read(cx);
+                current.project() != &project
+                    || current
+                        .work_dirs()
+                        .is_none_or(|dirs| !dirs.ordered_paths().eq(work_dirs.ordered_paths()))
+            })
+        {
+            return Task::ready(Err(anyhow!(
+                "Session is already open with a different project or working directory"
             )));
         }
         let pending = self
@@ -1175,9 +1248,10 @@ impl AcpConnection {
                     let Some(connection_state) = this.upgrade() else {
                         return Ok(());
                     };
-                    let (modes, config_options) = match response
-                        .and_then(|response| config_state(response.modes, response.config_options))
-                    {
+                    let (modes, config_options, bridge) = match response.and_then(|response| {
+                        config_state(response.modes, response.config_options)
+                            .map(|(modes, options)| (modes, options, response.bridge))
+                    }) {
                         Ok(state) => state,
                         Err(error) => {
                             connection_state.remove_session(&session_id, thread.entity_id(), cx);
@@ -1200,6 +1274,12 @@ impl AcpConnection {
                                     "session was closed or replaced before load completed"
                                 )));
                             };
+                            if let Some(mut bridge) = bridge
+                                && let Some(thread) = thread.upgrade()
+                            {
+                                cx.update(|cx| bridge.bind(&thread, cx));
+                                session.ide = Some(bridge);
+                            }
                             session.session_modes = modes;
                             session.config_options = config_options;
                         }
@@ -1250,14 +1330,13 @@ impl AcpConnection {
         config_options: &ConfigOptions,
         cx: &mut AsyncApp,
     ) -> Task<()> {
-        let id = self.id.clone();
         let defaults = self.defaults.clone();
         let session_id = session_id.clone();
         let config_options = config_options.clone();
         let connection = self.connection.clone();
         cx.spawn(async move |_| {
             let mut attempted_defaults = Vec::new();
-            loop {
+            while attempted_defaults.len() < 32 {
                 let current_options = config_options.config_options.borrow().clone();
                 let next_default = current_options.iter().find_map(|option| {
                     // Retry deferred or reset defaults after dependent changes, but
@@ -1268,6 +1347,8 @@ impl AcpConnection {
                         return None;
                     }
                     let value = defaults.config_option(option.config_id.0.as_ref())?;
+                    let offered =
+                        super::offered_preference(&current_options, &option.config_id.0, &value)?;
                     let already_set = match &option.kind {
                         acp_v2::SessionConfigKind::Select(select) => {
                             value.as_value_id() == Some(select.current_value.0.as_ref())
@@ -1280,55 +1361,14 @@ impl AcpConnection {
                     if already_set {
                         return None;
                     }
-                    Some((option.clone(), value))
+                    Some((option.config_id.clone(), offered))
                 });
-                let Some((config_option, default_value)) = next_default else {
+                let Some((id, value)) = next_default else {
                     break;
                 };
-                attempted_defaults.push((config_option.config_id.clone(), current_options));
-
-                let value_to_apply = match &config_option.kind {
-                    acp_v2::SessionConfigKind::Select(select) => default_value
-                        .as_value_id()
-                        .and_then(|value_id| match &select.options {
-                            acp_v2::SessionConfigSelectOptions::Ungrouped(options) => options
-                                .iter()
-                                .any(|opt| &*opt.value.0 == value_id)
-                                .then(|| {
-                                    acp_v2::SessionConfigOptionValue::id(value_id.to_string())
-                                }),
-                            acp_v2::SessionConfigSelectOptions::Grouped(groups) => groups
-                                .iter()
-                                .any(|group| {
-                                    group.options.iter().any(|opt| &*opt.value.0 == value_id)
-                                })
-                                .then(|| {
-                                    acp_v2::SessionConfigOptionValue::id(value_id.to_string())
-                                }),
-                            _ => None,
-                        }),
-                    acp_v2::SessionConfigKind::Boolean(_) => default_value
-                        .as_bool()
-                        .map(acp_v2::SessionConfigOptionValue::boolean),
-                    _ => None,
-                };
-
-                let Some(value_to_apply) = value_to_apply else {
-                    log::warn!(
-                        "`{}` is not a valid value for config option `{}` in {}",
-                        default_value,
-                        config_option.config_id.0,
-                        id
-                    );
-                    continue;
-                };
+                attempted_defaults.push((id.clone(), current_options));
                 config_options
-                    .set_config_option(
-                        &connection,
-                        session_id.clone(),
-                        config_option.config_id,
-                        value_to_apply,
-                    )
+                    .set_config_option(&connection, session_id.clone(), id, value)
                     .await
                     .log_err();
             }
@@ -1478,56 +1518,68 @@ impl AgentConnection for AcpConnection {
             Ok(directories) => directories,
             Err(error) => return Task::ready(Err(error)),
         };
-        let name = self.id.0.clone();
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
-        let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
+        let mut mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let sends_initial_config_options = self.supports_initial_config_options();
 
         cx.spawn(async move |cx| {
             let (response_sender, response_received) = futures::channel::oneshot::channel();
             let (registered, registration_finished) = futures::channel::oneshot::channel();
-            let mut request = directories.into_new_session_request(mcp_servers);
+            let mut request = directories.into_new_session_request(Vec::new());
             if sends_initial_config_options {
-                // The default-application pass below still runs, so defaults the agent ignored
-                // here (for example, ones that depend on another option) get another chance.
-                request = request.config_options(self.defaults.initial_config_options());
+                let probe = acp::SessionOptionsRequest::new(request.cwd.clone())
+                    .additional_directories(request.additional_directories.clone());
+                let timeout = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(5));
+                let response = smol::future::or(
+                    async {
+                        self.connection
+                            .send_request(probe)
+                            .block_task()
+                            .await
+                            .map_err(map_acp_error)
+                    },
+                    async {
+                        timeout.await;
+                        anyhow::bail!("ACP session options timed out")
+                    },
+                )
+                .await?;
+                let offered = acp_thread::config_options::from_v1(
+                    response.config_options.unwrap_or_default(),
+                )?;
+                request = request.config_options(self.defaults.initial_config_options(&offered));
             }
+            let mut bridge =
+                cx.update(|cx| self.prepare_ide(&project, &work_dirs, &mut mcp_servers, cx));
+            request.mcp_servers = mcp_servers;
             let request = self.connection.prepare_request(request);
             let cancellation = request.cancellation_handle();
             request
                 .on_receiving_result({
                     let connection = self.connection.clone();
-                    let supports_close = self
-                        .agent_capabilities
-                        .session_capabilities
-                        .close
-                        .is_some();
-                    async move |result: Result<acp::NewSessionResponse, agent_client_protocol::Error>| {
+                    let dispatch_tx = self.dispatch_tx.clone();
+                    let supports_close =
+                        self.agent_capabilities.session_capabilities.close.is_some();
+                    async move |result: Result<
+                        acp::NewSessionResponse,
+                        agent_client_protocol::Error,
+                    >| {
                         let session_id = result
                             .as_ref()
                             .ok()
                             .map(|response| response.session_id.clone());
                         let registered = response_sender.send(result).is_ok()
                             && registration_finished.await.is_ok();
-                        if !registered && supports_close {
-                            if let Some(session_id) = session_id {
-                                connection
-                                    .prepare_request(acp::CloseSessionRequest::new(session_id))
-                                    .on_receiving_result(
-                                        async move |result: Result<
-                                            acp::CloseSessionResponse,
-                                            agent_client_protocol::Error,
-                                        >| {
-                                            if let Err(error) = result {
-                                                log::warn!(
-                                                    "ACP abandoned-session close failed with code {}",
-                                                    error.code
-                                                );
-                                            }
-                                            Ok(())
-                                        },
-                                    )
-                                    .log_err();
-                            }
+                        if !registered
+                            && supports_close
+                            && let Some(session_id) = session_id
+                        {
+                            enqueue_notification(
+                                &dispatch_tx,
+                                (session_id, connection.clone()),
+                                close_unclaimed_session,
+                            );
                         }
                         Ok(())
                     }
@@ -1545,61 +1597,15 @@ impl AgentConnection for AcpConnection {
 
             let (modes, config_options) = config_state(response.modes, response.config_options)?;
 
-            let default_mode = self.defaults.mode();
-            if let Some(default_mode) = default_mode {
-                let default_mode = acp::SessionModeId::new(default_mode.0);
-                if let Some(modes) = modes.as_ref() {
-                    let mut modes_ref = modes.borrow_mut();
-                    let has_mode = modes_ref
-                        .available_modes
-                        .iter()
-                        .any(|mode| mode.id == default_mode);
-
-                    if has_mode {
-                        let initial_mode_id = modes_ref.current_mode_id.clone();
-
-                        cx.spawn({
-                            let default_mode = default_mode.clone();
-                            let session_id = response.session_id.clone();
-                            let modes = modes.clone();
-                            let conn = self.connection.clone();
-                            async move |_| {
-                                let result = conn
-                                    .send_request(acp::SetSessionModeRequest::new(
-                                        session_id,
-                                        default_mode,
-                                    ))
-                                    .block_task()
-                                .await
-                                .log_err();
-
-                                if result.is_none() {
-                                    modes.borrow_mut().current_mode_id = initial_mode_id;
-                                }
-                            }
-                        })
-                        .detach();
-
-                        modes_ref.current_mode_id = default_mode;
-                    } else {
-                        let available_modes = modes_ref
-                            .available_modes
-                            .iter()
-                            .map(|mode| format!("- `{}`: {}", mode.id, mode.name))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-
-                        log::warn!(
-                            "`{default_mode}` is not valid {name} mode. Available options:\n{available_modes}",
-                        );
-                    }
-                }
-            }
-
             let session_id = acp_v2::SessionId::new(response.session_id.0);
-            let default_config_task = config_options.as_ref().map(|options| {
-                self.apply_default_config_options(&session_id, options, cx)
-            });
+            anyhow::ensure!(
+                !self.sessions.borrow().contains_key(&session_id)
+                    && !self.pending_sessions.borrow().contains_key(&session_id),
+                "Agent returned an already open session ID"
+            );
+            let default_config_task = config_options
+                .as_ref()
+                .map(|options| self.apply_default_config_options(&session_id, options, cx));
 
             let action_log = cx.new(|_| ActionLog::new(project.clone()));
             let thread: Entity<AcpThread> = cx.new(|cx| {
@@ -1619,19 +1625,25 @@ impl AgentConnection for AcpConnection {
 
             cx.update(|cx| {
                 self.register_session(
-                    session_id,
+                    session_id.clone(),
                     &thread,
                     None,
                     modes,
                     config_options,
                     default_config_task,
                     cx,
-                )
+                );
+                if let Some(mut bridge) = bridge.take() {
+                    bridge.bind(&thread, cx);
+                    if let Some(session) = self.sessions.borrow_mut().get_mut(&session_id) {
+                        session.ide = Some(bridge);
+                    }
+                }
             });
 
-            registered
-                .send(())
-                .map_err(|_| anyhow!("ACP new-session ordering callback ended before registration"))?;
+            registered.send(()).map_err(|_| {
+                anyhow!("ACP new-session ordering callback ended before registration")
+            })?;
             Ok(thread)
         })
     }
@@ -1663,6 +1675,14 @@ impl AgentConnection for AcpConnection {
         else {
             return Task::ready(Err(anyhow!("No open root session")));
         };
+        if let Some(bridge) = self
+            .sessions
+            .borrow()
+            .get(session_id)
+            .and_then(|session| session.ide.as_ref())
+        {
+            bridge.close();
+        }
         let task = cx
             .spawn({
                 let owner = Rc::downgrade(&self);
@@ -1739,7 +1759,8 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let mut mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let bridge = self.prepare_ide(&project, &work_dirs, &mut mcp_servers, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -1755,6 +1776,7 @@ impl AgentConnection for AcpConnection {
                     )
                     .await?;
                     Ok(SessionConfigResponse {
+                        bridge,
                         modes: response.modes,
                         config_options: response.config_options,
                     })
@@ -1783,7 +1805,8 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let mut mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let bridge = self.prepare_ide(&project, &work_dirs, &mut mcp_servers, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -1799,6 +1822,7 @@ impl AgentConnection for AcpConnection {
                     )
                     .await?;
                     Ok(SessionConfigResponse {
+                        bridge,
                         modes: response.modes,
                         config_options: response.config_options,
                     })
@@ -1824,11 +1848,15 @@ impl AgentConnection for AcpConnection {
             Ok(directories) => directories,
             Err(error) => return Task::ready(Err(error)),
         };
-        let request =
-            acp::ForkSessionRequest::new(acp::SessionId::new(session_id.0), directories.cwd)
-                .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
-                .additional_directories(directories.additional_directories)
-                .mcp_servers(self.mcp_servers_for_project(&project, cx));
+        let request = acp::ForkSessionRequest::new(
+            acp::SessionId::new(session_id.0.clone()),
+            directories.cwd,
+        )
+        .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
+        .additional_directories(directories.additional_directories)
+        .mcp_servers(self.mcp_servers_for_project(&project, cx));
+        let sessions = self.sessions.clone();
+        let pending = self.pending_sessions.clone();
         let connection = self.connection.clone();
         cx.foreground_executor().spawn(async move {
             let response = connection
@@ -1836,7 +1864,15 @@ impl AgentConnection for AcpConnection {
                 .block_task()
                 .await
                 .map_err(map_acp_error)?;
-            Ok(acp_v2::SessionId::new(response.session_id.0))
+            let target = acp_v2::SessionId::new(response.session_id.0);
+            anyhow::ensure!(
+                !target.0.is_empty()
+                    && target != session_id
+                    && !sessions.borrow().contains_key(&target)
+                    && !pending.borrow().contains_key(&target),
+                "Agent returned an existing or invalid fork ID"
+            );
+            Ok(target)
         })
     }
 
@@ -1891,7 +1927,7 @@ impl AgentConnection for AcpConnection {
             .iter()
             .find(|method| method.method_id() == method_id)?;
 
-        match method {
+        let task = match method {
             acp_v2::AuthMethod::Terminal(terminal) => Some(first_class_terminal_auth_task(
                 self.id.clone(),
                 self.agent_server_store.clone(),
@@ -1901,7 +1937,12 @@ impl AgentConnection for AcpConnection {
             acp_v2::AuthMethod::Agent(_) => meta_terminal_auth_task(&self.id, method_id, method)
                 .map(|task| Task::ready(Ok(task))),
             _ => None,
+        }?;
+        if let Some(auth) = &self.auth_status {
+            auth.retire_authorization();
         }
+        super::retire_ide_sessions(&self.sessions);
+        Some(task)
     }
 
     fn authenticate(&self, method_id: acp_v2::AuthMethodId, cx: &mut App) -> Task<Result<()>> {
@@ -1913,6 +1954,10 @@ impl AgentConnection for AcpConnection {
             )));
         }
 
+        if let Some(auth) = &self.auth_status {
+            auth.retire_authorization();
+        }
+        super::retire_ide_sessions(&self.sessions);
         let conn = self.connection.clone();
         cx.foreground_executor().spawn(async move {
             conn.send_request(acp::AuthenticateRequest::new(acp::AuthMethodId::new(
@@ -1933,6 +1978,10 @@ impl AgentConnection for AcpConnection {
             return Task::ready(Err(anyhow!("Logout is not supported by this agent.")));
         }
 
+        if let Some(auth) = &self.auth_status {
+            auth.retire_authorization();
+        }
+        super::retire_ide_sessions(&self.sessions);
         let conn = self.connection.clone();
         cx.foreground_executor().spawn(async move {
             conn.send_request(acp::LogoutRequest::new())
@@ -1958,18 +2007,29 @@ impl AgentConnection for AcpConnection {
         };
         let conn = self.connection.clone();
         let sessions = self.sessions.clone();
-        if let Some(session) = sessions.borrow_mut().get_mut(&session_id) {
+        let owner = if let Some(session) = sessions.borrow_mut().get_mut(&session_id) {
             if session.subagent_root.is_some() {
                 return Task::ready(Err(anyhow!("Cannot prompt a subagent session")));
             }
             session.suppress_abort_err = false;
-        }
+            if let Some(bridge) = &session.ide {
+                bridge.start_prompt();
+            }
+            Some(session.thread.entity_id())
+        } else {
+            None
+        };
         cx.foreground_executor().spawn(async move {
             let result = conn.send_request(params).block_task().await;
 
             let mut suppress_abort_err = false;
 
-            if let Some(session) = sessions.borrow_mut().get_mut(&session_id) {
+            if let Some(session) = sessions.borrow_mut().get_mut(&session_id)
+                && Some(session.thread.entity_id()) == owner
+            {
+                if let Some(bridge) = &session.ide {
+                    bridge.cancel();
+                }
                 suppress_abort_err = session.suppress_abort_err;
                 session.suppress_abort_err = false;
             }
@@ -2025,6 +2085,14 @@ impl AgentConnection for AcpConnection {
                 );
             }
         }
+        if let Some(bridge) = self
+            .sessions
+            .borrow()
+            .get(session_id)
+            .and_then(|session| session.ide.as_ref())
+        {
+            bridge.cancel();
+        }
         let params = acp::CancelNotification::new(acp::SessionId::new(session_id.0.clone()));
         self.connection
             .send_notification(params)
@@ -2052,6 +2120,10 @@ impl AgentConnection for AcpConnection {
 
         if let Some(modes) = session.session_modes.as_ref() {
             Some(Rc::new(AcpSessionModes {
+                owner: Some(SessionOwner {
+                    sessions: Rc::downgrade(&self.sessions),
+                    thread: session.thread.clone(),
+                }),
                 connection: self.connection.clone(),
                 session_id: session_id.clone(),
                 state: modes.clone(),
@@ -2084,6 +2156,10 @@ impl AgentConnection for AcpConnection {
         }
 
         Some(Rc::new(AcpSessionConfigOptions {
+            owner: Some(SessionOwner {
+                sessions: Rc::downgrade(&self.sessions),
+                thread: session.thread.clone(),
+            }),
             session_id: session_id.clone(),
             connection: self.connection.clone(),
             config_options: config_opts.clone(),
@@ -6210,9 +6286,15 @@ mod tests {
             .expect("test harness should have the only connection handle")
             .auth_methods = methods;
 
+        let auth = ConnectionAuthStatus::new();
+        let old_access = auth.authorization();
+        Rc::get_mut(&mut harness.connection)
+            .expect("test connection")
+            .auth_status = Some(auth);
         let terminal_task = cx
             .update(|cx| harness.connection.terminal_auth_task(&method_id, cx))
             .expect("first-class terminal auth should be routed");
+        assert!(old_access.is_closed());
         let terminal_task = terminal_task
             .await
             .expect("first-class routing should resolve the test agent's external command");
@@ -6836,6 +6918,7 @@ mod tests {
         ))
         .detach();
         let modes = AcpSessionModes {
+            owner: None,
             session_id: acp_v2::SessionId::new("mode-session"),
             connection: receiver.await.expect("client connected"),
             state: Rc::new(RefCell::new(acp::SessionModeState::new(
@@ -6848,11 +6931,11 @@ mod tests {
         };
         let selected = acp_v2::SessionConfigValueId::new("opaque/手動");
         let change = cx.update(|cx| modes.set_mode(selected.clone(), cx));
-        assert_eq!(modes.current_mode(), selected);
+        assert_eq!(modes.current_mode().0.as_ref(), "auto");
         change.await.expect("mode changed");
         let rejected = acp_v2::SessionConfigValueId::new("reject");
         let change = cx.update(|cx| modes.set_mode(rejected.clone(), cx));
-        assert_eq!(modes.current_mode(), rejected);
+        assert_eq!(modes.current_mode(), selected);
         change.await.expect_err("peer rejected mode change");
         assert_eq!(modes.current_mode(), selected);
         let requests = requests.lock().expect("mode requests");
@@ -6878,10 +6961,25 @@ mod tests {
                     AgentConfigOptionValue::ValueId("large".to_string()),
                 ),
                 ("fast".to_string(), AgentConfigOptionValue::Boolean(true)),
+                ("full".to_string(), AgentConfigOptionValue::Boolean(true)),
             ]),
         );
         assert_eq!(
-            serde_json::to_value(defaults.initial_config_options()).expect("serialize"),
+            serde_json::to_value(
+                defaults.initial_config_options(&[
+                    acp_v2::SessionConfigOption::select(
+                        "model",
+                        "Model",
+                        "large",
+                        vec![acp_v2::SessionConfigSelectOption::new("large", "Large")]
+                    )
+                    .category(acp_v2::SessionConfigOptionCategory::Model),
+                    acp_v2::SessionConfigOption::boolean("fast", "Fast", false)
+                        .category(acp_v2::SessionConfigOptionCategory::Speed),
+                    acp_v2::SessionConfigOption::boolean("full", "Permissions", false),
+                ])
+            )
+            .expect("serialize"),
             serde_json::json!([
                 {"configId": "fast", "type": "boolean", "value": true},
                 {"configId": "model", "value": "large"},
@@ -6983,6 +7081,7 @@ mod tests {
                         |_, _, _, _| {
                             async move {
                                 Ok(SessionConfigResponse {
+                                    bridge: None,
                                     modes: None,
                                     config_options: Some(returned),
                                 })
@@ -7014,7 +7113,8 @@ mod tests {
         let (connection, set_config_requests) = connect_config_defaults_test_agent_with_handler(
             |_| {
                 Ok(acp::SetSessionConfigOptionResponse::new(vec![
-                    acp::SessionConfigOption::boolean("web_search", "Web Search", true),
+                    acp::SessionConfigOption::boolean("speed", "Speed", true)
+                        .category(acp::SessionConfigOptionCategory::Speed),
                 ]))
             },
             cx,
@@ -7022,13 +7122,11 @@ mod tests {
         .await;
         connection.defaults.set(
             None,
-            HashMap::from_iter([(
-                "web_search".to_string(),
-                AgentConfigOptionValue::Boolean(true),
-            )]),
+            HashMap::from_iter([("speed".to_string(), AgentConfigOptionValue::Boolean(true))]),
         );
         let config_options = ConfigOptions::new(Rc::new(RefCell::new(vec![
-            acp_v2::SessionConfigOption::boolean("web_search", "Web Search", false),
+            acp_v2::SessionConfigOption::boolean("speed", "Speed", false)
+                .category(acp_v2::SessionConfigOptionCategory::Speed),
         ])));
 
         let mut async_cx = cx.to_async();
@@ -7046,7 +7144,7 @@ mod tests {
         assert_eq!(
             requests.as_slice(),
             &[serde_json::json!({
-                "sessionId": "session-config-defaults", "configId": "web_search",
+                "sessionId": "session-config-defaults", "configId": "speed",
                 "type": "boolean", "value": true
             })]
         );
@@ -7216,16 +7314,12 @@ mod tests {
         .await;
         connection.defaults.set(
             None,
-            HashMap::from_iter([(
-                "web_search".to_string(),
-                AgentConfigOptionValue::Boolean(true),
-            )]),
+            HashMap::from_iter([("speed".to_string(), AgentConfigOptionValue::Boolean(true))]),
         );
-        let original_options = vec![acp_v2::SessionConfigOption::boolean(
-            "web_search",
-            "Web Search",
-            false,
-        )];
+        let original_options = vec![
+            acp_v2::SessionConfigOption::boolean("speed", "Speed", false)
+                .category(acp_v2::SessionConfigOptionCategory::Speed),
+        ];
         let config_options = ConfigOptions::new(Rc::new(RefCell::new(original_options.clone())));
         let mut receiver = config_options.rx.clone();
         let _default_config_task = connection.apply_default_config_options(
@@ -7249,12 +7343,14 @@ mod tests {
                         "first",
                         "First",
                         request.config_id.0.as_ref() == "first",
-                    ),
+                    )
+                    .category(acp::SessionConfigOptionCategory::Speed),
                     acp::SessionConfigOption::boolean(
                         "second",
                         "Second",
                         request.config_id.0.as_ref() == "second",
-                    ),
+                    )
+                    .category(acp::SessionConfigOptionCategory::Speed),
                 ]))
             },
             cx,
@@ -7268,8 +7364,10 @@ mod tests {
             ]),
         );
         let config_options = ConfigOptions::new(Rc::new(RefCell::new(vec![
-            acp_v2::SessionConfigOption::boolean("first", "First", false),
-            acp_v2::SessionConfigOption::boolean("second", "Second", false),
+            acp_v2::SessionConfigOption::boolean("first", "First", false)
+                .category(acp_v2::SessionConfigOptionCategory::Speed),
+            acp_v2::SessionConfigOption::boolean("second", "Second", false)
+                .category(acp_v2::SessionConfigOptionCategory::Speed),
         ])));
         let _default_config_task = connection.apply_default_config_options(
             &acp_v2::SessionId::new("session"),
@@ -7334,6 +7432,7 @@ mod tests {
                     move |_, _, _, _| {
                         async move {
                             Ok(SessionConfigResponse {
+                                bridge: None,
                                 modes: None,
                                 config_options: Some(initial_options),
                             })
@@ -7383,6 +7482,7 @@ mod tests {
                     move |_, _, _, _| {
                         async move {
                             Ok(SessionConfigResponse {
+                                bridge: None,
                                 modes: None,
                                 config_options: Some(replacement_options),
                             })
@@ -7420,6 +7520,7 @@ mod tests {
             acp_v2::SessionConfigOption::boolean("config", "Config", false),
         ])));
         let options = AcpSessionConfigOptions {
+            owner: None,
             session_id: acp_v2::SessionId::new("session"),
             connection: connection.connection.clone(),
             config_options: config,
@@ -7708,6 +7809,88 @@ mod tests {
             }
             error => panic!("expected exited load error, got: {error:?}"),
         };
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn v1_options_probe_filters_unsafe_defaults_before_creation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            crate::acp::set_acp_beta(false, cx);
+        });
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("project");
+        let project = Project::example([directory.path()], &mut cx.to_async()).await;
+        let store = project.read_with(cx, |project, _| project.agent_server_store().downgrade());
+        let script = r#"
+read_rpc() {
+    IFS= read -r request || exit 2
+    request_id=$(printf '%s' "$request" | sed -n 's/.*"id":\("[^"]*"\).*/\1/p')
+    test -n "$request_id" || exit 3
+    case "$request" in *"\"method\":\"$1\""*) ;; *) exit 4;; esac
+}
+reply() {
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$request_id" "$1"
+}
+read_rpc initialize
+reply '{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"options":{}}}}'
+read_rpc session/options
+reply '{"configOptions":[{"id":"fast","name":"Speed","type":"boolean","category":"speed","currentValue":false},{"id":"full","name":"Full access","type":"boolean","currentValue":false}]}'
+read_rpc session/new
+case "$request" in *'"configId":"full"'*) exit 5;; esac
+case "$request" in *'"configId":"fast"'*'"value":true'*) ;; *) exit 6;; esac
+reply '{"sessionId":"scoped","configOptions":[{"id":"fast","name":"Speed","type":"boolean","category":"speed","currentValue":true},{"id":"full","name":"Full access","type":"boolean","currentValue":false}]}'
+exec cat >/dev/null
+"#;
+        let connection = AcpConnection::stdio(
+            AgentId::new("options"),
+            project.clone(),
+            ResolvedAgentServerCommand::without_installation_lease(AgentServerCommand {
+                path: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                env: None,
+            }),
+            store,
+            None,
+            HashMap::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("initialize");
+        // The settings observer replaces launch defaults with the test store.
+        connection.defaults.set(
+            None,
+            HashMap::from_iter([
+                ("fast".into(), AgentConfigOptionValue::Boolean(true)),
+                ("full".into(), AgentConfigOptionValue::Boolean(true)),
+            ]),
+        );
+        let connection = Rc::new(connection);
+        let thread = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project, PathList::new(&[directory.path()]), cx)
+            })
+            .await
+            .expect("scoped defaults");
+        cx.run_until_parked();
+        let options = thread
+            .read_with(cx, |thread, cx| {
+                connection.session_config_options(thread.session_id(), cx)
+            })
+            .expect("options")
+            .config_options();
+        assert!(
+            matches!(options.first().map(|option|&option.kind),Some(acp_v2::SessionConfigKind::Boolean(speed)) if speed.current_value)
+        );
+        assert!(
+            matches!(options.last().map(|option|&option.kind),Some(acp_v2::SessionConfigKind::Boolean(permission)) if !permission.current_value)
+        );
+        assert!(!connection.debug_log.subscribe().0.iter().any(|entry| matches!(&entry.message,super::super::AcpDebugMessageContent::Request {method,..} if method.as_ref()=="session/set_config_option")));
     }
 
     #[cfg(unix)]
@@ -8967,6 +9150,7 @@ exit 7
             parent_session_id.clone(),
             AcpSession {
                 thread: parent.downgrade(),
+                ide: None,
                 subagent_root: None,
                 replay: None,
                 suppress_abort_err: false,
@@ -9297,6 +9481,82 @@ exit 7
                 .contains("First update immediately after creation"),
             "the first update must not be dropped before session registration"
         );
+    }
+
+    #[gpui::test]
+    async fn duplicate_session_ids_never_take_over_or_close_the_live_thread(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        for abandon in [true, false] {
+            let (received, request_received) = async_channel::bounded(1);
+            let (respond, replies) = async_channel::bounded(1);
+            let (connection, project, _, closed, _, _, _agent) =
+                connect_fake_agent_with_new_session_behavior(
+                    None,
+                    None,
+                    Some(NewSessionTestBehavior {
+                        received,
+                        respond: replies,
+                        updates: Vec::new(),
+                    }),
+                    None,
+                    cx,
+                )
+                .await;
+            let id = acp_v2::SessionId::new("same");
+            let dirs = PathList::new(&[std::path::Path::new("/a")]);
+            let original = cx
+                .update(|cx| {
+                    connection.clone().load_session(
+                        id.clone(),
+                        project.clone(),
+                        dirs.clone(),
+                        None,
+                        cx,
+                    )
+                })
+                .await
+                .expect("load original");
+            {
+                let mut creation = Some(cx.update(|cx| {
+                    connection
+                        .clone()
+                        .new_session(project.clone(), dirs.clone(), cx)
+                }));
+                request_received.recv().await.expect("new request");
+                if abandon {
+                    drop(creation.take());
+                    cx.run_until_parked();
+                }
+                respond
+                    .try_send(Ok(acp::NewSessionResponse::new(acp::SessionId::new(
+                        "same",
+                    ))))
+                    .expect("response");
+                if let Some(creation) = creation {
+                    assert!(creation.await.is_err());
+                }
+                cx.run_until_parked();
+                assert_eq!(closed.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    connection
+                        .sessions
+                        .borrow()
+                        .get(&id)
+                        .expect("original session")
+                        .thread,
+                    original.downgrade()
+                );
+            }
+            let other = PathList::new(&[std::path::Path::new("/other")]);
+            assert!(
+                cx.update(|cx| connection
+                    .clone()
+                    .load_session(id, project, other, None, cx))
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[gpui::test]
@@ -10168,6 +10428,7 @@ exit 7
                                     handle_session_notification,
                                 );
                                 Ok(SessionConfigResponse {
+                                    bridge: None,
                                     modes: None,
                                     config_options: Some(vec![acp::SessionConfigOption::boolean(
                                         "web_search",
@@ -10742,7 +11003,36 @@ fn config_state(
     Ok((modes, None))
 }
 
+#[derive(Clone)]
+struct SessionOwner {
+    sessions: std::rc::Weak<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+    thread: WeakEntity<AcpThread>,
+}
+
+impl SessionOwner {
+    fn check(&self, id: &acp_v2::SessionId, cx: &App) -> Result<()> {
+        let thread = self.thread.upgrade().context("Session closed")?;
+        let sessions = self.sessions.upgrade().context("Connection closed")?;
+        anyhow::ensure!(
+            sessions
+                .borrow()
+                .get(id)
+                .is_some_and(|session| session.thread == self.thread
+                    && session.subagent_root.is_none()
+                    && !session.is_replaying(id)),
+            "Session changed"
+        );
+        anyhow::ensure!(
+            thread.read(cx).status() == acp_thread::ThreadStatus::Idle
+                && !thread.read(cx).is_observation_closed(),
+            "Session is not idle"
+        );
+        Ok(())
+    }
+}
+
 struct AcpSessionModes {
+    owner: Option<SessionOwner>,
     session_id: acp_v2::SessionId,
     connection: ConnectionTo<Agent>,
     state: Rc<RefCell<acp::SessionModeState>>,
@@ -10775,31 +11065,43 @@ impl acp_thread::AgentSessionModes for AcpSessionModes {
         let mode_id = acp::SessionModeId::new(mode_id.0);
         let connection = self.connection.clone();
         let session_id = acp::SessionId::new(self.session_id.0.clone());
-        let old_mode_id;
-        {
-            let mut state = self.state.borrow_mut();
-            old_mode_id = state.current_mode_id.clone();
-            state.current_mode_id = mode_id.clone();
-        };
         let state = self.state.clone();
-        cx.foreground_executor().spawn(async move {
-            let result = connection
-                .send_request(acp::SetSessionModeRequest::new(session_id, mode_id))
-                .block_task()
-                .await;
-
-            if result.is_err() {
-                state.borrow_mut().current_mode_id = old_mode_id;
+        let previous = state.borrow().current_mode_id.clone();
+        let owner = self.owner.clone();
+        let id = self.session_id.clone();
+        cx.spawn(async move |cx| {
+            if let Some(owner) = &owner {
+                cx.update(|cx| owner.check(&id, cx))?;
+                anyhow::ensure!(
+                    state
+                        .borrow()
+                        .available_modes
+                        .iter()
+                        .any(|item| item.id == mode_id),
+                    "Mode is no longer offered"
+                );
             }
-
-            result?;
-
+            let (_applied, gate) = futures::channel::oneshot::channel();
+            ordered_response(
+                &connection,
+                acp::SetSessionModeRequest::new(session_id, mode_id.clone()),
+                gate,
+            )
+            .await?;
+            if let Some(owner) = &owner {
+                cx.update(|cx| owner.check(&id, cx))?;
+            }
+            let mut current = state.borrow_mut();
+            if current.current_mode_id == previous {
+                current.current_mode_id = mode_id;
+            }
             Ok(())
         })
     }
 }
 
 struct AcpSessionConfigOptions {
+    owner: Option<SessionOwner>,
     session_id: acp_v2::SessionId,
     connection: ConnectionTo<Agent>,
     config_options: ConfigOptions,
@@ -10820,10 +11122,36 @@ impl acp_thread::AgentSessionConfigOptions for AcpSessionConfigOptions {
         let session_id = self.session_id.clone();
         let config_options = self.config_options.clone();
 
-        cx.foreground_executor().spawn(async move {
-            config_options
-                .set_config_option(&connection, session_id, config_id, value)
-                .await
+        let owner = self.owner.clone();
+        let offered = config_options
+            .config_options
+            .borrow()
+            .iter()
+            .find(|option| option.config_id == config_id)
+            .cloned();
+        cx.spawn(async move |cx| {
+            if let Some(owner) = &owner {
+                cx.update(|cx| owner.check(&session_id, cx))?;
+                let options = config_options.config_options.borrow();
+                let mut matching = options
+                    .iter()
+                    .filter(|option| option.config_id == config_id);
+                anyhow::ensure!(
+                    matching
+                        .next()
+                        .is_some_and(|option| Some(option) == offered.as_ref()
+                            && super::v2::config_option_supports_value(option, &value))
+                        && matching.next().is_none(),
+                    "Config option or value is no longer offered"
+                );
+            }
+            let response = config_options
+                .set_config_option(&connection, session_id.clone(), config_id, value)
+                .await?;
+            if let Some(owner) = &owner {
+                cx.update(|cx| owner.check(&session_id, cx))?;
+            }
+            Ok(response)
         })
     }
 

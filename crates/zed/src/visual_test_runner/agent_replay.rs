@@ -1,5 +1,7 @@
-//! Drive isolated native protocol fixtures. Token usage is an ordered
+//! Drive isolated runtime protocol fixtures. Token usage is an ordered
 //! fence so a slow GPU cannot race ahead of the requested protocol snapshot.
+#[path = "agent_replay/acp.rs"]
+pub(super) mod acp;
 #[path = "agent_replay/opencode.rs"]
 mod opencode;
 #[path = "agent_replay/sdk.rs"]
@@ -396,6 +398,17 @@ fn wait(cx: &mut VisualTestAppContext, ready: impl Fn(&App) -> bool) -> Result<(
     }
 }
 
+fn selected_line(workspace: &Workspace, cx: &App) -> Option<u32> {
+    use language::ToPointUtf16 as _;
+    let editor = workspace.active_item_as::<editor::Editor>(cx)?;
+    let editor = editor.read(cx);
+    let (buffer, anchor) = editor
+        .buffer()
+        .read(cx)
+        .text_anchor_for_position(editor.selections.newest_anchor().start, cx)?;
+    Some(anchor.to_point_utf16(buffer.read(cx)).row + 1)
+}
+
 struct Recording<'a> {
     handle: WindowHandle<MultiWorkspace>,
     panel: Entity<AgentPanel>,
@@ -455,7 +468,16 @@ impl Recording<'_> {
         cx.run_until_parked();
         let work = start.elapsed().as_micros();
         let state = cx.read(|cx| {
-            let view = self.panel.read(cx).active_thread_view(cx)?;
+            let panel = self.panel.read(cx);
+            let Some(view) = panel.active_thread_view(cx) else {
+                if self.output.ends_with("acp-420") && panel.active_thread_is_draft(cx) {
+                    let agent = panel.active_conversation_view()?.read(cx).agent_key();
+                    return Some(json!({"agent":agent.id().to_string(),
+                        "localDraft":panel.editor_text(panel.active_thread_id(cx)?, cx).is_some(),
+                        "connected":panel.connection_store().read(cx).entry(agent).is_some()}));
+                }
+                return None;
+            };
             let view = view.read(cx);
             let list = &view.list_state;
             let top = list.logical_scroll_top();
@@ -486,12 +508,20 @@ impl Recording<'_> {
                     Some(json!([index, tool.id.0, format!("{:?}", tool.kind()), top]))
                 })
                 .collect::<Vec<_>>();
-            Some(json!({
+            let mut state = json!({
                 "entries": thread.entries().len(), "views": view.timeline_renders,
                 "rows": view.entry_renders.get(), "width": f32::from(width),
                 "item": top.item_ix, "offset": f32::from(top.offset_in_item),
                 "following": list.is_following_tail(), "tools": tools
-            }))
+            });
+            if self.output.ends_with("acp-420") {
+                state["agent"] = json!(thread.connection().agent_id().to_string());
+                if let Some(tools) = agent_servers::AcpIdeTools::for_thread(&view.thread, cx) {
+                    state["ide"] = json!({"status":format!("{:?}",tools.status()),
+                        "read":tools.last_read().is_some()});
+                }
+            }
+            Some(state)
         });
         let name = format!("{:05}-{label}", self.elapsed);
         let time = self.start.elapsed().as_millis();
@@ -547,7 +577,7 @@ pub(super) fn measure_resources(label: &str) -> Result<()> {
 
 pub(super) fn run(
     case: &str,
-    provider: NativeProvider,
+    native_provider: Option<NativeProvider>,
     output: &Path,
     handle: WindowHandle<MultiWorkspace>,
     workspace: Entity<Workspace>,
@@ -560,8 +590,9 @@ pub(super) fn run(
         .and_then(|rest| rest.split_once('-'))
         .map(|(width, _)| width.parse::<f32>())
         .transpose()?;
-    let sdk = provider != NativeProvider::Codex;
-    let sdk_420 = sdk && case.ends_with("-420");
+    let sdk = native_provider.filter(|provider| *provider != NativeProvider::Codex);
+    let acp = native_provider.is_none();
+    let sdk_420 = sdk.is_some() && case.ends_with("-420");
     let mixed_width = case
         .strip_prefix("mixed-")
         .or_else(|| case.strip_prefix("claude-"))
@@ -606,9 +637,12 @@ pub(super) fn run(
         );
         return recording.frame("local-draft", 200, cx);
     }
+    if acp {
+        acp::choose(&mut recording, cx)?;
+    }
     let view = cx
         .read(|cx| panel.read(cx).active_thread_view(cx))
-        .context("missing native draft")?;
+        .context("missing session draft")?;
     let thread = cx.read(|cx| view.read(cx).thread.clone());
     if case.starts_with("meter-") {
         return measure_motion(case.ends_with("reduced"), &thread, &mut recording, cx);
@@ -809,21 +843,8 @@ pub(super) fn run(
         recording.frame("hunks", 150, cx)?;
         for (offset, line) in [(38., 12), (60., 21)] {
             recording.click_row("patch", offset, cx)?;
-            wait(cx, |cx| {
-                use language::ToPointUtf16 as _;
-                let Some(editor) = workspace.read(cx).active_item_as::<editor::Editor>(cx) else {
-                    return false;
-                };
-                let editor = editor.read(cx);
-                editor
-                    .buffer()
-                    .read(cx)
-                    .text_anchor_for_position(editor.selections.newest_anchor().start, cx)
-                    .is_some_and(|(buffer, anchor)| {
-                        anchor.to_point_utf16(buffer.read(cx)).row + 1 == line
-                    })
-            })
-            .with_context(|| format!("select hunk line {line}"))?;
+            wait(cx, |cx| selected_line(workspace.read(cx), cx) == Some(line))
+                .with_context(|| format!("select hunk line {line}"))?;
             recording.frame(&format!("line-{line}"), 150, cx)?;
         }
         return Ok(());
@@ -1159,13 +1180,15 @@ pub(super) fn run(
         })
     })?;
     recording.frame("input", 300, cx)?;
-    if sdk {
+    if sdk.is_some() {
         sdk::select_settings(case, &mut recording, cx)?;
+    } else if acp {
+        acp::select_settings(&mut recording, cx)?;
     }
     cx.update_window(handle.into(), |_, window, cx| {
         view.update(cx, |view, cx| view.send(window, cx))
     })?;
-    if provider == NativeProvider::OpenCode {
+    if sdk == Some(NativeProvider::OpenCode) {
         opencode::capture_delivery("queued", &thread, &mut recording, cx)?;
     }
     for (number, label) in (1u64..).zip([
@@ -1184,7 +1207,7 @@ pub(super) fn run(
         "chart",
         "late-image",
     ]) {
-        if provider == NativeProvider::OpenCode && number == 5 {
+        if sdk == Some(NativeProvider::OpenCode) && number == 5 {
             opencode::capture_delivery("reconciling", &thread, &mut recording, cx)?;
         }
         if number == 6 && case == "wide-native" {
@@ -1227,7 +1250,9 @@ pub(super) fn run(
             })
             .context("approval")?;
             recording.frame("approval", 200, cx)?;
-            if sdk_420 {
+            if acp {
+                recording.click_row("maven", 139., cx)?;
+            } else if sdk_420 {
                 sdk::allow_once(&recording, cx)?;
             } else {
                 thread.update(cx, |thread, cx| -> Result<()> {
@@ -1249,7 +1274,7 @@ pub(super) fn run(
                 == Some(1000 + number)
         })
         .with_context(|| format!("waiting for {label}"))?;
-        if provider == NativeProvider::OpenCode && matches!(number, 1 | 5) {
+        if sdk == Some(NativeProvider::OpenCode) && matches!(number, 1 | 5) {
             opencode::verify_delivery(&thread, number == 5, cx)?;
         }
         recording.frame(label, 100, cx)?;
@@ -1264,8 +1289,10 @@ pub(super) fn run(
             recording.click_row("read-0", 16., cx)?;
             recording.frame("expand", 50, cx)?;
             recording.frame("expanded", 125, cx)?;
-            if case == "narrow-targets" || sdk_420 {
-                let changes = if sdk {
+            if case == "narrow-targets" || sdk_420 || acp {
+                let changes = if acp {
+                    [("edit-0", 15.), ("edit-1", 15.)]
+                } else if sdk_420 {
                     [("edit-0", 38.), ("edit-1", 38.)]
                 } else {
                     [("patch", 38.), ("patch", 60.)]
@@ -1274,8 +1301,10 @@ pub(super) fn run(
                     recording.click_row(key, offset, cx)?;
                     wait(cx, |cx| {
                         let workspace = workspace.read(cx);
+                        let line = if key == "edit-0" { 12 } else { 21 };
                         let expected = workspace.project().read(cx).find_project_path(name, cx);
                         expected.is_some()
+                            && (!acp || selected_line(workspace, cx) == Some(line))
                             && workspace
                                 .active_item(cx)
                                 .and_then(|item| item.project_path(cx))
@@ -1309,7 +1338,7 @@ pub(super) fn run(
             recording.frame("scroll-up", 100, cx)?;
         }
         if number == 14 {
-            if recording.continuous || case == "narrow-targets" || sdk {
+            if recording.continuous || case == "narrow-targets" || sdk.is_some() || acp {
                 let bounds = cx.read(|cx| view.read(cx).list_state.viewport_bounds());
                 let focused =
                     cx.update_window(handle.into(), |_, window, cx| window.focused(cx))?;
@@ -1336,7 +1365,10 @@ pub(super) fn run(
     }
     wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle).context("finish")?;
     recording.frame("complete", 450, cx)?;
-    if sdk {
+    if acp {
+        return acp::verify(&thread, &workspace, &mut recording, cx);
+    }
+    if let Some(provider) = sdk {
         return sdk::verify(case, provider, &thread, &mut recording, cx);
     }
     if case == "group-4" {

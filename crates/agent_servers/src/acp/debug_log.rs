@@ -106,7 +106,15 @@ impl AcpDebugMessage {
         let message = if let Some(method) = object.get("method").and_then(|method| method.as_str())
         {
             let params = object.get("params").filter(|params| {
-                !super::prompt_suggestions::is_update(params)
+                params.get("mcpServers").is_none()
+                    && !matches!(
+                        method,
+                        "authenticate"
+                            | "auth/login"
+                            | "auth/status_update"
+                            | "_auth/status_update"
+                    )
+                    && !super::prompt_suggestions::is_update(params)
                     && params.pointer("/update/_meta/promptSuggestions").is_none()
             });
             match parsed_id {
@@ -167,7 +175,7 @@ struct AcpDebugLogState {
     subscribers: Vec<async_channel::Sender<AcpDebugMessage>>,
     // Responses have no method name. Track outstanding probes separately, since
     // a late reply can arrive after the request has left the debug backlog.
-    quota_requests: HashSet<RequestId>,
+    private_requests: HashSet<RequestId>,
     // Startup fallback must not depend on eviction from the diagnostic backlog.
     initialization: Option<InitializationExchange>,
 }
@@ -226,13 +234,35 @@ impl AcpDebugLog {
 
     pub(super) fn record_stderr(&self, line: &str) {
         // Some adapters mirror wire messages to stderr with a non-JSON prefix.
-        let line = if line.contains("prompt_suggestion") || line.contains("promptSuggestions") {
+        let lower = line.to_ascii_lowercase();
+        let private = [
+            "luma_acp_pair",
+            "mcpservers",
+            "--luma-acp-stdio",
+            "authorization",
+            "bearer ",
+            "authmethods",
+            "terminal-auth",
+            "api_key",
+            "access_token",
+            "password",
+            "credential",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+            || line
+                .split(|ch: char| !ch.is_ascii_hexdigit())
+                .any(|part| part.len() >= 64);
+        let line = if private {
+            "[MCP configuration redacted]"
+        } else if line.contains("prompt_suggestion") || line.contains("promptSuggestions") {
             "[prompt suggestions redacted]"
         } else {
             line
         };
-        log::warn!("agent stderr: {line}");
-        self.record_line(AcpDebugMessageDirection::Stderr, line);
+        let redacted = util::redact::redact_command(line);
+        log::warn!("agent stderr: {redacted}");
+        self.record_line(AcpDebugMessageDirection::Stderr, &redacted);
     }
 
     fn record_messages(&self, messages: Vec<ParsedDebugMessage>) {
@@ -244,19 +274,31 @@ impl AcpDebugLog {
         state.subscribers.retain(|sender| !sender.is_closed());
         for mut parsed in messages {
             // A peer might never reply. Once tracking fills up, redact all response
-            // bodies for this connection rather than leaking a late quota response.
-            let saturated = state.quota_requests.len() == MAX_DEBUG_BACKLOG_MESSAGES;
+            // bodies for this connection rather than leaking a late private response.
+            let saturated = state.private_requests.len() == MAX_DEBUG_BACKLOG_MESSAGES;
             match (parsed.message.direction, &mut parsed.message.message) {
                 (
                     AcpDebugMessageDirection::Outgoing,
                     AcpDebugMessageContent::Request { id, method, .. },
-                ) if !saturated && method.as_ref() == "quota/status" => {
-                    state.quota_requests.insert(id.clone());
+                ) if !saturated
+                    && matches!(
+                        method.as_ref(),
+                        "quota/status"
+                            | "auth/status"
+                            | "auth/login"
+                            | "authenticate"
+                            | "session/new"
+                            | "session/load"
+                            | "session/resume"
+                            | "session/fork"
+                    ) =>
+                {
+                    state.private_requests.insert(id.clone());
                 }
                 (
                     AcpDebugMessageDirection::Incoming,
                     AcpDebugMessageContent::Response { id, result },
-                ) if saturated || state.quota_requests.remove(id) => {
+                ) if saturated || state.private_requests.remove(id) => {
                     *result = match result {
                         Ok(_) => Ok(None),
                         Err(error) => Err(error.code.into()),
@@ -295,6 +337,18 @@ impl AcpDebugLog {
                 }
                 _ => {}
             }
+            // Preserve the original internal handshake for version negotiation.
+            // Terminal auth methods can include command arguments and environment.
+            if let AcpDebugMessageContent::Response {
+                result: Ok(Some(body)),
+                ..
+            } = &mut parsed.message.message
+                && let Some(object) = body.as_object_mut()
+            {
+                object.remove("authMethods");
+                object.remove("mcpServers");
+            }
+            let message = &parsed.message;
             if state.messages.len() == MAX_DEBUG_BACKLOG_MESSAGES {
                 state.messages.pop_front();
             }
@@ -464,7 +518,98 @@ mod tests {
     }
 
     #[test]
-    fn auth_status_debug_messages_preserve_the_wire_payload() {
+    fn mcp_pairing_does_not_enter_diagnostics() {
+        use AcpDebugMessageDirection::{Incoming, Outgoing};
+        let log = AcpDebugLog::default();
+        let (_, live) = log.subscribe();
+        log.record_line(Outgoing, r#"{"jsonrpc":"2.0","id":14,"method":"session/new","params":{"cwd":"/work","mcpServers":[{"env":[{"name":"LUMA_ACP_PAIR","value":"private"}]}]}}"#);
+        log.record_line(
+            Incoming,
+            r#"{"jsonrpc":"2.0","id":14,"error":{"code":-32602,"message":"bad private"}}"#,
+        );
+        log.record_stderr("diagnostic LUMA_ACP_PAIR=private");
+        for messages in [
+            log.subscribe().0,
+            std::iter::from_fn(|| live.try_recv().ok()).collect(),
+        ] {
+            assert_eq!(messages.len(), 3);
+            for entry in messages {
+                match entry.message {
+                    AcpDebugMessageContent::Request { params, .. } => {
+                        assert!(!format!("{params:?}").contains("private"))
+                    }
+                    AcpDebugMessageContent::Response { result, .. } => {
+                        assert!(!format!("{result:?}").contains("private"))
+                    }
+                    AcpDebugMessageContent::Stderr { line } => assert!(!line.contains("private")),
+                    _ => panic!("unexpected entry"),
+                }
+            }
+        }
+        assert!(
+            !log.trailing_stderr()
+                .expect("diagnostic")
+                .contains("private")
+        );
+    }
+
+    #[test]
+    fn terminal_auth_payload_is_internal_to_version_negotiation() {
+        use AcpDebugMessageDirection::{Incoming, Outgoing};
+        let log = AcpDebugLog::default();
+        let (_, live) = log.subscribe();
+        log.record_line(
+            Outgoing,
+            r#"{"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}"#,
+        );
+        log.record_line(Incoming,r#"{"jsonrpc":"2.0","id":"init","result":{"protocolVersion":1,"authMethods":[{"_meta":{"terminal-auth":{"env":{"DATA":"synthetic-only"}}}}]}}"#);
+        let payload = log
+            .initialization_response()
+            .expect("exchange")
+            .expect("initialized")
+            .expect("body");
+        assert_eq!(payload["protocolVersion"], 1);
+        for messages in [
+            log.subscribe().0,
+            std::iter::from_fn(|| live.try_recv().ok()).collect(),
+        ] {
+            assert_eq!(messages.len(), 2);
+            let AcpDebugMessageContent::Response {
+                result: Ok(Some(body)),
+                ..
+            } = &messages.last().expect("response").message
+            else {
+                panic!("missing response")
+            };
+            assert!(body.get("authMethods").is_none());
+            assert_eq!(body["protocolVersion"], 1);
+        }
+    }
+
+    #[test]
+    fn separate_environment_and_authorization_lines_are_also_private() {
+        let log = AcpDebugLog::default();
+        let (_, live) = log.subscribe();
+        let code = "a".repeat(64);
+        log.record_stderr(&format!("  value: 16343/{code}"));
+        log.record_stderr("diagnostic Authorization: Bearer synthetic-only");
+        log.record_stderr("OPENAI_API_KEY=synthetic-only");
+        for messages in [
+            log.subscribe().0,
+            std::iter::from_fn(|| live.try_recv().ok()).collect(),
+        ] {
+            assert_eq!(messages.len(), 3);
+            for item in messages {
+                let AcpDebugMessageContent::Stderr { line } = item.message else {
+                    panic!("stderr")
+                };
+                assert!(!line.contains("synthetic-only") && !line.contains(&code));
+            }
+        }
+    }
+
+    #[test]
+    fn auth_status_wire_payload_is_absent_from_diagnostics() {
         use AcpDebugMessageDirection::{Incoming, Outgoing};
         use serde_json::json;
 
@@ -501,7 +646,7 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(payloads, [&snapshot, &snapshot, &legacy]);
+            assert!(payloads.is_empty());
         }
     }
 

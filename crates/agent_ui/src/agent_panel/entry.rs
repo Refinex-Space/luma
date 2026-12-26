@@ -7,6 +7,7 @@ pub enum NewThreadChoice {
     Native,
     NativeRuntime(NativeProvider),
     AgentTerminal(NativeProvider),
+    PairedCodexTerminal,
     PairedClaudeTerminal,
     PairedOpenCodeTerminal,
     Terminal,
@@ -52,6 +53,17 @@ pub(super) fn native_runtime_available(project: &Project, cx: &App) -> bool {
     project_restriction(project, cx).is_none()
 }
 
+fn terminal_pairing_available() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        agent_servers::TerminalPairing::available()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 // Stable registry IDs are also accepted for manually configured connections.
 // The connection itself is never rewritten, including for a colliding label.
 fn acp_provider(id: &AgentId) -> Option<NativeProvider> {
@@ -72,6 +84,14 @@ fn ambiguous_name(name: &str) -> bool {
     })
 }
 
+pub(super) fn connection_label(id: &AgentId, name: SharedString) -> SharedString {
+    if id.as_ref() == name.as_ref() {
+        name
+    } else {
+        format!("{name} · {id}").into()
+    }
+}
+
 impl NewThreadChoice {
     pub fn menu(
         menu: ContextMenu,
@@ -90,11 +110,35 @@ impl NewThreadChoice {
         cx: &App,
         select: impl Fn(Self, &mut Window, &mut App) + Clone + 'static,
     ) -> ContextMenu {
+        let panel = workspace.panel::<AgentPanel>(cx);
+        let revision = panel
+            .as_ref()
+            .map(|panel| (panel.downgrade(), panel.read(cx).directory_generation));
+        let select = move |choice: Self, window: &mut Window, cx: &mut App| {
+            if let Some((panel, generation)) = &revision {
+                let Some(panel) = panel.upgrade() else { return };
+                let panel = panel.read(cx);
+                if panel.directory_generation != *generation
+                    && !matches!(
+                        choice,
+                        Self::Settings | Self::AddMoreAgents | Self::Terminal
+                    )
+                {
+                    let workspace = panel.workspace.clone();
+                    AgentPanel::show_deferred_toast(
+                        &workspace,
+                        ui::t("The selected project or agent is no longer available."),
+                        cx,
+                    );
+                    return;
+                }
+            }
+            select(choice, window, cx);
+        };
         let handler = |choice: Self| {
             let select = select.clone();
             move |window: &mut Window, cx: &mut App| select(choice.clone(), window, cx)
         };
-        let panel = workspace.panel::<AgentPanel>(cx);
         let panel = panel.as_ref().map(|panel| panel.read(cx));
         let toolbar = panel.filter(|_| source == Some(AgentThreadSource::AgentPanel));
         if let Some(panel) = toolbar {
@@ -104,12 +148,14 @@ impl NewThreadChoice {
         let store = project.agent_server_store().read(cx);
         let restriction = project_restriction(project, cx);
         let dependencies = panel.and_then(|panel| panel.runtime_dependencies.as_ref());
+        let from_terminal =
+            source.is_some() && panel.is_some_and(|panel| panel.active_terminal_id().is_some());
         for provider in NativeProvider::ALL {
             let status = agent_status(provider, restriction, dependencies, cx);
             let terminal_available =
                 dependencies.is_some_and(|check| check.terminal_program(provider).is_some());
-            let prefer_terminal =
-                panel.is_some_and(|panel| panel.terminal_preferences.contains(&provider));
+            let prefer_terminal = source.is_some()
+                && panel.is_some_and(|panel| panel.terminal_preferences.contains(&provider));
             let advanced = store
                 .external_agents()
                 .filter(|id| acp_provider(id) == Some(provider))
@@ -130,11 +176,15 @@ impl NewThreadChoice {
                         menu = menu.header(reason);
                     }
                     menu = menu.item(
-                        ContextMenuEntry::new(ui::t("Chat"))
-                            .icon(IconName::Chat)
-                            .toggle(IconPosition::End, !prefer_terminal)
-                            .disabled(restriction.is_some())
-                            .handler(choose(Self::NativeRuntime(provider))),
+                        ContextMenuEntry::new(if from_terminal {
+                            ui::t("New chat session")
+                        } else {
+                            ui::t("Chat")
+                        })
+                        .icon(IconName::Chat)
+                        .toggle(IconPosition::End, !prefer_terminal)
+                        .disabled(restriction.is_some())
+                        .handler(choose(Self::NativeRuntime(provider))),
                     );
                     if source.is_some() {
                         if personal_subscription {
@@ -147,23 +197,20 @@ impl NewThreadChoice {
                                 .disabled(restriction.is_some())
                                 .handler(choose(Self::AgentTerminal(provider))),
                         );
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        if matches!(provider, NativeProvider::Claude | NativeProvider::OpenCode)
-                            && terminal_available
-                            && agent_servers::TerminalPairing::available()
-                        {
+                        if terminal_available && terminal_pairing_available() {
                             menu = menu.item(
                                 ContextMenuEntry::new(ui::t("New terminal with IDE pairing"))
                                     .icon(IconName::Terminal)
                                     .disabled(restriction.is_some())
-                                    .handler(choose(if provider == NativeProvider::OpenCode {
-                                        Self::PairedOpenCodeTerminal
-                                    } else {
-                                        Self::PairedClaudeTerminal
+                                    .handler(choose(match provider {
+                                        NativeProvider::Codex => Self::PairedCodexTerminal,
+                                        NativeProvider::Claude => Self::PairedClaudeTerminal,
+                                        NativeProvider::OpenCode => Self::PairedOpenCodeTerminal,
                                     })),
                             );
-                        }
-                        if !terminal_available {
+                        } else if terminal_available {
+                            menu = menu.label(ui::t("IDE pairing is unavailable on this system."));
+                        } else {
                             menu = menu.label(ui::t("Install the CLI to use Terminal."));
                         }
                     }
@@ -227,11 +274,15 @@ impl NewThreadChoice {
                     .or_else(|| registered.and_then(|agent| agent.icon_path().cloned()));
                 (id, name, icon)
             })
-            .sorted_unstable_by_key(|(_, name, _)| name.to_lowercase());
+            .sorted_unstable_by_key(|(id, name, _)| (name.trim().to_lowercase(), id.0.clone()));
         if agents.len() > 0 {
             menu = menu.separator();
         }
         let mut custom = Vec::new();
+        let names = agents
+            .clone()
+            .map(|(_, name, _)| name.trim().to_lowercase())
+            .counts();
         for (id, name, icon) in agents {
             if NativeProvider::from_id(id).is_some() || *id == *agent::ZED_AGENT_ID {
                 menu = menu.item(
@@ -246,17 +297,74 @@ impl NewThreadChoice {
                 custom.push((id.clone(), name));
                 continue;
             }
-            let entry = ContextMenuEntry::new(Agent::external_label(name));
-            let entry = match icon {
-                Some(path) => entry.custom_icon_svg(path),
-                None => entry.icon(IconName::Sparkle),
+            let duplicate = names
+                .get(&name.trim().to_lowercase())
+                .is_some_and(|count| *count > 1);
+            let label = if duplicate {
+                connection_label(id, name)
+            } else {
+                Agent::external_label(name)
             };
-            menu = menu.item(
-                entry
-                    .icon_color(Color::Muted)
-                    .disabled(project.is_via_collab() || ai_disabled(project, cx))
-                    .handler(handler(Self::External(id.clone()))),
-            );
+            let disabled = project.is_via_collab() || ai_disabled(project, cx);
+            let key = Agent::Custom { id: id.clone() };
+            let entry = panel
+                .and_then(|panel| panel.connection_store().read(cx).entry(&key))
+                .map(|entry| entry.read(cx));
+            use crate::agent_connection_store::AgentConnectionEntry;
+            let status = match entry {
+                _ if disabled => ui::t("Project restricted"),
+                Some(AgentConnectionEntry::Connecting { .. }) => ui::t("Connecting…"),
+                Some(AgentConnectionEntry::Connected(state)) => {
+                    if state.connection.auth_status().is_some_and(|mut status| {
+                        status.borrow().as_ref().is_some_and(|snapshot| {
+                            snapshot.state == acp_v2::AuthState::Unauthenticated
+                        })
+                    }) {
+                        ui::t("Sign in required")
+                    } else {
+                        ui::t("Connected")
+                    }
+                }
+                Some(AgentConnectionEntry::Error { .. }) => ui::t("Connection failed"),
+                None => ui::t("Configured"),
+            };
+            let select = handler(Self::External(id.clone()));
+            menu = menu
+                .custom_entry(
+                    move |_, _| {
+                        let selector = label.clone();
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .debug_selector(move || format!("MENU_ITEM-{selector}"))
+                            .child(
+                                icon.clone()
+                                    .map(Icon::from_external_svg)
+                                    .unwrap_or_else(|| Icon::new(IconName::Sparkle))
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(Label::new(label.clone()).truncate()),
+                            )
+                            .child(
+                                Label::new(status)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .into_any_element()
+                    },
+                    move |window, cx| {
+                        if !disabled {
+                            select(window, cx)
+                        }
+                    },
+                )
+                .selectable(!disabled);
         }
         if !custom.is_empty() {
             let select = select.clone();
@@ -266,11 +374,7 @@ impl NewThreadChoice {
                 IconName::Sparkle,
                 move |mut menu, _, _| {
                     for (id, name) in &custom {
-                        let label = if id.as_ref() == name.as_ref() {
-                            name.clone()
-                        } else {
-                            format!("{name} · {id}").into()
-                        };
+                        let label = connection_label(id, name.clone());
                         let id = id.clone();
                         let select = select.clone();
                         menu = menu.item(ContextMenuEntry::new(label).disabled(shared).handler(
@@ -316,9 +420,10 @@ impl NewThreadChoice {
         match self {
             Self::Native => false,
             Self::AddMoreAgents | Self::Settings => true,
-            Self::PairedClaudeTerminal | Self::PairedOpenCodeTerminal => {
-                cfg!(any(target_os = "macos", target_os = "linux"))
-                    && native_runtime_available(project, cx)
+            Self::PairedCodexTerminal
+            | Self::PairedClaudeTerminal
+            | Self::PairedOpenCodeTerminal => {
+                terminal_pairing_available() && native_runtime_available(project, cx)
             }
             Self::NativeRuntime(_) | Self::AgentTerminal(_) => {
                 native_runtime_available(project, cx)
@@ -355,6 +460,9 @@ impl NewThreadChoice {
                     panel.choose_chat(Agent::NativeRuntime(provider), source, window, cx)
                 }
                 Self::External(id) => panel.choose_chat(Agent::Custom { id }, source, window, cx),
+                Self::PairedCodexTerminal => {
+                    panel.start_agent_terminal(NativeProvider::Codex, true, source, window, cx)
+                }
                 Self::PairedOpenCodeTerminal => {
                     panel.start_agent_terminal(NativeProvider::OpenCode, true, source, window, cx)
                 }
@@ -454,7 +562,9 @@ impl AgentPanel {
             let text = blocks
                 .iter()
                 .filter_map(|block| match block {
-                    acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+                    acp_v2::ContentBlock::Text(text) if visible_handoff_text(text) => {
+                        Some(text.text.as_str())
+                    }
                     _ => None,
                 })
                 .join("");
@@ -474,6 +584,7 @@ impl AgentPanel {
                 return;
             }
         }
+        self.pending_terminal_spawn = None;
         if let Agent::NativeRuntime(provider) = agent {
             self.terminal_preferences.remove(&provider);
         }

@@ -354,6 +354,22 @@ fn can_group(
     }
 }
 
+// ACP locations may identify a line or a whole batch of unrelated targets.
+// A single explicit file on a completed read/edit can be counted unambiguously.
+fn reported_file(
+    status: ToolCallStatus,
+    locations: &[acp_thread::ToolCallLocation],
+) -> Option<&std::path::Path> {
+    let [location] = locations else { return None };
+    let path = location.path.as_path();
+    (status == ToolCallStatus::Completed
+        && path.file_name().is_some()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir))
+    .then_some(path)
+}
+
 fn command_outcome(
     status: agent_servers::session::ToolState,
     exit: Option<i64>,
@@ -402,40 +418,79 @@ impl ThreadView {
         if !entries.iter().any(|entry| matches!(entry, AgentThreadEntry::ToolCall(tool) if matches!(*tool.kind(), acp_v2::ToolKind::Edit | acp_v2::ToolKind::Execute))) {
             return None;
         }
-        let tools = agent_servers::SessionTools::for_thread(&self.thread, cx)?;
-        let (patches, count, commands) = tools.facts.with(|facts| {
-            let mut changes = HashSet::default();
-            let mut seen = HashSet::default();
-            let mut patches = Vec::new();
-            let mut commands = Vec::new();
-            for (offset, entry) in entries.iter().enumerate() {
-                let AgentThreadEntry::ToolCall(call) = entry else {
-                    continue;
-                };
-                let Some(tool) = facts.tool(call.id.0.as_ref()) else {
-                    continue;
-                };
-                if !seen.insert(&call.id) || tool.status == ToolState::Running {
-                    continue;
-                }
-                if tool.status == ToolState::Succeeded && !tool.changes.is_empty() {
-                    for change in &tool.changes {
-                        changes.insert(change.destination.as_ref().unwrap_or(&change.path));
+        let (patches, count, commands) =
+            if let Some(tools) = agent_servers::SessionTools::for_thread(&self.thread, cx) {
+                tools.facts.with(|facts| {
+                    let mut changes = HashSet::default();
+                    let mut seen = HashSet::default();
+                    let mut patches = Vec::new();
+                    let mut commands = Vec::new();
+                    for (offset, entry) in entries.iter().enumerate() {
+                        let AgentThreadEntry::ToolCall(call) = entry else {
+                            continue;
+                        };
+                        let Some(tool) = facts.tool(call.id.0.as_ref()) else {
+                            continue;
+                        };
+                        if !seen.insert(&call.id) || tool.status == ToolState::Running {
+                            continue;
+                        }
+                        if tool.status == ToolState::Succeeded && !tool.changes.is_empty() {
+                            for change in &tool.changes {
+                                changes.insert(change.destination.as_ref().unwrap_or(&change.path));
+                            }
+                            patches.push((start + offset, call.id.clone()));
+                        }
+                        if tool.kind == ToolKind::Command {
+                            // Distinct attempts, even for an identical command, can have different results.
+                            commands.push((
+                                start + offset,
+                                call.id.clone(),
+                                command_outcome(tool.status, tool.exit_code),
+                                util::redact::redact_command(&tool.title),
+                            ));
+                        }
                     }
-                    patches.push((start + offset, call.id.clone()));
+                    (patches, changes.len(), commands)
+                })
+            } else if thread.connection().protocol_version().is_some() {
+                let mut changes = HashSet::default();
+                let mut patches = Vec::new();
+                let mut commands = Vec::new();
+                for (offset, entry) in entries.iter().enumerate() {
+                    let AgentThreadEntry::ToolCall(call) = entry else {
+                        continue;
+                    };
+                    match call.kind() {
+                        acp_v2::ToolKind::Edit if !call.content().is_empty() => {
+                            if let Some(path) = reported_file(call.status(), &call.locations) {
+                                changes.insert(path);
+                                patches.push((start + offset, call.id.clone()));
+                            }
+                        }
+                        acp_v2::ToolKind::Execute => {
+                            let status = match call.status() {
+                                ToolCallStatus::Completed => ToolState::Succeeded,
+                                ToolCallStatus::Failed => ToolState::Failed,
+                                ToolCallStatus::Rejected => ToolState::Declined,
+                                ToolCallStatus::Canceled => ToolState::Cancelled,
+                                _ => continue,
+                            };
+                            // Text returned by a terminal is not an authoritative exit status.
+                            commands.push((
+                                start + offset,
+                                call.id.clone(),
+                                command_outcome(status, None),
+                                util::redact::redact_command(call.label.read(cx).source()),
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
-                if tool.kind == ToolKind::Command {
-                    // Distinct attempts, even for an identical command, can have different results.
-                    commands.push((
-                        start + offset,
-                        call.id.clone(),
-                        command_outcome(tool.status, tool.exit_code),
-                        util::redact::redact_command(&tool.title),
-                    ));
-                }
-            }
-            (patches, changes.len(), commands)
-        });
+                (patches, changes.len(), commands)
+            } else {
+                return None;
+            };
         if patches.is_empty() && commands.is_empty() {
             return None;
         }
@@ -560,6 +615,29 @@ impl ThreadView {
                         }
                         Some(paths.len())
                     })
+                })
+                .or_else(|| {
+                    if group.counts.reads != group.range.len()
+                        || self
+                            .thread
+                            .read(cx)
+                            .connection()
+                            .protocol_version()
+                            .is_none()
+                    {
+                        return None;
+                    }
+                    let mut paths = HashSet::default();
+                    for entry in entries.get(group.range.clone())? {
+                        let AgentThreadEntry::ToolCall(call) = entry else {
+                            return None;
+                        };
+                        if call.kind() != &acp_v2::ToolKind::Read {
+                            return None;
+                        }
+                        paths.insert(reported_file(call.status(), &call.locations)?);
+                    }
+                    Some(paths.len())
                 });
             let calls = match file_count {
                 Some(1) => ui::t("Read 1 file").to_owned(),
@@ -683,6 +761,28 @@ impl ThreadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_file_counts_require_one_completed_location_and_never_infer_exit_zero() {
+        let location = acp_thread::ToolCallLocation {
+            path: "orders.java".into(),
+            line: Some(2),
+            meta: None,
+        };
+        let single = std::slice::from_ref(&location);
+        assert_eq!(
+            reported_file(ToolCallStatus::Completed, single),
+            Some(location.path.as_path())
+        );
+        assert!(reported_file(ToolCallStatus::Failed, single).is_none());
+        assert!(reported_file(ToolCallStatus::InProgress, single).is_none());
+        assert!(reported_file(ToolCallStatus::Completed, &[]).is_none());
+        assert!(reported_file(ToolCallStatus::Completed, &[location.clone(), location]).is_none());
+        assert_eq!(
+            command_outcome(agent_servers::session::ToolState::Succeeded, None).0,
+            ui::t("Completed")
+        );
+    }
 
     #[test]
     fn blocks_turn_result_never_infers_a_test_pass_from_exit_zero() {

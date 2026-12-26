@@ -9,6 +9,7 @@ use std::{
 pub(super) struct ConnectionAuthStatus {
     snapshots: RefCell<watch::Sender<Option<v2::AuthStatusResponse>>>,
     generation: Cell<u64>,
+    authorization: RefCell<(async_channel::Sender<()>, async_channel::Receiver<()>)>,
     query: RefCell<Option<Task<()>>>,
 }
 
@@ -17,6 +18,7 @@ impl ConnectionAuthStatus {
         Rc::new(Self {
             snapshots: RefCell::new(watch::channel(None).0),
             generation: Cell::new(0),
+            authorization: RefCell::new(async_channel::bounded(1)),
             query: RefCell::new(None),
         })
     }
@@ -45,7 +47,30 @@ impl ConnectionAuthStatus {
         }));
     }
 
+    pub(super) fn authorization(&self) -> async_channel::Receiver<()> {
+        self.authorization.borrow().1.clone()
+    }
+
+    pub(super) fn retire_authorization(&self) {
+        self.authorization
+            .replace(async_channel::bounded(1))
+            .0
+            .close();
+    }
+
     fn publish(&self, snapshot: v2::AuthStatusResponse) {
+        if self
+            .receiver()
+            .borrow()
+            .as_ref()
+            .is_some_and(|previous| previous != &snapshot)
+            || snapshot.state == v2::AuthState::Unauthenticated
+        {
+            self.retire_authorization();
+        }
+        if snapshot.state == v2::AuthState::Unauthenticated {
+            self.authorization.borrow().0.close();
+        }
         // Even an identical notification is a newer observation than an outstanding query.
         self.generation.set(self.generation.get() + 1);
         // The latest value is retained even when no view is watching.
@@ -53,6 +78,7 @@ impl ConnectionAuthStatus {
     }
 
     pub(super) fn disconnect(&self) {
+        self.authorization.borrow().0.close();
         self.query.borrow_mut().take();
         self.publish(v2::AuthStatusResponse::new(v2::AuthState::Unknown));
     }
@@ -88,6 +114,9 @@ pub(super) fn update_v1(
     _: &mut AsyncApp,
     context: &ClientContext,
 ) {
+    if context.auth_status.upgrade().is_none() {
+        super::retire_ide_sessions(&context.sessions);
+    }
     if let Some(status) = context.auth_status.upgrade() {
         status.publish(from_v1(update.state, update.accounts));
     }
@@ -98,6 +127,9 @@ pub(super) fn update_v2(
     _: &mut AsyncApp,
     context: &ClientContext,
 ) {
+    if context.auth_status.upgrade().is_none() {
+        super::retire_ide_sessions(&context.sessions);
+    }
     if let Some(status) = context.auth_status.upgrade() {
         status.publish(v2::AuthStatusResponse::new(update.state).accounts(update.accounts));
     }
@@ -107,6 +139,29 @@ pub(super) fn update_v2(
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn account_change_retires_the_old_ide_channel_even_after_signing_back_in() {
+        let status = ConnectionAuthStatus::new();
+        let first = v2::AuthStatusResponse::new(v2::AuthState::Authenticated)
+            .accounts(vec![v2::AuthAccount::new("first")]);
+        status.publish(first.clone());
+        let access = status.authorization();
+        status.publish(first.clone());
+        assert!(!access.is_closed());
+        status.publish(
+            v2::AuthStatusResponse::new(v2::AuthState::Authenticated)
+                .accounts(vec![v2::AuthAccount::new("second")]),
+        );
+        assert!(access.is_closed());
+        status.publish(v2::AuthStatusResponse::new(v2::AuthState::Unauthenticated));
+        assert!(status.authorization().is_closed());
+        status.publish(first);
+        let next = status.authorization();
+        assert!(!next.is_closed() && access.is_closed());
+        status.disconnect();
+        assert!(next.is_closed());
+    }
 
     #[gpui::test]
     async fn notification_supersedes_pending_auth_status_query(cx: &mut TestAppContext) {

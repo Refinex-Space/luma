@@ -226,10 +226,17 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paired
-            && (!matches!(provider, NativeProvider::Claude | NativeProvider::OpenCode)
-                || !cfg!(any(target_os = "macos", target_os = "linux")))
-        {
+        // One launch owns the panel until its PTY lands or the user leaves.
+        // A second click during TerminalBuilder::new must not create a hidden CLI.
+        if self.pending_terminal_spawn.is_some() {
+            Self::show_deferred_toast(
+                &self.workspace,
+                ui::t("A terminal is already starting."),
+                cx,
+            );
+            return;
+        }
+        if paired && !cfg!(any(target_os = "macos", target_os = "linux")) {
             return;
         }
         let target = match TerminalTarget::capture(&self.project, cx) {
@@ -240,13 +247,26 @@ impl AgentPanel {
             }
         };
         let id = TerminalId::new();
+        let expected_program = self
+            .runtime_dependencies
+            .as_ref()
+            .and_then(|dependencies| dependencies.terminal_program(provider))
+            .map(PathBuf::from);
         self.pending_terminal_spawn = Some(id);
         let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |this, cx| {
             let root = target.path.clone();
             let result = async {
                 let command = cx
-                    .background_spawn(async move { provider.terminal_command(&root) })
+                    .background_spawn(async move {
+                        let command = provider.terminal_command(&root)?;
+                        anyhow::ensure!(
+                            expected_program
+                                .is_none_or(|path| path.as_os_str() == command.get_program()),
+                            ui::t("The CLI location changed. Open the agent terminal again.")
+                        );
+                        anyhow::Ok(command)
+                    })
                     .await?;
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let (command, pairing) = cx
@@ -268,10 +288,18 @@ impl AgentPanel {
                     );
                     launch_pty(command, provider.brand(), &panel.project, cx)
                 })??;
-                let builder = builder.await?;
+                let builder = builder.await.map_err(|mut error| {
+                    // TerminalError normally renders every argument, including
+                    // this PTY's private MCP endpoint.
+                    if let Some(error) = error.downcast_mut::<terminal::TerminalError>() {
+                        error.args = None;
+                    }
+                    error
+                })?;
                 this.update_in(cx, |panel, window, cx| {
                     anyhow::ensure!(
-                        TerminalTarget::capture(&panel.project, cx)? == target,
+                        panel.pending_terminal_spawn == Some(id)
+                            && TerminalTarget::capture(&panel.project, cx)? == target,
                         ui::t("The project changed. Open the agent terminal again.")
                     );
                     let terminal = cx.new(|cx| builder.subscribe(cx));
@@ -312,11 +340,12 @@ impl AgentPanel {
                         view.set_show_workspace_actions(false, cx);
                         view
                     });
-                    let select = panel.pending_terminal_spawn == Some(id);
-                    if select {
-                        panel.terminal_preferences.insert(provider);
-                        panel.set_selected_agent_and_persist(Agent::NativeRuntime(provider), cx);
-                    }
+                    panel.set_selected_agent_and_persist(Agent::NativeRuntime(provider), cx);
+                    // Only the ordinary shell owns the restore-and-run-init path.
+                    panel.set_last_created_entry_kind_from_user_action(
+                        AgentPanelEntryKind::Thread,
+                        cx,
+                    );
                     panel.insert_terminal(
                         id,
                         Some(provider),
@@ -325,8 +354,8 @@ impl AgentPanel {
                         None,
                         Some(provider.brand().into()),
                         None,
-                        select,
-                        select,
+                        true,
+                        true,
                         source,
                         window,
                         cx,
@@ -343,14 +372,18 @@ impl AgentPanel {
             let exit = match result {
                 Ok(exit) => exit,
                 Err(error) => {
-                    this.update(cx, |panel, cx| {
-                        if panel.pending_terminal_spawn == Some(id) {
-                            panel.pending_terminal_spawn = None;
-                            panel.check_dependencies(cx);
-                            cx.notify();
+                    let current = this.update(cx, |panel, cx| {
+                        if panel.pending_terminal_spawn != Some(id) {
+                            return false;
                         }
+                        panel.pending_terminal_spawn = None;
+                        panel.check_dependencies(cx);
+                        cx.notify();
+                        true
                     })?;
-                    workspace.update(cx, |workspace, cx| workspace.show_error(error, cx))?;
+                    if current {
+                        workspace.update(cx, |workspace, cx| workspace.show_error(error, cx))?;
+                    }
                     return anyhow::Ok(());
                 }
             };
