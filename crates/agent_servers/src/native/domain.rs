@@ -77,6 +77,17 @@ pub(super) enum Event {
 
 pub(super) const TURN_PLAN: &str = "native-turn";
 
+// History returns user input flattened together with embedded context.
+// Preserve that provenance so a handoff cannot silently copy the combined text.
+fn replayed_user(id: String, content: Vec<acp::ContentBlock>) -> acp::UserMessage {
+    acp::UserMessage::new(id)
+        .content(content)
+        .meta(acp::Meta::from_iter([(
+            "luma.dev/replayed-input".to_owned(),
+            Value::Bool(true),
+        )]))
+}
+
 impl Event {
     pub fn apply(self, thread: &mut AcpThread, cx: &mut Context<AcpThread>) -> Result<()> {
         let chunk = |text: String, id: Option<String>| {
@@ -96,12 +107,11 @@ impl Event {
                 return Ok(());
             }
             Self::User { text, id: Some(id) } => {
-                return thread
-                    .upsert_user_message(acp::UserMessage::new(id).content(vec![text.into()]), cx);
+                return thread.upsert_user_message(replayed_user(id, vec![text.into()]), cx);
             }
             Self::Message { id, user, content } => {
                 return if user {
-                    thread.upsert_user_message(acp::UserMessage::new(id).content(content.0), cx)
+                    thread.upsert_user_message(replayed_user(id, content.0), cx)
                 } else {
                     thread
                         .upsert_assistant_message(acp::AgentMessage::new(id).content(content.0), cx)

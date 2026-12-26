@@ -338,6 +338,98 @@ impl ThreadView {
         );
     }
 
+    pub(super) fn render_turn_result(
+        &self,
+        start: usize,
+        end: usize,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        use agent_servers::session::{ToolKind, ToolState};
+        // Most visible turns are text only. Avoid locking the native snapshot
+        // for every completed response on every streamed chunk.
+        let entries = self.thread.read(cx).entries().get(start..end)?;
+        if !entries.iter().any(|entry| matches!(entry, AgentThreadEntry::ToolCall(tool) if *tool.kind() == acp_v2::ToolKind::Edit)) {
+            return None;
+        }
+        let tools = agent_servers::SessionTools::for_thread(&self.thread, cx)?;
+        let (patch, count, result) = tools.facts.with(|facts| {
+            let mut changes = HashSet::default();
+            let mut patch = None;
+            let mut result = None;
+            for (offset, entry) in entries.iter().enumerate() {
+                let AgentThreadEntry::ToolCall(call) = entry else {
+                    continue;
+                };
+                let Some(tool) = facts.tool(call.id.0.as_ref()) else {
+                    continue;
+                };
+                if tool.status == ToolState::Succeeded && !tool.changes.is_empty() {
+                    for change in &tool.changes {
+                        changes.insert(change.destination.as_ref().unwrap_or(&change.path));
+                    }
+                    patch.get_or_insert((start + offset, call.id.clone()));
+                }
+                if tool.kind == ToolKind::Command
+                    && let Some(exit) = tool.exit_code
+                {
+                    result = Some((start + offset, call.id.clone(), exit, tool.title.clone()));
+                }
+            }
+            (patch, changes.len(), result)
+        });
+        let (index, id) = patch?;
+        let reveal = |index: usize, id: acp_v2::ToolCallId| {
+            cx.listener(move |this,_:&gpui::ClickEvent,_,cx| {
+                if !matches!(this.thread.read(cx).entries().get(index), Some(AgentThreadEntry::ToolCall(current)) if current.id == id) {
+                    return;
+                }
+                this.activity.reveal(index);
+                this.entry_view_state.update(cx,|state,_|state.expand_tool_call(id.clone()));
+                this.scroll_to_entry(index,cx);
+            })
+        };
+        let label = if count == 1 {
+            ui::t("Review 1 file").to_owned()
+        } else {
+            ui::t("Review {count} files").replace("{count}", &count.to_string())
+        };
+        Some(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .px_4()
+                .gap_2()
+                .flex_wrap()
+                .debug_selector(|| "agent-turn-result".into())
+                .when_some(result, |row, (index, id, exit, title)| {
+                    row.child(
+                        Button::new(
+                            ("command-result", end),
+                            format!("{} {exit}", ui::t("Exit code")),
+                        )
+                        .label_size(LabelSize::Small)
+                        .tab_index(0isize)
+                        .start_icon(Icon::new(IconName::Terminal).size(IconSize::Small))
+                        .color(if exit == 0 {
+                            Color::Success
+                        } else {
+                            Color::Error
+                        })
+                        .tooltip(Tooltip::text(title))
+                        .on_click(reveal(index, id)),
+                    )
+                })
+                .child(
+                    Button::new(("review-turn", end), label)
+                        .label_size(LabelSize::Small)
+                        .tab_index(0isize)
+                        .start_icon(Icon::new(IconName::FileDiff).size(IconSize::Small))
+                        .end_icon(Icon::new(IconName::ChevronRight).size(IconSize::XSmall))
+                        .on_click(reveal(index, id)),
+                ),
+        )
+    }
+
     pub(super) fn render_activity_entry(
         &self,
         index: usize,
@@ -353,7 +445,30 @@ impl ThreadView {
         let mut row = v_flex().w_full();
         if index == group.range.start {
             let expanded = group.expanded;
-            let calls = group.counts.label();
+            let file_count = (group.counts.reads == group.range.len())
+                .then(|| agent_servers::SessionTools::for_thread(&self.thread, cx))
+                .flatten()
+                .and_then(|tools| {
+                    tools.facts.with(|facts| {
+                        let mut paths = HashSet::default();
+                        for entry in entries.get(group.range.clone())? {
+                            let AgentThreadEntry::ToolCall(call) = entry else {
+                                return None;
+                            };
+                            let tool = facts.tool(call.id.0.as_ref())?;
+                            if tool.status != agent_servers::session::ToolState::Succeeded {
+                                return None;
+                            }
+                            paths.insert(tool.read_path.as_deref()?);
+                        }
+                        Some(paths.len())
+                    })
+                });
+            let calls = match file_count {
+                Some(1) => ui::t("Read 1 file").to_owned(),
+                Some(count) => ui::t("Read {count} files").replace("{count}", &count.to_string()),
+                None => group.counts.label(),
+            };
             let elapsed = (group.includes_progress
                 && AgentSettings::get_global(cx).show_turn_stats
                 && entries[group.range.end..]

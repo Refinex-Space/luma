@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import test, { beforeEach } from "node:test";
 import { setImmediate as nextTick, setTimeout as delay } from "node:timers/promises";
-import { createDriver } from "./claude.mjs";
+import { createDriver, diagnose } from "./claude.mjs";
 
 const placeholder = "synthetic-fixture-value";
 const cwd = await realpath(process.cwd());
@@ -73,6 +73,19 @@ function fixture(context) {
   }
   return { account, events, init, open, runtime, sdk, selections, start };
 }
+
+test("Claude diagnostics never send input, persist a session or expose credentials", async context => {
+  const { sdk, init, account } = fixture(context);
+  init.claude_code_version = "2.1.1";
+  account.userId = "private-user";
+  const result = await diagnose({ cwd }, sdk);
+  assert.deepEqual(result, { version: "2.1.1", model: "default", models: 2 });
+  assert.equal(sdk.options.persistSession, false);
+  assert.deepEqual(sdk.options.settingSources, []);
+  assert.equal((await sdk.messages.next()).done, true);
+  account.tokenSource = "subscription";
+  await assert.rejects(diagnose({ cwd }, sdk));
+});
 
 test("prompt suggestions are opt-in, post-result only, and never enter raw events or history", async context => {
   const { events, open, sdk, selections, start } = fixture(context);

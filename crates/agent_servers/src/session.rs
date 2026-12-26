@@ -158,6 +158,7 @@ pub struct Tool {
     pub arguments: Vec<String>,
     pub working_directory: Option<String>,
     pub read_only: Option<bool>,
+    pub read_path: Option<String>,
     pub status: ToolState,
     pub changes: Vec<FileChange>,
     pub output: Option<String>,

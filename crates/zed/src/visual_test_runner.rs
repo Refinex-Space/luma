@@ -315,7 +315,13 @@ fn main() {
                 std::env::set_var(name, &isolated);
             }
         }
-        ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+        ui::i18n::init(
+            if std::env::var("LUMA_NATIVE_REPLAY").is_ok_and(|case| case.ends_with("-en")) {
+                ui::i18n::Locale::English
+            } else {
+                ui::i18n::Locale::SimplifiedChinese
+            },
+        );
     }
     std::fs::create_dir_all(&project_path).expect("Failed to create project directory");
 
@@ -2345,7 +2351,8 @@ fn native_runtime_fixture() -> Result<()> {
             "model/list" if replay => {
                 json!({"data":[{"id":"test-model","model":"test-model","displayName":"Codex Test","inputModalities":["text","image"],
                 "serviceTiers":[{"id":"priority","name":"Fast","description":"Low latency"},{"id":"ultrafast","name":"Ultrafast","description":"Synthetic tier"}],
-                "defaultServiceTier":"priority","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]}]})
+                "defaultServiceTier":"priority","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]},
+                {"id":"alternate","model":"alternate","displayName":"Codex Mini","inputModalities":["text"],"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]}]})
             }
             "configRequirements/read" => json!({"requirements":null}),
             "permissionProfile/list" => {
@@ -5423,27 +5430,36 @@ fn run_native_runtime_preview(
         AgentPanel, AgentThreadSource, NewThreadChoice, ToggleNewThreadMenu, ToggleOptionsMenu,
     };
     use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    use theme::ActiveTheme as _;
     let logged_out = std::env::var_os("LUMA_NATIVE_SIGNED_OUT").is_some();
     let details = std::env::var_os("LUMA_NATIVE_DETAILS").is_some();
     let gallery = std::env::var_os("LUMA_NATIVE_GALLERY").is_some();
-    if std::env::var_os("LUMA_NATIVE_LIGHT").is_some() {
+    let light = std::env::var_os("LUMA_NATIVE_LIGHT").is_some();
+    let selected_theme = (light || std::env::var_os("LUMA_NATIVE_DARK").is_some())
+        .then_some(if light { "Luma Light" } else { "Luma Dark" });
+    if let Some(name) = selected_theme {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(&serde_json::json!({"theme":name}).to_string(), cx)
+                .result()
+        })?;
         cx.update(|cx| -> Result<()> {
             let registry = theme::ThemeRegistry::global(cx);
             theme_settings::load_user_theme(
                 &registry,
                 include_bytes!("../../../assets/themes/luma/luma.json"),
             )?;
-            theme::GlobalTheme::update_theme(cx, registry.get("Luma Light")?);
+            theme::GlobalTheme::update_theme(cx, registry.get(name)?);
             Ok(())
         })?;
     }
     let replay = std::env::var("LUMA_NATIVE_REPLAY").ok();
     let root = if replay.as_deref() == Some("wide-native") {
         project_path.join("orders-native")
-    } else if replay.is_some() {
-        project_path.join("orders")
     } else if logged_out {
         project_path.join("signed-out")
+    } else if replay.is_some() {
+        project_path.join("orders")
     } else if gallery {
         project_path.join("gallery")
     } else if details {
@@ -5458,6 +5474,12 @@ fn run_native_runtime_preview(
         for file in ["OrderService.java", "OrderServiceTest.java"] {
             std::fs::File::create_new(root.join(file))?;
         }
+    }
+    if replay.as_deref() == Some("layout-420-luma") {
+        std::fs::write(
+            root.join("orders.txt"),
+            "An empty order has no items.\nReturn zero for the total.\n",
+        )?;
     }
     let project = create_project_with_worktree(&root, &app_state, cx)?;
     cx.update(|cx| -> Result<()> {
@@ -5483,6 +5505,8 @@ fn run_native_runtime_preview(
         .is_some_and(|case| case.starts_with("wide-"))
     {
         1440.
+    } else if replay.as_deref() == Some("layout-960-light") {
+        1720.
     } else if gallery {
         1740.
     } else {
@@ -5514,8 +5538,16 @@ fn run_native_runtime_preview(
     handle.update(cx, |multi, _, cx| multi.register_sidebar(sidebar, cx))?;
     cx.update(|cx| {
         use gpui::UpdateGlobal as _;
+        if replay.as_deref() == Some("layout-320-zoom") {
+            cx.set_reduce_motion(true);
+        }
         settings::SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |content| {
+                if replay.as_deref() == Some("layout-320-zoom") {
+                    content.theme.ui_font_size = Some(19.0.into());
+                    content.theme.agent_ui_font_size = Some(19.0.into());
+                    content.reduce_motion = Some(settings::ReduceMotionMode::On);
+                }
                 if replay.is_some() {
                     content
                         .agent
@@ -5588,22 +5620,57 @@ fn run_native_runtime_preview(
             }
         }
     }
-    cx.update_window(handle.into(), |_, window, cx| {
-        workspace.update(cx, |workspace, cx| {
-            NewThreadChoice::NativeRuntime(NativeProvider::Codex).open(
-                workspace,
-                AgentThreadSource::AgentPanel,
-                window,
-                cx,
-            );
-        })
-    })?;
+    if replay.as_deref() == Some("layout-420-en") {
+        let paint_menu = |cx: &mut VisualTestAppContext| -> Result<()> {
+            for _ in 0..3 {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })?;
+                cx.run_until_parked();
+            }
+            Ok(())
+        };
+        cx.update_window(handle.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx)
+            })
+        })?;
+        paint_menu(cx)?;
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        cx.dispatch_action(handle.into(), menu::SelectChild);
+        paint_menu(cx)?;
+        capture("select-interface", cx)?;
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        cx.run_until_parked();
+    } else {
+        cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                NewThreadChoice::NativeRuntime(NativeProvider::Codex).open(
+                    workspace,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+            })
+        })?;
+    }
     settle(cx, &|cx| {
         panel
             .read(cx)
             .active_conversation_view()
             .is_some_and(|view| !view.read(cx).is_loading())
     })?;
+    if let Some(name) = selected_theme {
+        anyhow::ensure!(
+            cx.read(|cx| cx.theme().name.as_ref() == name),
+            "fixture theme changed before capture"
+        );
+    }
+    println!(
+        "Active theme: {}",
+        cx.read(|cx| cx.theme().name.to_string())
+    );
     if let Some(case) = replay {
         agent_replay::run(&case, output, handle, workspace, panel, cx)?;
         cleanup_sidebar_test_window(handle, cx)?;
@@ -5667,7 +5734,7 @@ fn run_native_runtime_preview(
         let viewport = cx.read(|cx| view.read(cx).list_state.viewport_bounds());
         let center = f32::from(viewport.center().x);
         let left = f32::from(viewport.left());
-        click(center + 349., 737., cx);
+        click(center + 349., 777., cx);
         settle(cx, &|cx| {
             thread.read(cx).entries().len() >= 4
                 && thread.read(cx).status() == acp_thread::ThreadStatus::Idle
@@ -5723,7 +5790,7 @@ fn run_native_runtime_preview(
             "assistant preview missing"
         );
         cx.simulate_keystrokes(handle.into(), "escape");
-        click(center - 303., 737., cx);
+        click(center - 242., 777., cx);
         capture("permissions", cx)?;
         click(655., 220., cx);
         click(left + 116., 58., cx);
@@ -5755,8 +5822,11 @@ fn run_native_runtime_preview(
             .context("missing thread id")?;
         let dirs = cx.read(|cx| thread.read(cx).work_dirs().cloned());
         click(655., 220., cx);
-        click(left + 116., 58., cx);
-        click(left + 175., 340., cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.test_close_external_thread(original, window, cx)
+            })
+        })?;
         settle(cx, &|cx| {
             panel
                 .read(cx)
@@ -5846,7 +5916,7 @@ fn run_native_runtime_preview(
             });
         })?;
         capture("before-enhancement", cx)?;
-        click(center - 319., 737., cx);
+        click(center - 290., 777., cx);
         settle(cx, &|_| {
             !provider.pending_completions_for(&model).is_empty()
         })
@@ -6025,15 +6095,15 @@ fn run_native_runtime_preview(
         click(410., 195., cx);
         click(1040., 58., cx);
         capture("overview", cx)?;
-        click(886., 58., cx);
+        click(919., 58., cx);
         capture("context", cx)?;
-        click(822., 148., cx);
+        click(822., 99., cx);
         capture("resources", cx)?;
-        click(956., 58., cx);
+        click(855., 58., cx);
         capture("usage", cx)?;
-        click(823., 313., cx);
+        click(823., 380., cx);
         capture("breakdown", cx)?;
-        click(985., 488., cx);
+        click(1000., 681., cx);
         capture("quota-used", cx)?;
         let drag = |x, y| point(px(x), px(y));
         hover(746., 420., cx);
@@ -6071,12 +6141,22 @@ fn run_native_runtime_preview(
         click(779., 58., cx);
         capture("summary-wide", cx)?;
         click(1040., 58., cx);
-        click(934., 738., cx);
+        click(924., 778., cx);
         cx.simulate_keystrokes(handle.into(), "down");
         hover(750., 506., cx);
         capture("models", cx)?;
         click(620., 194., cx);
-        click(985., 779., cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            if let Some(config) = view.read(cx).config_options_view.clone() {
+                config.update(cx, |config, cx| {
+                    config.toggle_category_picker(
+                        acp_v2::SessionConfigOptionCategory::ThoughtLevel,
+                        window,
+                        cx,
+                    )
+                });
+            }
+        })?;
         cx.simulate_keystrokes(handle.into(), "down");
         hover(860., 700., cx);
         capture("reasoning", cx)?;
@@ -6113,22 +6193,42 @@ fn run_native_runtime_preview(
             Modifiers::none(),
         );
         capture_settings("preferences", cx)?;
-        cx.simulate_click(settings.into(), point(px(78.), px(485.)), Modifiers::none());
+        cx.simulate_click(settings.into(), point(px(78.), px(515.)), Modifiers::none());
         capture_settings("ai", cx)?;
-        cx.simulate_click(
-            settings.into(),
-            point(px(830.), px(650.)),
-            Modifiers::none(),
-        );
-        cx.run_until_parked();
-        capture_settings("runtimes", cx)?;
+        for (path, label) in [
+            ("native_runtimes", "runtimes"),
+            ("agent_servers", "connections"),
+            ("llm_providers", "assistance"),
+        ] {
+            anyhow::ensure!(
+                settings.update(cx, |view, window, cx| view
+                    .navigate_to_sub_page(path, window, cx))?,
+                "settings page {path} was missing"
+            );
+            capture_settings(label, cx)?;
+            if path == "native_runtimes" {
+                cx.simulate_click(
+                    settings.into(),
+                    point(px(334.), px(333.)),
+                    Modifiers::none(),
+                );
+                capture_settings("testing-connection", cx)?;
+                for _ in 0..10 {
+                    cx.run_until_parked();
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                capture_settings("connection-result", cx)?;
+            }
+            cx.simulate_click(settings.into(), point(px(260.), px(36.)), Modifiers::none());
+            cx.run_until_parked();
+        }
         settings.update(cx, |_, window, _| window.remove_window())?;
         return cleanup_sidebar_test_window(handle, cx);
     }
     capture("controls", cx)?;
     cx.simulate_click(
         handle.into(),
-        point(px(380.), px(495.)),
+        point(px(440.), px(466.)),
         Modifiers::default(),
     );
     capture("sandbox", cx)?;
@@ -6145,20 +6245,12 @@ fn run_native_runtime_preview(
         point(px(630.), px(270.)),
         Modifiers::default(),
     );
-    cx.simulate_mouse_move(
-        handle.into(),
-        point(px(367.), px(537.)),
-        None,
-        Modifiers::default(),
-    );
-    cx.advance_clock(Duration::from_millis(700));
+    cx.simulate_click(handle.into(), point(px(1040.), px(58.)), Modifiers::none());
+    capture("runtime-overview", cx)?;
+    cx.simulate_click(handle.into(), point(px(920.), px(58.)), Modifiers::none());
     capture("runtime-info", cx)?;
-    cx.simulate_mouse_move(
-        handle.into(),
-        point(px(622.), px(250.)),
-        None,
-        Modifiers::default(),
-    );
+    cx.simulate_click(handle.into(), point(px(1040.), px(58.)), Modifiers::none());
+    cx.run_until_parked();
     let view = cx
         .read(|cx| panel.read(cx).active_thread_view(cx))
         .context("native session")?;

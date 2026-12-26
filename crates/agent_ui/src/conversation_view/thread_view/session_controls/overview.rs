@@ -183,7 +183,6 @@ impl ThreadView {
         let capabilities = self.session_capabilities.read();
         let mode = selected(acp_v2::SessionConfigOptionCategory::Mode)
             .or_else(|| self.current_mode_id(cx).map(|mode| mode.to_string()));
-        let changed = thread.action_log().read(cx).changed_buffers(cx).count();
         let pending = self.message_queue.len();
         let mut panel = content
             .child(self.session_identity(cx))
@@ -235,20 +234,34 @@ impl ThreadView {
         };
         panel
             .children(self.session_workspace(cx))
-            .children(self.session_facts(cx))
-            .children(self.session_operations(&details.operations, cx))
-            .when(changed > 0, |panel| {
-                panel.child(
-                    Self::detail_action(
-                        "session-changes",
-                        IconName::FileDiff,
-                        ui::t("Review Changes"),
-                        changed.to_string(),
-                        IconName::ArrowUpRight,
+            .child(
+                h_flex()
+                    .px_1p5()
+                    .justify_between()
+                    .child(
+                        Label::new(ui::t("Follow agent"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
                     )
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenAgentDiff), cx)),
-                )
-            })
+                    .child(self.render_follow_toggle(cx)),
+            )
+            .when_some(
+                selected(acp_v2::SessionConfigOptionCategory::Speed),
+                |panel, speed| panel.child(Self::session_row(ui::t("Response speed"), speed)),
+            )
+            .when_some(
+                agent_servers::NativeCatalog::for_thread(&self.thread, cx),
+                |panel, catalog| {
+                    panel.child(
+                        div()
+                            .px_1p5()
+                            .text_ui_sm(cx)
+                            .text_color(cx.theme().colors().text_muted)
+                            .child(gpui::text!(catalog.configuration)),
+                    )
+                },
+            )
+            .children(self.session_operations(&details.operations, cx))
             .when(pending > 0, |panel| {
                 panel.child(
                     Self::detail_action(
@@ -314,6 +327,32 @@ impl ThreadView {
                     }))
             })
             .children(self.session_sources(details, cx))
+    }
+
+    pub(super) fn render_change_actions(
+        &self,
+        content: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let capabilities = self.session_capabilities.read();
+        let thread = self.thread.read(cx);
+        let changed = thread.action_log().read(cx).changed_buffers(cx).count();
+        content
+            .child(Self::section_heading(ui::t("Changes and checks"), cx))
+            .children(self.session_workspace(cx))
+            .children(self.session_facts(cx))
+            .when(changed > 0, |panel| {
+                panel.child(
+                    Self::detail_action(
+                        "session-changes",
+                        IconName::FileDiff,
+                        ui::t("Review Changes"),
+                        changed.to_string(),
+                        IconName::ArrowUpRight,
+                    )
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenAgentDiff), cx)),
+                )
+            })
             .child(Self::section_heading(ui::t("Quick actions"), cx))
             .children(
                 [

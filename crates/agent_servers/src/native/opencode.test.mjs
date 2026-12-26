@@ -6,9 +6,23 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createDriver, localFetch, openCodeSession, serveOpenCode } from "./opencode.mjs";
+import { createDriver, diagnose, localFetch, openCodeSession, serveOpenCode } from "./opencode.mjs";
 
 const cwd = process.cwd();
+
+test("OpenCode diagnostics close the server without creating a session or sending a prompt", async () => {
+  const { calls, server } = fixture();
+  assert.deepEqual(await diagnose({ cwd }, server), {
+    version: "2.4.4", model: "fixture/test/chat", models: 1,
+  });
+  assert.deepEqual(calls, []);
+  assert.equal(server.signal.aborted, true);
+  const failed = fixture();
+  failed.client.model.list = async () => { throw new Error("fixture"); };
+  await assert.rejects(diagnose({ cwd }, failed.server));
+  assert.equal(failed.server.signal.aborted, true);
+  assert.deepEqual(failed.calls, []);
+});
 const model = {
   id: "test/chat", providerID: "fixture", name: "Fixture", enabled: true,
   capabilities: { input: ["text", "image"] }, variants: [{ id: "high" }], limit: { context: 8192 },

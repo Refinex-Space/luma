@@ -5,24 +5,31 @@ description: Run Codex, Claude Code or OpenCode in a local project and hand off 
 
 # Native agent runtimes
 
-Open one trusted local folder. In the Agent Panel or Threads Sidebar, open **New Thread** and choose a row under **Native runtimes**. Hover over the runtime name below the composer to check its version, capabilities and, when available, plan. Each agent manages its own prompts, context, tools and permissions.
+Open one trusted local folder. In the Agent Panel or Threads Sidebar, choose **New Thread**, select an agent, then choose **Chat** or **New terminal session**. Chat uses the message editor. A new terminal session starts the agent's CLI in the project folder and has its own history.
 
-| Choose                    | What runs                                                        | What to set up                                            |
-| ------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------- |
-| Luma Agent                | Luma's built-in agent                                            | A [model provider](./llm-providers.md) and a Luma profile |
-| Codex · App Server           | Codex App Server                                                 | Codex CLI with ChatGPT or a managed API key                |
-| Claude Code · SDK         | Claude Agent SDK                                                 | Anthropic API access and Node.js 22 or later              |
-| OpenCode · Server         | Local OpenCode 2 server                                          | OpenCode provider configuration and Node.js 22 or later   |
-| An entry under ACP agents | An installed [Agent Client Protocol agent](./external-agents.md) | The agent's registry or custom configuration              |
+| Agent                                     | Chat                                               | Terminal                                                                      |
+| ----------------------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Codex                                     | Codex App Server with ChatGPT or a managed API key | `codex`                                                                       |
+| Claude Code                               | Claude Agent SDK with Anthropic API access         | `claude` with the CLI's own sign-in                                           |
+| OpenCode                                  | OpenCode 2 Server with your OpenCode provider      | `opencode`                                                                    |
+| [Additional agents](./external-agents.md) | An installed ACP connection                        | Use a separately configured CLI in a [terminal thread](./terminal-threads.md) |
+
+For a known ACP connection to the same product, expand the agent's menu and check **Advanced connections**. Custom connections retain their own identities. Older built-in agent conversations open as read-only history. You can edit a local draft before signing in. Connecting does not submit the draft.
 
 A project with several root folders, a shared project or a remote connection can't start these local runtimes. Open each folder or worktree as a separate project to run them side by side. Review the project's configuration before granting trust. Native tools, plugins and hooks may run code with your local permissions.
 
-Check **Settings → AI → General → Native Runtimes** for local dependencies and live connections. From a native thread, open the list icon at the upper right and choose **Context → Runtime settings**. Configure each agent’s tools and permissions through its own runtime.
+In the Settings Editor, open **AI → Agent Connections**. Choose **Test Connection** to check the installed runtime and its model catalog without sending a prompt. The connection still uses the runtime's configured identity. In a chat, open **Session details → Tools** for version, capabilities, IDE access and runtime settings.
+
+## Compose and review a request {#composer}
+
+Use **+** or type `@` to add context. Turn on **Editor context** to share the selected text or a short excerpt around the cursor. Expand the file row to check the recipient, range, saved or unsaved version and size. Pin the snapshot, send only the path or remove it. A queued message keeps its snapshot. If a file becomes restricted, review the attachment before retrying.
+
+Choose the model name to search the catalog. Reasoning, response speed and variants appear when the connected agent offers them. **Usage** distinguishes the context window from account limits. Use **Changes** to inspect the last command and review changes. A successful exit code describes that command alone.
 
 ## Codex with ChatGPT or API access {#codex}
 
 1. Install [Codex CLI](https://developers.openai.com/codex/cli/) and check that Luma can find `codex` on `PATH`. This path uses the installed executable. The ACP adapter can have its own bundled version.
-2. Choose **Codex · App Server**. The session uses the identity managed by Codex CLI. If prompted, sign in with ChatGPT in a browser, use a device code where supported, or check the API key already configured in Codex CLI. Signing in or out affects other clients sharing the same Codex home. Confirm the change before continuing.
+2. Choose **Codex → Chat**. The session uses the identity managed by Codex CLI. If prompted, sign in with ChatGPT in a browser, use a device code where supported, or check the API key already configured in Codex CLI. Signing in or out affects other clients sharing the same Codex home. Confirm the change before continuing.
 3. Check the model and reasoning effort. Select a speed from the model catalog. You can inherit the current setting, choose standard speed, reset the session override or select an offered tier. On compatible versions, choose an override for the next turn only. Check **Usage** for the latest server confirmation and ChatGPT quota windows. Faster tiers can cost more.
 4. Use the permission menu beside the attachment button. New, resumed and forked Codex sessions start in **Read-only** mode. Wait for the current turn and queue to finish before changing permissions.
 
@@ -39,23 +46,23 @@ When you reopen or fork a Codex thread, Luma restores the model and reasoning ef
 
 If Codex rejects a request before starting the turn, the conversation stays open. Check your model, reasoning effort and permissions, then retry. If the connection drops, reopen the thread and check what ran before resending.
 
-The **ChatGPT Subscription** entry in LLM Providers powers the Luma Agent loop. Its sign-in and history remain separate. Switching to **Codex · App Server** starts a Codex thread and uses Codex authentication. Codex API usage is billed separately. [Use API Access](./use-api-access.md#openai) describes the separate setup for Luma model providers.
+Use **AI Assistance** to configure separate [model providers](./llm-providers.md) for IDE features. Codex uses its own sign-in and bills API usage separately.
 
-Open **Session details → Overview → Session actions** on a compatible App Server to browse history, preview the last turn, manage threads, inspect MCP servers and plugins or start a read-only review. History operations require a verified ChatGPT account, project and provider. API key sessions cannot prove ownership of saved threads. Removing the last turn from a paginated history leaves files on disk unchanged. Reopen the session to load the updated history. Saved goals start paused.
+Open **Session details → Context → Session actions** on a compatible App Server to browse history, preview the last turn, manage threads, inspect MCP servers and plugins or start a read-only review. History operations require a verified ChatGPT account, project and provider. API key sessions cannot prove ownership of saved threads. Removing the last turn from a paginated history leaves files on disk unchanged. Reopen the session to load the updated history. Saved goals start paused.
 
-Use `/plan` followed by a request on a compatible session to plan the next turn. When the experimental **IDE project overview** tool is available, Codex can request the indexed file count. Each read needs your approval. Choose **Revoke access** in the overview to withdraw outstanding reads and block further requests in this session. **Ask again** only enables new requests. Reopening a thread never restores a previous approval.
+Use `/plan` followed by a request on a compatible session to plan the next turn. When the experimental **IDE project overview** tool is available, Codex can request the indexed file count. Each read needs your approval. Choose **Revoke access** under **Tools** to withdraw outstanding reads and block further requests in this session. **Ask again** only enables new requests. Reopening a thread never restores a previous approval.
 
 A final answer can appear before Codex finishes a hook or starts a follow-up step. **Finalizing** means the answer has arrived and the turn is still open. **Reconnecting** means Codex is retrying its connection. You can queue another message or select **Interrupt turn**. Luma waits for the native result before starting another turn.
 
 ## Claude Code {#claude}
 
-Start Luma with `ANTHROPIC_API_KEY` available in its environment. Keep the value out of project files and terminal history. Choose **Claude Code · SDK**. The first connection uses Luma's managed Node and npm setup to install the pinned [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview). The SDK runs its own Claude Code process. This integration requires an API key and does not offer Claude subscription sign-in.
+Start Luma with `ANTHROPIC_API_KEY` available in its environment. Keep the value out of project files and terminal history. Choose **Claude Code → Chat**. If you have a personal subscription, choose **New terminal session** to use your Claude CLI login. The first connection uses Luma's managed Node and npm setup to install the pinned [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview). The SDK runs its own Claude Code process. This integration requires an API key and does not offer Claude subscription sign-in.
 
 Luma supplies a dedicated `CLAUDE_CONFIG_DIR` in `external_agents/native/claude-config` under its application data directory. The SDK loads user settings from that directory. Your regular Claude CLI login, project settings and local overrides are separate. Configure trusted user hooks, MCP servers, skills and subagents for this SDK environment. Native default permission rules still apply. Available reasoning levels and speed controls depend on the SDK's model and account response.
 
 ## OpenCode {#opencode}
 
-Install OpenCode 2 and configure a working chat model with OpenCode. Check that `opencode --version` reports a 2.x version on Luma's `PATH`. Choose **OpenCode · Server**. Luma installs the pinned [official client](https://opencode.ai/docs/build/client/) and starts a private loopback server for the thread. The server loads OpenCode configuration and uses native provider credentials. Keys saved for Luma models stay separate.
+Install OpenCode 2 and configure a working chat model with OpenCode. Check that `opencode --version` reports a 2.x version on Luma's `PATH`. Choose **OpenCode → Chat**. Luma installs the pinned [official client](https://opencode.ai/docs/build/client/) and starts a private loopback server for the thread. The server loads OpenCode configuration and uses native provider credentials. Keys saved for Luma models stay separate.
 
 If the catalog is empty, enable a model in OpenCode and reopen the thread. For older installations, keep using a compatible ACP agent or a [terminal thread](./terminal-threads.md).
 
@@ -73,7 +80,7 @@ Luma restores supported inline images from the native history. The runtime might
 
 ## Commands and skills {#commands}
 
-Type `/` to see the commands the connected runtime reported. Codex and OpenCode supply their skill catalogs. Claude supplies the SDK's supported commands. Choose a unique name from the list. The provider loads and executes the skill. Reopen the thread after changing the provider's skill configuration.
+Type `/` to see the commands the connected runtime reported. Codex and OpenCode supply their skill catalogs. Claude supplies the SDK's supported commands. If a name appears twice, choose the source you intend to run. The provider loads and executes the skill. Reopen the thread after changing the provider's skill configuration.
 
 In Codex, send `/compact` on its own after the current turn finishes. Wait for the compaction entry before continuing. Claude can expose its own `/compact` command. OpenCode handles compaction through its native settings.
 
@@ -103,7 +110,7 @@ Keep passwords, private keys and one-time codes out of the conversation. Luma re
 
 ## Work across agents {#handoff}
 
-- In the thread menu choose **Create handoff draft**, then select a project and agent. Review the text before connecting and sending. The draft includes up to about 16 KiB of the latest user message and visible assistant reply. It excludes tool output, reasoning, attachments, pending permissions and unsent input.
+- In the thread menu choose **Create handoff draft**, then select a project and agent. Review the text before connecting and sending. The draft includes up to about 16 KiB of the latest user message and visible assistant reply. It excludes tool output, reasoning, attachments, pending permissions and unsent input. Restored input that combines text with attachments is omitted. Add any missing instructions before you send.
 - Choose **Fork Thread** where available to branch from the end of the native session. Reopen a saved thread from the sidebar to load its provider history. Moving or deleting that history can prevent recovery. Closing the thread ends the local runtime without signing you out.
 - After a disconnect, reconnect to the original provider, project and thread. The reconnect view keeps the draft and queued messages in memory until you leave it. Check any unconfirmed item against the provider history before retrying. Luma never automatically retries an interrupted tool call. Review the project before restoring lost trust.
 

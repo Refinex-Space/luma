@@ -1,48 +1,31 @@
 use super::*;
-use std::sync::LazyLock;
-
-static FJORD: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
-    Arc::new(gpui::Image::from_bytes(
-        gpui::ImageFormat::Svg,
-        include_bytes!("../../../../assets/brand/fjord.svg").to_vec(),
-    ))
-});
 
 pub(super) fn render_heading(project: &Project, editor: &Entity<MessageEditor>, cx: &App) -> Div {
     let project_name = project
         .worktree_root_names(cx)
         .collect::<Vec<_>>()
         .join(", ");
-    let heading = if project_name.is_empty() {
-        ui::t("What would you like to work on?").to_owned()
-    } else {
-        ui::t("What would you like to do in {project}?").replace("{project}", &project_name)
-    };
     let focus_handle = editor.focus_handle(cx);
-    v_flex()
+    h_flex()
         .debug_selector(|| "agent-workspace-heading".into())
         .min_h_0()
-        .overflow_hidden()
-        .items_center()
-        .justify_end()
-        .gap_4()
-        .px_2()
-        .pb_3()
+        .min_w_0()
+        .justify_center()
+        .gap_2()
+        .px_3()
+        .pb_1()
         .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
             window.prevent_default();
             focus_handle.focus(window, cx);
         })
-        .child(img(FJORD.clone()).size(rems_from_px(56_f32)).flex_none())
-        .child(
-            div()
-                .max_w_full()
-                .text_size(rems_from_px(22_f32))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_center()
-                .line_clamp(2)
-                .text_ellipsis()
-                .child(heading),
-        )
+        .when(!project_name.is_empty(), |row| {
+            row.child(
+                Icon::new(IconName::Folder)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(Label::new(project_name).color(Color::Muted).truncate())
+        })
 }
 
 pub(super) fn render_shortcuts(
@@ -144,14 +127,89 @@ fn append_prompt(
 }
 
 impl ConversationView {
+    pub(crate) fn local_draft_editor(&self) -> Option<&Entity<MessageEditor>> {
+        self.local_draft.as_ref()
+    }
+
+    pub(super) fn new_local_editor(
+        workspace: &WeakEntity<Workspace>,
+        project: &Entity<Project>,
+        target: &Agent,
+        roots: Option<&PathList>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<MessageEditor> {
+        cx.new(|cx| {
+            // An unconnected draft has no negotiated transport. Keep embedded
+            // selections intact locally until a real session supplies its capabilities.
+            let mut capabilities = SessionCapabilities::default();
+            capabilities.set_prompt_capabilities(
+                acp_v2::PromptCapabilities::new()
+                    .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+            );
+            let mut editor = MessageEditor::new(
+                workspace.clone(),
+                project.downgrade(),
+                None,
+                Arc::new(RwLock::new(capabilities)),
+                target.id(),
+                ui::t("Describe a task, @ to include files"),
+                EditorMode::AutoHeight {
+                    min_lines: AgentSettings::get_global(cx).message_editor_min_lines,
+                    max_lines: Some(AgentSettings::get_global(cx).set_message_editor_max_lines()),
+                },
+                window,
+                cx,
+            );
+            editor.bind_context_worktree(roots);
+            editor
+        })
+    }
+
+    pub(super) fn render_offline_editor(
+        &self,
+        editor: &Entity<MessageEditor>,
+        cx: &Context<Self>,
+    ) -> Div {
+        v_flex()
+            .debug_selector(|| "local-agent-editor".into())
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .p_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_h_0()
+                    .border_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .rounded_xl()
+                    .bg(cx.theme().colors().elevated_surface_background)
+                    .p_3()
+                    .gap_2()
+                    .child(editor.clone())
+                    .child(
+                        Label::new(ui::t("Local draft · Not sent"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+    }
+
     pub(crate) fn has_local_draft(&self, cx: &App) -> bool {
         self.local_draft
             .as_ref()
             .is_some_and(|editor| !editor.read(cx).is_empty(cx))
     }
 
-    fn connect_local_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.server_state, ServerState::LocalDraft) {
+    pub(crate) fn connect_local_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.server_state, ServerState::LocalDraft)
+            || self.connection_key.is_native()
+            || self
+                .connection_key
+                .unavailable_reason(self.project.read(cx), cx)
+                .is_some()
+        {
             return;
         }
         let state = Self::initial_state(
@@ -185,34 +243,53 @@ impl ConversationView {
                 .unwrap_or_else(|| self.connection_key.label()),
             agent => agent.label(),
         };
-        let label = ui::t("Connect to {agent}").replace("{agent}", &name);
+        let legacy = self.connection_key.is_native();
+        let reason = self
+            .connection_key
+            .unavailable_reason(self.project.read(cx), cx);
+        let claude = matches!(
+            self.connection_key,
+            Agent::NativeRuntime(agent_servers::NativeProvider::Claude)
+        );
+        let label = if legacy {
+            ui::t("Choose an agent").to_string()
+        } else if reason.is_some() {
+            ui::t("Open Settings").to_string()
+        } else {
+            ui::t("Connect to {agent}").replace("{agent}", &name)
+        };
         v_flex()
-            .size_full()
-            .justify_center()
+            .size_full().min_w_0().justify_center()
             .child(render_heading(self.project.read(cx), editor, cx))
-            .child(
-                v_flex()
-                    .border_1()
-                    .border_color(cx.theme().colors().border)
-                    .rounded_xl()
-                    .bg(cx.theme().colors().elevated_surface_background)
-                    .mx_2()
-                    .p_3()
-                    .gap_2()
-                    .child(editor.clone())
-                    .child(
-                        h_flex().justify_end().child(
-                            div().debug_selector(|| "connect-local-agent".into()).child(
-                                Button::new("connect-local-agent", label)
-                                    .tab_index(0isize)
-                                    .style(ButtonStyle::Filled)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.connect_local_draft(window, cx)
-                                    })),
-                            ),
-                        ),
-                    ),
-            )
+            .child(self.render_offline_editor(editor,cx))
+            .when_some(reason.clone(), |area, reason| area.child(
+                div().px_3().pb_2().child(Label::new(reason).size(LabelSize::Small).color(Color::Muted))
+            ))
+            .when(claude, |area| area.child(div().px_3().pb_2().child(
+                Label::new(ui::t("Claude Code subscriptions use Terminal. Chat uses the configured SDK account."))
+                    .size(LabelSize::Small).color(Color::Muted))))
+            .child(h_flex().px_3().justify_end().gap_2().flex_wrap()
+                .when(claude, |row| row.child(Button::new("open-claude-terminal",ui::t("New terminal session"))
+                    .tab_index(0isize).on_click(cx.listener(|this,_,window,cx| {
+                        if let Some(panel) = this.workspace.upgrade().and_then(|workspace| workspace.read(cx).panel::<AgentPanel>(cx)) {
+                            panel.update(cx, |panel,cx| panel.new_agent_terminal(agent_servers::NativeProvider::Claude, AgentThreadSource::AgentPanel,window,cx));
+                        }
+                    }))))
+                .child(div().debug_selector(|| "connect-local-agent".into()).child(
+                    Button::new("connect-local-agent", label).tab_index(0isize).style(ButtonStyle::Filled)
+                    .on_click(cx.listener(move |this,_,window,cx| {
+                        if legacy {
+                            window.dispatch_action(Box::new(crate::ToggleNewThreadMenu), cx);
+                        } else if reason.is_some() {
+                            window.dispatch_action(Box::new(zed_actions::OpenSettingsAt {
+                                path: if matches!(this.connection_key,Agent::NativeRuntime(_)) { "native_runtimes" } else { "agent_servers" }.into(),
+                                target: None,
+                            }),cx);
+                        } else {
+                            this.connect_local_draft(window,cx);
+                        }
+                    }))
+                )))
             .child(render_shortcuts(&self.workspace, editor, cx).mt_2())
     }
 }

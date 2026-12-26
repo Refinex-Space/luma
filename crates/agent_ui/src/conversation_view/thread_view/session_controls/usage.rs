@@ -2,6 +2,16 @@ use super::*;
 use agent_servers::{NativeCatalog, QuotaSnapshot};
 use ui::utils::format_number_with_commas;
 
+pub(super) fn local_time(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| ui::t("Not reported").to_owned())
+}
+
 fn tokens(count: u64) -> String {
     format_number_with_commas(count.into())
 }
@@ -311,14 +321,17 @@ impl ThreadView {
             None => duration,
         };
         let remaining = (100. - window.used_percent).clamp(0., 100.);
-        let reset = window
-            .resets_at
-            .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-            .map(|time| {
-                time.with_timezone(&chrono::Local)
-                    .format("%m/%d %H:%M")
-                    .to_string()
-            });
+        let reset = window.resets_at.map(|seconds| {
+            let until = seconds.saturating_sub(chrono::Utc::now().timestamp());
+            let relative = if until <= 0 {
+                ui::t("Expired · refresh to check").to_owned()
+            } else if until < 3600 {
+                ui::t("in {minutes} min").replace("{minutes}", &((until + 59) / 60).to_string())
+            } else {
+                ui::t("in {hours} h").replace("{hours}", &(until / 3600).to_string())
+            };
+            format!("{} · {relative}", local_time(seconds))
+        });
         let value = if show_used {
             window.used_percent.clamp(0., 100.)
         } else {
@@ -545,6 +558,14 @@ impl ThreadView {
         let loading = details.loading.is_some() || snapshot.is_some_and(|quota| quota.loading);
         let quota = if loading {
             Some(ui::t("Loading…").to_owned())
+        } else if snapshot.is_some_and(|quota| {
+            !quota.is_empty() && (quota.error.is_some() || !details.quota.is_empty())
+        }) {
+            Some(format!(
+                "{} · {}",
+                ui::t("Refresh quota"),
+                ui::t("Failed to Update")
+            ))
         } else if !details.quota.is_empty() {
             Some(details.quota.join("\n"))
         } else if let Some(error) = snapshot.and_then(|quota| quota.error) {
@@ -581,6 +602,8 @@ impl ThreadView {
                         None
                     }
                 });
+        let usage_details = agent_servers::SessionTools::for_thread(&self.thread, cx)
+            .and_then(|tools| tools.facts.with(|state| state.turns.last()?.usage.clone()));
         content
             .child(self.session_identity(cx))
             .when_some(catalog.as_ref(), |panel, catalog| {
@@ -641,6 +664,33 @@ impl ThreadView {
                         }
                         this.scroll_to_entry(index, cx);
                     })),
+                )
+            })
+            .when_some(usage_details, |panel, stats| {
+                panel.children(
+                    [
+                        (ui::t("Latest request"), stats.last),
+                        (ui::t("Session total"), stats.overall),
+                    ]
+                    .into_iter()
+                    .filter_map(|(title, counts)| {
+                        let rows = [
+                            (ui::t("Total"), counts.total),
+                            (ui::t("Input"), counts.input),
+                            (ui::t("Output"), counts.output),
+                            (ui::t("Cached input"), counts.cached),
+                            (ui::t("Cache writes"), counts.cache_write),
+                            (ui::t("Reasoning"), counts.reasoning),
+                        ];
+                        rows.iter().any(|(_, count)| count.is_some()).then(|| {
+                            v_flex()
+                                .flex_none()
+                                .child(Self::section_heading(title, cx))
+                                .children(rows.into_iter().filter_map(|(key, value)| {
+                                    value.map(|count| Self::session_row(key, tokens(count)))
+                                }))
+                        })
+                    }),
                 )
             })
             .when_some(cumulative, |panel, total| {
@@ -709,6 +759,12 @@ impl ThreadView {
                                 )
                             }),
                     )
+                    .when_some(snapshot.and_then(|quota| quota.read_at), |panel, time| {
+                        panel.child(Self::session_row(
+                            ui::t("Last successful query"),
+                            local_time(time),
+                        ))
+                    })
                     .when(thread.reported_quota().is_some(), |panel| {
                         panel.child(
                             div().px_1p5().child(

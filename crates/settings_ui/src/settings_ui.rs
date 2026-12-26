@@ -8278,13 +8278,23 @@ pub mod test {
                 .collect::<Vec<_>>();
             assert_eq!(
                 links,
-                [
-                    "llm_providers",
-                    "native_runtimes",
-                    "agent_servers",
-                    "context_servers"
-                ]
+                ["native_runtimes", "agent_servers", "context_servers"]
             );
+            let assistance = ai
+                .items
+                .iter()
+                .skip_while(|item| {
+                    !matches!(item, SettingsPageItem::SectionHeader("AI Assistance"))
+                })
+                .skip(1)
+                .take_while(|item| !matches!(item, SettingsPageItem::SectionHeader(_)))
+                .filter_map(|item| match item {
+                    SettingsPageItem::SubPageLink(link) => link.json_path,
+                    SettingsPageItem::SettingItem(field) => Some(field.title),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(assistance, ["llm_providers", "Prompt Enhancement Model"]);
             assert!(settings.navigate_to_sub_page("native_runtimes", window, cx));
             let page = settings
                 .sub_page_stack
@@ -8298,6 +8308,9 @@ pub mod test {
             "native-runtime-codex",
             "native-runtime-claude",
             "native-runtime-opencode",
+            "test-native-runtime-codex",
+            "test-native-runtime-claude",
+            "test-native-runtime-opencode",
         ] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
         }

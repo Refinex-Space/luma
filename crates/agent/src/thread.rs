@@ -677,6 +677,13 @@ fn codeblock_tag(full_path: &Path, line_range: Option<&RangeInclusive<u32>>) -> 
 }
 
 impl AgentMessage {
+    pub fn visible_text(&self) -> impl Iterator<Item = &str> {
+        self.content.iter().filter_map(|content| match content {
+            AgentMessageContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
     pub fn to_markdown(&self) -> String {
         let mut markdown = String::new();
 

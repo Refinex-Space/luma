@@ -2,7 +2,6 @@ use crate::diagnostics::{DiagnosticsOptions, codeblock_fence_for_path, collect_d
 use acp_thread::{MentionUri, selection_name};
 use agent::{ThreadStore, outline};
 use agent_client_protocol::v2::schema as acp;
-use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
 use editor::{
@@ -37,7 +36,16 @@ use ui::{Disclosure, Toggleable, Tooltip, prelude::*, utils::replace_control_cha
 use util::{ResultExt, debug_panic, rel_path::RelPath};
 use workspace::{Workspace, notifications::NotifyResultExt as _};
 
-use crate::ui::MentionCrease;
+use crate::{
+    message_editor::{
+        MessageEditor,
+        context::{
+            check_git_diff, check_mention, check_text, checked_path, permitted_entry,
+            trusted_folder, unavailable,
+        },
+    },
+    ui::MentionCrease,
+};
 
 pub type MentionTask = Shared<Task<Result<Mention, String>>>;
 
@@ -69,6 +77,7 @@ pub struct MentionSet {
     project: WeakEntity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
     mentions: HashMap<CreaseId, (MentionUri, MentionTask)>,
+    versions: HashMap<CreaseId, SharedString>,
     crease_entities: HashMap<CreaseId, Entity<LoadingContext>>,
 }
 
@@ -78,6 +87,7 @@ impl MentionSet {
             project,
             thread_store,
             mentions: HashMap::default(),
+            versions: HashMap::default(),
             crease_entities: HashMap::default(),
         }
     }
@@ -94,6 +104,7 @@ impl MentionSet {
         cx.spawn(async move |cx| {
             let mut contents = HashMap::default();
             for (crease_id, (mention_uri, task)) in mentions {
+                cx.update(|cx| check_mention(&project, &mention_uri, cx))?;
                 let content = if full_mention_content
                     && let MentionUri::Directory { abs_path } = &mention_uri
                 {
@@ -102,6 +113,16 @@ impl MentionSet {
                 } else {
                     task.await.map_err(|e| anyhow!("{e}"))?
                 };
+                cx.update(|cx| check_mention(&project, &mention_uri, cx))?;
+                if let MentionUri::GitDiff { .. } = &mention_uri {
+                    let Mention::Text { content, .. } = &content else {
+                        return Err(anyhow!(unavailable()));
+                    };
+                    cx.update(|cx| check_git_diff(&project, content, cx))?;
+                }
+                if let Mention::Text { content, .. } = &content {
+                    check_text(content)?;
+                }
 
                 if matches!(mention_uri, MentionUri::PastedImage { .. })
                     && !matches!(content, Mention::Image(_))
@@ -118,6 +139,7 @@ impl MentionSet {
         for (crease_id, crease) in snapshot.crease_snapshot.creases() {
             if !crease.range().start.is_valid(snapshot.buffer_snapshot()) {
                 self.mentions.remove(&crease_id);
+                self.versions.remove(&crease_id);
                 self.crease_entities.remove(&crease_id);
             }
         }
@@ -137,12 +159,74 @@ impl MentionSet {
         crease_entity: Option<Entity<LoadingContext>>,
         cx: &mut Context<Self>,
     ) {
-        self.mentions.insert(crease_id, (uri, task));
+        self.mentions.insert(crease_id, (uri, task.clone()));
+        if let Some(Ok(mention)) = task.clone().now_or_never() {
+            self.remember_version(crease_id, &mention, cx);
+        } else {
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                this.update(cx, |this, cx| {
+                    if this.mentions.contains_key(&crease_id) {
+                        if let Ok(mention) = result {
+                            this.remember_version(crease_id, &mention, cx);
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
         if let Some(entity) = crease_entity {
             self.crease_entities.insert(crease_id, entity);
         }
         self.recompute_disambiguation(cx);
         cx.notify();
+    }
+
+    fn remember_version(&mut self, id: CreaseId, mention: &Mention, cx: &App) {
+        let Mention::Text {
+            content,
+            tracked_buffers,
+        } = mention
+        else {
+            return;
+        };
+        let [buffer] = tracked_buffers.as_slice() else {
+            return;
+        };
+        let buffer = buffer.read(cx);
+        let version: u64 = buffer
+            .version()
+            .iter()
+            .map(|stamp| u64::from(stamp.value))
+            .sum();
+        let state = if buffer.is_dirty() {
+            ui::t("Unsaved")
+        } else {
+            ui::t("Saved")
+        };
+        let mut detail = format!("{state} v{version}");
+        if matches!(self.mentions.get(&id), Some((MentionUri::File { .. }, _)))
+            && content.len() < buffer.len()
+        {
+            detail.push_str(" · ");
+            detail.push_str(ui::t("Truncated"));
+        }
+        self.versions.insert(id, detail.into());
+    }
+
+    pub(super) fn preview(
+        &self,
+        id: CreaseId,
+    ) -> Option<(
+        &MentionUri,
+        Option<&Result<Mention, String>>,
+        Option<&SharedString>,
+    )> {
+        self.mentions
+            .get(&id)
+            .map(|(uri, task)| (uri, task.peek(), self.versions.get(&id)))
     }
 
     /// Creates the appropriate confirmation task for a mention based on its URI type.
@@ -154,6 +238,12 @@ impl MentionSet {
         http_client: Arc<HttpClientWithUrl>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Mention>> {
+        let Some(project) = self.project.upgrade() else {
+            return Task::ready(Err(anyhow!(unavailable())));
+        };
+        if let Err(error) = check_mention(&project, &mention_uri, cx) {
+            return Task::ready(Err(error));
+        }
         match mention_uri {
             MentionUri::Fetch { url } => self.confirm_mention_for_fetch(url, http_client, cx),
             MentionUri::Directory { .. } => Task::ready(Ok(Mention::Link)),
@@ -197,6 +287,7 @@ impl MentionSet {
 
     pub fn remove_mention(&mut self, crease_id: &CreaseId, cx: &mut App) {
         self.mentions.remove(crease_id);
+        self.versions.remove(crease_id);
         self.crease_entities.remove(crease_id);
         self.recompute_disambiguation(cx);
     }
@@ -207,6 +298,12 @@ impl MentionSet {
 
     pub fn is_empty(&self) -> bool {
         self.mentions.is_empty()
+    }
+
+    pub(super) fn crease_ids(&self) -> Vec<CreaseId> {
+        let mut ids = self.mentions.keys().copied().collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids
     }
 
     pub fn mentions(&self) -> HashSet<MentionUri> {
@@ -229,6 +326,7 @@ impl MentionSet {
 
     pub fn clear(&mut self) -> Vec<CreaseId> {
         self.crease_entities.clear();
+        self.versions.clear();
         self.mentions.drain().map(|(id, _)| id).collect()
     }
 
@@ -272,7 +370,9 @@ impl MentionSet {
             start_anchor.to_offset(&snapshot.buffer_snapshot()) + content_len + 1usize,
         );
 
-        let crease = if supports_images
+        let validation = check_mention(&project, &mention_uri, cx);
+        let crease = if validation.is_ok()
+            && supports_images
             && let MentionUri::File { abs_path } = &mention_uri
             && is_raster_image_path(abs_path)
         {
@@ -324,6 +424,7 @@ impl MentionSet {
         };
 
         let task = match mention_uri.clone() {
+            _ if validation.is_err() => Task::ready(validation.map(|()| Mention::Link)),
             MentionUri::Fetch { url } => {
                 self.confirm_mention_for_fetch(url, workspace.read(cx).client().http_client(), cx)
             }
@@ -392,6 +493,7 @@ impl MentionSet {
                         editor.edit([(start_anchor..end_anchor, "")], cx);
                     });
                     this.mentions.remove(&crease_id);
+                    this.versions.remove(&crease_id);
                     this.crease_entities.remove(&crease_id);
                 })
                 .ok();
@@ -409,13 +511,9 @@ impl MentionSet {
             return Task::ready(Err(anyhow!("project not found")));
         };
 
-        let Some(project_path) = project
-            .read(cx)
-            .project_path_for_absolute_path(&abs_path, cx)
-        else {
-            return Task::ready(Err(anyhow!(
-                "project path not found for file mention {abs_path:?}"
-            )));
+        let project_path = match checked_path(&project, &abs_path, cx) {
+            Ok(path) => path,
+            Err(error) => return Task::ready(Err(error)),
         };
 
         if is_raster_image_path(&abs_path) {
@@ -442,18 +540,14 @@ impl MentionSet {
 
         let buffer = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
         cx.spawn(async move |_, cx| {
-            let buffer = match buffer.await {
-                Ok(buffer) => buffer,
-                Err(_error) => {
-                    return Ok(Mention::Link);
-                }
-            };
+            let buffer = buffer.await.map_err(|_| anyhow!(unavailable()))?;
             let buffer_content = outline::get_buffer_content_or_outline(
                 buffer.clone(),
                 Some(&abs_path.to_string_lossy()),
                 &cx,
             )
             .await?;
+            check_text(&buffer_content.text)?;
 
             Ok(Mention::Text {
                 content: buffer_content.text,
@@ -486,20 +580,16 @@ impl MentionSet {
         let Some(project) = self.project.upgrade() else {
             return Task::ready(Err(anyhow!("project not found")));
         };
-        let Some(project_path) = project
-            .read(cx)
-            .project_path_for_absolute_path(&abs_path, cx)
-        else {
-            return Task::ready(Err(anyhow!(
-                "project path not found for symbol mention {abs_path:?}"
-            )));
+        let project_path = match checked_path(&project, &abs_path, cx) {
+            Ok(path) => path,
+            Err(error) => return Task::ready(Err(error)),
         };
         let buffer = project.update(cx, |project, cx| project.open_buffer(project_path, cx));
         cx.spawn(async move |_, cx| {
             let buffer = buffer.await?;
             let mention = buffer.update(cx, |buffer, cx| {
                 let start = Point::new(*line_range.start(), 0).min(buffer.max_point());
-                let end = Point::new(*line_range.end() + 1, 0).min(buffer.max_point());
+                let end = Point::new(line_range.end().saturating_add(1), 0).min(buffer.max_point());
                 let content = buffer.text_for_range(start..end).collect();
                 Mention::Text {
                     content,
@@ -593,9 +683,6 @@ impl MentionSet {
                 .and_then(|project_path| project.read(cx).absolute_path(&project_path, cx));
             let snapshot = buffer.read(cx).snapshot();
 
-            let text = snapshot
-                .text_for_range(selection_range.clone())
-                .collect::<String>();
             let point_range = selection_range.to_point(&snapshot);
             let line_range = point_range.start.row..=point_range.end.row;
 
@@ -604,6 +691,23 @@ impl MentionSet {
                 line_range: line_range.clone(),
                 column: None,
             };
+            let result = check_mention(&project, &uri, cx).and_then(|()| {
+                anyhow::ensure!(
+                    buffer
+                        .read(cx)
+                        .file()
+                        .is_none_or(|file| abs_path.is_some() && !file.is_private()),
+                    unavailable()
+                );
+                let content = crate::message_editor::context::check_excerpt(
+                    &snapshot,
+                    selection_range.to_offset(&snapshot),
+                )?;
+                Ok(Mention::Text {
+                    content,
+                    tracked_buffers: vec![buffer],
+                })
+            });
             let crease = crease_for_mention(
                 selection_name(abs_path.as_deref(), &line_range).into(),
                 uri.icon_path(cx),
@@ -614,22 +718,20 @@ impl MentionSet {
                 editor.downgrade(),
             );
 
-            let crease_id = editor.update(cx, |editor, cx| {
+            let Some(crease_id) = editor.update(cx, |editor, cx| {
                 let crease_ids = editor.insert_creases(vec![crease.clone()], cx);
                 editor.fold_creases(vec![crease], false, window, cx);
-                crease_ids.first().copied().unwrap()
-            });
+                crease_ids.first().copied()
+            }) else {
+                continue;
+            };
 
-            self.mentions.insert(
+            self.insert_mention(
                 crease_id,
-                (
-                    uri,
-                    Task::ready(Ok(Mention::Text {
-                        content: text,
-                        tracked_buffers: vec![buffer],
-                    }))
-                    .shared(),
-                ),
+                uri,
+                Task::ready(result.map_err(|error| error.to_string())).shared(),
+                None,
+                cx,
             );
         }
 
@@ -662,24 +764,61 @@ impl MentionSet {
             return Task::ready(Err(anyhow!("project not found")));
         };
 
-        let server = Rc::new(agent::NativeAgentServer::new(
-            project.read(cx).fs().clone(),
-            thread_store,
-        ));
-        let delegate =
-            AgentServerDelegate::new(project.read(cx).agent_server_store().clone(), None, None);
-        let connection = server.connect(delegate, project.clone(), cx);
         cx.spawn(async move |_, cx| {
-            let agent = connection.await?;
-            let agent = agent.downcast::<agent::NativeAgentConnection>().unwrap();
-            let summary = agent
-                .0
-                .update(cx, |agent, cx| {
-                    agent.thread_summary(id, project.clone(), cx)
-                })
-                .await?;
+            thread_store
+                .read_with(cx, |store, _| store.reload_task())
+                .await;
+            let task = cx.update(|cx| {
+                let folder = trusted_folder(&project, cx)?;
+                let root = folder.read(cx).abs_path();
+                let metadata = thread_store
+                    .read(cx)
+                    .thread_from_session_id(&id)
+                    .context(unavailable())?;
+                anyhow::ensure!(
+                    matches!(metadata.folder_paths.paths(), [path] if path == root.as_ref()),
+                    unavailable()
+                );
+                anyhow::Ok(thread_store.update(cx, |store, cx| store.load_thread(id, cx)))
+            })?;
+            let thread = task.await?.context(unavailable())?;
+            // Legacy exports include tool payloads, attachments and reasoning. Only
+            // explicitly selected, visible conversation text may cross into a prompt.
+            let mut content = String::new();
+            let mut append = |text: &str| {
+                let remaining = (16 * 1024usize).saturating_sub(content.len() + 1);
+                if remaining > 0 {
+                    content.push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
+                    content.push('\n');
+                }
+            };
+            for message in thread.messages {
+                match message.as_ref() {
+                    agent::Message::User(user) => {
+                        for part in user.content.iter() {
+                            if let agent::UserMessageContent::Text(text) = part {
+                                append(text);
+                            }
+                        }
+                    }
+                    agent::Message::Agent(answer) => {
+                        for message in answer.to_request() {
+                            if message.role == language_model::Role::Assistant {
+                                for part in message.content {
+                                    if let language_model::MessageContent::Text(text) = part {
+                                        append(&text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::ensure!(!content.trim().is_empty(), unavailable());
+            check_text(&content)?;
             Ok(Mention::Text {
-                content: summary.to_string(),
+                content,
                 tracked_buffers: Vec::new(),
             })
         })
@@ -695,6 +834,19 @@ impl MentionSet {
             return Task::ready(Err(anyhow!("project not found")));
         };
 
+        if let Err(error) = trusted_folder(&project, cx) {
+            return Task::ready(Err(error));
+        }
+        let paths = project
+            .read(cx)
+            .diagnostic_summaries(false, cx)
+            .filter_map(|(path, _, _)| project.read(cx).absolute_path(&path, cx))
+            .collect::<Vec<_>>();
+        for path in paths {
+            if let Err(error) = checked_path(&project, &path, cx) {
+                return Task::ready(Err(error));
+            }
+        }
         let diagnostics_task = collect_diagnostics(
             project,
             DiagnosticsOptions {
@@ -705,9 +857,9 @@ impl MentionSet {
             cx,
         );
         cx.spawn(async move |_, _| {
-            let content = diagnostics_task
-                .await?
-                .unwrap_or_else(|| "No diagnostics found.".into());
+            let content = diagnostics_task.await?.context(ui::t(
+                "No diagnostic details are available yet. Refresh after analysis finishes.",
+            ))?;
             Ok(Mention::Text {
                 content,
                 tracked_buffers: Vec::new(),
@@ -724,30 +876,38 @@ impl MentionSet {
             return Task::ready(Err(anyhow!("project not found")));
         };
 
+        let tree = match trusted_folder(&project, cx) {
+            Ok(tree) => tree,
+            Err(error) => return Task::ready(Err(error)),
+        };
         let Some(repo) = project.read(cx).active_repository(cx) else {
             return Task::ready(Err(anyhow!("no active repository")));
         };
+        let root = tree.read(cx).abs_path();
+        if repo.read(cx).work_directory_abs_path != root {
+            return Task::ready(Err(anyhow!(unavailable())));
+        }
 
         let diff_receiver = repo.update(cx, |repo, cx| {
-            repo.diff(
-                git::repository::DiffType::MergeBase { base_ref: base_ref },
-                cx,
-            )
+            repo.diff(git::repository::DiffType::MergeBase { base_ref }, cx)
         });
 
-        cx.spawn(async move |_, _| {
+        cx.spawn(async move |this, cx| {
             let diff_text = diff_receiver.await??;
-            if diff_text.is_empty() {
-                Ok(Mention::Text {
-                    content: "No changes found in branch diff.".into(),
-                    tracked_buffers: Vec::new(),
-                })
-            } else {
-                Ok(Mention::Text {
-                    content: diff_text,
-                    tracked_buffers: Vec::new(),
-                })
-            }
+            this.update(cx, |this, cx| {
+                anyhow::ensure!(
+                    this.project.upgrade().as_ref() == Some(&project)
+                        && trusted_folder(&project, cx)? == tree
+                        && tree.read(cx).abs_path() == root
+                        && project.read(cx).active_repository(cx).as_ref() == Some(&repo),
+                    unavailable()
+                );
+                check_git_diff(&project, &diff_text, cx)
+            })??;
+            Ok(Mention::Text {
+                content: diff_text,
+                tracked_buffers: Vec::new(),
+            })
         })
     }
 }
@@ -870,6 +1030,7 @@ mod tests {
         )
         .await;
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        crate::message_editor::context::trust_for_test(&project, cx);
         let mention_set = cx.new(|_cx| MentionSet::new(project.downgrade(), None));
 
         let mention_task = mention_set.update(cx, |mention_set, cx| {
@@ -931,6 +1092,7 @@ mod tests {
             .insert_tree(skill_directory, json!({ "SKILL.md": "project copy" }))
             .await;
         let project = Project::test(project_fs, [Path::new(worktree_root)], cx).await;
+        crate::message_editor::context::trust_for_test(&project, cx);
         let mention_set = cx.new(|_cx| MentionSet::new(project.downgrade(), None));
 
         let mention_task = mention_set.update(cx, |mention_set, cx| {
@@ -1020,9 +1182,13 @@ pub(crate) async fn insert_images_as_context(
     editor: Entity<Editor>,
     mention_set: Entity<MentionSet>,
     workspace: WeakEntity<Workspace>,
+    message: WeakEntity<MessageEditor>,
     cx: &mut gpui::AsyncWindowContext,
 ) -> Result<(), String> {
     for (image, name) in images {
+        let before = message
+            .read_with(cx, |message, cx| message.draft_revision(cx))
+            .map_err(|err| err.to_string())?;
         let mention_uri = MentionUri::PastedImage {
             name: name.to_string(),
         };
@@ -1099,6 +1265,9 @@ pub(crate) async fn insert_images_as_context(
                 cx,
             )
         });
+        message
+            .update(cx, |message, cx| message.record_paste(before, cx))
+            .map_err(|err| err.to_string())?;
 
         if let Err(error) = task.await {
             if !mention_set.read_with(cx, |store, _| store.mentions.contains_key(&crease_id)) {
@@ -1154,6 +1323,15 @@ pub(crate) fn load_external_image_from_path(
     if !path.is_file() {
         return Ok(None);
     }
+    let metadata = path.symlink_metadata()?;
+    let filename = path.file_name().context(unavailable())?;
+    let filename = RelPath::new(Path::new(filename), util::paths::PathStyle::local())?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && metadata.len() <= 32 * 1024 * 1024
+            && crate::message_editor::context::shareable_path(&filename),
+        unavailable()
+    );
     // Some pasted images have no extension. Probe the signature without reading
     // every non-image attachment into memory before the project opens it.
     let mut file = std::fs::File::open(path)?;
@@ -1341,6 +1519,9 @@ fn full_mention_for_directory(
         let mut files = Vec::new();
 
         for entry in worktree.child_entries(path) {
+            if !permitted_entry(worktree, &entry.path) {
+                continue;
+            }
             if entry.is_dir() {
                 files.extend(collect_files_in_path(worktree, &entry.path));
             } else if entry.is_file() {
@@ -1369,6 +1550,9 @@ fn full_mention_for_directory(
         return Task::ready(Err(anyhow!("project entry not found")));
     };
     let directory_path = entry.path.clone();
+    if directory_path.is_empty() {
+        return Task::ready(Err(anyhow!(unavailable())));
+    }
     let worktree_id = project_path.worktree_id;
     let Some(worktree) = project.read(cx).worktree_for_id(worktree_id, cx) else {
         return Task::ready(Err(anyhow!("worktree not found")));
@@ -1378,6 +1562,13 @@ fn full_mention_for_directory(
         let file_paths = worktree.read_with(cx, |worktree, _cx| {
             collect_files_in_path(worktree, &directory_path)
         });
+        cx.update(|cx| {
+            for (path, _) in &file_paths {
+                let absolute = worktree.read(cx).absolutize(path);
+                checked_path(&project, &absolute, cx)?;
+            }
+            anyhow::Ok(())
+        })?;
         let descendants_future = cx.update(|cx| {
             futures::future::join_all(file_paths.into_iter().map(
                 |(worktree_path, full_path): (Arc<RelPath>, String)| {

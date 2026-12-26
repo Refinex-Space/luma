@@ -760,7 +760,17 @@ impl Projection {
             .take(32)
             .map(|key| key.chars().take(64).collect())
             .collect();
+        // A read action is evidence for a file count, not a grant to resolve
+        // or open arbitrary locations supplied by the runtime.
+        let read_path = (category == ToolKind::Read)
+            .then(|| {
+                item["commandActions"].as_array()?.first()?["path"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .flatten();
         let tool = Tool {
+            read_path,
             kind: category,
             title,
             arguments,

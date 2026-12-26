@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use agent_settings::AgentSettings;
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use editor::{
     Addon, Editor, EditorEvent, HiddenDiffHunkRenderer, SplittableEditor,
     actions::SendReviewToAgent,
@@ -20,18 +20,20 @@ use gpui::{
 };
 use language::{BufferId, Capability};
 use project::{
-    Project, ProjectPath,
+    DisableAiSettings, Project, ProjectPath, Worktree,
     git_store::{
         Repository,
         diff_buffer_list::{self, DiffBase},
     },
+    trusted_worktrees::TrustedWorktrees,
 };
-use settings::{GitDiffBaseSetting, Settings};
+use settings::{GitDiffBaseSetting, Settings, SettingsLocation};
 use std::{
     any::{Any, TypeId},
     sync::Arc,
 };
 use ui::{DiffStat, Divider, PopoverMenu, Tooltip, prelude::*};
+use util::rel_path::RelPath;
 use workspace::{
     ItemHandle, ItemNavHistory, SerializableItem, ToolbarItemEvent, ToolbarItemLocation,
     ToolbarItemView, Workspace,
@@ -51,6 +53,15 @@ pub struct BranchDiff {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     _diff_event_subscription: Subscription,
+}
+
+#[derive(PartialEq)]
+struct ReviewTarget {
+    project: Entity<Project>,
+    worktree: Entity<Worktree>,
+    root: Arc<std::path::Path>,
+    repository: Entity<Repository>,
+    base_ref: SharedString,
 }
 
 struct BranchDiffAddon {
@@ -382,44 +393,102 @@ impl BranchDiff {
         });
     }
 
-    fn review_diff(&mut self, _: &ReviewDiff, window: &mut Window, cx: &mut Context<Self>) {
+    fn review_target(&self, cx: &mut App) -> Result<ReviewTarget> {
         let DiffBase::Merge { base_ref } = self.diff_base(cx).clone() else {
-            return;
+            return Err(anyhow!(ui::t("No active repository")));
         };
-        let Some(repo) = self.repo(cx) else {
-            return;
+        let repository = self.repo(cx).context(ui::t("No active repository"))?;
+        let project = self.project.read(cx);
+        let worktree = {
+            let mut trees = project.visible_worktrees(cx);
+            let tree = trees
+                .next()
+                .context(ui::t("Open a single project folder to use this agent."))?;
+            ensure!(
+                project.is_local()
+                    && !project.is_shared()
+                    && trees.next().is_none()
+                    && tree.read(cx).is_local()
+                    && !tree.read(cx).is_single_file(),
+                ui::t("Context requires one local, unshared workspace folder.")
+            );
+            tree
         };
+        let root = worktree.read(cx).abs_path();
+        ensure!(
+            project.active_repository(cx).as_ref() == Some(&repository)
+                && repository.read(cx).work_directory_abs_path == root,
+            ui::t("No active repository")
+        );
+        let worktree_id = worktree.read(cx).id();
+        let location = SettingsLocation {
+            worktree_id,
+            path: RelPath::empty(),
+        };
+        ensure!(
+            !DisableAiSettings::get_global(cx).disable_ai
+                && !DisableAiSettings::get(Some(location), cx).disable_ai,
+            ui::t("AI is disabled for this project.")
+        );
+        let store = project.worktree_store();
+        ensure!(
+            TrustedWorktrees::try_get_global(cx).is_some_and(|trust| {
+                trust.update(cx, |trust, cx| trust.can_trust(&store, worktree_id, cx))
+            }),
+            ui::t("Trust this workspace before sharing context.")
+        );
+        Ok(ReviewTarget {
+            project: self.project.clone(),
+            worktree,
+            root,
+            repository,
+            base_ref,
+        })
+    }
 
-        let diff_receiver = repo.update(cx, |repo, cx| {
-            repo.diff(
-                DiffType::MergeBase {
-                    base_ref: base_ref.clone(),
-                },
-                cx,
-            )
+    fn review_diff(&mut self, _: &ReviewDiff, window: &mut Window, cx: &mut Context<Self>) {
+        let request = self.review_target(cx).map(|target| {
+            let receiver = target.repository.update(cx, |repo, cx| {
+                repo.diff(
+                    DiffType::MergeBase {
+                        base_ref: target.base_ref.clone(),
+                    },
+                    cx,
+                )
+            });
+            (target, receiver)
         });
-
+        let view = cx.weak_entity();
         let workspace = self.workspace.clone();
         window
             .spawn(cx, {
                 let workspace = workspace.clone();
                 async move |cx| {
+                    let (target, diff_receiver) = request?;
                     let diff_text = diff_receiver.await??;
-
-                    if let Some(workspace) = workspace.upgrade() {
-                        workspace.update_in(cx, |_workspace, window, cx| {
-                            window.dispatch_action(
-                                ReviewBranchDiff {
-                                    diff_text: diff_text.into(),
-                                    base_ref,
-                                }
-                                .boxed_clone(),
-                                cx,
-                            );
-                        })?;
-                    }
-
-                    anyhow::Ok(())
+                    let current = view.update(cx, |view, cx| view.review_target(cx))??;
+                    ensure!(
+                        current == target,
+                        ui::t("The selected project or agent is no longer available.")
+                    );
+                    workspace.update_in(cx, |workspace, window, cx| {
+                        ensure!(
+                            workspace.project() == &target.project
+                                && workspace.active_item_as::<Self>(cx).as_ref()
+                                    == view.upgrade().as_ref()
+                                && workspace.focus_handle(cx).contains_focused(window, cx),
+                            ui::t("The selected project or agent is no longer available.")
+                        );
+                        window.dispatch_action(
+                            ReviewBranchDiff {
+                                diff_text: diff_text.into(),
+                                base_ref: target.base_ref,
+                            }
+                            .boxed_clone(),
+                            cx,
+                        );
+                        anyhow::Ok(())
+                    })?
                 }
             })
             .detach_and_notify_err(workspace, window, cx);
@@ -1099,6 +1168,52 @@ mod tests {
         });
 
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn branch_review_rechecks_trust_and_base_after_diff_read(cx: &mut TestAppContext) {
+        use project::trusted_worktrees::{self, PathTrust};
+        init_test(cx);
+        cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({".git": {}, "file.rs": "test"}))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let diff = cx
+            .update(|window, cx| {
+                BranchDiff::new_with_default_branch(project.clone(), workspace, window, cx)
+            })
+            .await
+            .expect("branch diff");
+        cx.run_until_parked();
+        diff.update(cx, |diff, cx| {
+            let trusted = TrustedWorktrees::try_get_global(cx).expect("test trust store");
+            let store = project.read(cx).worktree_store();
+            let tree = project
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id();
+            assert!(diff.review_target(cx).is_err(), "not trusted");
+            trusted.update(cx, |trusted, cx| {
+                trusted.trust(
+                    &store,
+                    [PathTrust::Worktree(tree)].into_iter().collect(),
+                    cx,
+                )
+            });
+            let before = diff.review_target(cx).expect("trusted target");
+            diff.set_merge_base("other-base".into(), cx);
+            let changed = diff.review_target(cx).expect("changed target");
+            assert!(before != changed);
+            trusted.update(cx, |trusted, cx| trusted.clear_trusted_paths(cx));
+            assert!(diff.review_target(cx).is_err(), "revoked during read");
+        });
     }
 
     #[gpui::test]

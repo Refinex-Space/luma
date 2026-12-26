@@ -1085,6 +1085,8 @@ pub struct ConversationView {
     created_here: bool,
     server_state: ServerState,
     local_draft: Option<Entity<MessageEditor>>,
+    external_draft: bool,
+    pub(crate) local_draft_transferred: bool,
     local_draft_dirs: Option<PathList>,
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
@@ -1119,8 +1121,8 @@ pub struct ExternalDatabaseDraft {
 
 impl ConversationView {
     fn agent_display_name(&self, connection: &dyn AgentConnection, cx: &App) -> SharedString {
-        if let Agent::NativeRuntime(provider) = self.agent_key() {
-            return provider.label().into();
+        if matches!(self.agent_key(), Agent::NativeRuntime(_)) {
+            return self.agent_key().label();
         }
         let id = self.agent.agent_id();
         if id == *agent::ZED_AGENT_ID {
@@ -1164,7 +1166,7 @@ impl ConversationView {
         }
     }
 
-    pub(crate) fn has_saved_input(&self) -> bool {
+    pub fn has_saved_input(&self) -> bool {
         self.recovery
             .as_ref()
             .is_some_and(ThreadRecovery::has_input)
@@ -1439,40 +1441,76 @@ impl ConversationView {
 
         // Opening a workspace must not launch the last selected external server.
         let handoff = source == AgentThreadSource::Handoff;
-        let local_draft = (!connection_key.is_native()
-            && resume_session_id.is_none()
-            && (handoff
+        let managed = agent
+            .clone()
+            .downcast::<agent_servers::CustomAgentServer>()
+            .is_some()
+            || agent
+                .clone()
+                .downcast::<agent_servers::NativeProvider>()
+                .is_some();
+        let defer_connection = resume_session_id.is_none()
+            && (connection_key.is_native()
+                || (managed
+                    && connection_key
+                        .unavailable_reason(project.read(cx), cx)
+                        .is_some())
+                || handoff
                 || (source == AgentThreadSource::AgentWorkspace
                     && initial_content.is_none()
-                    && connection_store.read(cx).entry(&connection_key).is_none())))
-        .then(|| {
-            cx.new(|cx| {
-                let mut editor = MessageEditor::new(
-                    workspace.clone(),
-                    project.downgrade(),
-                    None,
-                    Default::default(),
-                    connection_key.id(),
-                    ui::t("Describe a task, @ to include files"),
-                    EditorMode::AutoHeight {
-                        min_lines: AgentSettings::get_global(cx).message_editor_min_lines,
-                        max_lines: Some(
-                            AgentSettings::get_global(cx).set_message_editor_max_lines(),
-                        ),
-                    },
-                    window,
-                    cx,
-                );
-                if let Some(AgentInitialContent::ContentBlock {
-                    blocks,
-                    auto_submit: false,
-                }) = &initial_content
-                {
-                    editor.set_message(blocks.clone(), window, cx);
-                }
-                editor
-            })
+                    && connection_store.read(cx).entry(&connection_key).is_none()));
+        // Keep the original recipient and editable content across sign-in or launch failure.
+        let external_draft = resume_session_id.is_none()
+            && matches!(
+                initial_content,
+                Some(AgentInitialContent::FromExternalSource(_))
+            );
+        let initial_draft = defer_connection
+            || external_draft
+            || (resume_session_id.is_none()
+                && matches!(
+                    initial_content,
+                    Some(AgentInitialContent::ContentBlock {
+                        auto_submit: false,
+                        ..
+                    })
+                ));
+        let local_draft = initial_draft.then(|| {
+            Self::new_local_editor(
+                &workspace,
+                &project,
+                &connection_key,
+                work_dirs.as_ref(),
+                window,
+                cx,
+            )
         });
+        let initial_content = match (local_draft.as_ref(), initial_content) {
+            (Some(editor), Some(AgentInitialContent::ContentBlock { blocks, .. })) => {
+                editor.update(cx, |editor, cx| {
+                    if blocks.iter().all(acp_thread::content::can_convert_to_v1) {
+                        editor.set_message(blocks, window, cx);
+                    } else {
+                        editor.set_read_only(true, cx);
+                        editor.set_source_message(blocks, window, cx);
+                    }
+                });
+                None
+            }
+            (Some(editor), Some(AgentInitialContent::FromExternalSource(prompt))) => {
+                editor.update(cx, |editor, cx| {
+                    editor.insert_text(&prompt.into_string(), window, cx)
+                });
+                None
+            }
+            (Some(editor), Some(AgentInitialContent::ThreadSummary { session_id, title })) => {
+                editor.update(cx, |editor, cx| {
+                    editor.insert_thread_summary(session_id, title, window, cx)
+                });
+                None
+            }
+            (_, content) => content,
+        };
 
         Self {
             agent: agent.clone(),
@@ -1486,7 +1524,7 @@ impl ConversationView {
             root_session_id: resume_session_id.clone(),
             created_here: resume_session_id.is_none(),
             local_draft_dirs: local_draft.as_ref().and(work_dirs.clone()),
-            server_state: if local_draft.is_some() {
+            server_state: if defer_connection {
                 ServerState::LocalDraft
             } else {
                 Self::initial_state(
@@ -1505,6 +1543,8 @@ impl ConversationView {
                 )
             },
             local_draft,
+            external_draft,
+            local_draft_transferred: false,
             recovery: None,
             saved_submissions: Vec::new(),
             pending_selections: Vec::new(),
@@ -1888,14 +1928,6 @@ impl ConversationView {
                             conversation
                         });
 
-                        let initial_content = initial_content.or_else(|| {
-                            this.local_draft.take().map(|editor| {
-                                AgentInitialContent::ContentBlock {
-                                    blocks: editor.read(cx).draft_content_blocks_snapshot(cx),
-                                    auto_submit: false,
-                                }
-                            })
-                        });
                         this.codex_session = codex_session;
                         let current = this.new_thread_view(
                             thread,
@@ -1906,6 +1938,15 @@ impl ConversationView {
                             cx,
                         );
 
+                        if let Some(editor) = this.local_draft.take() {
+                            editor.update(cx,|_,cx|cx.notify());
+                        }
+                        if std::mem::take(&mut this.external_draft) {
+                            current.update(cx,|view,cx| {
+                                view.show_external_source_prompt_warning = true;
+                                cx.notify();
+                            });
+                        }
                         if let Some(recovery) = &this.recovery {
                             current.update(cx, |view, cx| {
                                 view.restore_recovery(recovery, window, cx);
@@ -2103,12 +2144,26 @@ impl ConversationView {
             .downcast::<agent::NativeAgentConnection>()
             .map(|native_connection| native_available_skills(&native_connection, &session_id, cx))
             .unwrap_or_default();
-        let session_capabilities = Arc::new(RwLock::new(SessionCapabilities::new(
+        let capabilities = SessionCapabilities::new(
             connection.description_format(),
             thread.read(cx).prompt_capabilities().clone(),
             thread.read(cx).available_commands().to_vec(),
             available_skills,
-        )));
+        );
+        // Reuse the live editor across authentication. A serialized prompt cannot
+        // represent pending pastes, a marked text range or unresolved attachments.
+        let local_editor = self
+            .local_draft
+            .clone()
+            .filter(|_| initial_content.is_none() && thread.read(cx).parent_session_id().is_none());
+        let session_capabilities = if let Some(editor) = &local_editor {
+            editor.update(cx, |editor, cx| {
+                let roots = thread.read(cx).work_dirs().cloned();
+                editor.attach_session(capabilities, roots.as_ref(), cx)
+            })
+        } else {
+            Arc::new(RwLock::new(capabilities))
+        };
 
         let action_log = thread.read(cx).action_log().clone();
 
@@ -2289,6 +2344,7 @@ impl ConversationView {
                 self.code_span_resolver.clone(),
                 self.thread_store.clone(),
                 initial_content,
+                local_editor,
                 subscriptions,
                 window,
                 cx,
@@ -2933,6 +2989,9 @@ impl ConversationView {
                             session_capabilities.set_available_skills(available_skills);
                             session_capabilities.has_slash_completions()
                         };
+                        thread_view.message_editor.update(cx, |editor, cx| {
+                            editor.refresh_slash_completions(window, cx)
+                        });
                         if thread_view.workspace_placeholder.is_some() {
                             cx.notify();
                             return;
@@ -2990,14 +3049,28 @@ impl ConversationView {
                     .draft_prompt()
                     .map(|p| p.to_vec())
                     .unwrap_or_default();
-                Some(if snapshot.is_empty() {
+                let revision = thread.draft_prompt_revision();
+                let persist = if snapshot.is_empty() {
                     crate::draft_prompt_store::delete(thread_id, cx)
                 } else {
                     crate::draft_prompt_store::write(thread_id, &snapshot, cx)
-                })
+                };
+                Some((revision, persist))
             });
-            if let Ok(Some(persist)) = persist {
-                persist.await.log_err();
+            if let Ok(Some((revision, persist))) = persist
+                && persist.await.log_err().is_some()
+            {
+                this.update(cx, |this, cx| {
+                    if !this.local_draft_transferred
+                        && this.root_thread(cx).is_some_and(|thread| {
+                            thread.read(cx).draft_prompt_revision() == revision
+                        })
+                    {
+                        this.local_draft_transferred = true;
+                        cx.notify();
+                    }
+                })
+                .log_err();
             }
         }));
     }
@@ -3720,8 +3793,43 @@ impl ConversationView {
             auth_methods.len() > 1 && description.is_none() && pending_auth_method.is_none();
 
         let auth_buttons = || {
-            h_flex().justify_end().flex_wrap().gap_1().children(
-                auth_methods.iter().enumerate().rev().map(|(ix, method)| {
+            let alternate = auth_methods
+                .iter()
+                .skip(1)
+                .map(|method| (method.method_id().clone(), method.name().to_string()))
+                .collect::<Vec<_>>();
+            let view = cx.weak_entity();
+            h_flex()
+                .justify_end()
+                .flex_wrap()
+                .gap_1()
+                .when(!alternate.is_empty(), |row| {
+                    row.child(
+                        PopoverMenu::new("other-sign-in-methods")
+                            .trigger_with_tooltip(
+                                IconButton::new("select-sign-in", IconName::Ellipsis)
+                                    .tab_index(0isize)
+                                    .aria_label(ui::t("Other sign-in methods")),
+                                Tooltip::text(ui::t("Other sign-in methods")),
+                            )
+                            .anchor(gpui::Anchor::BottomRight)
+                            .menu(move |window, cx| {
+                                Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                                    for (method, name) in alternate.clone() {
+                                        let view = view.clone();
+                                        menu = menu.entry(name, None, move |window, cx| {
+                                            view.update(cx, |view, cx| {
+                                                view.authenticate(method.clone(), window, cx)
+                                            })
+                                            .log_err();
+                                        });
+                                    }
+                                    menu
+                                }))
+                            }),
+                    )
+                })
+                .children(auth_methods.iter().take(1).enumerate().map(|(ix, method)| {
                     let (method_id, name) = (method.method_id().clone(), method.name().to_string());
                     let agent_telemetry_id = connection.telemetry_id();
 
@@ -3752,8 +3860,7 @@ impl ConversationView {
                                 this.authenticate(method_id.clone(), window, cx)
                             })
                         })
-                }),
-            )
+                }))
         };
 
         if pending_auth_method.is_some() {
@@ -4259,14 +4366,27 @@ impl ConversationView {
             LoadError::Other(msg) => (ui::t("Failed to Launch"), msg.to_string()),
         };
 
+        let lost = self.root_session_id.is_some() || self.recovery.is_some();
+        let title = if lost {
+            ui::t("Connection lost")
+        } else {
+            title
+        };
         let action_slot = h_flex()
             .gap_1()
             .child(
-                Button::new("retry-agent-launch", ui::t("Retry"))
-                    .tooltip(Tooltip::text(ui::t("Try to restart the agent")))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.retry_connection(window, cx);
-                    })),
+                Button::new(
+                    "retry-agent-launch",
+                    if lost {
+                        ui::t("Reconnect")
+                    } else {
+                        ui::t("Retry")
+                    },
+                )
+                .tooltip(Tooltip::text(ui::t("Try to restart the agent")))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.retry_connection(window, cx);
+                })),
             )
             .child(self.create_copy_button(message.clone()))
             .into_any_element();
@@ -5096,7 +5216,7 @@ impl Focusable for ConversationView {
 
 impl ConversationView {
     pub(crate) fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
-        if matches!(self.server_state, ServerState::LocalDraft)
+        if !self.is_loading()
             && let Some(editor) = self.local_draft.as_ref()
         {
             return editor.focus_handle(cx);
@@ -5144,6 +5264,37 @@ impl Render for ConversationView {
             .workspace
             .upgrade()
             .is_some_and(|workspace| workspace.read(cx).is_agent_mode());
+        let unavailable = matches!(
+            self.server_state,
+            ServerState::LoadError { .. }
+                | ServerState::Connected(ConnectedServerState {
+                    auth_state: AuthState::Unauthenticated { .. },
+                    ..
+                })
+        );
+        if unavailable
+            && self.created_here
+            && self.local_draft.is_none()
+            && self.recovery.is_none()
+            && self.root_session_id.is_none()
+        {
+            self.local_draft = Some(Self::new_local_editor(
+                &self.workspace,
+                &self.project,
+                &self.connection_key,
+                self.local_draft_dirs.as_ref(),
+                window,
+                cx,
+            ));
+            cx.notify();
+        }
+        let draft = unavailable
+            .then(|| {
+                self.local_draft
+                    .as_ref()
+                    .map(|editor| self.render_offline_editor(editor, cx))
+            })
+            .flatten();
         let content = match &self.server_state {
             ServerState::LocalDraft => self.render_local_draft(cx).into_any_element(),
             ServerState::Loading { .. } => {
@@ -5173,6 +5324,7 @@ impl Render for ConversationView {
                 .items_center()
                 .justify_end()
                 .child(self.render_load_error(e, window, cx))
+                .children(draft)
                 .into_any(),
             ServerState::Connected(connected) if connected.closing => v_flex()
                 .size_full()
@@ -5210,6 +5362,7 @@ impl Render for ConversationView {
                     window,
                     cx,
                 ))
+                .children(draft)
                 .into_any_element(),
             ServerState::Connected(connected) => {
                 if let Some(view) = connected.active_view() {
@@ -5774,7 +5927,8 @@ pub(crate) mod tests {
             let thread_store = cx.new(|cx| ThreadStore::new(cx));
             (NativeAgentServer::new(fs, thread_store), fake_provider)
         });
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, cx) =
+            setup_conversation_view(crate::agent_connection_store::LegacyFixture(server), cx).await;
         let native_thread = conversation_view
             .read_with(cx, |view, cx| view.as_native_thread(cx))
             .expect("native thread");
@@ -6134,7 +6288,8 @@ pub(crate) mod tests {
             let server = NativeAgentServer::new(fs, thread_store);
             (server, model_selector_focus, context_menu_focus)
         });
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, cx) =
+            setup_conversation_view(crate::agent_connection_store::LegacyFixture(server), cx).await;
         add_to_workspace(conversation_view.clone(), cx);
         let native_thread = conversation_view
             .read_with(cx, |view, cx| view.as_native_thread(cx))
@@ -7260,7 +7415,8 @@ pub(crate) mod tests {
             let thread_store = cx.new(|cx| ThreadStore::new(cx));
             NativeAgentServer::new(fs, thread_store)
         });
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, cx) =
+            setup_conversation_view(crate::agent_connection_store::LegacyFixture(server), cx).await;
         add_to_workspace(conversation_view.clone(), cx);
         let native_thread = conversation_view
             .read_with(cx, |view, cx| view.as_native_thread(cx))
@@ -11416,7 +11572,8 @@ pub(crate) mod tests {
 
         let connection = StubAgentConnection::new().with_supports_load_session(true);
         let (server, fail) = FlakyAgentServer::new(connection);
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, cx) =
+            setup_conversation_view_with_initial_content_opt(server, None, true, cx).await;
 
         conversation_view.update_in(cx, |view, window, cx| {
             assert!(matches!(view.server_state, ServerState::LoadError { .. }));
@@ -11640,6 +11797,77 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn project_opt_out_blocks_existing_session_and_preserves_draft_and_queue(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let view = active_thread(&conversation, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.message_editor.update(cx, |editor, cx| {
+                editor.set_text("pending input", window, cx)
+            });
+            view.add_to_queue(vec!["queued input".into()], Vec::new(), window, cx);
+            project::DisableAiSettings::override_global(
+                project::DisableAiSettings { disable_ai: true },
+                cx,
+            );
+            let id = view.message_queue.first_id().expect("pending");
+            view.send_queued_message_now(id, window, cx);
+            view.send(window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.message_queue.len(), 1);
+            assert_eq!(view.message_editor.read(cx).text(cx), "pending input");
+            assert!(view.thread.read(cx).latest_submission_id().is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn sign_in_preserves_the_live_editor_and_never_submits_the_draft(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let connection = AuthGatedAgentConnection::new();
+        let (conversation, cx) = setup_conversation_view_with_initial_content_opt(
+            StubAgentServer::new(connection),
+            None,
+            true,
+            cx,
+        )
+        .await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        cx.run_until_parked();
+        let draft = conversation.read_with(cx, |view, _| {
+            view.local_draft_editor().cloned().expect("editable draft")
+        });
+        draft.update_in(cx, |editor, window, cx| {
+            editor.set_text("登录前的中文草稿", window, cx);
+            editor.set_cursor_offset(3, window, cx);
+        });
+        conversation.update_in(cx, |view, window, cx| {
+            view.authenticate(
+                acp_v2::AuthMethodId::new(AuthGatedAgentConnection::AUTH_METHOD_ID),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        conversation.read_with(cx, |view, cx| {
+            let active = view
+                .active_thread()
+                .expect("connected after authentication")
+                .read(cx);
+            assert_eq!(active.message_editor, draft);
+            assert_eq!(draft.read(cx).text(cx), "登录前的中文草稿");
+            assert!(active.thread.read(cx).entries().is_empty());
+            assert!(view.local_draft_editor().is_none());
+        });
+    }
+
+    #[gpui::test]
     async fn test_auth_required_on_initial_connect(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -11658,8 +11886,13 @@ pub(crate) mod tests {
     ) {
         let mut connection = AuthGatedAgentConnection::new();
         connection.error_source = error_source;
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let (conversation_view, cx) = setup_conversation_view_with_initial_content_opt(
+            StubAgentServer::new(connection.clone()),
+            None,
+            true,
+            cx,
+        )
+        .await;
 
         // When new_session returns AuthRequired, the server should transition
         // to Connected + Unauthenticated rather than getting stuck in Loading.
@@ -12905,7 +13138,7 @@ pub(crate) mod tests {
         agent: impl AgentServer + 'static,
         cx: &mut TestAppContext,
     ) -> (Entity<ConversationView>, &mut VisualTestContext) {
-        setup_conversation_view_with_initial_content_opt(agent, None, cx).await
+        setup_conversation_view_with_initial_content_opt(agent, None, false, cx).await
     }
 
     fn png_image() -> acp_v1::ContentBlock {
@@ -13335,16 +13568,26 @@ pub(crate) mod tests {
         initial_content: AgentInitialContent,
         cx: &mut TestAppContext,
     ) -> (Entity<ConversationView>, &mut VisualTestContext) {
-        setup_conversation_view_with_initial_content_opt(agent, Some(initial_content), cx).await
+        setup_conversation_view_with_initial_content_opt(agent, Some(initial_content), false, cx)
+            .await
     }
 
     async fn setup_conversation_view_with_initial_content_opt(
         agent: impl AgentServer + 'static,
         initial_content: Option<AgentInitialContent>,
+        trusted_folder: bool,
         cx: &mut TestAppContext,
     ) -> (Entity<ConversationView>, &mut VisualTestContext) {
         let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, [], cx).await;
+        let project = if trusted_folder {
+            fs.insert_tree(util::path!("/project"), json!({"sample.txt":"example"}))
+                .await;
+            let project = Project::test(fs, [Path::new(util::path!("/project"))], cx).await;
+            crate::message_editor::context::trust_for_test(&project, cx);
+            project
+        } else {
+            Project::test(fs, [], cx).await
+        };
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -13443,8 +13686,16 @@ pub(crate) mod tests {
                 .active_thread()
                 .map(|t| t.read(cx).title_editor.clone());
 
+            // The legacy selector still has its own keyboard contract but
+            // has no entry point in the workbench.
+            let profile = self
+                .conversation_view
+                .read(cx)
+                .active_thread()
+                .and_then(|thread| thread.read(cx).profile_selector.clone());
             v_flex()
                 .when(self.fill_space, |this| this.size_full())
+                .children(profile)
                 .children(title_editor)
                 .child(self.conversation_view.clone())
         }

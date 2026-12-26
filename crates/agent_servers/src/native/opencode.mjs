@@ -880,10 +880,24 @@ export async function openCodeSession(options, server) {
   }
 }
 
-export async function createDriver(options) {
+async function startServer(options) {
   if (!Promise.withResolvers) throw new Error("OpenCode requires Node.js 22 or newer");
   const { OpenCode } = await import("@opencode/client").catch(() => {
     throw new Error("Cannot load the OpenCode client");
   });
-  return openCodeSession(options, await serveOpenCode(options, OpenCode));
+  return serveOpenCode(options, OpenCode);
+}
+
+export async function diagnose(options, server) {
+  server ??= await startServer(options);
+  try {
+    const { enabled, preferred } = await catalog(server.client, { directory: options.cwd }, server.signal);
+    return { version: server.version, models: enabled.length, model: modelId(preferred) };
+  } finally {
+    await server.close();
+  }
+}
+
+export async function createDriver(options) {
+  return openCodeSession(options, await startServer(options));
 }

@@ -12,6 +12,7 @@ enum SessionSection {
     Overview,
     Context,
     Usage,
+    Changes,
 }
 
 #[derive(Clone, Copy)]
@@ -35,6 +36,7 @@ pub(super) struct SessionDetails {
     search: Option<Entity<Editor>>,
     _search_watch: Option<Subscription>,
     show_breakdown: bool,
+    ide_checked: Option<bool>,
     show_used: bool,
     show_sources: bool,
     show_commands: bool,
@@ -144,21 +146,23 @@ impl PermissionChoice {
             .into_any_element()
     }
 
-    fn picker(self) -> PopoverMenu<ContextMenu> {
+    fn picker(self, compact: bool) -> PopoverMenu<ContextMenu> {
         let color = if self.warning {
             Color::Warning
         } else {
             Color::Muted
         };
-        let trigger = Button::new("thread-full-access", self.title)
+        let trigger = Button::new("thread-full-access", if compact { "" } else { self.title })
             .label_size(LabelSize::Small)
             .size(ButtonSize::Medium)
             .start_icon(Icon::new(self.icon).size(IconSize::Medium).color(color))
-            .end_icon(
-                Icon::new(IconName::ChevronDown)
-                    .size(IconSize::XSmall)
-                    .color(color),
-            )
+            .when(!compact, |button| {
+                button.end_icon(
+                    Icon::new(IconName::ChevronDown)
+                        .size(IconSize::XSmall)
+                        .color(color),
+                )
+            })
             .color(color)
             .when(self.warning, |button| {
                 button.style(ButtonStyle::Tinted(TintColor::Warning))
@@ -167,24 +171,35 @@ impl PermissionChoice {
             .aria_description(ui::t("Permissions for this thread"))
             .tab_index(0isize);
         PopoverMenu::new("thread-permissions-menu")
-            .trigger_with_tooltip(trigger, Tooltip::text(ui::t("Permissions for this thread")))
+            .trigger_with_tooltip(
+                trigger,
+                Tooltip::text(format!(
+                    "{} · {}",
+                    ui::t("Permissions for this thread"),
+                    self.title
+                )),
+            )
             .anchor(gpui::Anchor::BottomLeft)
             .offset(gpui::point(px(0.), px(-5.)))
     }
 }
 
 impl ThreadView {
-    pub(super) fn render_full_access_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_full_access_control(
+        &self,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let picker = if let Some(provider) = agent_servers::NativeProvider::from_id(&self.agent_id)
         {
-            self.runtime_permission_picker(provider, cx)
+            self.runtime_permission_picker(provider, compact, cx)
         } else {
             let native = self.as_native_thread(cx)?;
             let enabled = native.read(cx).full_access_enabled(cx);
             let owner = cx.weak_entity();
             let thread_id = native.entity_id();
             PermissionChoice::agent(enabled, false)
-                .picker()
+                .picker(compact)
                 .menu(move |window, cx| {
                     let owner = owner.clone();
                     let thread = owner
@@ -242,7 +257,7 @@ impl ThreadView {
         Some(
             div()
                 .debug_selector(|| "composer-permissions".into())
-                .child(picker)
+                .child(picker.with_handle(self.permission_dropdown_handle.clone()))
                 .into_any_element(),
         )
     }
@@ -467,6 +482,7 @@ impl ThreadView {
 
     fn render_recent_activity(&self, cx: &Context<Self>) -> Option<Div> {
         let entries = self.thread.read(cx).entries();
+        let native = agent_servers::SessionTools::for_thread(&self.thread, cx);
         let mut recent = entries
             .iter()
             .enumerate()
@@ -532,8 +548,25 @@ impl ThreadView {
                     };
                     let title = match tool.kind() {
                         acp_v2::ToolKind::Execute => command_summary(tool.label.read(cx).source()),
-                        _ => tool_summary::tool_summary(tool, cx)
-                            .unwrap_or_else(|| ui::t("Tool call").to_string()),
+                        _ => {
+                            tool_summary::tool_summary(tool, cx)
+                                .or_else(|| {
+                                    native.as_ref()?.facts.with(|facts| {
+                                        let fact = facts.tool(tool.id.0.as_ref())?;
+                                        if !fact.changes.is_empty() {
+                                            return Some(ui::t("Review {count} files").replace(
+                                                "{count}",
+                                                &fact.changes.len().to_string(),
+                                            ));
+                                        }
+                                        let path = Path::new(fact.read_path.as_deref()?);
+                                        let name = path.file_name()?.to_str()?;
+                                        (!name.chars().any(char::is_control) && name.len() <= 256)
+                                            .then(|| format!("{} · {name}", ui::t("Read file")))
+                                    })
+                                })
+                                .unwrap_or_else(|| ui::t("Tool call").to_string())
+                        }
                     };
                     let id = tool.id.clone();
                     let label = format!("{title} · {status}");
@@ -1390,6 +1423,11 @@ impl ThreadView {
         )
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn details_visible(&self) -> bool {
+        self.details.is_some()
+    }
+
     pub(crate) fn render_details_toggle(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let open = self.details.is_some();
         let label = if open {
@@ -1447,6 +1485,11 @@ impl ThreadView {
                     .full_width()
                     .height(rems_from_px(25_f32).into())
                     .aria_label(title)
+                    .tooltip(Tooltip::text(match id {
+                        "session-context" => ui::t("Tools and connections"),
+                        "session-checks" => ui::t("Changes and checks"),
+                        _ => title,
+                    }))
                     .tab_index(0isize)
                     .toggle_state(active)
                     .selected_style(ButtonStyle::Transparent)
@@ -1483,10 +1526,11 @@ impl ThreadView {
                     (
                         SessionSection::Overview,
                         "session-overview",
-                        ui::t("Overview"),
+                        ui::t("Context"),
                     ),
-                    (SessionSection::Context, "session-context", ui::t("Context")),
                     (SessionSection::Usage, "session-usage", ui::t("Usage")),
+                    (SessionSection::Context, "session-context", ui::t("Tools")),
+                    (SessionSection::Changes, "session-checks", ui::t("Changes")),
                 ]
                 .into_iter()
                 .map(|(target, id, title)| {
@@ -1533,12 +1577,19 @@ impl ThreadView {
             .min_h_0()
             .px_3()
             .gap(px(2.))
-            .when(side_panel, |area| area.flex_1())
+            .flex_1()
             .overflow_y_scroll()
             .child(div().flex_none().h_2());
         let content = match section {
             SessionSection::Overview => self.render_overview(content, details, cx),
-            SessionSection::Context => self.render_resources(content, details, cx),
+            SessionSection::Context => self.render_resources(
+                content
+                    .child(Self::section_heading(ui::t("Tools and connections"), cx))
+                    .children(self.render_ide_access(cx)),
+                details,
+                cx,
+            ),
+            SessionSection::Changes => self.render_change_actions(content, cx),
             SessionSection::Usage => self.render_usage(content, details, cx),
         };
         Some(
@@ -1559,10 +1610,14 @@ impl ThreadView {
                 })
                 .when(!side_panel, |panel| {
                     panel
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
                         .w_full()
-                        .max_h(relative(0.44))
-                        .border_t_1()
-                        .border_b_1()
+                        .max_w(rems(26.))
+                        .occlude()
+                        .border_l_1()
                 })
                 .border_color(colors.border_variant)
                 .bg(if self.in_agent_workspace(cx) {
@@ -1580,6 +1635,25 @@ impl ThreadView {
                             .w_full()
                             .gap_1()
                             .children(self.render_session_tabs(cx))
+                            .when(
+                                matches!(
+                                    self.thread.read(cx).status(),
+                                    ThreadStatus::Generating | ThreadStatus::Unconfirmed
+                                ),
+                                |row| {
+                                    row.child(
+                                        IconButton::new("stop-in-details", IconName::Stop)
+                                            .icon_color(Color::Error)
+                                            .size(ButtonSize::Medium)
+                                            .tab_index(0isize)
+                                            .aria_label(ui::t("Stop Generation"))
+                                            .tooltip(Tooltip::text(ui::t("Stop Generation")))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_generation(cx)
+                                            })),
+                                    )
+                                },
+                            )
                             .when(!self.in_agent_workspace(cx), |row| {
                                 row.child(
                                     div().debug_selector(|| "session-close".into()).child(
@@ -1723,22 +1797,147 @@ impl ThreadView {
                 state.capabilities.contains(&"plan-mode".to_owned()),
             )
         });
-        Some(v_flex().min_w_0().flex_none()
-            .when_some(phase, |column,phase|column.child(Self::session_row(ui::t("Current turn"),phase)))
-            .when(changes>0,|column|column.child(Self::session_row(ui::t("File changes"),changes.to_string())))
-            .when_some(command,|column,command|column.child(Self::session_row(ui::t("Command"),command)))
-            .when(history,|column|column.child(Self::session_row(ui::t("History"),ui::t("Temporary output may be unavailable").into())))
-            .when(routes,|column|column.child(Self::session_row(ui::t("Plan mode"),"/plan".into())))
-            .when(tools.available, |column| {
-                let label=if tools.revoked(){ui::t("Ask again")}else{ui::t("Revoke access")};
-                column.child(h_flex().min_w_0().justify_between().px_1p5()
-                    .child(Label::new(ui::t("IDE project overview")).size(LabelSize::Small).color(Color::Muted))
-                    .child(Button::new("ide-project-authorization",label).label_size(LabelSize::Small)
-                        .tooltip(Tooltip::text(ui::t("Each read requires approval. Access ends when the session closes.")))
-                        .on_click(cx.listener(move |this,_,_,cx|{
-                            if let Err(error)=tools.toggle(cx){ this.handle_thread_error(error,cx); }
-                            cx.notify();
-                        }))))
-            }))
+        Some(
+            v_flex()
+                .min_w_0()
+                .flex_none()
+                .when_some(phase, |column, phase| {
+                    column.child(Self::session_row(ui::t("Current turn"), phase))
+                })
+                .when(changes > 0, |column| {
+                    column.child(Self::session_row(
+                        ui::t("File changes"),
+                        changes.to_string(),
+                    ))
+                })
+                .when_some(command, |column, command| {
+                    column.child(Self::session_row(ui::t("Command"), command))
+                })
+                .when(history, |column| {
+                    column.child(Self::session_row(
+                        ui::t("History"),
+                        ui::t("Temporary output may be unavailable").into(),
+                    ))
+                })
+                .when(routes, |column| {
+                    column.child(Self::session_row(ui::t("Plan mode"), "/plan".into()))
+                }),
+        )
+    }
+
+    fn render_ide_access(&self, cx: &Context<Self>) -> Option<Div> {
+        let thread = self.thread.read(cx);
+        let connection = thread.connection();
+        let tools = agent_servers::SessionTools::for_thread(&self.thread, cx);
+        let mut area = v_flex()
+            .min_w_0()
+            .flex_none()
+            .gap_1()
+            .child(self.session_identity(cx))
+            .when_some(
+                connection.runtime_summary(thread.session_id()),
+                |area, summary| {
+                    area.child(
+                        div()
+                            .px_1p5()
+                            .text_ui_sm(cx)
+                            .text_color(cx.theme().colors().text_muted)
+                            .child(summary),
+                    )
+                },
+            )
+            .when_some(
+                agent_servers::NativePermissions::for_thread(&self.thread, cx),
+                |area, permissions| {
+                    area.child(Self::session_row(
+                        ui::t("Runtime permissions"),
+                        PermissionChoice::codex(permissions.selected())
+                            .title
+                            .to_string(),
+                    ))
+                },
+            )
+            .child(Self::section_heading(ui::t("IDE tools"), cx));
+        let Some(tools) = tools.filter(|tools| tools.available) else {
+            return Some(area.child(Self::session_row(
+                ui::t("IDE project overview"),
+                ui::t("Not supported").to_owned(),
+            )));
+        };
+        let awaiting = tools.facts.with(|facts| {
+            facts
+                .pending
+                .values()
+                .any(|request| request.kind == agent_servers::session::RequestKind::IdeRead)
+        });
+        let status = if tools.revoked() {
+            ui::t("Revoked")
+        } else if awaiting {
+            ui::t("Awaiting approval")
+        } else {
+            ui::t("Ask each time")
+        };
+        area = area.child(Self::session_row(ui::t("IDE project overview"), status.to_string()))
+            .child(div().px_1p5().child(Label::new(ui::t("Only the indexed file count can be shared. Each read needs approval, even with Full Access.")).size(LabelSize::Small).color(Color::Muted)))
+            .when_some(tools.last_read(), |area, seconds| {
+                area.child(Self::session_row(ui::t("Last approved read"), usage::local_time(seconds)))
+            });
+        let label = if tools.revoked() {
+            ui::t("Ask again")
+        } else {
+            ui::t("Revoke access")
+        };
+        let check = tools.clone();
+        Some(
+            area.child(
+                h_flex()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .px_1p5()
+                    .child(
+                        Button::new("verify-ide-connection", ui::t("Check connection"))
+                            .label_size(LabelSize::Small)
+                            .tab_index(0isize)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let available = check.verify(cx).is_ok();
+                                if let Some(details) = &mut this.details {
+                                    details.ide_checked = Some(available);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ide-project-authorization", label)
+                            .label_size(LabelSize::Small)
+                            .tab_index(0isize)
+                            .tooltip(Tooltip::text(ui::t(
+                                "Each read requires approval. Access ends when the session closes.",
+                            )))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(error) = tools.toggle(cx) {
+                                    this.handle_thread_error(error, cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(
+                self.details
+                    .as_ref()
+                    .and_then(|details| details.ide_checked),
+                |area, available| {
+                    area.child(Self::session_row(
+                        ui::t("Connection"),
+                        if available {
+                            ui::t("Connected")
+                        } else {
+                            ui::t("Project access restricted")
+                        }
+                        .to_owned(),
+                    ))
+                },
+            ),
+        )
     }
 }

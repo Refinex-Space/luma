@@ -1,5 +1,8 @@
 use std::ops::Range;
 
+use agent_servers::{
+    AcpConnectionReport, CustomAgentServer, NativeConnectionError, NativeProvider,
+};
 use anyhow::Result;
 use collections::HashMap;
 use editor::{Editor, MultiBufferOffset, SelectionEffects, scroll::Autoscroll};
@@ -17,12 +20,13 @@ use util::ResultExt as _;
 use workspace::{MultiWorkspace, Workspace, create_and_open_local_file};
 
 use super::agent_catalog::{self as catalog, CatalogQuery, Filter};
+use super::native_runtimes_page::{connection_error, project_problem};
 use crate::SettingsWindow;
 
 pub(crate) fn render_external_agents_page(
     settings_window: &SettingsWindow,
     scroll_handle: &ScrollHandle,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let page = v_flex()
@@ -34,7 +38,7 @@ pub(crate) fn render_external_agents_page(
         .pb_16()
         .track_scroll(scroll_handle)
         .overflow_y_scroll();
-    let Some(store) = get_agent_server_store(settings_window, cx) else {
+    let Some(project) = settings_window.active_project(cx) else {
         return page
             .child(catalog::empty(
                 IconName::AgentPlugin,
@@ -44,7 +48,7 @@ pub(crate) fn render_external_agents_page(
             .into_any_element();
     };
 
-    let agents = collect_agents(&store, cx);
+    let agents = collect_agents(project.read(cx).agent_server_store(), cx);
     let query = settings_window.catalog_query(cx);
     let original_window = settings_window.original_window;
     let page = page.child(
@@ -92,7 +96,7 @@ pub(crate) fn render_external_agents_page(
             ExternalAgentSource::Registry => &mut registry,
             ExternalAgentSource::Custom => &mut custom,
         };
-        rows.push(render_agent(id, icon, name, source, cx).into_any_element());
+        rows.push(render_agent(id, icon, name, source, &project, window, cx).into_any_element());
     }
     if registry.is_empty() && custom.is_empty() {
         return page
@@ -189,6 +193,8 @@ fn render_agent(
     icon: Option<SharedString>,
     display_name: SharedString,
     source: ExternalAgentSource,
+    project: &Entity<project::Project>,
+    window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let id_string = id.0.clone();
@@ -215,10 +221,7 @@ fn render_agent(
     );
     let subtitle = match &settings {
         _ if !editable => ui::t("Not configured in user settings").to_owned(),
-        Some(CustomAgentServerSettings::Custom { path, .. }) => path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ui::t("Custom").to_owned()),
+        Some(CustomAgentServerSettings::Custom { path, .. }) => path.display().to_string(),
         _ => id.0.to_string(),
     };
 
@@ -261,6 +264,7 @@ fn render_agent(
         .tooltip(Tooltip::text(remove_tooltip))
         .on_click({
             let name = display_name.clone();
+            let id = id.clone();
             move |_, window, cx| {
                 let id = id.clone();
                 let title = ui::t("Remove agent “{name}”?").replace("{name}", name.as_ref());
@@ -275,7 +279,17 @@ fn render_agent(
             }
         });
 
-    // Session connection status lives in the Agent panel. Only show configuration data here.
+    let probe = window.use_keyed_state(
+        format!("acp-test-{}-{source:?}-{id_string}", project.entity_id()),
+        cx,
+        |_, _| AcpTest {
+            project: project.downgrade(),
+            id: id.clone(),
+            source,
+            task: None,
+            report: None,
+        },
+    );
     catalog::row(
         id_string.clone(),
         catalog::icon_tile(icon, color, cx),
@@ -297,11 +311,112 @@ fn render_agent(
         h_flex()
             .gap_1()
             .flex_none()
+            .child(probe)
             .children(configure_button)
             .child(remove_button),
         cx,
     )
     .debug_selector(|| format!("external-agent-{id_string}"))
+}
+
+struct AcpTest {
+    project: WeakEntity<project::Project>,
+    id: AgentId,
+    source: ExternalAgentSource,
+    task: Option<gpui::Task<()>>,
+    report: Option<Result<AcpConnectionReport, NativeConnectionError>>,
+}
+
+impl AcpTest {
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project.upgrade() else {
+            return;
+        };
+        if self.task.is_some() || self.problem(cx).is_some() {
+            return;
+        }
+        self.report = None;
+        let check =
+            CustomAgentServer::new(self.id.clone()).test_connection(project, self.source, cx);
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = check.await;
+            this.update(cx, |probe, cx| {
+                probe.report = Some(result);
+                probe.task = None;
+                cx.notify();
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn problem(&self, cx: &App) -> Option<&'static str> {
+        if self.id == *agent::ZED_AGENT_ID || NativeProvider::from_id(&self.id).is_some() {
+            return Some(ui::t("Reserved agent ID"));
+        }
+        let Some(project) = self.project.upgrade() else {
+            return Some(ui::t("Open a local project to test the connection."));
+        };
+        project_problem(project.read(cx), cx)
+    }
+}
+
+impl Render for AcpTest {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let problem = self.problem(cx);
+        let (label, hint, color) = if let Some(reason) = problem {
+            (ui::t("Test Connection"), reason.to_owned(), Color::Muted)
+        } else if self.task.is_some() {
+            (
+                ui::t("Checking…"),
+                ui::t("Checking…").to_owned(),
+                Color::Muted,
+            )
+        } else {
+            match self.report.as_ref() {
+                Some(Ok(report)) => {
+                    let mut info = vec![report.protocol.to_owned()];
+                    if let Some(version) = report.version.as_ref() {
+                        info.push(version.clone());
+                    }
+                    if report.supports_load {
+                        info.push(ui::t("Resume").to_owned());
+                    }
+                    if report.supports_fork {
+                        info.push(ui::t("Fork").to_owned());
+                    }
+                    (
+                        ui::t("Handshake succeeded"),
+                        info.join(" · "),
+                        Color::Success,
+                    )
+                }
+                Some(Err(error)) => (
+                    ui::t("Retry"),
+                    connection_error(*error).to_owned(),
+                    Color::Warning,
+                ),
+                None => (
+                    ui::t("Test Connection"),
+                    ui::t("Start this agent and negotiate ACP without creating a session.")
+                        .to_owned(),
+                    Color::Muted,
+                ),
+            }
+        };
+        Button::new("test-acp-connection", label)
+            .aria_label(format!(
+                "{} · {} · {hint}",
+                self.id,
+                ui::t("Test Connection")
+            ))
+            .label_size(LabelSize::Small)
+            .color(color)
+            .tab_index(0isize)
+            .disabled(self.task.is_some() || problem.is_some())
+            .tooltip(Tooltip::text(hint))
+            .on_click(cx.listener(|test, _, _, cx| test.start(cx)))
+    }
 }
 
 fn remove_agent(id: &AgentId, source: ExternalAgentSource, cx: &mut App) {

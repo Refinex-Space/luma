@@ -384,6 +384,40 @@ function claudeEnvironment() {
   };
 }
 
+function verifyClaudeAccount(account) {
+  if (account?.apiKeySource !== "ANTHROPIC_API_KEY" || account.apiProvider !== "firstParty"
+    || (account.tokenSource && account.tokenSource !== "none")) {
+    throw new Error("Unsupported Claude account.");
+  }
+}
+
+export async function diagnose({ cwd }, sdk) {
+  sdk ??= await import("@anthropic-ai/claude-agent-sdk");
+  // Use a stream with no user messages so initialization cannot start a turn.
+  const input = new Readable({ objectMode: true, read() {} });
+  let runtime;
+  try {
+    runtime = sdk.query({
+      prompt: input,
+      options: {
+        cwd, env: claudeEnvironment(), persistSession: false, settingSources: [],
+        tools: [], mcpServers: {}, strictMcpConfig: true, promptSuggestions: false,
+      },
+    });
+    const init = await runtime.initializationResult();
+    verifyClaudeAccount(init.account);
+    const models = await runtime.supportedModels();
+    return {
+      version: init.claude_code_version,
+      model: models.find(item => item.value === "default")?.value,
+      models: models.length,
+    };
+  } finally {
+    input.push(null);
+    runtime?.close();
+  }
+}
+
 export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, disconnected, promptSuggestions = false }, sdk) {
   const env = claudeEnvironment();
   const resume = sessionId != null;
@@ -573,11 +607,7 @@ export async function createDriver({ cwd, sessionId, fork, emit, approve, ask, d
       },
     });
     init = await runtime.initializationResult();
-    const account = init.account;
-    if (account?.apiKeySource !== "ANTHROPIC_API_KEY" || account.apiProvider !== "firstParty"
-      || (account.tokenSource && account.tokenSource !== "none")) {
-      throw new Error("Unsupported Claude account.");
-    }
+    verifyClaudeAccount(init.account);
     const catalog = runtime.supportedCommands ? await runtime.supportedCommands() : init.commands ?? [];
     commands = catalog.filter(command => !["login", "logout", "setup-token"].includes(command.name))
       .map(command => ({ name: command.name, description: sanitize(command.description ?? "") }));

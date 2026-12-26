@@ -7,12 +7,15 @@ import { DatabaseSync } from "node:sqlite";
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const args = process.argv.slice(2);
-const current = args[0] === "--phase=02";
+const workspace = args[0] === "--phase=03";
+const current = workspace || args[0] === "--phase=02";
 if (current) args.shift();
-const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), current ? "02-codex" : "01-baseline");
+const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), workspace ? "03-workspace" : current ? "02-codex" : "01-baseline");
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
     "history", "burst", "output", "parallel", "stream", "cancel", "switch"];
 if (current) scenarios.push("wide-native");
+if (workspace) scenarios.push(...["420-dark", "420-light", "420-login", "320-dark", "640-dark",
+    "960-light", "420-en", "320-zoom", "420-luma", "320-luma"].map(name => "layout-" + name));
 const requested = args;
 assert.equal(new Set(requested).size, requested.length, "Duplicate case");
 assert(requested.every(name => name === "fixtures" || (current && name === "recorded") || scenarios.includes(name)), "Unknown replay");
@@ -109,6 +112,25 @@ function measure(directory, scenario, log) {
         assert(frame, "Missing " + name);
         return frame;
     };
+    if (scenario.startsWith("layout-")) {
+        const login = scenario.endsWith("login");
+        const width = Number(scenario.split("-")[1]);
+        for (const label of login ? ["login"] : ["empty", "menu", "chinese", "models", "selected", "permissions", "active"]) at(label);
+        if (!login) {
+            if (scenario === "layout-420-dark") {
+                for (const label of ["queue-and-stop", "drawer", "back"]) at(label);
+            }
+            if (scenario === "layout-420-luma") {
+                for (const label of ["snapshot", "preview", "removed", "slash"]) at(label);
+            }
+            if (scenario === "layout-420-en") assert(statSync(join(directory, "select-interface.png")).size > 0);
+            summary.width = at("active").state.width;
+            assert(Math.abs(summary.width - width) <= 5, "Unexpected dock width " + summary.width);
+            assert.equal(at("selected").state.entries, 0, "Model change sent a draft");
+            assert(at("active").state.entries >= 2);
+        }
+        return summary;
+    }
     for (const label of ["input", "working", "changes", "expanded", "approval", "command",
         "stream", "scroll-up", "late-image", "bottom", "complete", "reopened", "error"]) at(label);
     if (scenario === "wide-native") {
@@ -160,6 +182,8 @@ for (const scenario of requested.length ? requested : scenarios) {
         env: { HOME: output, TMPDIR: temporary, USER: "test", LOGNAME: "test",
             LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin", SEED: "1", ZED_STATELESS: "1",
             LUMA_NATIVE_VISUAL: output, LUMA_NATIVE_REPLAY: scenario,
+            ...(scenario.endsWith("luma") ? { LUMA_NATIVE_DARK: "1" } : {}),
+            ...(scenario.endsWith("login") ? { LUMA_NATIVE_SIGNED_OUT: "1" } : {}),
             ...(scenario.endsWith("light") ? { LUMA_NATIVE_LIGHT: "1" } : {}) },
     });
     closeSync(log);

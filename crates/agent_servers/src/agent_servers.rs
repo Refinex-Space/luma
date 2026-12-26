@@ -8,6 +8,9 @@ pub use native::operations as session_operations;
 
 pub use native::{
     NativeProvider,
+    diagnostics::{
+        AcpConnectionReport, NativeConnectionError, NativeConnectionReport, NativeIdentity,
+    },
     launch::{NativeRuntimeDependencies, NativeSdkStatus},
     permissions::{NativePermissionMode, NativePermissions},
     status::{NativeRuntimeActivity, NativeRuntimeFailure, NativeRuntimeStatus},

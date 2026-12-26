@@ -21,6 +21,7 @@ use gpui::{
     AnyView, App, Bounds, Corners, Decorations, Hsla, Point, Rgba, ScaledPixels, TestAppContext,
     Tiling, UpdateGlobal, VisualTestContext, point,
 };
+use language_model::LanguageModelRegistry;
 use platform_title_bar::PlatformTitleBar;
 use pretty_assertions::assert_eq;
 use project::AgentId;
@@ -36,6 +37,22 @@ use workspace::{
     dock::{DockPosition, PanelEvent, test::TestPanel},
     item::test::TestItem,
 };
+
+impl Sidebar {
+    fn archive_thread(
+        &mut self,
+        session_id: &acp::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let thread_id = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(session_id)
+            .expect("archive fixture exists")
+            .thread_id;
+        self.archive_thread_by_id(thread_id, session_id, window, cx);
+    }
+}
 
 fn use_unique_metadata_databases(cx: &mut TestAppContext) {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1251,10 +1268,15 @@ fn save_thread_metadata(
             .find(|e| e.session_id.as_ref() == Some(&session_id))
             .map(|e| e.thread_id)
             .unwrap_or_else(ThreadId::new);
+        let agent_id = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(thread_id)
+            .map(|entry| entry.agent_id.clone())
+            .unwrap_or_else(|| Agent::Stub.id());
         let metadata = ThreadMetadata {
             thread_id,
             session_id: Some(session_id),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id,
             title,
             title_override: None,
             updated_at,
@@ -1306,7 +1328,7 @@ fn save_thread_metadata_with_worktree_paths(
     let metadata = ThreadMetadata {
         thread_id,
         session_id: Some(session_id),
-        agent_id: agent::ZED_AGENT_ID.clone(),
+        agent_id: Agent::Stub.id(),
         title: Some(title),
         title_override: None,
         updated_at,
@@ -1333,7 +1355,7 @@ fn save_draft_metadata_with_main_paths(
     let metadata = ThreadMetadata {
         thread_id,
         session_id: None,
-        agent_id: agent::ZED_AGENT_ID.clone(),
+        agent_id: Agent::Stub.id(),
         title,
         title_override: None,
         updated_at,
@@ -1786,7 +1808,7 @@ async fn thread_menu_pins_and_marks_only_the_right_clicked_thread(cx: &mut TestA
     };
     open_menu(2, cx);
     cx.dispatch_action(SelectFirst);
-    for _ in 0..3 {
+    for _ in 0..2 {
         cx.dispatch_action(SelectNext);
     }
     cx.dispatch_action(SelectChild);
@@ -1953,9 +1975,18 @@ async fn thread_menu_opens_stored_markdown_in_the_closed_source_project(cx: &mut
     });
     let session = acp::SessionId::new("stored/native");
     save_named_thread_metadata("stored/native", "Saved title", &source, cx).await;
+    cx.read(ThreadMetadataStore::global)
+        .update(cx, |store, cx| {
+            let mut metadata = store.entry_by_session(&session).expect("metadata").clone();
+            metadata.agent_id = agent::ZED_AGENT_ID.clone();
+            store.save(metadata, cx);
+        });
     let saved = serde_json::from_value(serde_json::json!({
         "title": "Saved title",
-        "messages": [{"Compaction": {"Summary": "Stored content"}}],
+        "messages": [
+            {"User": {"id": "message-1", "content": [{"Text":"Stored content"}]}},
+            {"Compaction": {"Summary": "hidden compaction"}}
+        ],
         "updated_at": Utc::now()
     }))
     .expect("stored conversation");
@@ -1996,7 +2027,63 @@ async fn thread_menu_opens_stored_markdown_in_the_closed_source_project(cx: &mut
             .and_then(|item| item.downcast::<Editor>())
             .expect("Markdown editor");
         assert!(editor.read(cx).text(cx).contains("Stored content"));
+        assert!(!editor.read(cx).text(cx).contains("hidden compaction"));
+        assert!(editor.read(cx).read_only(cx));
         assert!(original.read(cx).active_item(cx).is_none());
+    });
+}
+
+#[gpui::test]
+async fn legacy_sidebar_actions_keep_metadata_read_only(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/legacy", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, _) = setup_sidebar_with_agent_panel(&multi, cx);
+    let session_id = acp::SessionId::new("legacy-locked");
+    let thread_id = ThreadId::new();
+    let original = ThreadMetadata {
+        thread_id,
+        session_id: Some(session_id.clone()),
+        agent_id: agent::ZED_AGENT_ID.clone(),
+        title: Some("Legacy record".into()),
+        title_override: None,
+        updated_at: Utc::now(),
+        created_at: None,
+        interacted_at: None,
+        worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
+        archived: false,
+        remote_connection: None,
+    };
+    seed_thread_metadata(original.clone(), cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.selection = sidebar.contents.entries.iter().position(|entry|
+            matches!(entry, ListEntry::Thread(thread) if thread.metadata.thread_id == thread_id));
+        assert!(sidebar.selection.is_some());
+        sidebar.rename_selected_thread(&RenameSelectedThread, window, cx);
+        assert_eq!(sidebar.rename_target, None);
+        sidebar.archive_selected_thread(&ArchiveSelectedThread, window, cx);
+        sidebar.request_thread_archive(thread_id, &session_id, window, cx);
+        sidebar.record_thread_interacted(&thread_id, cx);
+    });
+    cx.run_until_parked();
+    let store = cx.read(ThreadMetadataStore::global);
+    store.read_with(cx, |store, _| {
+        let stored = store.entry(thread_id).expect("preserved record");
+        assert!(!stored.archived);
+        assert_eq!(stored.interacted_at, None);
+        assert_eq!(stored.title, original.title);
+    });
+    let archived = ThreadMetadata {
+        archived: true,
+        ..original
+    };
+    seed_thread_metadata(archived.clone(), cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.open_thread_from_archive(archived, window, cx);
+    });
+    cx.run_until_parked();
+    store.read_with(cx, |store, _| {
+        assert!(store.entry(thread_id).expect("preserved record").archived);
     });
 }
 
@@ -2125,18 +2212,16 @@ async fn thread_menu_aligns_icons_and_renames_the_right_clicked_thread(cx: &mut 
     simulate_frames(cx);
 
     let rename = cx.debug_bounds("MENU_ICON-Pencil").expect("rename");
-    let regenerate = cx
-        .debug_bounds("MENU_ICON-RefreshTitle")
-        .expect("regenerate");
-    let markdown = cx.debug_bounds("MENU_ICON-FileMarkdown").expect("Markdown");
+    assert!(cx.debug_bounds("MENU_ICON-RefreshTitle").is_none());
+    assert!(cx.debug_bounds("MENU_ICON-FileMarkdown").is_none());
+    let open = cx.debug_bounds("MENU_ICON-Thread").expect("open");
     let archive = cx.debug_bounds("MENU_ICON-Archive").expect("archive");
-    for icon in [regenerate, markdown, archive] {
+    for icon in [open, archive] {
         assert_eq!(icon.left(), rename.left());
         assert_eq!(icon.size, rename.size);
     }
-    assert!(regenerate.top() > rename.bottom());
-    assert!(markdown.top() > regenerate.bottom());
-    assert!(archive.top() - markdown.bottom() > regenerate.top() - rename.bottom());
+    assert!(open.top() > rename.bottom());
+    assert!(archive.top() > open.bottom());
 
     cx.simulate_keystrokes("shift-r");
     cx.run_until_parked();
@@ -3899,7 +3984,7 @@ async fn test_new_entry_noops_without_open_project(cx: &mut TestAppContext) {
     );
 
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.create_new_entry(&workspace, window, cx);
+        sidebar.create_new_thread(&workspace, window, cx);
     });
     cx.run_until_parked();
 
@@ -4160,8 +4245,9 @@ async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
     );
     assert!(web_panel.read_with(cx, |panel, cx| panel.terminals(cx).is_empty()));
     let entry = cx
-        .debug_bounds("MENU_ITEM-Luma Agent")
-        .expect("native choice on inactive project");
+        .debug_bounds("MENU_ITEM-Codex")
+        .expect("primary brand on inactive project");
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_none());
     assert!(entry.left() > px(12.));
     assert!(
         cx.debug_bounds(if ui::is_chinese() {
@@ -4186,10 +4272,9 @@ async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
     cx.simulate_click(new_thread.center(), Modifiers::none());
     simulate_frames(cx);
     for label in [
-        "MENU_ITEM-Luma Agent",
-        "MENU_ITEM-Codex · App Server",
-        "MENU_ITEM-Claude Code · SDK",
-        "MENU_ITEM-OpenCode · Server",
+        "MENU_ITEM-Codex",
+        "MENU_ITEM-Claude Code",
+        "MENU_ITEM-OpenCode",
         if ui::is_chinese() {
             "MENU_ITEM-添加更多智能体"
         } else {
@@ -4199,6 +4284,17 @@ async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
         assert!(cx.debug_bounds(label).is_some(), "{label}");
     }
     assert_eq!(multi.read_with(cx, |mw, _| mw.workspace().clone()), web);
+    cx.dispatch_action(SelectFirst);
+    cx.dispatch_action(SelectChild);
+    simulate_frames(cx);
+    assert!(
+        cx.debug_bounds(if ui::is_chinese() {
+            "MENU_ITEM-对话"
+        } else {
+            "MENU_ITEM-Chat"
+        })
+        .is_some()
+    );
     cx.dispatch_action(SelectFirst);
     cx.dispatch_action(Confirm);
     cx.run_until_parked();
@@ -4244,6 +4340,7 @@ async fn agent_workspace_project_compose_and_saved_runtime_icons(cx: &mut TestAp
     cx.run_until_parked();
     sidebar.read_with(cx, |sidebar, _| {
         let mut runtime_count = 0;
+        let mut empty_drafts = 0;
         for entry in &sidebar.contents.entries {
             if let ListEntry::Thread(thread) = entry
                 && let agent @ Agent::NativeRuntime(_) =
@@ -4251,10 +4348,17 @@ async fn agent_workspace_project_compose_and_saved_runtime_icons(cx: &mut TestAp
             {
                 assert_eq!(Some(thread.icon), agent.icon());
                 assert!(thread.icon_from_external_svg.is_none());
-                runtime_count += 1;
+                if thread.draft == Some(DraftKind::Empty) {
+                    empty_drafts += 1;
+                    assert_eq!(agent, Agent::default());
+                } else {
+                    assert!(thread.metadata.session_id.is_some());
+                    runtime_count += 1;
+                }
             }
         }
         assert_eq!(runtime_count, 3);
+        assert_eq!(empty_drafts, 1);
     });
     let button = cx
         .debug_bounds("project-new-thread-studio")
@@ -4286,7 +4390,7 @@ async fn agent_workspace_project_actions_share_one_row_above_threads(cx: &mut Te
         .debug_bounds("agent-search-threads")
         .expect("search button");
     let history = cx
-        .debug_bounds("agent-thread-history")
+        .debug_bounds("sidebar-thread-history")
         .expect("history button");
     assert_eq!(add.center().y, search.center().y);
     assert_eq!(search.center().y, history.center().y);
@@ -4369,7 +4473,7 @@ async fn agent_workspace_compose_and_project_columns_align_at_all_densities(
                 let fold = cx.debug_bounds("ICON-FolderOpen").expect("fold button");
                 assert!((fold.center().x - compose.center().x).abs() <= px(0.5));
             }
-            let history = cx.debug_bounds("agent-thread-history").expect("history");
+            let history = cx.debug_bounds("sidebar-thread-history").expect("history");
             let nav = cx
                 .debug_bounds("agent-conversation-navigation")
                 .expect("sidebar");
@@ -4440,7 +4544,7 @@ async fn agent_workspace_search_is_explicit_and_never_hides_active_filters(
     assert!(cx.debug_bounds("sidebar-header-search").is_none());
     assert!(!visible_entries_as_strings(&sidebar, cx).is_empty());
     let history = cx
-        .debug_bounds("agent-thread-history")
+        .debug_bounds("sidebar-thread-history")
         .expect("history button");
     cx.simulate_click(history.center(), Modifiers::none());
     cx.run_until_parked();
@@ -4469,7 +4573,7 @@ async fn agent_workspace_without_projects_keeps_history_and_add_project(cx: &mut
     assert!(cx.debug_bounds("sidebar-agent-new-thread").is_none());
     let add = cx.debug_bounds("agent-add-project").expect("add project");
     let search = cx.debug_bounds("agent-search-threads").expect("search");
-    let history = cx.debug_bounds("agent-thread-history").expect("history");
+    let history = cx.debug_bounds("sidebar-thread-history").expect("history");
     assert_eq!(add.center().y, history.center().y);
     cx.simulate_click(search.center(), Modifiers::none());
     cx.dispatch_action(FocusSidebarFilter);
@@ -4774,7 +4878,8 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
         .expect("thread type picker");
     cx.simulate_click(picker.center(), Modifiers::none());
     simulate_frames(cx);
-    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_some());
+    assert!(cx.debug_bounds("MENU_ITEM-Codex").is_some());
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_none());
     assert_eq!(
         cx.debug_bounds(if ui::is_chinese() {
             "MENU_ITEM-终端"
@@ -4790,10 +4895,11 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
 
     cx.simulate_click(picker.center(), Modifiers::none());
     simulate_frames(cx);
-    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_some());
+    assert!(cx.debug_bounds("MENU_ITEM-Codex").is_some());
+    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_none());
     cx.simulate_click(point(px(1.), px(1.)), Modifiers::none());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("MENU_ITEM-Luma Agent").is_none());
+    assert!(cx.debug_bounds("MENU_ITEM-Codex").is_none());
     cx.simulate_click(new_thread.center(), Modifiers::none());
     cx.run_until_parked();
     assert!(panel.read_with(cx, |panel, _| panel.active_conversation_view().is_some()));
@@ -4821,6 +4927,74 @@ async fn agent_workspace_embeds_sidebar_and_preserves_classic_state(cx: &mut Tes
     sidebar.read_with(cx, |sidebar, cx| {
         assert_eq!(sidebar.width(cx), px(348.));
         assert_eq!(sidebar.filter_editor.read(cx).text(cx), "Dev Server");
+    });
+}
+
+#[gpui::test]
+async fn live_agent_terminal_has_a_brand_and_never_restores_as_a_shell(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi, cx);
+    let agent = Agent::from(AgentId::new("luma.native.codex"));
+    let terminal_id = panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_agent_terminal(agent.clone(), "Build", true, window, cx)
+        })
+        .expect("agent terminal");
+    let shell_id = panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Build", true, window, cx)
+        })
+        .expect("plain terminal");
+    cx.run_until_parked();
+    type_in_search(&sidebar, "Codex", cx);
+    let (metadata, workspace) = sidebar.read_with(cx, |sidebar, cx| {
+        let entries = sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::Terminal(terminal) => Some(terminal),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [terminal] = entries.as_slice() else {
+            panic!("only the agent terminal should match")
+        };
+        assert_eq!(terminal.agent.as_ref(), Some(&agent));
+        assert_eq!(terminal.metadata.terminal_id, terminal_id);
+        assert!(terminal.interface().contains(ui::t("Terminal")));
+        let store = TerminalThreadMetadataStore::global(cx).read(cx);
+        assert!(store.entry(terminal_id).is_none());
+        assert!(store.entry(shell_id).is_some());
+        (terminal.metadata.clone(), terminal.workspace.clone())
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_terminal_entry(metadata.clone(), workspace.clone(), false, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.active_terminal_id()),
+        Some(terminal_id)
+    );
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.close_terminal(&metadata, &workspace, window, cx);
+    });
+    cx.run_until_parked();
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.activate_terminal_entry(metadata, workspace, false, window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        assert!(!panel.has_terminal(terminal_id));
+        assert!(panel.has_terminal(shell_id));
+        assert!(
+            TerminalThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(terminal_id)
+                .is_none()
+        );
     });
 }
 
@@ -4936,7 +5110,7 @@ async fn test_closing_last_agent_panel_terminal_restores_empty_header(cx: &mut T
     // placeholder row, so the header reports having threads.
     assert_eq!(
         visible_entries_as_strings(&sidebar, cx),
-        vec!["v [my-project]", "  New Luma Agent Thread"]
+        vec!["v [my-project]", "  New Codex Thread"]
     );
     assert_project_header_has_threads(&sidebar, "my-project", true, cx);
 
@@ -7287,10 +7461,7 @@ async fn finalizing_activity_keeps_stop_and_notifies_only_on_completion(cx: &mut
         cx.run_until_parked();
         sidebar.read_with(cx, |sidebar, cx| {
             assert_eq!(thread.read(cx).status(), ThreadStatus::Generating);
-            assert_eq!(
-                sidebar.live_thread_statuses.get(&session),
-                Some(&(status, first))
-            );
+            assert_eq!(sidebar.live_thread_statuses.get(&first), Some(&status));
             assert_eq!(
                 sidebar.contents.activity.caption(first).as_deref(),
                 Some(caption)
@@ -7770,6 +7941,9 @@ async fn test_background_thread_completion_triggers_notification(cx: &mut TestAp
     // Complete thread A's turn (transition Running → Completed).
     connection_a.end_turn(session_id_a.clone(), acp_v1::StopReason::EndTurn);
     cx.run_until_parked();
+    type_in_search(&sidebar, "unrelated", cx);
+    assert!(visible_entries_as_strings(&sidebar, cx).is_empty());
+    type_in_search(&sidebar, "", cx);
 
     // The completed background thread shows a notification indicator.
     assert_eq!(
@@ -7782,6 +7956,68 @@ async fn test_background_thread_completion_triggers_notification(cx: &mut TestAp
     );
 }
 
+#[gpui::test]
+async fn same_session_id_is_scoped_to_the_selected_thread(cx: &mut TestAppContext) {
+    let project = init_test_project("/project", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi, cx);
+    let session_id = acp::SessionId::new("same-id");
+    let first = ThreadId::new();
+    let second = ThreadId::new();
+    for (thread_id, agent_id, title) in [
+        (first, "luma.native.codex", "First"),
+        (second, "other", "Second"),
+    ] {
+        seed_thread_metadata(
+            ThreadMetadata {
+                thread_id,
+                session_id: Some(session_id.clone()),
+                agent_id: AgentId::new(agent_id),
+                title: Some(title.into()),
+                title_override: None,
+                updated_at: Utc::now(),
+                created_at: None,
+                interacted_at: None,
+                worktree_paths: project.read_with(cx, |project, cx| project.worktree_paths(cx)),
+                archived: false,
+                remote_connection: None,
+            },
+            cx,
+        );
+    }
+    sidebar.read_with(cx, |sidebar, cx| {
+        let active = ActiveEntry::Thread {
+            thread_id: first,
+            session_id: Some(session_id.clone()),
+            workspace: multi.read(cx).workspace().clone(),
+        };
+        assert_eq!(
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .filter(|entry| active.matches_entry(entry))
+                .count(),
+            1
+        );
+    });
+    type_in_search(&sidebar, "Codex", cx);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.contents.entries.len(), 2);
+        assert!(matches!(sidebar.contents.entries.last(), Some(ListEntry::Thread(thread)) if thread.metadata.thread_id == first));
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.request_thread_archive(first, &session_id, window, cx);
+    });
+    cx.run_until_parked();
+    cx.read(ThreadMetadataStore::global)
+        .read_with(cx, |store, _| {
+            assert!(store.entry(first).expect("first").archived);
+            assert!(!store.entry(second).expect("second").archived);
+        });
+}
+
 fn type_in_search(sidebar: &Entity<Sidebar>, query: &str, cx: &mut gpui::VisualTestContext) {
     sidebar.update_in(cx, |sidebar, window, cx| {
         window.focus(&sidebar.filter_editor.focus_handle(cx), cx);
@@ -7790,6 +8026,47 @@ fn type_in_search(sidebar: &Entity<Sidebar>, query: &str, cx: &mut gpui::VisualT
         });
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn sidebar_filter_combines_pinned_threads_with_search_and_clear(cx: &mut TestAppContext) {
+    let project = init_test_project("/filter-project", cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi, cx);
+    save_n_test_threads(2, &project, cx).await;
+    sidebar.update(cx, |sidebar, cx| {
+        let pinned = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new("thread-0"))
+            .expect("first saved thread")
+            .thread_id;
+        sidebar.pinned_threads.insert(pinned);
+        sidebar.update_entries(cx);
+    });
+    type_in_search(&sidebar, "Thread", cx);
+    let filter = cx
+        .debug_bounds("sidebar-thread-filter")
+        .expect("filter control");
+    cx.simulate_click(filter.center(), Modifiers::none());
+    simulate_frames(cx);
+    cx.dispatch_action(SelectFirst);
+    cx.dispatch_action(SelectNext);
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert_eq!(sidebar.filter, ThreadFilter::Pinned);
+        assert!(has_thread_entry(sidebar, &acp::SessionId::new("thread-0")));
+        assert!(!has_thread_entry(sidebar, &acp::SessionId::new("thread-1")));
+    });
+    type_in_search(&sidebar, "Thread 2", cx);
+    assert!(visible_entries_as_strings(&sidebar, cx).is_empty());
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert!(!sidebar.has_filter_query(cx));
+        assert_eq!(sidebar.contents.entries.len(), 3);
+    });
 }
 
 #[gpui::test]
@@ -9056,7 +9333,9 @@ async fn test_unopened_thread_title_sync_preserves_newer_edits_and_local_fallbac
 }
 
 #[gpui::test]
-async fn test_sidebar_title_edit_cancels_saved_thread_regeneration(cx: &mut TestAppContext) {
+async fn saved_legacy_thread_cannot_regenerate_a_title_or_start_a_model_request(
+    cx: &mut TestAppContext,
+) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let provider = cx.update(LanguageModelRegistry::test);
     let model = provider.model("summary");
@@ -9065,47 +9344,54 @@ async fn test_sidebar_title_edit_cancels_saved_thread_regeneration(cx: &mut Test
             registry.set_thread_summary_model(Some(model.clone()), cx)
         });
     });
-    let (multi_workspace, cx) =
+    let (multi, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-    let (sidebar, _) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let (sidebar, _) = setup_sidebar_with_agent_panel(&multi, cx);
     let session_id = acp::SessionId::new("saved/native");
     save_named_thread_metadata("saved/native", "Original", &project, cx).await;
-    let metadata_store = cx.read(ThreadMetadataStore::global);
-    let (thread_id, paths) = metadata_store.read_with(cx, |store, _| {
-        let metadata = store.entry_by_session(&session_id).unwrap();
-        (metadata.thread_id, metadata.folder_paths().clone())
+    let store = cx.read(ThreadMetadataStore::global);
+    let thread_id = store.update(cx, |store, cx| {
+        let mut metadata = store
+            .entry_by_session(&session_id)
+            .expect("saved thread")
+            .clone();
+        metadata.agent_id = agent::ZED_AGENT_ID.clone();
+        let id = metadata.thread_id;
+        store.save(metadata, cx);
+        id
     });
-    let db_thread = serde_json::from_value(serde_json::json!({
-        "title": "Original", "messages": [], "updated_at": Utc::now()
-    }))
-    .expect("saved native thread");
-    cx.read(ThreadStore::global)
-        .update(cx, |store, cx| {
-            store.save_thread(session_id.clone(), db_thread, paths.clone(), cx)
-        })
-        .await
-        .unwrap();
-    sidebar.update(cx, |sidebar, cx| {
-        sidebar.regenerate_thread_title(&session_id, thread_id, paths, None, cx)
+    simulate_frames(cx);
+    let row = sidebar.read_with(cx, |sidebar, _| {
+        let index = sidebar
+            .contents
+            .entries
+            .iter()
+            .position(|entry| entry.session_id() == Some(&session_id))
+            .expect("record");
+        sidebar
+            .list_state
+            .bounds_for_item(index)
+            .expect("history row")
     });
-    cx.run_until_parked();
-    let request = provider
-        .pending_completions_for(&model)
-        .pop()
-        .expect("title generation is in flight");
-
-    start_thread_rename(&sidebar, thread_id, cx);
-    cx.simulate_input("Manual title");
-    cx.run_until_parked();
-    assert!(provider.is_stream_closed(&model, &request));
-    cx.dispatch_action(editor::actions::Newline);
-    cx.run_until_parked();
+    cx.simulate_mouse_move(row.center(), None, Modifiers::none());
+    cx.simulate_mouse_down(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), gpui::MouseButton::Right, Modifiers::none());
+    simulate_frames(cx);
+    assert!(cx.debug_bounds("MENU_ICON-FileMarkdown").is_some());
+    for selector in [
+        "MENU_ICON-RefreshTitle",
+        "MENU_ICON-Pencil",
+        "MENU_ICON-Archive",
+    ] {
+        assert!(cx.debug_bounds(selector).is_none(), "{selector}");
+    }
+    assert!(provider.pending_completions_for(&model).is_empty());
     assert_eq!(
-        metadata_store.read_with(cx, |store, _| store
+        store.read_with(cx, |store, _| store
             .entry(thread_id)
-            .unwrap()
+            .expect("saved thread")
             .display_title()),
-        "Manual title"
+        "Original"
     );
 }
 
@@ -9899,6 +10185,133 @@ async fn test_plus_button_reuses_empty_draft(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn sidebar_tracks_offline_drafts_without_reusing_shell_or_creating_history(
+    cx: &mut TestAppContext,
+) {
+    let project = init_test_project_with_agent_panel("/studio", cx).await;
+    // A single trusted root can try a live connection. Two visible roots
+    // deterministically exercise the local-only editor before any handshake.
+    let fs = cx.update(|cx| <dyn Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/other", serde_json::json!({ "src": {} }))
+        .await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/other", true, cx)
+        })
+        .await
+        .expect("second project folder");
+    cx.run_until_parked();
+    project.read_with(cx, |project, cx| {
+        assert_eq!(project.visible_worktrees(cx).count(), 2);
+        assert!(Agent::default().unavailable_reason(project, cx).is_some());
+    });
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi, cx);
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let shell = panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Shell", true, window, cx)
+        })
+        .expect("plain shell");
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_new_thread(&workspace, window, cx);
+    });
+    cx.run_until_parked();
+    let draft = panel.read_with(cx, |panel, cx| {
+        assert!(
+            !multi.read(cx).sidebar_open(),
+            "history cannot cover the new editor"
+        );
+        assert_eq!(panel.terminals(cx).len(), 1);
+        assert!(panel.has_terminal(shell));
+        assert!(panel.active_terminal_id().is_none());
+        assert!(panel.active_agent_thread(cx).is_none());
+        assert!(
+            panel
+                .connection_store()
+                .read(cx)
+                .entry(&Agent::default())
+                .is_none()
+        );
+        panel.active_thread_id(cx).expect("offline editor")
+    });
+    let heading = cx
+        .debug_bounds("agent-workspace-heading")
+        .expect("local draft heading");
+    cx.simulate_click(heading.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_input("保留离线草稿");
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert_eq!(
+            panel.read(cx).editor_text(draft, cx).as_deref(),
+            Some("保留离线草稿")
+        );
+        assert!(has_unindexed_work(&workspace, None, None, cx));
+        assert!(sidebar.contents.entries.iter().any(|entry| matches!(entry,
+            ListEntry::Thread(thread) if thread.metadata.thread_id == draft
+                && thread.metadata.display_title() == "保留离线草稿"
+                && thread.draft == Some(DraftKind::WithContent)
+        )));
+        assert!(
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(draft)
+                .is_none()
+        );
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.create_new_thread(&workspace, window, cx);
+    });
+    cx.run_until_parked();
+    let saved = sidebar.read_with(cx, |sidebar, _| {
+        let drafts = sidebar
+            .contents
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ListEntry::Thread(thread) if thread.draft.is_some() => Some(thread),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(drafts.len(), 2);
+        drafts
+            .into_iter()
+            .find(|thread| thread.metadata.thread_id == draft)
+            .expect("parked draft")
+            .clone()
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.open_thread_entry(saved.metadata.clone(), &saved.workspace, window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(panel.active_thread_id(cx), Some(draft));
+        assert_eq!(
+            panel.editor_text(draft, cx).as_deref(),
+            Some("保留离线草稿")
+        );
+        assert!(panel.active_agent_thread(cx).is_none());
+        assert!(
+            panel
+                .connection_store()
+                .read(cx)
+                .entry(&Agent::default())
+                .is_none()
+        );
+        assert!(
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(draft)
+                .is_none()
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_plus_button_parks_nonempty_draft(cx: &mut TestAppContext) {
     // Clicking `+` while the current draft has content should park the
     // current draft (surface it as a sidebar row) and create a new empty
@@ -10182,7 +10595,7 @@ async fn test_cmd_n_shows_new_thread_entry(cx: &mut TestAppContext) {
     // placeholder row above the real thread.
     assert_eq!(
         visible_entries_as_strings(&sidebar, cx),
-        vec!["v [my-project]", "  New stub Thread", "  Hello *"],
+        vec!["v [my-project]", "  New Test Thread", "  Hello *"],
         "After Cmd-N the sidebar should show a placeholder row for the active empty draft"
     );
 
@@ -10307,7 +10720,7 @@ async fn test_cmd_n_shows_new_thread_entry_in_absorbed_worktree(cx: &mut TestApp
         vec![
             //
             "v [project]",
-            "  New stub Thread {wt-feature-a}",
+            "  New Test Thread {wt-feature-a}",
             "  Hello {wt-feature-a} *",
         ],
         "After Cmd-N the sidebar should show a placeholder row for the active empty draft"
@@ -10472,7 +10885,14 @@ async fn test_only_actively_viewed_empty_draft_is_visible_in_sidebar(cx: &mut Te
     // placeholder must disappear from the sidebar.
     main_panel.update_in(cx, |panel, window, cx| {
         panel.load_agent_thread(
-            agent_ui::Agent::NativeAgent,
+            Agent::from(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(main_real_thread_id)
+                    .expect("saved thread")
+                    .agent_id
+                    .clone(),
+            ),
             main_real_thread_id,
             None,
             None,
@@ -11680,7 +12100,7 @@ async fn test_sidebar_keeps_multi_root_thread_with_stale_main_paths(cx: &mut Tes
                 ThreadMetadata {
                     thread_id,
                     session_id: Some(session_id.clone()),
-                    agent_id: agent::ZED_AGENT_ID.clone(),
+                    agent_id: Agent::Stub.id(),
                     title: Some("Stale Multi-Root Thread".into()),
                     title_override: None,
                     updated_at: Utc::now(),
@@ -11761,7 +12181,7 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(session_id.clone()),
-                agent_id: agent::ZED_AGENT_ID.clone(),
+                agent_id: Agent::Stub.id(),
                 title: Some("Archived Thread".into()),
                 title_override: None,
                 updated_at: Utc::now(),
@@ -11831,7 +12251,7 @@ async fn test_activate_archived_thread_cwd_fallback_with_matching_workspace(
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(acp::SessionId::new(Arc::from("unknown-session"))),
-                agent_id: agent::ZED_AGENT_ID.clone(),
+                agent_id: Agent::Stub.id(),
                 title: Some("CWD Thread".into()),
                 title_override: None,
                 updated_at: Utc::now(),
@@ -11899,7 +12319,7 @@ async fn test_activate_archived_thread_no_paths_no_cwd_uses_active_workspace(
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(acp::SessionId::new(Arc::from("no-context-session"))),
-                agent_id: agent::ZED_AGENT_ID.clone(),
+                agent_id: Agent::Stub.id(),
                 title: Some("Contextless Thread".into()),
                 title_override: None,
                 updated_at: Utc::now(),
@@ -11957,7 +12377,7 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut 
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(session_id.clone()),
-                agent_id: agent::ZED_AGENT_ID.clone(),
+                agent_id: Agent::Stub.id(),
                 title: Some("New WS Thread".into()),
                 title_override: None,
                 updated_at: Utc::now(),
@@ -12014,7 +12434,7 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window(cx: &m
             ThreadMetadata {
                 thread_id: ThreadId::new(),
                 session_id: Some(session_id.clone()),
-                agent_id: agent::ZED_AGENT_ID.clone(),
+                agent_id: Agent::Stub.id(),
                 title: Some("Cross Window Thread".into()),
                 title_override: None,
                 updated_at: Utc::now(),
@@ -12093,7 +12513,7 @@ async fn test_activate_archived_thread_reuses_workspace_in_another_window_with_t
     let metadata = ThreadMetadata {
         thread_id: ThreadId::new(),
         session_id: Some(session_id.clone()),
-        agent_id: agent::ZED_AGENT_ID.clone(),
+        agent_id: Agent::Stub.id(),
         title: Some("Cross Window Thread".into()),
         title_override: None,
         updated_at: Utc::now(),
@@ -12176,7 +12596,7 @@ async fn test_activate_archived_thread_prefers_current_window_for_matching_paths
     let metadata = ThreadMetadata {
         thread_id: ThreadId::new(),
         session_id: Some(session_id.clone()),
-        agent_id: agent::ZED_AGENT_ID.clone(),
+        agent_id: Agent::Stub.id(),
         title: Some("Current Window Thread".into()),
         title_override: None,
         updated_at: Utc::now(),
@@ -12507,7 +12927,7 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(acp::SessionId::new(Arc::from("remote-thread"))),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: Agent::Stub.id(),
             title: Some("Remote Thread".into()),
             title_override: None,
             updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 3, 0, 0, 0).unwrap(),
@@ -13161,7 +13581,7 @@ async fn test_archive_last_worktree_thread_not_blocked_by_remote_thread_at_same_
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(acp::SessionId::new(Arc::from("remote-wt-thread"))),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: Agent::Stub.id(),
             title: Some("Remote Worktree Thread".into()),
             title_override: None,
             updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
@@ -14085,7 +14505,7 @@ async fn test_unarchive_first_thread_in_group_does_not_create_spurious_draft(
                 ThreadMetadata {
                     thread_id,
                     session_id: Some(session_id.clone()),
-                    agent_id: agent::ZED_AGENT_ID.clone(),
+                    agent_id: Agent::Stub.id(),
                     title: Some("Unarchived Thread".into()),
                     title_override: None,
                     updated_at: Utc::now(),
@@ -14178,7 +14598,7 @@ async fn test_unarchive_into_new_workspace_does_not_create_duplicate_real_thread
                 ThreadMetadata {
                     thread_id: original_thread_id,
                     session_id: Some(session_id.clone()),
-                    agent_id: agent::ZED_AGENT_ID.clone(),
+                    agent_id: Agent::Stub.id(),
                     title: Some("Unarchived Thread".into()),
                     title_override: None,
                     updated_at: Utc::now(),
@@ -14403,7 +14823,7 @@ async fn test_unarchive_into_inactive_existing_workspace_does_not_leave_active_d
                 ThreadMetadata {
                     thread_id,
                     session_id: Some(session_id.clone()),
-                    agent_id: agent::ZED_AGENT_ID.clone(),
+                    agent_id: Agent::Stub.id(),
                     title: Some("Restored In Inactive Workspace".into()),
                     title_override: None,
                     updated_at: Utc::now(),
@@ -15416,7 +15836,7 @@ async fn test_unarchive_linked_worktree_thread_into_project_group_shows_only_res
                 ThreadMetadata {
                     thread_id: original_thread_id,
                     session_id: Some(session_id.clone()),
-                    agent_id: agent::ZED_AGENT_ID.clone(),
+                    agent_id: Agent::Stub.id(),
                     title: Some("Unarchived Linked Thread".into()),
                     title_override: None,
                     updated_at: Utc::now(),
@@ -17354,7 +17774,7 @@ mod property_test {
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(session_id),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: Agent::Stub.id(),
             title: Some(title),
             title_override: None,
             updated_at,
@@ -18292,7 +18712,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(remote_thread_id.clone()),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: Agent::Stub.id(),
             title: Some("Worktree Thread".into()),
             title_override: None,
             updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 1).unwrap(),
@@ -19377,7 +19797,7 @@ async fn test_remote_archive_thread_with_active_connection(
         let metadata = ThreadMetadata {
             thread_id: ThreadId::new(),
             session_id: Some(wt_thread_id.clone()),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: Agent::Stub.id(),
             title: Some("Worktree Thread".into()),
             title_override: None,
             updated_at: chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2024, 1, 1, 0, 0, 0)
@@ -19519,7 +19939,7 @@ async fn test_remote_linked_worktree_workspace_to_remove_uses_remote_connection(
         let metadata = ThreadMetadata {
             thread_id: worktree_thread_id,
             session_id: Some(worktree_session_id.clone()),
-            agent_id: agent::ZED_AGENT_ID.clone(),
+            agent_id: Agent::Stub.id(),
             title: Some("Remote Worktree Thread".into()),
             title_override: None,
             updated_at: chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),

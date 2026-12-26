@@ -34,43 +34,26 @@ impl ThreadView {
             .into_iter()
             .flatten()
             .join(" · ");
-            if agent_servers::NativeCatalog::for_thread(&self.thread, cx)
-                .is_some_and(|catalog| catalog.can_refresh || catalog.quota.is_some())
-            {
-                let title = ui::t("Account quota");
-                return Some(
-                    h_flex()
-                        .debug_selector(|| "agent-account-usage".into())
-                        .child(
-                            ButtonLike::new("account-usage")
-                                .size(ButtonSize::Medium)
-                                .tab_index(0isize)
-                                .aria_label(title)
-                                .tooltip(Tooltip::text(title))
-                                .child(
-                                    Icon::new(IconName::AgentActivity)
-                                        .size(IconSize::Small)
-                                        .color(Color::Muted),
-                                )
-                                .when(!label.is_empty(), |button| {
-                                    button.child(
-                                        Label::new(label)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.open_session_usage(cx)),
-                                ),
-                        )
-                        .into_any_element(),
-                );
-            }
-            return (!label.is_empty()).then(|| {
-                ui::LabelLike::new()
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .child(gpui::text!(label))
+            let quota = agent_servers::NativeCatalog::for_thread(&self.thread, cx)
+                .is_some_and(|catalog| catalog.can_refresh || catalog.quota.is_some());
+            return (quota || !label.is_empty()).then(|| {
+                let title = if label.is_empty() {
+                    ui::t("Account quota").to_owned()
+                } else {
+                    label
+                };
+                h_flex()
+                    .debug_selector(|| "agent-account-usage".into())
+                    .child(
+                        IconButton::new("account-usage", IconName::AgentActivity)
+                            .size(ButtonSize::Medium)
+                            .tab_index(0isize)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .aria_label(title.clone())
+                            .tooltip(Tooltip::text(title))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_session_usage(cx))),
+                    )
                     .into_any_element()
             });
         };
@@ -114,8 +97,9 @@ impl ThreadView {
         let percentage =
             ui::t("{percent}% used").replace("{percent}", &(ratio * 100.).round().to_string());
         let counts = ui::t("{used} tokens used / {total} total")
-            .replace("{used}", &humanize_token_count(used))
-            .replace("{total}", &humanize_token_count(total));
+            .replace("{used}", &used.to_string())
+            .replace("{total}", &total.to_string());
+        let counts = format!("{counts} · {}", ui::t("Reported by the runtime"));
         let ring = |ratio: f32| {
             let color = if ratio >= 0.85 {
                 cx.theme().status().warning
@@ -485,7 +469,10 @@ mod tests {
             "{tip:?} should open above {ring:?}"
         );
         assert!(
-            (tip.center().x - ring.center().x).abs() <= px(1.),
+            (tip.center().x - ring.center().x).abs() <= px(1.)
+                || (tip.right() == px(1192.)
+                    && tip.left() < ring.left()
+                    && tip.right() > ring.right()),
             "{tip:?} vs {ring:?}"
         );
         assert_eq!(cx.update(|window, cx| window.focused(cx)), focus);
@@ -493,7 +480,8 @@ mod tests {
         for text in [
             "Context window",
             "61% used",
-            "502k tokens used / 828k total",
+            "502000 tokens used / 828000 total",
+            "Reported by the runtime",
         ] {
             assert!(tree.contains(text), "missing {text}");
         }

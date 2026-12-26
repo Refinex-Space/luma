@@ -122,6 +122,11 @@ impl ManageProfilesModal {
     ) {
         workspace.register_action(|workspace, action: &ManageProfiles, window, cx| {
             if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                if panel.read(cx).active_native_agent_thread(cx).is_none() {
+                    workspace.focus_panel::<AgentPanel>(window, cx);
+                    window.dispatch_action(Box::new(crate::ToggleNewThreadMenu), cx);
+                    return;
+                }
                 let fs = workspace.app_state().fs.clone();
                 let active_model = panel
                     .read(cx)

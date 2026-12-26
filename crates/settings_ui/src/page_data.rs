@@ -9673,7 +9673,7 @@ fn collaboration_page() -> SettingsPage {
 }
 
 fn ai_page(cx: &App) -> SettingsPage {
-    fn general_section() -> [SettingsPageItem; 10] {
+    fn general_section() -> [SettingsPageItem; 9] {
         [
             SettingsPageItem::SectionHeader("General"),
             SettingsPageItem::ZedAccount,
@@ -9767,42 +9767,7 @@ fn ai_page(cx: &App) -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
-                title: "LLM Providers".into(),
-                r#type: Default::default(),
-                json_path: Some("llm_providers"),
-                description: Some("Configure natively-included model providers.".into()),
-                search_aliases: &[
-                    "ai",
-                    "amazon",
-                    "anthropic",
-                    "api key",
-                    "azure",
-                    "bedrock",
-                    "chat",
-                    "claude",
-                    "copilot",
-                    "gemini",
-                    "github",
-                    "google",
-                    "gpt",
-                    "grok",
-                    "llama",
-                    "llm",
-                    "lm studio",
-                    "mistral",
-                    "ollama",
-                    "openai",
-                    "opencode",
-                    "provider",
-                    "vercel",
-                    "xai",
-                ],
-                in_json: false,
-                files: USER,
-                render: render_llm_providers_page,
-            }),
-            SettingsPageItem::SubPageLink(SubPageLink {
-                title: "Native Runtimes".into(),
+                title: "Agent Connections".into(),
                 r#type: Default::default(),
                 json_path: Some("native_runtimes"),
                 description: Some(
@@ -9822,7 +9787,7 @@ fn ai_page(cx: &App) -> SettingsPage {
                 render: render_native_runtimes_page,
             }),
             SettingsPageItem::SubPageLink(SubPageLink {
-                title: "External Agents".into(),
+                title: "More Agents".into(),
                 r#type: crate::SubPageType::AgentCatalog(
                     crate::pages::AgentCatalogKind::ExternalAgents,
                 ),
@@ -9876,6 +9841,64 @@ fn ai_page(cx: &App) -> SettingsPage {
         ]
     }
 
+    fn assistance_section() -> [SettingsPageItem; 3] {
+        [
+            SettingsPageItem::SectionHeader("AI Assistance"),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "LLM Providers".into(),
+                r#type: Default::default(),
+                json_path: Some("llm_providers"),
+                description: Some("Configure model providers for IDE assistance.".into()),
+                search_aliases: &[
+                    "ai",
+                    "amazon",
+                    "anthropic",
+                    "api key",
+                    "azure",
+                    "bedrock",
+                    "chat",
+                    "claude",
+                    "copilot",
+                    "gemini",
+                    "github",
+                    "google",
+                    "gpt",
+                    "grok",
+                    "llama",
+                    "llm",
+                    "lm studio",
+                    "mistral",
+                    "ollama",
+                    "openai",
+                    "opencode",
+                    "provider",
+                    "vercel",
+                    "xai",
+                ],
+                in_json: false,
+                files: USER,
+                render: render_llm_providers_page,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Prompt Enhancement Model",
+                description: "Choose the model the IDE uses to improve drafts. The original text remains available.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.prompt_enhancer_model"),
+                    pick: |content| content.agent.as_ref()?.prompt_enhancer_model.as_ref(),
+                    write: |content, value, _| {
+                        content.agent.get_or_insert_default().prompt_enhancer_model = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+        ]
+    }
+
     fn prediction_section() -> [SettingsPageItem; 7] {
         macro_rules! prediction {
             ($key:ident, $title:literal, $description:literal) => {
@@ -9923,12 +9946,12 @@ fn ai_page(cx: &App) -> SettingsPage {
             prediction!(
                 model,
                 "Prediction Model",
-                "Send recent text to this model for Luma predictions. Leave unset to use the current Luma Agent model and prevent external fallback."
+                "Choose the model for IDE predictions. Leave unset to prevent external fallback."
             ),
             prediction!(
                 effort,
                 "Prediction Reasoning Effort",
-                "Request this reasoning effort for Luma and Codex predictions when supported."
+                "Request this reasoning effort for IDE and Codex predictions when supported."
             ),
             prediction!(
                 acp,
@@ -9996,23 +10019,6 @@ fn ai_page(cx: &App) -> SettingsPage {
         ]);
 
         items.extend([
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Prompt Enhancement Model",
-                description: "Choose a model to enhance drafts across threads. When unset, Luma Agent uses the current model and external agents ask you to choose one.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.prompt_enhancer_model"),
-                    pick: |content| content.agent.as_ref()?.prompt_enhancer_model.as_ref(),
-                    write: |content, value, _| {
-                        content.agent.get_or_insert_default().prompt_enhancer_model = value;
-                    },
-                }),
-                metadata: Some(Box::new(SettingsFieldMetadata {
-                    allow_unset: true,
-                    ..Default::default()
-                })),
-                files: USER,
-            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Single File Review",
                 description: "When enabled, agent edits will also be displayed in single-file buffers for review.",
@@ -10187,7 +10193,7 @@ fn ai_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Terminal Thread Init Command",
-                description: "Command to automatically run when Luma creates a Terminal Thread shell in the agent panel. Runs in your configured shell.",
+                description: "Run this command in new ordinary Shell threads. Agent terminals start their CLI directly.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("agent.terminal_init_command"),
@@ -10384,29 +10390,6 @@ fn ai_page(cx: &App) -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Auto-Generate Thread Titles",
-                description: "Whether to automatically generate a title for Luma Agent threads using the summary model. When disabled, titles are only created when manually requested.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("agent.auto_generate_thread_titles"),
-                    pick: |settings_content| {
-                        settings_content
-                            .agent
-                            .as_ref()?
-                            .auto_generate_thread_titles
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .agent
-                            .get_or_insert_default()
-                            .auto_generate_thread_titles = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
         ]);
 
         items.extend([
@@ -10508,6 +10491,7 @@ fn ai_page(cx: &App) -> SettingsPage {
             @vec,
             general_section(),
             agent_configuration_section(cx),
+            assistance_section(),
             prediction_section(),
             edit_prediction_language_settings_section(),
             edit_prediction_display_sub_section(),

@@ -64,7 +64,9 @@ async function lumaDispatch({ id, method, params, result }) {
     lumaPending.get(id)?.answer(result);
     return;
   }
-  if (method === "open" && !lumaDriver) {
+  if (method === "diagnose" && !lumaDriver) {
+    lumaWrite({ id, result: await diagnose({ cwd: params.cwd, executable: params.executable }) });
+  } else if (method === "open" && !lumaDriver) {
     lumaDriver = await createDriver({
       ...params,
       approve: (request, signal) => lumaRequest("approve", request, signal),

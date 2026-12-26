@@ -140,7 +140,7 @@ pub(super) async fn open(
                 if provider == NativeProvider::Claude {
                     ensure!(has_anthropic_key(), "Claude Agent SDK requires ANTHROPIC_API_KEY. Claude subscriptions are not used.");
                 }
-                Some(prepare_sdk(provider, project, &cwd, cx).await?)
+                Some(prepare_sdk(provider, project, &cwd, true, cx).await?)
             }
         };
         cx.update(|cx| trust.check(cx))?;
@@ -165,7 +165,7 @@ pub(super) async fn open(
     }).await
 }
 
-struct Sdk {
+pub(super) struct Sdk {
     node: PathBuf,
     directory: PathBuf,
     source: &'static str,
@@ -234,6 +234,7 @@ pub enum NativeSdkStatus {
 }
 
 pub struct NativeRuntimeDependencies {
+    terminal_programs: [Option<PathBuf>; 3],
     pub codex_cli: bool,
     pub codex_home_valid: bool,
     pub anthropic_key_set: bool,
@@ -243,6 +244,14 @@ pub struct NativeRuntimeDependencies {
 }
 
 impl NativeRuntimeDependencies {
+    pub fn terminal_program(&self, provider: NativeProvider) -> Option<&Path> {
+        NativeProvider::ALL
+            .into_iter()
+            .zip(&self.terminal_programs)
+            .find(|(candidate, _)| *candidate == provider)
+            .and_then(|(_, program)| program.as_deref())
+    }
+
     /// Do not acquire managed resources or ask a CLI for its version here.
     /// Either operation can start a process or prompt for permission.
     pub fn check(project: Option<&Project>, cx: &App) -> gpui::Task<Self> {
@@ -258,20 +267,22 @@ impl NativeRuntimeDependencies {
             let cwd = root.and_then(|path| path.canonicalize().ok());
             let cwd = cwd.as_deref();
             let search = search_path(cwd).ok();
-            let available = |name| {
-                search
-                    .as_ref()
-                    .is_some_and(|path| resolve(name, path, cwd).is_ok())
-            };
+            let terminal_programs = NativeProvider::ALL.map(|provider| {
+                let program = resolve(provider.cli(), search.as_ref()?, cwd).ok()?;
+                validate_terminal_program(&program, cfg!(windows)).ok()?;
+                Some(program)
+            });
+            let [codex, _, opencode] = &terminal_programs;
             let home = codex_home_path();
             Self {
-                codex_cli: available("codex"),
+                codex_cli: codex.is_some(),
                 codex_home_valid: cwd
                     .map_or_else(|| home.is_absolute(), |cwd| codex_home(cwd, &home).is_ok()),
                 anthropic_key_set: has_anthropic_key(),
                 claude_sdk: CLAUDE_SDK.status(&CLAUDE_SDK.directory()).await,
-                opencode_cli: available("opencode"),
+                opencode_cli: opencode.is_some(),
                 opencode_client: OPENCODE_CLIENT.status(&OPENCODE_CLIENT.directory()).await,
+                terminal_programs,
             }
         })
     }
@@ -281,10 +292,11 @@ fn has_anthropic_key() -> bool {
     env::var_os("ANTHROPIC_API_KEY").is_some_and(|value| !value.is_empty())
 }
 
-async fn prepare_sdk(
+pub(super) async fn prepare_sdk(
     provider: NativeProvider,
     project: &Entity<Project>,
     cwd: &Path,
+    install: bool,
     cx: &mut AsyncApp,
 ) -> Result<Sdk> {
     static INSTALL: Mutex<()> = Mutex::new(());
@@ -294,6 +306,13 @@ async fn prepare_sdk(
         NativeProvider::Codex => anyhow::bail!("Codex does not use a Node SDK"),
     };
     let (package, version, source) = (sdk.name, sdk.version, sdk.source);
+    let directory = sdk.directory();
+    if !install {
+        ensure!(
+            sdk.status(&directory).await == NativeSdkStatus::Installed,
+            "Install {package}@{version} before testing the connection"
+        );
+    }
     let resources = project
         .read_with(cx, |project, _| project.managed_resources().cloned())
         .context("Node runtime unavailable")?;
@@ -312,7 +331,6 @@ async fn prepare_sdk(
         cx,
     )
     .await??;
-    let directory = sdk.directory();
     let _guard = INSTALL.lock().await;
     smol::fs::create_dir_all(&directory).await?;
     let directory = smol::fs::canonicalize(directory).await?;
@@ -325,6 +343,10 @@ async fn prepare_sdk(
         .await?
         .is_none_or(|installed| installed.to_string() != version)
     {
+        ensure!(
+            install,
+            "SDK installation changed during the connection test"
+        );
         smol::fs::write(directory.join("package.json"), br#"{"private":true}"#).await?;
         let result = ManagedResourceStore::execute::<node_runtime::Npm, _>(
             &resources,
@@ -402,14 +424,23 @@ fn codex_home(cwd: &Path, home: &Path) -> Result<PathBuf> {
 }
 
 fn search_path(cwd: Option<&Path>) -> Result<OsString> {
-    Ok(env::join_paths(
-        env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|path| {
-            path.is_absolute()
-                && path
-                    .canonicalize()
-                    .is_ok_and(|entry| !cwd.is_some_and(|cwd| entry.starts_with(cwd)))
-        }),
-    )?)
+    let path = env::var_os("PATH").unwrap_or_default();
+    let paths = env::split_paths(&path);
+    // Finder may launch before the login environment has been imported. Never
+    // source a shell or project activation script to look up an agent.
+    #[cfg(target_os = "macos")]
+    let paths = paths.chain([
+        paths::home_dir().join(".local/bin"),
+        paths::home_dir().join(".opencode/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    Ok(env::join_paths(paths.filter(|path| {
+        path.is_absolute()
+            && path
+                .canonicalize()
+                .is_ok_and(|entry| !cwd.is_some_and(|cwd| entry.starts_with(cwd)))
+    }))?)
 }
 
 fn resolve(name: &str, path: &OsStr, cwd: Option<&Path>) -> Result<PathBuf> {
@@ -421,7 +452,56 @@ fn resolve(name: &str, path: &OsStr, cwd: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-fn prepare(
+fn validate_terminal_program(program: &Path, windows: bool) -> Result<()> {
+    // Passing a batch file to CreateProcess can invoke cmd.exe and reinterpret
+    // shell metacharacters. Only directly executable programs reach ConPTY.
+    ensure!(
+        !windows
+            || program
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")),
+        "A Windows shell wrapper cannot start directly. Install the agent's .exe on PATH."
+    );
+    Ok(())
+}
+
+impl NativeProvider {
+    pub fn brand(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    fn cli(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn terminal_command(self, cwd: &Path) -> Result<Command> {
+        let cwd = cwd.canonicalize()?;
+        ensure!(cwd.is_dir(), "Agent terminal requires a project folder");
+        let path = search_path(Some(&cwd))?;
+        self.terminal_command_on_path(&cwd, &path)
+    }
+
+    fn terminal_command_on_path(self, cwd: &Path, path: &OsStr) -> Result<Command> {
+        let program = resolve(self.cli(), path, Some(cwd))?;
+        validate_terminal_program(&program, cfg!(windows))?;
+        let mut command = Command::new(program);
+        command.current_dir(cwd).env("PATH", path);
+        if self == Self::Codex {
+            command.env("CODEX_HOME", codex_home(cwd, &codex_home_path())?);
+        }
+        Ok(command)
+    }
+}
+
+pub(super) fn prepare(
     provider: NativeProvider,
     cwd: PathBuf,
     sdk: Option<Sdk>,
@@ -623,6 +703,37 @@ pub(super) fn authenticate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_agent_terminal_requires_a_direct_executable() {
+        assert!(validate_terminal_program(Path::new("Tools & CLI/codex.EXE"), true).is_ok());
+        for wrapper in ["codex.cmd", "claude.bat", "opencode.ps1", "agent.exe.cmd"] {
+            assert!(validate_terminal_program(Path::new(wrapper), true).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_terminal_resolves_only_the_selected_cli_and_separates_working_directory() -> Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir()?;
+        let root = root.path().canonicalize()?;
+        let cwd = root.join("project & 工作树");
+        let tools = root.join("CLI with spaces");
+        std::fs::create_dir(&cwd)?;
+        std::fs::create_dir(&tools)?;
+        for provider in NativeProvider::ALL {
+            let program = tools.join(provider.cli());
+            std::fs::write(&program, b"does not run during resolution")?;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+            let command = provider.terminal_command_on_path(&cwd, tools.as_os_str())?;
+            assert_eq!(command.get_program(), program.as_os_str());
+            assert_eq!(command.get_current_dir(), Some(cwd.as_path()));
+            assert_eq!(command.get_args().len(), 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_runtime_sdk_check_only_reports_the_pinned_installation() -> Result<()> {

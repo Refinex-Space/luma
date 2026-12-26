@@ -481,11 +481,10 @@ pub struct NewNativeAgentThreadFromSummary {
     from_session_id: acp_v2::SessionId,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Agent {
-    #[default]
     #[serde(alias = "NativeAgent", alias = "TextThread")]
     NativeAgent,
     NativeRuntime(agent_servers::NativeProvider),
@@ -496,6 +495,12 @@ pub enum Agent {
     },
     #[cfg(any(test, feature = "test-support"))]
     Stub,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self::NativeRuntime(agent_servers::NativeProvider::Codex)
+    }
 }
 
 impl From<AgentId> for Agent {
@@ -529,11 +534,40 @@ impl Agent {
         matches!(self, Self::NativeAgent)
     }
 
+    pub fn unavailable_reason(&self, project: &Project, cx: &App) -> Option<SharedString> {
+        if self.id() == *agent::ZED_AGENT_ID {
+            return Some(
+                ::ui::t("Luma Agent history is read-only. Choose an agent to start a chat.").into(),
+            );
+        }
+        if agent_panel::ai_disabled(project, cx) {
+            return Some(::ui::t("AI is disabled for this project.").into());
+        }
+        if project.is_via_collab() {
+            return Some(::ui::t("Open a local project outside the shared session.").into());
+        }
+        match self {
+            Self::NativeRuntime(_) => agent_panel::project_restriction(project, cx).map(Into::into),
+            Self::Custom { id } => {
+                if agent_servers::NativeProvider::from_id(id).is_some() {
+                    return Some(
+                        ::ui::t("Reserved agent ID · {id}")
+                            .replace("{id}", id.as_ref())
+                            .into(),
+                    );
+                }
+                (!project.agent_server_store().read(cx).external_agents().any(|agent| agent == id))
+                    .then(|| ::ui::t("This connection is no longer installed. Reinstall it or choose another agent.").into())
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn external_label(name: SharedString) -> SharedString {
-        if agent_servers::NativeProvider::ALL
-            .iter()
-            .any(|provider| provider.label().eq_ignore_ascii_case(name.trim()))
-        {
+        if agent_servers::NativeProvider::ALL.iter().any(|provider| {
+            provider.label().eq_ignore_ascii_case(name.trim())
+                || provider.brand().eq_ignore_ascii_case(name.trim())
+        }) {
             format!("ACP · {name}").into()
         } else {
             name
@@ -543,7 +577,7 @@ impl Agent {
     pub fn label(&self) -> SharedString {
         match self {
             Self::NativeAgent => agent::NATIVE_AGENT_NAME.into(),
-            Self::NativeRuntime(provider) => provider.label().into(),
+            Self::NativeRuntime(provider) => provider.brand().into(),
             Self::Custom { id, .. } => Self::external_label(id.0.clone()),
             #[cfg(any(test, feature = "test-support"))]
             Self::Stub => "Stub Agent".into(),
@@ -562,11 +596,11 @@ impl Agent {
 
     pub fn server(
         &self,
-        fs: Arc<dyn fs::Fs>,
-        thread_store: Entity<agent::ThreadStore>,
+        _fs: Arc<dyn fs::Fs>,
+        _thread_store: Entity<agent::ThreadStore>,
     ) -> Rc<dyn agent_servers::AgentServer> {
         match self {
-            Self::NativeAgent => Rc::new(agent::NativeAgentServer::new(fs, thread_store)),
+            Self::NativeAgent => Rc::new(LegacyHistory),
             Self::NativeRuntime(provider) => Rc::new(*provider),
             Self::Custom { id: name } => {
                 Rc::new(agent_servers::CustomAgentServer::new(name.clone()))
@@ -574,6 +608,33 @@ impl Agent {
             #[cfg(any(test, feature = "test-support"))]
             Self::Stub => Rc::new(crate::test_support::StubAgentServer::default_response()),
         }
+    }
+}
+
+struct LegacyHistory;
+
+impl agent_servers::AgentServer for LegacyHistory {
+    fn agent_id(&self) -> AgentId {
+        agent::ZED_AGENT_ID.clone()
+    }
+
+    fn logo(&self) -> IconName {
+        IconName::HistoryRerun
+    }
+
+    fn connect(
+        &self,
+        _: agent_servers::AgentServerDelegate,
+        _: Entity<Project>,
+        _: &mut App,
+    ) -> gpui::Task<anyhow::Result<Rc<dyn acp_thread::AgentConnection>>> {
+        gpui::Task::ready(Err(anyhow::anyhow!(::ui::t(
+            "Luma Agent history is read-only. Choose an agent to start a chat."
+        ))))
+    }
+
+    fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
+        self
     }
 }
 
@@ -923,6 +984,11 @@ fn update_command_palette_filter(cx: &mut App) {
         // Skills are surfaced through the settings UI now, so this command
         // should never appear in the palette.
         filter.hide_action_types(&manage_skills_action);
+        filter.hide_action_types(&[
+            TypeId::of::<ManageProfiles>(),
+            TypeId::of::<ToggleProfileSelector>(),
+            TypeId::of::<NewNativeAgentThreadFromSummary>(),
+        ]);
         if !disable_ai {
             filter.show_action_types(skill_creator_actions.iter());
         } else {
@@ -1451,7 +1517,7 @@ mod tests {
             let runtime = Agent::from(id.clone());
             assert_eq!(runtime, Agent::NativeRuntime(provider));
             assert_eq!(runtime.id(), id);
-            assert_eq!(runtime.label().as_ref(), provider.label());
+            assert_eq!(runtime.label().as_ref(), provider.brand());
             assert_ne!(
                 Agent::external_label(provider.label().into()),
                 runtime.label()

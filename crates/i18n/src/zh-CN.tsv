@@ -7410,3 +7410,146 @@ History changed. Reopen this session.	历史已变更，请重新打开此会话
 Result unconfirmed. Reopen and verify before retrying.	操作结果尚未确认，请重新打开会话并核实后再重试。
 Signing out…	正在退出登录…
 Completion unconfirmed. Check the original session before retrying.	尚未确认本轮是否完成，请核对原会话后再重试。
+Agent commands	智能体命令
+Already attached	已包含在附件中
+Attached text exceeds 64 KiB. Select a smaller excerpt or remove an attachment.	附件文本超过 64 KiB，请缩小选区或移除附件。
+Choose the agent command, skill or IDE action from the slash menu.	请在斜杠菜单中选择智能体命令、技能或 IDE 操作。
+Collapse context preview	收起上下文预览
+Complete	完整
+Context requires one local, unshared workspace folder.	仅可在单个未共享的本地工作区目录中添加上下文。
+Finish composing text before sending.	请先确认输入法候选词再发送。
+Follow active editor	跟随当前编辑器
+IDE actions	IDE 操作
+Include editor text	附带编辑器正文
+Near cursor	光标附近
+No diagnostic details are available yet. Refresh after analysis finishes.	暂无可用的诊断详情，请在分析完成后刷新。
+Open a file in this workspace to include editor context.	请先打开此工作区中的文件，再添加编辑器上下文。
+Open a workspace folder to share context.	请先打开工作区目录再共享上下文。
+Path only	仅路径
+Pin this snapshot	固定当前快照
+Preview editor context	预览编辑器上下文
+Remove editor context	移除编辑器上下文
+Send relative path only	仅发送相对路径
+The context budget is full. Remove an attachment or use path only.	上下文预算已用完，请移除附件或仅发送路径。
+The draft changed. Review it before sending.	草稿有变动，请核对后重新发送。
+This attachment may contain credentials. Remove it before sending.	附件可能包含凭据，请移除后再发送。
+This context is private, outside the workspace or no longer available. Remove it before sending.	上下文涉及私有文件、超出工作区或已失效，请移除后再发送。
+This model cannot receive the attached content. Switch models or remove the attachment.	当前模型不支持所附内容，请切换模型或移除附件。
+Trust this workspace before sharing context.	请先信任此工作区再共享上下文。
+Unsaved	未保存
+Other sign-in methods	其他登录方式
+Local draft · Not sent	本地草稿 · 尚未发送
+Choose an agent	选择智能体
+Claude Code subscriptions use Terminal. Chat uses the configured SDK account.	个人订阅请用终端。聊天使用已配置的 SDK 账户。
+Editor context	编辑器上下文
+Turn off editor context	关闭编辑器上下文
+Include editor context	附加编辑器上下文
+Message · @ files · / commands	输入消息，@ 文件，/ 命令
+Message · @ files	输入消息，@ 文件
+Tools and connections	工具与连接
+Changes and checks	变更与检查
+Follow agent	跟随智能体
+Runtime permissions	运行时权限
+IDE tools	IDE 工具
+Ask each time	逐次询问
+Only the indexed file count can be shared. Each read needs approval, even with Full Access.	仅共享已索引文件数。即使有完全访问权限，每次读取也要单独批准。
+Last approved read	上次获准读取
+Check connection	检查连接
+Project access restricted	项目访问受限
+This account cannot read usage limits.	当前账户无权查询用量限制。
+Expired · refresh to check	已过期，请刷新
+in {minutes} min	{minutes} 分钟后
+in {hours} h	{hours} 小时后
+Latest request	最近一次请求
+Session total	会话累计
+Cached input	缓存输入
+Cache writes	写入缓存
+Last successful query	上次查询成功
+New terminal session	新建终端会话
+Agent Connections	智能体连接
+More Agents	更多智能体
+AI Assistance	AI 辅助功能
+Configure model providers for IDE assistance.	配置 IDE 辅助功能使用的模型提供商。
+Choose the model the IDE uses to improve drafts. The original text remains available.	选择用于优化草稿的模型。可以随时还原原文。
+Choose the model for IDE predictions. Leave unset to prevent external fallback.	选择 IDE 输入预测使用的模型。留空则禁用外部回退。
+Request this reasoning effort for IDE and Codex predictions when supported.	在支持时为 IDE 和 Codex 输入预测请求此推理强度。
+Run this command in new ordinary Shell threads. Agent terminals start their CLI directly.	在新建的普通 Shell 会话中运行此命令。智能体终端会直接启动命令行程序。
+Open a local project to test the connection.	打开本地项目后即可测试连接。
+Handshake succeeded	握手成功
+Test Connection	测试连接
+Check the runtime and model catalog without sending a prompt.	检查运行时和模型目录，不发送提示词。
+Chat	对话
+Codex CLI · Check sign-in	Codex CLI · 待检查登录状态
+ANTHROPIC_API_KEY · API billing	ANTHROPIC_API_KEY · 按 API 计费
+Identity and billing	身份与计费
+Runtime version	运行时版本
+Default model	默认模型
+Runtime default	运行时默认值
+Models in catalog	目录中的模型数
+Project overview · Approve each request in Chat	项目概览 · 在对话中逐次授权
+Check support on connection	连接时检查支持情况
+Project overview unavailable	项目概览不可用
+Terminal · PATH	终端 · PATH
+Terminal arguments	终端参数
+None · Direct launch	无参数 · 直接启动
+Personal subscription	个人订阅
+Use Claude Code in Terminal	请在终端中使用 Claude Code
+AI is disabled for this project.	此项目已禁用 AI。
+Install Codex CLI and add it to PATH.	请安装 Codex CLI 并加入 PATH。
+Set CODEX_HOME outside the project.	请将 CODEX_HOME 设为项目外的目录。
+Set ANTHROPIC_API_KEY to use Chat.	设置 ANTHROPIC_API_KEY 后即可使用对话。
+Install OpenCode 2 and add it to PATH.	请安装 OpenCode 2 并加入 PATH。
+Open Chat to finish SDK setup first.	请先打开对话完成 SDK 安装。
+Open a local, unshared project.	请打开未共享的本地项目。
+Open a single project folder.	请仅打开一个项目文件夹。
+Trust this project before testing the connection.	信任此项目后才能测试连接。
+Check the installation and refresh dependencies.	请检查安装情况并刷新依赖。
+Handshake failed. Check the runtime version and sign-in.	握手失败。请检查运行时版本和登录状态。
+The connection test timed out. Retry when the runtime is available.	连接测试超时。请在运行时可用后重试。
+ChatGPT · Account plan	ChatGPT · 账号套餐
+Codex API key · API billing	Codex API 密钥 · 按 API 计费
+Tests read the model catalog without sending a prompt. Manage IDE access in each Chat session.	测试只读取模型目录，不发送提示词。请在各对话中管理 IDE 访问权限。
+Read-only history	只读历史
+Unread completion	已完成，未读
+Luma Agent history is read-only. Choose an agent to start a chat.	Luma Agent 历史仅供查看。请选择智能体开始对话。
+Open a local project outside the shared session.	请在共享会话之外打开本地项目。
+Open a single project folder to use this agent.	请单独打开一个项目文件夹以使用此智能体。
+Trust this folder before connecting an agent.	连接智能体前，请先信任此文件夹。
+Personal subscription? Use Terminal.	个人订阅请使用终端。
+Install the CLI to use Terminal.	请先安装命令行工具，再使用终端。
+Advanced connections	高级连接
+Project restricted	项目受限
+Sign in required	需登录
+Connection failed	连接失败
+Install required	需安装
+Check settings	检查设置
+API key required	需 API 密钥
+No matching local history was found for this project.	没有找到与此项目匹配的本地记录。
+Workspace trust is unavailable	无法确认工作区是否可信
+An interactive terminal is required.	需要交互式终端。
+The agent terminal path must be valid Unicode.	智能体终端路径必须是有效的 Unicode 文本。
+The project changed. Open the agent terminal again.	项目已更改。请重新打开智能体终端。
+Exited with code {code}	已退出，退出码为 {code}
+Process exited	进程已退出
+This connection is no longer installed. Reinstall it or choose another agent.	此连接已卸载。请重新安装或选择其他智能体。
+Fork from the end · {folder}	从会话末尾分叉 · {folder}
+Fork after message {index} · {folder}	从第 {index} 条消息后分叉 · {folder}
+This draft is too large to hand off. Shorten it to 16 KiB or less.	交接草稿过大。请将内容缩减到 16 KiB 以内。
+Tools	工具
+Total	合计
+Input	输入
+Output	输出
+Not supported	不支持
+Read 1 file	读取 1 个文件
+Read {count} files	读取 {count} 个文件
+Review 1 file	审阅 1 个文件
+Review {count} files	审阅 {count} 个文件
+Reserved agent ID	保留的智能体标识
+Start this agent and negotiate ACP without creating a session.	启动所选智能体并协商 ACP，不创建会话。
+Snapshot	快照
+Preview attachments	预览附件
+Attachments	附件
+Custom connections	自定义连接
+Pinned	已置顶
+Unread	未读
+Agent terminal	智能体终端

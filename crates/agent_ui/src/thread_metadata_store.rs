@@ -1180,9 +1180,11 @@ impl ThreadMetadataStore {
             .into_iter()
             .flatten()
             .filter(|id| {
-                self.threads
-                    .get(id)
-                    .is_some_and(|t| !t.archived && t.matches_remote_connection(remote_connection))
+                self.threads.get(id).is_some_and(|thread| {
+                    !thread.archived
+                        && thread.agent_id.as_ref() != ZED_AGENT_ID.as_ref()
+                        && thread.matches_remote_connection(remote_connection)
+                })
             })
             .copied()
             .collect();
@@ -1508,7 +1510,9 @@ impl ThreadMetadataStore {
             .map(|t| t.interacted_at)
             .unwrap_or(Some(updated_at));
 
-        let agent_id = thread_ref.connection().agent_id();
+        // A server can report the identifier of another installed connection.
+        // Restore through the route the user actually selected.
+        let agent_id = view.agent_key().id();
 
         // Preserve project-dependent fields for archived threads.
         // The worktree may already have been removed from the
@@ -2922,7 +2926,7 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None::<&Path>, cx).await;
-        let connection = StubAgentConnection::new();
+        let connection = StubAgentConnection::new().with_agent_id(agent::ZED_AGENT_ID.clone());
 
         let (panel, mut vcx) = setup_panel_with_project(project, cx);
         crate::test_support::open_thread_with_connection(&panel, connection, &mut vcx);
@@ -2936,6 +2940,11 @@ mod tests {
             let store = ThreadMetadataStore::global(cx).read(cx);
             assert_eq!(store.entry_ids().count(), 1);
             let entry = store.entry(thread_id).expect("draft metadata row");
+            assert_eq!(
+                entry.agent_id,
+                AgentId::new("Test"),
+                "preserve the selected server ID"
+            );
             assert!(
                 entry.is_draft(),
                 "expected draft row to have session_id=None, got {:?}",
@@ -2968,6 +2977,10 @@ mod tests {
         cx.read(|cx| {
             let store = ThreadMetadataStore::global(cx).read(cx);
             assert_eq!(store.entry_ids().count(), 1);
+            assert_eq!(
+                store.entry(thread_id).expect("promoted thread").agent_id,
+                AgentId::new("Test")
+            );
             assert_eq!(
                 store.entry(thread_id).unwrap().session_id.as_ref(),
                 Some(&session_id),
@@ -3974,9 +3987,13 @@ mod tests {
         init_test(cx);
         let store = cx.update(|cx| ThreadMetadataStore::global(cx));
         let folder_paths = PathList::new(&[Path::new("/projects/checkout")]);
-        let metadata = make_metadata("session", "Thread", Utc::now(), folder_paths.clone());
+        let legacy = make_metadata("legacy", "History", Utc::now(), folder_paths.clone());
+        let legacy_id = legacy.thread_id;
+        let mut metadata = make_metadata("session", "Thread", Utc::now(), folder_paths.clone());
+        metadata.agent_id = AgentId::new("external");
         let thread_id = metadata.thread_id;
         store.update(cx, |store, cx| {
+            store.save(legacy, cx);
             store.save(metadata, cx);
         });
         cx.run_until_parked();
@@ -4005,6 +4022,13 @@ mod tests {
             });
             cx.run_until_parked();
             main_paths.push(store.read_with(cx, |store, _| {
+                assert_eq!(
+                    store
+                        .entry(legacy_id)
+                        .expect("read-only history")
+                        .main_worktree_paths(),
+                    &folder_paths
+                );
                 store
                     .entry(thread_id)
                     .map(|thread| thread.main_worktree_paths().paths().to_vec())

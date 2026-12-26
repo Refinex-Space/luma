@@ -250,11 +250,18 @@ impl Config {
             .borrow()
             .iter()
             .map(|command| {
-                acp::AvailableCommand::Command(
-                    acp::Command::new(command.name.clone(), command.description.clone()).input(
-                        acp::AvailableCommandInput::Text(acp::TextCommandInput::new("")),
-                    ),
-                )
+                let item = acp::Command::new(command.name.clone(), command.description.clone())
+                    .input(acp::AvailableCommandInput::Text(
+                        acp::TextCommandInput::new(""),
+                    ));
+                acp::AvailableCommand::Command(if command.codex_skill_path.is_some() {
+                    item.meta(acp::Meta::from_iter([(
+                        "luma.dev/commandSource".to_owned(),
+                        json!("skill"),
+                    )]))
+                } else {
+                    item
+                })
             })
             .collect()
     }
@@ -1188,6 +1195,7 @@ pub struct QuotaSnapshot {
     pub ordinary_usage_allowed: Option<bool>,
     pub reset_credits: Option<u64>,
     pub loading: bool,
+    pub read_at: Option<i64>,
     pub error: Option<&'static str>,
     pub exhausted: bool,
     pub(super) clear_previous: bool,
@@ -1229,6 +1237,7 @@ pub(super) struct RateLimits {
     ordinary_usage_allowed: Option<bool>,
     reset_credits: Option<u64>,
     pending: Option<QuotaRead>,
+    read_at: Option<i64>,
     error: Option<&'static str>,
     model: Option<String>,
     account: Option<String>,
@@ -1285,6 +1294,7 @@ impl RateLimits {
             ordinary_usage_allowed: self.ordinary_usage_allowed,
             reset_credits: self.reset_credits,
             loading: self.pending.is_some(),
+            read_at: self.read_at,
             error: self.error,
             exhausted: self.exhausted(),
             clear_previous: self.clear_previous,
@@ -1361,12 +1371,18 @@ impl RateLimits {
         }
         let result = &frame["result"];
         if frame.get("error").is_some() || !result.is_object() {
+            self.error = Some(match frame["error"]["code"].as_i64() {
+                Some(401 | 403) => ui::t("This account cannot read usage limits."),
+                Some(-32601) => ui::t("This provider does not report account limits."),
+                _ => ui::t("Failed to load quota"),
+            });
             return true;
         }
         if !self.same_scope(&result["accountId"], account_id) {
             self.scope_changed = true;
             self.clear_previous = true;
             self.buckets.clear();
+            self.read_at = None;
             self.ordinary_usage_allowed = None;
             self.reset_credits = None;
             return true;
@@ -1404,6 +1420,11 @@ impl RateLimits {
                 || self.ordinary_usage_allowed.is_some()
                 || self.reset_credits.is_some());
         self.buckets = buckets;
+        // Partial notifications do not renew the age of untouched buckets.
+        self.read_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok());
         self.ordinary_usage_allowed = result["ordinaryUsageAllowed"].as_bool();
         self.reset_credits = result["rateLimitResetCredits"]["availableCount"].as_u64();
         self.error = None;
@@ -1948,6 +1969,31 @@ mod tests {
         assert!(fresh.snapshot(None).clear_previous);
         assert!(fresh.snapshot(None).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn quota_refresh_preserves_read_time_on_partial_updates_but_never_across_accounts() {
+        let mut limits = RateLimits::default();
+        limits.begin(1);
+        assert!(limits.consume(&json!({"id":1, "result":{"accountId":"one","rateLimitsByLimitId":{"primary":{"primary":{"usedPercent":0}}}}}),Some("one")));
+        let snapshot = limits.snapshot(None);
+        assert!(snapshot.read_at.is_some());
+        assert_eq!(
+            snapshot.windows.first().map(|window| window.used_percent),
+            Some(0.)
+        );
+        assert!(limits.update(&json!({"limitId":"secondary","primary":{"usedPercent":20}})));
+        limits.begin(2);
+        assert!(limits.consume(&json!({"id":2,"error":{"code":403}}), Some("one")));
+        assert_eq!(limits.snapshot(None).read_at, snapshot.read_at);
+        assert_eq!(
+            limits.snapshot(None).error,
+            Some(ui::t("This account cannot read usage limits."))
+        );
+        limits.begin(3);
+        assert!(limits.consume(&json!({"id":3,"result":{"accountId":"two"}}), Some("one")));
+        assert!(limits.snapshot(None).read_at.is_none());
+        assert!(limits.snapshot(None).is_empty());
     }
 
     #[test]

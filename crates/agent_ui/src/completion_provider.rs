@@ -443,6 +443,7 @@ pub struct AvailableCommand {
     /// Source category used to group the command in the slash popup. `None`
     /// means the command came from an external ACP agent.
     pub category: Option<acp_thread::CommandCategory>,
+    pub skill: bool,
 }
 
 impl AvailableCommand {
@@ -456,12 +457,18 @@ impl AvailableCommand {
 
     /// Completion group key and header label for this command's category.
     fn group(&self) -> CompletionGroup {
+        if self.skill {
+            return CompletionGroup {
+                key: "skills".into(),
+                label: Some(ui::t("Skills").into()),
+            };
+        }
         let (key, label) = match self.category {
-            Some(acp_thread::CommandCategory::Native) => ("commands", ui::t("Commands")),
+            Some(acp_thread::CommandCategory::Native) => ("commands", ui::t("Agent commands")),
             Some(acp_thread::CommandCategory::Mcp) => {
                 ("mcp-commands", ui::t("MCP Server Commands"))
             }
-            None => ("acp-commands", ui::t("Commands")),
+            None => ("acp-commands", ui::t("Agent commands")),
         };
         CompletionGroup {
             key: key.into(),
@@ -493,7 +500,8 @@ impl SlashCompletionCandidate {
 /// [`group_by_relevance`]).
 fn slash_completion_group_key(candidate: &SlashCompletionCandidate) -> u32 {
     match candidate {
-        SlashCompletionCandidate::Skill(_) => 0,
+        SlashCompletionCandidate::Skill(_)
+        | SlashCompletionCandidate::Command(AvailableCommand { skill: true, .. }) => 0,
         SlashCompletionCandidate::Command(command) => 1 + command.category_order() as u32,
         SlashCompletionCandidate::LocalCommand(_) => 4,
     }
@@ -537,6 +545,13 @@ impl PromptCompletionProvider {
 
     pub(super) fn set_local_commands(&self, commands: Vec<PromptLocalCommand>) {
         self.local_commands.replace(commands);
+    }
+
+    pub(super) fn has_local_command(&self, keyword: &str) -> bool {
+        self.local_commands
+            .borrow()
+            .iter()
+            .any(|command| command.keyword() == keyword)
     }
 
     pub(super) fn supports_context(&self, mode: PromptContextType, cx: &App) -> bool {
@@ -706,6 +721,12 @@ impl PromptCompletionProvider {
         );
 
         let abs_path = project.read(cx).absolute_path(&project_path, cx)?;
+        let tree = project
+            .read(cx)
+            .worktree_for_id(project_path.worktree_id, cx)?;
+        if !crate::message_editor::context::permitted_entry(tree.read(cx), &project_path.path) {
+            return None;
+        }
 
         let uri = if is_directory {
             MentionUri::Directory { abs_path }
@@ -752,20 +773,17 @@ impl PromptCompletionProvider {
         label_max_chars: usize,
         cx: &mut App,
     ) -> Option<Completion> {
-        let (abs_path, file_name) = match &symbol.path {
-            SymbolLocation::InProject(project_path) => (
-                project.read(cx).absolute_path(&project_path, cx)?,
-                project_path.path.file_name()?.to_string().into(),
-            ),
-            SymbolLocation::JavaClass { .. } => return None,
-            SymbolLocation::OutsideProject {
-                abs_path,
-                signature: _,
-            } => (
-                PathBuf::from(abs_path.as_ref()),
-                abs_path.file_name().map(|f| f.to_string_lossy())?,
-            ),
+        let SymbolLocation::InProject(project_path) = &symbol.path else {
+            return None;
         };
+        let tree = project
+            .read(cx)
+            .worktree_for_id(project_path.worktree_id, cx)?;
+        if !crate::message_editor::context::permitted_entry(tree.read(cx), &project_path.path) {
+            return None;
+        }
+        let abs_path = project.read(cx).absolute_path(project_path, cx)?;
+        let file_name = project_path.path.file_name()?.to_string();
 
         let label = build_code_label_for_path(
             &symbol.name,
@@ -1008,11 +1026,17 @@ impl PromptCompletionProvider {
                     snippet_deduplication_key: None,
                     insert_text_mode: None,
                     confirm: Some(Arc::new(move |intent, _window, cx| {
-                        if !is_missing_argument
-                            && !intent.is_compose()
-                            && let Some(editor) = message_editor.upgrade()
-                        {
-                            cx.defer(move |cx| editor.update(cx, |editor, cx| editor.send(cx)));
+                        if let Some(editor) = message_editor.upgrade() {
+                            let name = command.name.clone();
+                            cx.defer(move |cx| {
+                                editor.update(cx, |editor, cx| {
+                                    editor.confirm_agent_command(
+                                        name,
+                                        !is_missing_argument && !intent.is_compose(),
+                                        cx,
+                                    );
+                                })
+                            });
                         }
                         false
                     })),
@@ -1022,7 +1046,7 @@ impl PromptCompletionProvider {
             SlashCompletionCandidate::LocalCommand(command) => {
                 let group = show_section_headers.then(|| CompletionGroup {
                     key: "local-commands".into(),
-                    label: Some(ui::t("Actions").into()),
+                    label: Some(ui::t("IDE actions").into()),
                 });
 
                 Completion {
@@ -1046,8 +1070,12 @@ impl PromptCompletionProvider {
                             && let Some(editor) = message_editor.upgrade()
                         {
                             cx.defer(move |cx| {
-                                editor.update(cx, |_, cx| {
-                                    cx.emit(MessageEditorEvent::LocalCommandInvoked(command))
+                                editor.update(cx, |editor, cx| {
+                                    if !editor.is_composing(cx)
+                                        && !editor.editor().read(cx).read_only(cx)
+                                    {
+                                        cx.emit(MessageEditorEvent::LocalCommandInvoked(command))
+                                    }
                                 })
                             });
                         }
@@ -1090,7 +1118,6 @@ impl PromptCompletionProvider {
                     .borrow()
                     .iter()
                     .copied()
-                    .filter(|command| !capabilities.claims_keyword(command.keyword()))
                     .map(SlashCompletionCandidate::LocalCommand),
             )
             .collect();
@@ -1504,6 +1531,12 @@ impl CompletionProvider for PromptCompletionProvider {
                     // stays selected when the menu adds section headers.
                     group_by_relevance(&mut slash_candidates, slash_completion_group_key);
                     let completions = cx.update(|cx| {
+                        if message_editor
+                            .upgrade()
+                            .is_none_or(|editor| editor.read(cx).is_composing(cx))
+                        {
+                            return Vec::new();
+                        }
                         slash_candidates
                             .into_iter()
                             .map(|candidate| {
@@ -2630,6 +2663,35 @@ mod tests {
         assert_eq!(SlashCommandCompletion::try_parse("Lorem/", 0), None);
 
         assert_eq!(SlashCommandCompletion::try_parse("/ ", 0), None);
+    }
+
+    #[test]
+    fn workspace_context_native_skills_keep_their_source_and_invocation() {
+        let capabilities = crate::message_editor::SessionCapabilities::from_acp_commands(
+            Default::default(),
+            vec![
+                acp::AvailableCommand::Command(acp::Command::new("review", "Review")),
+                acp::AvailableCommand::Command(acp::Command::new("quality", "Check quality").meta(
+                    acp::Meta::from_iter([(
+                        "luma.dev/commandSource".to_string(),
+                        serde_json::json!("skill"),
+                    )]),
+                )),
+            ],
+        );
+        let commands = capabilities.completion_commands();
+        let [agent, skill] = commands.as_slice() else {
+            panic!("expected agent command and skill");
+        };
+        assert_eq!(agent.group().key.as_ref(), "acp-commands");
+        assert_eq!(skill.group().key.as_ref(), "skills");
+        let candidate = super::SlashCompletionCandidate::Command(skill.clone());
+        assert_eq!(super::slash_completion_group_key(&candidate), 0);
+        assert_eq!(candidate.name(), "quality");
+        assert!(
+            capabilities.available_skills().is_empty(),
+            "the runtime owns the skill file"
+        );
     }
 
     #[test]

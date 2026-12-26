@@ -46,6 +46,7 @@ pub(super) fn validate(params: &Value) -> Result<String> {
 pub(super) struct Authority {
     instance: Uuid,
     epoch: Arc<AtomicU64>,
+    last_read: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -63,6 +64,7 @@ impl Authority {
         Self {
             instance,
             epoch: Arc::default(),
+            last_read: Arc::default(),
         }
     }
     fn revision(&self) -> u64 {
@@ -124,6 +126,11 @@ impl Permit {
             tree.root_entry().is_some() && !tree.is_single_file() && tree.completed_scan_id() > 0,
             "Project index unavailable"
         );
+        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            self.authority
+                .last_read
+                .store(now.as_secs(), Ordering::Release);
+        }
         Ok(tree.visible_file_count())
     }
 }
@@ -168,6 +175,33 @@ impl SessionTools {
 
     pub fn revoked(&self) -> bool {
         self.revision % 2 == 1
+    }
+
+    pub fn last_read(&self) -> Option<i64> {
+        let seconds = self.authority.last_read.load(Ordering::Acquire);
+        (seconds > 0).then_some(seconds as i64)
+    }
+
+    pub fn verify(&self, cx: &mut App) -> Result<()> {
+        let thread = self.thread.upgrade().context("Session is closed")?;
+        let current = thread.read(cx);
+        let connection = current
+            .connection()
+            .clone()
+            .downcast::<Connection>()
+            .context("Session changed")?;
+        let sessions = connection.sessions.borrow();
+        let session = sessions
+            .get(current.session_id())
+            .context("Session expired")?;
+        ensure!(
+            self.available
+                && session.thread == self.thread
+                && session.authority.instance == self.authority.instance
+                && !session.commands.is_closed(),
+            "Session changed"
+        );
+        session.check(cx)
     }
 
     pub fn toggle(&self, cx: &mut App) -> Result<()> {

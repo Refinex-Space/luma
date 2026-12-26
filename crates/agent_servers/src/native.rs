@@ -1,6 +1,7 @@
 mod auth;
 pub(crate) mod catalog;
 mod codex;
+pub(crate) mod diagnostics;
 mod domain;
 mod events;
 pub(crate) mod ide;

@@ -2,7 +2,7 @@ use super::*;
 use agent_servers::{NativePermissionMode, NativePermissions, NativeProvider};
 
 impl PermissionChoice {
-    fn codex(mode: NativePermissionMode) -> Self {
+    pub(super) fn codex(mode: NativePermissionMode) -> Self {
         match mode {
             NativePermissionMode::ReadOnly => Self {
                 selector: "native-permission-read-only",
@@ -75,6 +75,7 @@ impl ThreadView {
     pub(super) fn runtime_permission_picker(
         &self,
         provider: NativeProvider,
+        compact: bool,
         cx: &Context<Self>,
     ) -> PopoverMenu<ContextMenu> {
         let choice = NativePermissions::for_thread(&self.thread, cx)
@@ -83,7 +84,7 @@ impl ThreadView {
         let thread = self.thread.entity_id();
         let owner = cx.weak_entity();
         let workspace = self.workspace.clone();
-        choice.picker().menu(move |window, cx| {
+        choice.picker(compact).menu(move |window, cx| {
             let (permissions, ready) = owner
                 .update(cx, |view, cx| {
                     (

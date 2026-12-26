@@ -71,6 +71,12 @@ fn toolbar_category(
     }
 }
 
+fn model_setting(option: &acp::SessionConfigOption) -> bool {
+    use acp::SessionConfigOptionCategory::*;
+    matches!(toolbar_category(option), Some(Model | ThoughtLevel | Speed))
+        || (option.config_id.0.as_ref() == "variant" && count_config_options(option) > 0)
+}
+
 fn split_config_options(
     options: Vec<acp::SessionConfigOption>,
     read_only: bool,
@@ -90,7 +96,7 @@ fn split_config_options(
         return (options, Vec::new());
     }
 
-    let toolbar = [Mode, Speed, Model, ThoughtLevel]
+    let toolbar: Vec<_> = [Mode, Speed, Model, ThoughtLevel]
         .iter()
         .filter_map(|category| {
             let index = options
@@ -99,6 +105,9 @@ fn split_config_options(
             Some(options.remove(index))
         })
         .collect();
+    if toolbar.iter().any(|option| option.category == Some(Model)) {
+        options.retain(|option| option.config_id.0.as_ref() != "variant" || !model_setting(option));
+    }
     (toolbar, options)
 }
 
@@ -154,9 +163,15 @@ impl ConfigOptionsView {
         &'a self,
         cx: &'a App,
     ) -> impl Iterator<Item = AnyElement> + 'a {
+        // The selectors already track catalog changes. Rebuilding all model
+        // choices just to decide on a second row is costly during streaming.
+        let grouped = self
+            .selectors
+            .iter()
+            .any(|selector| selector.read(cx).model_panel);
         self.selectors
             .iter()
-            .filter(|selector| selector.read(cx).is_response_control)
+            .filter(move |selector| !grouped && selector.read(cx).is_response_control)
             .map(|selector| selector.clone().into_any_element())
     }
 
@@ -178,7 +193,7 @@ impl ConfigOptionsView {
             })
     }
 
-    pub(crate) fn selected_id(&self, category: acp::SessionConfigOptionCategory) -> Option<String> {
+    pub fn selected_id(&self, category: acp::SessionConfigOptionCategory) -> Option<String> {
         self.config_options
             .config_options()
             .iter()
@@ -220,6 +235,30 @@ impl ConfigOptionsView {
             return false;
         };
 
+        if matches!(
+            category,
+            acp::SessionConfigOptionCategory::Speed
+                | acp::SessionConfigOptionCategory::ThoughtLevel
+        ) && let Some(model) = self
+            .selectors
+            .iter()
+            .find(|selector| selector.read(cx).model_panel)
+        {
+            return model.update(cx, |model, cx| {
+                let Some(picker) = model.picker.as_ref() else {
+                    return false;
+                };
+                let open = model
+                    .picker_handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.is_deployed());
+                if open && picker.read(cx).delegate.config_id == config_id {
+                    return model.toggle_picker(window, cx);
+                }
+                ConfigOptionPickerDelegate::choose_setting(picker, config_id, window, cx);
+                open || model.toggle_picker(window, cx)
+            });
+        }
         let Some(selector) = self.selector_for_config_id(&config_id, cx) else {
             return false;
         };
@@ -506,6 +545,7 @@ impl ConfigOptionsView {
                     .icon_size(IconSize::Medium)
                     .icon_color(Color::Muted)
                     .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                    .tab_index(0isize)
                     .aria_label(ui::t("Agent Options")),
                 Tooltip::text(ui::t("Agent Options")),
             )
@@ -541,6 +581,7 @@ struct ConfigOptionSelector {
     config_options: Rc<dyn AgentSessionConfigOptions>,
     config_id: acp::SessionConfigId,
     is_response_control: bool,
+    model_panel: bool,
     agent_server: Rc<dyn AgentServer>,
     fs: Arc<dyn Fs>,
     picker_handle: Option<PopoverMenuHandle<Picker<ConfigOptionPickerDelegate>>>,
@@ -557,10 +598,16 @@ impl ConfigOptionSelector {
         cx: &mut Context<Self>,
     ) -> Self {
         let read_only = config_options.is_read_only();
+        let model_panel = !read_only
+            && toolbar_category(&option) == Some(&acp::SessionConfigOptionCategory::Model);
         let is_response_control = !read_only
             && match toolbar_category(&option) {
                 Some(acp::SessionConfigOptionCategory::Speed) => {
                     matches!(option.kind, acp::SessionConfigKind::Boolean(_))
+                        || config_options.config_options().iter().any(|other| {
+                            toolbar_category(other)
+                                == Some(&acp::SessionConfigOptionCategory::Model)
+                        })
                         || agent_servers::NativeProvider::from_id(&agent_server.agent_id())
                             .is_some()
                 }
@@ -587,6 +634,7 @@ impl ConfigOptionSelector {
             config_options,
             config_id: option.config_id,
             is_response_control,
+            model_panel,
             agent_server,
             fs,
             picker_handle,
@@ -632,7 +680,11 @@ impl Render for ConfigOptionSelector {
         let format = self.config_options.description_format();
         let icon = option_icon(option.category.as_ref(), self.agent_server.as_ref());
         let width = if option.category == Some(acp::SessionConfigOptionCategory::Model) {
-            px(154.)
+            if window.rem_size() > px(17.) {
+                px(115.)
+            } else {
+                px(142.)
+            }
         } else {
             px(128.)
         };
@@ -776,18 +828,47 @@ impl Render for ConfigOptionSelector {
                     content.into_any()
                 });
 
-                let trigger = selector_trigger(
-                    id,
-                    label,
-                    Icon::new(icon).color(if self.is_response_control || menu_open {
-                        Color::Accent
-                    } else {
-                        Color::Muted
-                    }),
-                    menu_open,
-                    width,
-                    cx,
-                )
+                let trigger = if self.model_panel && window.rem_size() > px(17.) {
+                    // At increased type sizes the repeated logo would squeeze
+                    // away the suffix distinguishing models in the same family.
+                    ui::ButtonLike::new(id.clone())
+                        .size(ButtonSize::None)
+                        .height(px(28.).into())
+                        .aria_expanded(menu_open)
+                        .child(
+                            h_flex()
+                                .debug_selector(|| format!("selector-trigger-{id}"))
+                                .h_full()
+                                .max_w(width)
+                                .min_w_0()
+                                .px_1()
+                                .gap_0p5()
+                                .child(
+                                    Label::new(value_name.to_owned())
+                                        .size(LabelSize::Small)
+                                        .truncate_middle(),
+                                )
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                ),
+                        )
+                } else {
+                    selector_trigger(
+                        id,
+                        label,
+                        Icon::new(icon).color(if self.is_response_control || menu_open {
+                            Color::Accent
+                        } else {
+                            Color::Muted
+                        }),
+                        menu_open,
+                        width,
+                        cx,
+                    )
+                }
+                .tab_index(0isize)
                 .aria_label(aria_label);
                 let anchor = if self.is_response_control {
                     gpui::Anchor::BottomLeft
@@ -870,10 +951,13 @@ fn build_config_option_picker(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<Picker<ConfigOptionPickerDelegate>> {
-    let searchable = count_config_options(option) >= PICKER_THRESHOLD;
+    let model_panel =
+        !embedded && toolbar_category(option) == Some(&acp::SessionConfigOptionCategory::Model);
+    let searchable = model_panel || count_config_options(option) >= PICKER_THRESHOLD;
     cx.new(|cx| {
         let mut delegate =
             ConfigOptionPickerDelegate::new(config_options, option, agent_server, fs, window, cx);
+        delegate.model_panel = model_panel;
         // Overflow pickers have no toolbar trigger to show the option's description.
         if embedded {
             delegate.option_description = option.description.clone().map(Into::into);
@@ -927,6 +1011,7 @@ struct ConfigOptionPickerDelegate {
     all_options: Vec<ConfigOptionValue>,
     icon: IconName,
     heading: Option<SharedString>,
+    model_panel: bool,
     option_description: Option<SharedString>,
     selected_index: usize,
     selected_description: Option<(usize, SharedString)>,
@@ -959,11 +1044,11 @@ impl ConfigOptionPickerDelegate {
             .unwrap_or(0);
 
         let agent_server_for_subscription = agent_server.clone();
-        let config_id_for_subscription = config_id.clone();
+
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |picker, window, cx| {
                 let new_favorites = agent_server_for_subscription
-                    .favorite_config_option_value_ids(&config_id_for_subscription, cx);
+                    .favorite_config_option_value_ids(&picker.delegate.config_id, cx);
                 if new_favorites != picker.delegate.favorites {
                     picker.delegate.favorites = new_favorites;
                     picker.refresh(window, cx);
@@ -982,12 +1067,122 @@ impl ConfigOptionPickerDelegate {
             all_options,
             icon,
             heading: None,
+            model_panel: false,
             option_description: None,
             selected_index,
             selected_description: None,
             favorites,
             _settings_subscription: settings_subscription,
         }
+    }
+
+    fn choose_setting(
+        picker: &Entity<Picker<Self>>,
+        id: acp::SessionConfigId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        picker.update(cx, |picker, cx| {
+            let delegate = &mut picker.delegate;
+            let Some(option) = delegate
+                .config_options
+                .config_options()
+                .into_iter()
+                .find(|option| option.config_id == id && model_setting(option))
+            else {
+                return;
+            };
+            if delegate.config_options.is_read_only() {
+                return;
+            }
+            if matches!(option.kind, acp::SessionConfigKind::Boolean(_)) {
+                toggle_boolean_config_option(
+                    delegate.config_options.clone(),
+                    delegate.agent_server.clone(),
+                    id,
+                    delegate.fs.clone(),
+                    window,
+                    cx,
+                );
+                return;
+            }
+            delegate.config_id = id;
+            delegate.icon = option_icon(option.category.as_ref(), delegate.agent_server.as_ref());
+            delegate.favorites = delegate
+                .agent_server
+                .favorite_config_option_value_ids(&delegate.config_id, cx);
+            delegate.all_options = extract_options(&delegate.config_options, &delegate.config_id);
+            delegate.filtered_entries =
+                options_to_picker_entries(&delegate.all_options, &delegate.favorites);
+            delegate.selected_index = 0;
+            delegate.selected_description = None;
+            picker.set_query("", window, cx);
+            picker.refresh(window, cx);
+            cx.notify();
+        })
+    }
+
+    fn settings_header(&self, cx: &mut Context<Picker<Self>>) -> AnyElement {
+        let agent = crate::Agent::from(self.agent_server.agent_id()).label();
+        let options = self.config_options.config_options();
+        let settings = options.into_iter().filter(model_setting).map(|option| {
+            let id = option.config_id;
+            let active = id == self.config_id;
+            let value = match option.kind {
+                acp::SessionConfigKind::Select(select) => {
+                    find_option_name(&select.options, &select.current_value)
+                        .unwrap_or_else(|| select.current_value.0.to_string())
+                }
+                acp::SessionConfigKind::Boolean(state) => if state.current_value {
+                    ui::t("On")
+                } else {
+                    ui::t("Off")
+                }
+                .to_owned(),
+                _ => String::new(),
+            };
+            let picker = cx.weak_entity();
+            let selector = format!("model-setting-{}", id.0);
+            let description = format!("{} · {value}", option.name);
+            let title = if option.category == Some(acp::SessionConfigOptionCategory::Model) {
+                ui::t("Model").to_owned()
+            } else {
+                option.name
+            };
+            div()
+                .debug_selector({
+                    let selector = selector.clone();
+                    move || selector.clone()
+                })
+                .child(
+                    ui::Button::new(ElementId::Name(selector.into()), title)
+                        .size(ButtonSize::Medium)
+                        .label_size(LabelSize::Small)
+                        .tab_index(0isize)
+                        .aria_label(description.clone())
+                        .toggle_state(active)
+                        .selected_style(ButtonStyle::Filled)
+                        .tooltip(Tooltip::text(description))
+                        .on_click(move |_, window, cx| {
+                            if let Some(picker) = picker.upgrade() {
+                                Self::choose_setting(&picker, id.clone(), window, cx);
+                            }
+                        }),
+                )
+        });
+        v_flex()
+            .px_2()
+            .py_1p5()
+            .gap_1()
+            .min_w_0()
+            .child(
+                Label::new(agent)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate(),
+            )
+            .child(h_flex().w_full().flex_wrap().gap_1().children(settings))
+            .into_any_element()
     }
 
     fn current_value(&self) -> Option<acp::SessionConfigValueId> {
@@ -1035,6 +1230,9 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
         _window: &mut Window,
         _cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
+        if self.model_panel {
+            return Some(self.settings_header(_cx));
+        }
         if let Some(heading) = &self.heading {
             return Some(ModelSelectorHeader::new(heading.clone(), false).into_any_element());
         }
@@ -1065,6 +1263,7 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         let all_options = self.all_options.clone();
+        let requested = self.config_id.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let filtered_options = match this
@@ -1083,6 +1282,7 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
             };
 
             this.update_in(cx, |this, window, cx| {
+                if this.delegate.config_id != requested { return; }
                 this.delegate.filtered_entries =
                     options_to_picker_entries(&filtered_options, &this.delegate.favorites);
 
@@ -1131,6 +1331,28 @@ impl PickerDelegate for ConfigOptionPickerDelegate {
 
     fn dismissed(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         cx.defer_in(window, |picker, window, cx| {
+            if picker.delegate.model_panel
+                && let Some(option) = picker
+                    .delegate
+                    .config_options
+                    .config_options()
+                    .into_iter()
+                    .find(|option| option.category == Some(acp::SessionConfigOptionCategory::Model))
+            {
+                picker.delegate.config_id = option.config_id;
+                picker.delegate.icon = option_icon(
+                    option.category.as_ref(),
+                    picker.delegate.agent_server.as_ref(),
+                );
+                picker.delegate.favorites = picker
+                    .delegate
+                    .agent_server
+                    .favorite_config_option_value_ids(&picker.delegate.config_id, cx);
+                picker.delegate.all_options =
+                    extract_options(&picker.delegate.config_options, &picker.delegate.config_id);
+                picker.delegate.selected_description = None;
+                picker.refresh(window, cx);
+            }
             picker.set_query("", window, cx);
         });
     }
@@ -1947,6 +2169,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn model_panel_switches_variant_without_inventing_effort_or_sending_a_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(init_test_ui);
+        let config = Rc::new(TestSessionConfigOptions::new(vec![
+            codex_models("gpt-6.1-sol"),
+            acp::SessionConfigOption::select(
+                "variant",
+                "Variant",
+                "balanced",
+                vec![
+                    acp::SessionConfigSelectOption::new("balanced", "Balanced"),
+                    acp::SessionConfigSelectOption::new("upstream:variant-7", "Deep"),
+                ],
+            ),
+        ]));
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let (_view, cx) = cx.add_window_view({
+            let config = config.clone();
+            move |window, cx| {
+                ConfigOptionsView::new(config, Rc::new(TestAgentServer::default()), fs, window, cx)
+            }
+        });
+        cx.run_until_parked();
+        let trigger = cx
+            .debug_bounds("selector-trigger-config-option-model")
+            .expect("model");
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        draw_menu_frames(cx);
+        let variant = cx.debug_bounds("model-setting-variant").expect("variant");
+        assert!(cx.debug_bounds("model-setting-effort").is_none());
+        cx.simulate_click(variant.center(), Modifiers::none());
+        draw_menu_frames(cx);
+        cx.run_until_parked();
+        assert!(config.set_values.borrow().is_empty());
+        cx.dispatch_action(menu::SelectLast);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            config.set_values.borrow().as_slice(),
+            &[(
+                "variant".into(),
+                acp::SessionConfigOptionValue::id("upstream:variant-7")
+            )]
+        );
+    }
+
+    #[gpui::test]
     async fn native_speed_picker_applies_catalog_choice_and_rebuilds_on_model_change(
         cx: &mut TestAppContext,
     ) {
@@ -1971,13 +2241,19 @@ mod tests {
         });
         cx.run_until_parked();
         let options = composer.read_with(cx, |composer, _| composer.options.clone());
-        let speed = cx
-            .debug_bounds("selector-trigger-config-option-speed")
-            .expect("speed trigger");
+        assert!(
+            cx.debug_bounds("selector-trigger-config-option-speed")
+                .is_none()
+        );
         let model = cx
             .debug_bounds("selector-trigger-config-option-model")
             .expect("model trigger");
-        assert!(speed.right() < model.left());
+        cx.simulate_click(model.center(), Modifiers::default());
+        draw_menu_frames(cx);
+        assert!(cx.debug_bounds("model-setting-speed").is_some());
+        assert!(cx.debug_bounds("model-setting-effort").is_some());
+        cx.dispatch_action(menu::Cancel);
+        draw_menu_frames(cx);
         let selected = |cx: &mut VisualTestContext| {
             options.read_with(cx, |view, _| {
                 view.selected_id(acp::SessionConfigOptionCategory::Speed)
@@ -1986,6 +2262,7 @@ mod tests {
         assert_eq!(selected(cx).as_deref(), Some("inherit"));
         options.update_in(cx, |view, window, cx| view.toggle_fast_mode(window, cx));
         draw_menu_frames(cx);
+        cx.run_until_parked();
         assert_eq!(
             selected(cx).as_deref(),
             Some("inherit"),

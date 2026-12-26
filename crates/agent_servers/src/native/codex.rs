@@ -204,7 +204,7 @@ fn sample_usage(result: &Value) -> Option<language_model::TokenUsage> {
     })
 }
 
-async fn for_each_page(
+pub(super) async fn for_each_page(
     wire: &mut Wire,
     method: &'static str,
     mut params: Value,

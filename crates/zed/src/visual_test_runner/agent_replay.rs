@@ -6,8 +6,8 @@ use agent_servers::NativeProvider;
 use agent_ui::{Agent, AgentPanel, AgentThreadSource, NewThreadChoice};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
-    App, Entity, InputEvent as _, Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
-    VisualTestAppContext, WindowHandle, point, px,
+    App, Entity, Focusable as _, InputEvent as _, Modifiers, ScrollDelta, ScrollEvent,
+    ScrollSource, TouchPhase, VisualTestAppContext, WindowHandle, point, px,
 };
 use image::{
     ImageEncoder as _,
@@ -23,6 +23,7 @@ use std::{
 use workspace::{MultiWorkspace, Workspace, dock::PanelSizeState};
 
 const PROMPT: &str = "修复 OrderServiceTest 的空订单失败，并运行单测。";
+const DRAFT: &str = "检查空订单的金额计算。";
 const COMMAND: &str = "./mvnw -Dtest=OrderServiceTest test";
 const FILES: [&str; 4] = [
     "OrderService.java",
@@ -216,7 +217,13 @@ pub(super) fn respond(request: &Value, turns: &mut usize) -> Result<bool> {
         if input == "disconnect" {
             std::process::exit(0);
         }
-        if input == "cancel" {
+        if input == DRAFT {
+            ensure!(
+                request["params"]["model"] == "alternate",
+                "turn ignored selected model"
+            );
+        }
+        if input == "cancel" || input == DRAFT {
             let turn = format!("stop-{turns}");
             println!(
                 "{}",
@@ -412,6 +419,11 @@ pub(super) fn run(
     cx: &mut VisualTestAppContext,
 ) -> Result<()> {
     measure_resources("ready")?;
+    let layout_width = case
+        .strip_prefix("layout-")
+        .and_then(|rest| rest.split_once('-'))
+        .map(|(width, _)| width.parse::<f32>())
+        .transpose()?;
     if !case.starts_with("wide-") {
         cx.update_window(handle.into(), |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
@@ -419,7 +431,7 @@ pub(super) fn run(
                 workspace.focus_panel::<AgentPanel>(window, cx);
                 workspace.set_panel_size_state::<AgentPanel>(
                     PanelSizeState {
-                        size: Some(px(420.)),
+                        size: Some(px(layout_width.unwrap_or(420.))),
                         flex: None,
                     },
                     window,
@@ -429,10 +441,6 @@ pub(super) fn run(
         })?;
     }
     cx.run_until_parked();
-    let view = cx
-        .read(|cx| panel.read(cx).active_thread_view(cx))
-        .context("missing Codex draft")?;
-    let thread = cx.read(|cx| view.read(cx).thread.clone());
     let mut recording = Recording {
         handle,
         panel: panel.clone(),
@@ -441,6 +449,189 @@ pub(super) fn run(
         start: Instant::now(),
         elapsed: 0,
     };
+    if case.ends_with("-login") {
+        recording.frame("login", 400, cx)?;
+        cx.simulate_click(handle.into(), point(px(715.), px(724.)), Modifiers::none());
+        cx.simulate_input(handle.into(), DRAFT);
+        cx.simulate_keystrokes(handle.into(), "enter");
+        ensure!(
+            cx.read(|cx| panel.read(cx).active_thread_view(cx).is_none()),
+            "login draft initiated a session"
+        );
+        return recording.frame("local-draft", 200, cx);
+    }
+    let view = cx
+        .read(|cx| panel.read(cx).active_thread_view(cx))
+        .context("missing Codex draft")?;
+    let thread = cx.read(|cx| view.read(cx).thread.clone());
+    if layout_width.is_some() {
+        recording.frame("empty", 400, cx)?;
+        for open in [true, false] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.toggle_new_thread_menu(&agent_ui::ToggleNewThreadMenu, window, cx)
+                });
+            })?;
+            cx.run_until_parked();
+            if open {
+                recording.frame("menu", 150, cx)?;
+            }
+        }
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.read(cx)
+                .message_editor
+                .focus_handle(cx)
+                .focus(window, cx);
+        })?;
+        cx.run_until_parked();
+        cx.simulate_input(handle.into(), DRAFT);
+        cx.run_until_parked();
+        recording.frame("chinese", 200, cx)?;
+        if case.ends_with("-luma") {
+            cx.dispatch_action(handle.into(), zed_actions::agent::ToggleModelSelector);
+            cx.run_until_parked();
+        } else {
+            cx.update_window(handle.into(), |_, window, cx| -> Result<()> {
+                let config = view
+                    .read(cx)
+                    .config_options_view
+                    .clone()
+                    .context("missing controls")?;
+                ensure!(
+                    config.update(cx, |config, cx| config.toggle_category_picker(
+                        acp_v2::SessionConfigOptionCategory::Model,
+                        window,
+                        cx
+                    ))
+                );
+                Ok(())
+            })??;
+        }
+        // Popovers acquire focus on the second frame after deployment.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })?;
+        cx.run_until_parked();
+        recording.frame("models", 200, cx)?;
+        cx.dispatch_action(handle.into(), menu::SelectLast);
+        cx.run_until_parked();
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        cx.run_until_parked();
+        recording.frame("selected", 250, cx)?;
+        let selected = cx.read(|cx| {
+            view.read(cx)
+                .config_options_view
+                .as_ref()
+                .and_then(|config| {
+                    config
+                        .read(cx)
+                        .selected_id(acp_v2::SessionConfigOptionCategory::Model)
+                })
+        });
+        ensure!(
+            selected.as_deref() == Some("alternate"),
+            "unexpected model: {selected:?}"
+        );
+        ensure!(
+            cx.read(|cx| view.read(cx).message_editor.read(cx).text(cx)) == DRAFT,
+            "draft was changed by the model selector"
+        );
+        let permission = cx.read(|cx| view.read(cx).permission_dropdown_handle.clone());
+        cx.update_window(handle.into(), |_, window, cx| permission.show(window, cx))?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })?;
+        cx.run_until_parked();
+        recording.frame("permissions", 200, cx)?;
+        ensure!(permission.is_deployed(), "permission picker failed to open");
+        cx.dispatch_action(handle.into(), menu::Cancel);
+        cx.run_until_parked();
+        ensure!(
+            !permission.is_deployed(),
+            "permission picker failed to close"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.send(window, cx))
+        })?;
+        wait(cx, |cx| thread.read(cx).entries().len() >= 2)?;
+        recording.frame("active", 250, cx)?;
+        if case == "layout-420-dark" {
+            cx.simulate_input(handle.into(), "再检查负数");
+            recording.frame("queue-and-stop", 125, cx)?;
+            let anchor = cx.read(|cx| view.read(cx).list_state.logical_scroll_top());
+            cx.simulate_click(handle.into(), point(px(988.), px(56.)), Modifiers::none());
+            recording.frame("drawer", 175, cx)?;
+            ensure!(
+                cx.read(|cx| view.read(cx).details_visible()),
+                "details button did not open"
+            );
+            cx.simulate_click(handle.into(), point(px(988.), px(56.)), Modifiers::none());
+            recording.frame("back", 175, cx)?;
+            ensure!(!cx.read(|cx| view.read(cx).details_visible()));
+            ensure!(cx.update_window(handle.into(), |_, window, cx| {
+                view.read(cx)
+                    .message_editor
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            })?);
+            let current = cx.read(|cx| view.read(cx).list_state.logical_scroll_top());
+            ensure!(
+                current.item_ix == anchor.item_ix
+                    && current.offset_in_item == anchor.offset_in_item
+            );
+            ensure!(cx.read(|cx| view.read(cx).message_editor.read(cx).text(cx)) == "再检查负数");
+        }
+        let cancelled = thread.update(cx, |thread, cx| thread.cancel(cx));
+        wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle)?;
+        use futures::FutureExt as _;
+        cancelled.now_or_never().context("cancel receipt")??;
+        if case == "layout-420-luma" {
+            let open = cx
+                .update_window(handle.into(), |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        let tree = workspace.project().read(cx).visible_worktrees(cx).next()?;
+                        let path: std::sync::Arc<util::rel_path::RelPath> =
+                            util::rel_path::rel_path("orders.txt").into();
+                        let target: project::ProjectPath = (tree.read(cx).id(), path).into();
+                        Some(workspace.open_path(target, None, true, window, cx))
+                    })
+                })?
+                .context("missing active project")?;
+            cx.background_executor.allow_parking();
+            let result = cx.foreground_executor.block_test(open);
+            cx.background_executor.forbid_parking();
+            result?;
+            cx.run_until_parked();
+            let editor = cx.read(|cx| view.read(cx).message_editor.clone());
+            cx.update_window(handle.into(), |_, window, cx| {
+                editor.update(cx, |editor, cx| editor.set_text("核对订单金额", window, cx));
+                editor.focus_handle(cx).focus(window, cx);
+            })?;
+            recording.frame("source", 150, cx)?;
+            cx.simulate_click(handle.into(), point(px(711.), px(783.)), Modifiers::none());
+            recording.frame("snapshot", 200, cx)?;
+            let payload = editor.update(cx, |editor, cx| editor.contents(false, cx));
+            let (blocks, _) = cx.foreground_executor.block_test(payload)?;
+            ensure!(blocks.iter().any(|block| matches!(block,acp_v2::ContentBlock::Text(text) if text.text.contains("Return zero for the total."))),"expected active file snapshot");
+            cx.simulate_click(handle.into(), point(px(783.), px(694.)), Modifiers::none());
+            recording.frame("preview", 200, cx)?;
+            cx.simulate_click(handle.into(), point(px(711.), px(783.)), Modifiers::none());
+            recording.frame("removed", 175, cx)?;
+            let payload = editor.update(cx, |editor, cx| editor.contents(false, cx));
+            ensure!(
+                cx.foreground_executor.block_test(payload)?.0.len() == 1,
+                "unselected context leaked"
+            );
+            cx.update_window(handle.into(), |_, window, cx| {
+                editor.update(cx, |editor, cx| editor.set_text("", window, cx));
+                editor.focus_handle(cx).focus(window, cx);
+            })?;
+            cx.run_until_parked();
+            cx.simulate_input(handle.into(), "/");
+            recording.frame("slash", 350, cx)?;
+        }
+        return Ok(());
+    }
     if case == "recorded" {
         cx.update_window(handle.into(), |_, window, cx| {
             view.update(cx, |view, cx| {
@@ -634,28 +825,43 @@ pub(super) fn run(
             cx.simulate_click(handle.into(), point(px(x), px(y)), Modifiers::none())
         };
         click(1104., 778., cx);
+        cx.run_until_parked();
+        recording.frame("model-settings", 150, cx)?;
+        click(947., 657., cx);
         recording.frame("tiers", 200, cx)?;
-        cx.simulate_keystrokes(handle.into(), "escape");
+        cx.dispatch_action(handle.into(), menu::Cancel);
+        cx.run_until_parked();
         click(1380., 58., cx);
         recording.frame("overview", 200, cx)?;
-        click(1385., 401., cx);
-        recording.frame("ask-again", 125, cx)?;
+        click(1170., 395., cx);
+        recording.frame("operations", 175, cx)?;
+        click(1130., 425., cx);
+        wait(cx, |cx| view.read(cx).has_session_history_page())
+            .context("read-only history page")?;
+        recording.frame("history-picker", 250, cx)?;
+        click(1260., 58., cx);
+        recording.frame("connections", 200, cx)?;
         let revoked = |cx: &App| {
             agent_servers::SessionTools::for_thread(&thread, cx)
                 .is_some_and(|tools| tools.revoked())
         };
-        ensure!(!cx.read(revoked), "IDE prompt action not reached");
-        click(1385., 401., cx);
+        click(1380., 565., cx);
+        recording.frame("ask-again", 125, cx)?;
+        let allowed = !cx.read(revoked);
+        click(1380., 565., cx);
         recording.frame("revoke-control", 125, cx)?;
-        ensure!(cx.read(revoked), "IDE revocation action not reached");
-        click(1190., 431., cx);
-        recording.frame("operations", 175, cx)?;
-        click(1130., 472., cx);
-        wait(cx, |cx| view.read(cx).has_session_history_page())
-            .context("read-only history page")?;
-        recording.frame("history-picker", 250, cx)?;
-        click(1296., 58., cx);
+        let withdrawn = cx.read(revoked);
+        click(1130., 564., cx);
+        recording.frame("check-connection", 150, cx)?;
+        click(1328., 58., cx);
+        recording.frame("checks", 150, cx)?;
+        click(1195., 58., cx);
         recording.frame("usage", 200, cx)?;
+        ensure!(allowed && withdrawn, "IDE access controls were not reached");
+        ensure!(
+            cx.read(|cx| view.read(cx).has_session_history_page()),
+            "read-only history page"
+        );
         let catalog = cx
             .read(|cx| agent_servers::NativeCatalog::for_thread(&thread, cx))
             .context("catalog")?;
@@ -665,7 +871,7 @@ pub(super) fn run(
                 .as_ref()
                 .is_some_and(|quota| quota.buckets.len() == 2)
         );
-        click(1408., 418., cx);
+        click(1408., 541., cx);
         wait(cx, |cx| {
             agent_servers::NativeCatalog::for_thread(&thread, cx)
                 .and_then(|catalog| catalog.quota)
@@ -757,7 +963,15 @@ pub(super) fn run(
             || restored.read(cx).thread.read(cx).had_error()
     })
     .context("disconnect")?;
-    recording.frame("error", 450, cx)
+    recording.frame("error", 450, cx)?;
+    ensure!(
+        cx.read(|cx| panel
+            .read(cx)
+            .active_conversation_view()
+            .is_some_and(|view| view.read(cx).has_saved_input())),
+        "disconnect before confirmation must preserve the submitted draft"
+    );
+    Ok(())
 }
 
 fn stress(
