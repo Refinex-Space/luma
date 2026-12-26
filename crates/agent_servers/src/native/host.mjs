@@ -41,7 +41,7 @@ function lumaRequest(method, request, signal) {
     }
     lumaPending.set(id, { answer, withdraw });
     signal?.addEventListener("abort", withdraw, { once: true });
-    lumaWrite({ id, method, params: { ...request, turnId: turn.id } });
+    lumaWrite({ id, method, params: { ...request, sessionId: lumaDriver.sessionId, turnId: turn.id } });
   });
 }
 async function lumaFinish(turn, status) {
@@ -103,10 +103,18 @@ async function lumaDispatch({ id, method, params, result }) {
     return;
   }
   if (method === "diagnose" && !lumaDriver) {
-    lumaWrite({ id, result: await diagnose({ cwd: params.cwd, executable: params.executable }) });
+    lumaWrite({ id, result: await diagnose({
+      cwd: params.cwd, executable: params.executable, clientVersion: process.env.LUMA_OPENCODE_CLIENT_VERSION,
+    }) });
   } else if (method === "open" && !lumaDriver) {
     lumaDriver = await createDriver({
       ...params,
+      clientVersion: process.env.LUMA_OPENCODE_CLIENT_VERSION,
+      connectIde: typeof connectOpenCodeIde === "function" && params.ideTool
+        ? context => connectOpenCodeIde(context, {
+          definition: params.ideTool,
+          request: (request, signal) => lumaRequest("ide/read", request, signal),
+        }) : undefined,
       approve: (request, signal) => lumaRequest("approve", request, signal),
       ask: (request, signal) => lumaRequest("form", request, signal),
       disconnected: () => lumaWrite({ method: "disconnected" }),
@@ -116,9 +124,9 @@ async function lumaDispatch({ id, method, params, result }) {
         ...request, sessionId: lumaDriver?.sessionId,
       }, signal),
     });
-    const { sessionId, version, capabilities, models, model, effort, commands, history, claude } = lumaDriver;
+    const { sessionId, version, capabilities, models, model, effort, commands, history, claude, openCode } = lumaDriver;
     for (const { raw, ...event } of history ?? []) lumaWrite({ method: "history", params: event });
-    lumaWrite({ id, result: { sessionId, version, capabilities, models, model, effort, commands, claude } });
+    lumaWrite({ id, result: { sessionId, version, capabilities, models, model, effort, commands, claude, openCode } });
     for (const event of lumaOpening.splice(0)) lumaEvent(event);
   } else if (method === "turn/start" && lumaDriver && !lumaTurn) {
     const turn = { id: String(++lumaSequence), request: id };
@@ -129,7 +137,7 @@ async function lumaDispatch({ id, method, params, result }) {
       const status = params.promptSuggestions === true
         ? await lumaDriver.prompt(params, text => lumaSuggest(turn, text))
         : await lumaDriver.prompt(params);
-      await lumaFinish(turn, ["completed", "interrupted"].includes(status) ? status : "failed");
+      await lumaFinish(turn, ["completed", "interrupted", "unconfirmed"].includes(status) ? status : "failed");
     } catch {
       await lumaFinish(turn, "failed");
     }

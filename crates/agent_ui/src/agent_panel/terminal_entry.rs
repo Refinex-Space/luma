@@ -227,7 +227,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         if paired
-            && (provider != NativeProvider::Claude
+            && (!matches!(provider, NativeProvider::Claude | NativeProvider::OpenCode)
                 || !cfg!(any(target_os = "macos", target_os = "linux")))
         {
             return;
@@ -253,7 +253,9 @@ impl AgentPanel {
                     .background_spawn(async move {
                         let mut command = command;
                         let pairing = paired
-                            .then(|| agent_servers::ClaudePairing::prepare(&mut command))
+                            .then(|| {
+                                agent_servers::TerminalPairing::for_provider(provider, &mut command)
+                            })
                             .transpose()?;
                         anyhow::Ok((command, pairing))
                     })

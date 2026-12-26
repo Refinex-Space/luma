@@ -61,6 +61,11 @@ fn toolbar_category(
 
     let category = option.category.as_ref()?;
     match (&option.kind, category) {
+        (acp::SessionConfigKind::Select(_), ModelConfig)
+            if option.config_id.0.as_ref() == "variant" && count_config_options(option) > 0 =>
+        {
+            Some(category)
+        }
         (acp::SessionConfigKind::Select(_), Model | ThoughtLevel | Mode | Speed)
             if count_config_options(option) > 0 =>
         {
@@ -74,6 +79,12 @@ fn toolbar_category(
 fn model_setting(option: &acp::SessionConfigOption) -> bool {
     use acp::SessionConfigOptionCategory::*;
     matches!(toolbar_category(option), Some(Model | ThoughtLevel | Speed))
+        || toolbar_category(option) == Some(&Mode)
+            && option
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("luma.dev/modelSetting"))
+                .is_some_and(|flag| flag == true)
         || (option.config_id.0.as_ref() == "variant" && count_config_options(option) > 0)
 }
 
@@ -96,7 +107,7 @@ fn split_config_options(
         return (options, Vec::new());
     }
 
-    let toolbar: Vec<_> = [Mode, Speed, Model, ThoughtLevel]
+    let mut toolbar: Vec<_> = [Mode, Speed, Model, ThoughtLevel]
         .iter()
         .filter_map(|category| {
             let index = options
@@ -106,6 +117,7 @@ fn split_config_options(
         })
         .collect();
     if toolbar.iter().any(|option| option.category == Some(Model)) {
+        toolbar.retain(|option| option.category != Some(Mode) || !model_setting(option));
         options.retain(|option| option.config_id.0.as_ref() != "variant" || !model_setting(option));
     }
     (toolbar, options)
@@ -235,7 +247,7 @@ impl ConfigOptionsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(config_id) = self
+        let Some(option) = self
             .config_options
             .config_options()
             .into_iter()
@@ -243,19 +255,17 @@ impl ConfigOptionsView {
                 toolbar_category(option) == Some(&category)
                     && matches!(&option.kind, acp::SessionConfigKind::Select(_))
             })
-            .map(|option| option.config_id)
         else {
             return false;
         };
 
-        if matches!(
-            category,
-            acp::SessionConfigOptionCategory::Speed
-                | acp::SessionConfigOptionCategory::ThoughtLevel
-        ) && let Some(model) = self
-            .selectors
-            .iter()
-            .find(|selector| selector.read(cx).model_panel)
+        let grouped = model_setting(&option) && category != acp::SessionConfigOptionCategory::Model;
+        let config_id = option.config_id;
+        if grouped
+            && let Some(model) = self
+                .selectors
+                .iter()
+                .find(|selector| selector.read(cx).model_panel)
         {
             return model.update(cx, |model, cx| {
                 let Some(picker) = model.picker.as_ref() else {
@@ -444,10 +454,20 @@ impl ConfigOptionsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Vec<Entity<ConfigOptionSelector>>, bool) {
-        let (toolbar, overflow) = split_config_options(
+        let (mut toolbar, overflow) = split_config_options(
             config_options.config_options(),
             config_options.is_read_only(),
         );
+        if config_options.is_read_only()
+            && agent_server.agent_id() == agent_servers::NativeProvider::OpenCode.id()
+            && toolbar
+                .iter()
+                .any(|option| option.category == Some(acp::SessionConfigOptionCategory::Model))
+        {
+            // Keep the model summary in place while the running turn locks the settings.
+            toolbar
+                .retain(|option| option.category == Some(acp::SessionConfigOptionCategory::Model));
+        }
         let selectors = toolbar
             .into_iter()
             .map(|option| {
@@ -692,7 +712,12 @@ impl Render for ConfigOptionSelector {
 
         let format = self.config_options.description_format();
         let icon = option_icon(option.category.as_ref(), self.agent_server.as_ref());
-        let width = if option.category == Some(acp::SessionConfigOptionCategory::Model) {
+        let zoomed_open_code = option.category == Some(acp::SessionConfigOptionCategory::Model)
+            && self.agent_server.agent_id() == agent_servers::NativeProvider::OpenCode.id()
+            && window.rem_size() > px(17.);
+        let width = if zoomed_open_code {
+            px(94.)
+        } else if option.category == Some(acp::SessionConfigOptionCategory::Model) {
             if window.rem_size() > px(17.) {
                 px(115.)
             } else {
@@ -724,17 +749,30 @@ impl Render for ConfigOptionSelector {
                 .id(ElementId::Name(
                     format!("config-option-{}", option.config_id.0).into(),
                 ))
+                .role(gpui::Role::Label)
+                .aria_label(format!("{} · {value}", option.name))
+                .when_some(option.description.as_ref(), |row, description| {
+                    row.aria_description(description.clone())
+                })
                 .gap_1()
                 .min_w_0()
                 .max_w(width)
                 .h(px(28.))
                 .px_1()
-                .child(Icon::new(icon).size(IconSize::Medium).color(Color::Muted))
+                .when(!zoomed_open_code, |row| {
+                    row.child(Icon::new(icon).size(IconSize::Medium).color(Color::Muted))
+                })
                 .child(
                     Label::new(value.clone())
                         .size(LabelSize::Small)
                         .color(Color::Muted)
-                        .truncate(),
+                        .map(|label| {
+                            if zoomed_open_code {
+                                label.truncate_middle()
+                            } else {
+                                label.truncate()
+                            }
+                        }),
                 )
                 .tooltip(Tooltip::element(move |_, _| {
                     v_flex()
@@ -871,11 +909,13 @@ impl Render for ConfigOptionSelector {
                                         .size(LabelSize::Small)
                                         .truncate_middle(),
                                 )
-                                .child(
-                                    Icon::new(IconName::ChevronDown)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Muted),
-                                ),
+                                .when(!zoomed_open_code, |row| {
+                                    row.child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Muted),
+                                    )
+                                }),
                         )
                 } else {
                     selector_trigger(
@@ -2194,6 +2234,102 @@ mod tests {
                 assert_eq!(picker.read(cx).delegate.icon, expected);
             });
         }
+    }
+
+    #[gpui::test]
+    fn open_code_keyboard_selects_agent_variant_and_speed_in_the_model_panel(
+        cx: &mut TestAppContext,
+    ) {
+        use acp::SessionConfigOptionCategory::{Mode, ModelConfig, Speed, ThoughtLevel};
+        cx.update(init_test_ui);
+        let option = |id: &'static str,
+                      name: &'static str,
+                      category,
+                      first: &'static str,
+                      last: &'static str| {
+            acp::SessionConfigOption::select(
+                id,
+                name,
+                first,
+                vec![
+                    acp::SessionConfigSelectOption::new(first, first),
+                    acp::SessionConfigSelectOption::new(last, last),
+                ],
+            )
+            .category(category)
+        };
+        let config = Rc::new(TestSessionConfigOptions::new(vec![
+            option("agent", "Agent", Mode, "build", "plan").meta(acp::Meta::from_iter([(
+                "luma.dev/modelSetting".to_owned(),
+                serde_json::json!(true),
+            )])),
+            option(
+                "model",
+                "Model",
+                acp::SessionConfigOptionCategory::Model,
+                "team/base",
+                "team/turbo",
+            ),
+            option(
+                "variant",
+                "Variant",
+                ModelConfig,
+                "provider-default",
+                "variant:default",
+            ),
+            option("speed", "Response speed", Speed, "team/base", "team/turbo"),
+        ]));
+        let server = Rc::new(agent_servers::NativeProvider::OpenCode);
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let (view, cx) = cx.add_window_view({
+            let config = config.clone();
+            move |window, cx| ConfigOptionsView::new(config, server, fs, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("selector-trigger-config-option-agent")
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds("selector-trigger-config-option-model")
+                .is_some()
+        );
+        for (index, (category, selected)) in [
+            (Mode, "plan"),
+            (ModelConfig, "variant:default"),
+            (Speed, "team/turbo"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            view.update_in(cx, |view, window, cx| {
+                assert!(!view.can_select(ThoughtLevel));
+                assert!(view.toggle_category_picker(category.clone(), window, cx));
+            });
+            draw_menu_frames(cx);
+            cx.run_until_parked();
+            for trigger in [
+                "model-setting-model",
+                "model-setting-agent",
+                "model-setting-variant",
+                "model-setting-speed",
+            ] {
+                let bounds = cx.debug_bounds(trigger).expect("setting trigger");
+                assert!(
+                    bounds.left() >= px(0.) && bounds.right() <= px(320.),
+                    "{trigger} {bounds:?}"
+                );
+            }
+            assert_eq!(config.set_values.borrow().len(), index);
+            cx.dispatch_action(menu::SelectLast);
+            cx.dispatch_action(menu::Confirm);
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.selected_id(category).as_deref(), Some(selected));
+            });
+        }
+        assert_eq!(config.set_values.borrow().len(), 3);
     }
 
     #[gpui::test]

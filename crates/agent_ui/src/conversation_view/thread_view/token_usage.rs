@@ -38,9 +38,9 @@ impl ThreadView {
             let quota = catalog
                 .as_ref()
                 .is_some_and(|catalog| catalog.can_refresh || catalog.quota.is_some());
-            let accounting = catalog
-                .as_ref()
-                .is_some_and(|catalog| catalog.accounting.is_some());
+            let accounting = catalog.as_ref().is_some_and(|catalog| {
+                catalog.accounting.is_some() || catalog.open_code_usage.is_some()
+            });
             return (quota || accounting || !label.is_empty()).then(|| {
                 let title = if label.is_empty() && accounting {
                     ui::t("Usage").to_owned()

@@ -9,11 +9,12 @@ const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 const args = process.argv.slice(2);
 const workspace = args[0] === "--phase=03";
 const blocks = args[0] === "--phase=04";
-const claude = args[0] === "--phase=06";
+const openCode = args[0] === "--phase=07";
+const claude = openCode || args[0] === "--phase=06";
 const motion = claude || args[0] === "--phase=05";
 const current = motion || blocks || workspace || args[0] === "--phase=02";
 if (current) args.shift();
-const phase = claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
+const phase = openCode ? "07-opencode" : claude ? "06-claude" : motion ? "05-motion" : blocks ? "04-blocks"
     : workspace ? "03-workspace" : current ? "02-codex" : "01-baseline";
 const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), phase);
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
@@ -26,6 +27,7 @@ if (blocks || motion) scenarios.push("group-1","group-2","group-3","group-4",
     "mixed-320-zoom", "mixed-420-luma", "mixed-640-en", "mixed-960-light");
 if (motion) scenarios.push("meter-normal", "meter-reduced", "motion-normal", "motion-reduced");
 if (claude) scenarios.push("claude-420");
+if (openCode) scenarios.push("opencode-420", "opencode-320-zoom", "opencode-640-en", "opencode-960-light");
 const available = claude ? [...scenarios, ...layouts, "claude-320-zoom", "claude-640-en", "claude-960-light"] : scenarios;
 const requested = args;
 assert.equal(new Set(requested).size, requested.length, "Duplicate case");
@@ -119,7 +121,7 @@ function measure(directory, scenario, log) {
         return summary;
     }
     const at = name => {
-        const frame = frames.find(entry => entry.frame.endsWith("-" + name));
+        const frame = frames.find(entry => entry.frame.slice(entry.frame.indexOf("-") + 1) === name);
         assert(frame, "Missing " + name);
         return frame;
     };
@@ -206,22 +208,39 @@ function measure(directory, scenario, log) {
         }
         return summary;
     }
-    const isClaude = scenario.startsWith("claude-");
+    const isOpenCode = scenario.startsWith("opencode-");
+    const isSdk = isOpenCode || scenario.startsWith("claude-");
     for (const label of ["input", "working", "changes", "expanded", "approval", "command",
         "stream", "scroll-up", "late-image", "bottom", "complete"]) at(label);
-    if (isClaude) {
-        summary.source = "Claude host protocol fixture";
-        for (const label of ["models", "selected", "efforts", "effort-selected", "fast", "permissions", "mode-selected"]) {
+    if (isSdk) {
+        summary.source = isOpenCode ? "OpenCode host protocol fixture" : "Claude host protocol fixture";
+        const controls = isOpenCode
+            ? ["agents", "agent-selected", "variants", "variant-selected", "speeds", "speed-selected"]
+            : ["efforts", "effort-selected", "fast", "permissions", "mode-selected"];
+        for (const label of ["models", "selected", ...controls]) {
             assert(Math.abs(at(label).state.width - Number(scenario.split("-")[1])) < 2, "Unexpected width at " + label);
+            assert.equal(at(label).state.entries, 0, "Changing settings sent the draft");
         }
         at("usage");
         at("usage-limits");
-        assert.equal(at("mode-selected").state.entries, 0, "Changing settings sent the draft");
         assert.equal(at("reads").state.tools.filter(t => t[2] === "Read").length, 4);
         assert.equal(at("changes").state.tools.filter(t => t[2] === "Edit").length, 2);
-        if (scenario === "claude-420") {
+        if (isOpenCode) {
+            assert(at("queued").script_ms < at("first").script_ms);
+            assert(at("working").script_ms < at("reconciling").script_ms);
+            assert(at("reconciling").script_ms < at("reads").script_ms);
+            assert.equal(at("reads").state.entries, at("working").state.entries, "Duplicate recovery entries");
+            const calls = at("complete").state.tools.map(tool => tool[1]);
+            assert.equal(calls.length, 7);
+            assert.equal(new Set(calls).size, calls.length, "Duplicate recovered tool");
+            summary.recovery = "Queued, delivered, reconciled four reads and repeated snapshots";
+        }
+        if (scenario.endsWith("-420")) {
             for (const label of ["OrderService.java", "OrderServiceTest.java", "ide-approval", "ide-read", "ide-result",
                 "ide-tools", "ide-revoke", "ide-denied"]) at(label);
+            if (isOpenCode) {
+                for (const label of ["form-1", "form-1-selected", "form-2", "form-2-selected"]) at(label);
+            }
             summary.ide = "Native IDE project overview approved, revoked, then denied";
         }
     } else {
@@ -246,10 +265,10 @@ function measure(directory, scenario, log) {
         return anchor[3];
     });
     summary.width = at("first").state.width;
-    if (scenario.startsWith("mixed-") || isClaude) assert(Math.abs(summary.width - Number(scenario.split("-")[1])) < 2);
+    if (scenario.startsWith("mixed-") || isSdk) assert(Math.abs(summary.width - Number(scenario.split("-")[1])) < 2);
     if (blocks) assert.equal(at("error").state, null, "expected disconnect view");
     summary.anchorDriftPx = Math.max(...positions) - Math.min(...positions);
-    if (isClaude) assert(summary.anchorDriftPx <= 2, "Claude reader anchor moved while detached");
+    if (isSdk) assert(summary.anchorDriftPx <= 2, "Reader anchor moved while detached");
     assert(at("bottom").state.following, "Did not resume following the tail");
     return summary;
 }
@@ -286,7 +305,7 @@ for (const scenario of requested.length ? requested : scenarios) {
             LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin", SEED: "1", ZED_STATELESS: "1",
             LUMA_NATIVE_VISUAL: output, LUMA_NATIVE_REPLAY: scenario,
             ...(motion ? { LUMA_CAPTURE_FRAME_TIMES: "1" } : {}),
-            ...(scenario.endsWith("luma") || scenario.startsWith("group-") || scenario.startsWith("claude-") ? { LUMA_NATIVE_DARK: "1" } : {}),
+            ...(scenario.endsWith("luma") || /^(group|claude|opencode)-/.test(scenario) ? { LUMA_NATIVE_DARK: "1" } : {}),
             ...(scenario.endsWith("login") ? { LUMA_NATIVE_SIGNED_OUT: "1" } : {}),
             ...(scenario.endsWith("light") ? { LUMA_NATIVE_LIGHT: "1" } : {}) },
     });

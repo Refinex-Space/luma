@@ -417,7 +417,7 @@ impl Connection {
             .try_send(command)
             .map_err(|_| anyhow!("Native runtime is busy or disconnected"))?;
         session.submission.set(submission);
-        if configure || (!steer && self.provider == NativeProvider::Claude) {
+        if configure || (!steer && self.provider != NativeProvider::Codex) {
             session.config.requested();
         }
         Ok(response)

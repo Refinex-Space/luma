@@ -431,6 +431,7 @@ pub(super) async fn open(
     let permissions = super::permissions::load(wire, cwd, &session_id).await?;
     let info = SessionInfo {
         claude: None,
+        open_code: None,
         permissions,
         service_tier,
         commands,

@@ -1,9 +1,12 @@
 use super::{
-    CHART, COMMAND, FILES, INTRO, PROMPT, RESULT, Recording, acp_v2, edit, gate, output,
+    CHART, COMMAND, FILES, INTRO, PROMPT, RESULT, Recording, acp_v2, edit, gate, opencode, output,
     visual_attachment, wait, wait_for_advance,
 };
 use acp_thread::{AcpThread, AgentThreadEntry, ThreadStatus};
-use agent_servers::{NativeCatalog, NativeProvider, SessionTools, session::Execution};
+use agent_servers::{
+    NativeCatalog, NativeProvider, SessionTools,
+    session::{Content, Execution},
+};
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{
     Entity, Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, VisualTestAppContext,
@@ -14,7 +17,7 @@ use std::{fs, io::BufRead as _, path::PathBuf};
 
 const OVERVIEW: &str = "读取 IDE 项目概览，然后在撤销授权后再次请求。";
 const TOOL: &str = "luma_project_overview_v1";
-const MCP_TITLE: &str = "mcp__luma__luma_project_overview_v1";
+const CLAUDE_MCP_TITLE: &str = "mcp__luma__luma_project_overview_v1";
 const PROJECT: &str = "/fixture/orders";
 
 fn event(turn: &str, mut params: Value) {
@@ -30,10 +33,10 @@ fn completed(turn: &str) {
     );
 }
 
-fn request_overview(call: &str) {
+fn request_overview(call: &str, title: &str) {
     event(
         "overview",
-        json!({"type":"tool","id":call,"kind":"other","title":MCP_TITLE,"status":"running"}),
+        json!({"type":"tool","id":call,"kind":"other","title":title,"status":"running"}),
     );
     println!(
         "{}",
@@ -44,18 +47,26 @@ fn request_overview(call: &str) {
 
 // Use the same visible work and frame boundaries as Codex. This subprocess only
 // speaks the SDK host protocol. It never runs the displayed shell command.
-pub(crate) fn fixture() -> Result<()> {
+pub(crate) fn fixture(provider: NativeProvider) -> Result<()> {
     let gates = PathBuf::from(
         std::env::args_os()
             .nth(2)
             .context("missing replay directory")?,
     );
+    let open_code = provider == NativeProvider::OpenCode;
+    let display = std::env::args().nth(3).unwrap_or_default();
+    let title = if open_code {
+        opencode::MCP_TITLE
+    } else {
+        CLAUDE_MCP_TITLE
+    };
+    let advance = |number: u64| wait_for_advance(gates.join(format!("advance-{number}")), number);
     let fence = |turn: &str, number: u64| {
         event(
             turn,
             json!({"type":"usage","used":1000+number,"total":200000,"input":1000,"output":number}),
         );
-        wait_for_advance(gates.join(format!("advance-{number}")), number)
+        advance(number)
     };
     let order = |params| event("order", params);
     for line in std::io::stdin().lock().lines() {
@@ -67,29 +78,39 @@ pub(crate) fn fixture() -> Result<()> {
             ensure!(
                 params["cwd"] == json!(std::env::current_dir()?)
                     && params["ideTool"]["name"] == TOOL
-                    && params["trustedConfig"] == "isolated"
+                    && (open_code || params["trustedConfig"] == "isolated")
             );
-            let info = json!({
-                "sessionId":"sample","version":"2.1.358",
-                "capabilities":["model","reasoning","fast","approval","interrupt","files","terminal","usage","ide-read","mcp","skills","subagents"],
-                "model":"sonnet","effort":"medium",
-                "models":[
-                    {"id":"sonnet","name":"Claude Sonnet","efforts":["low","medium","high"]},
-                    {"id":"opus","name":"Claude Opus","efforts":["low","medium","high","max"],"fast":true}
-                ],
-                "commands":[{"name":"review","description":"Review order changes"}],
-                "claude":{"modes":["default","plan","acceptEdits"],"mode":"default","fast":false,
-                    "mcp":[{"name":"luma","status":"connected"}],"agents":["reviewer"],"skills":["verify"],"plugins":[]}
-            });
+            let info = if open_code {
+                opencode::session_info(&display)
+            } else {
+                json!({
+                    "sessionId":"sample","version":"2.1.358",
+                    "capabilities":["model","reasoning","fast","approval","interrupt","files","terminal","usage","ide-read","mcp","skills","subagents"],
+                    "model":"sonnet","effort":"medium",
+                    "models":[
+                        {"id":"sonnet","name":"Claude Sonnet","efforts":["low","medium","high"]},
+                        {"id":"opus","name":"Claude Opus","efforts":["low","medium","high","max"],"fast":true}
+                    ],
+                    "commands":[{"name":"review","description":"Review order changes"}],
+                    "claude":{"modes":["default","plan","acceptEdits"],"mode":"default","fast":false,
+                        "mcp":[{"name":"luma","status":"connected"}],"agents":["reviewer"],"skills":["verify"],"plugins":[]}
+                })
+            };
             println!("{}", json!({"id":id,"result":info}));
         } else if request["method"] == "turn/start" {
-            ensure!(
-                params["model"] == "opus"
-                    && params["claudeMode"] == "acceptEdits"
-                    && params["effort"] == "max"
-                    && params["fast"] == true,
-                "selected model, effort, Fast and mode did not reach Claude"
-            );
+            let configuration = if open_code {
+                opencode::configuration(&display, params)?
+            } else {
+                ensure!(
+                    params["model"] == "opus"
+                        && params["claudeMode"] == "acceptEdits"
+                        && params["effort"] == "max"
+                        && params["fast"] == true,
+                    "selected model, effort, Fast and mode did not reach Claude"
+                );
+                json!({"type":"configuration","state":"confirmed","model":params["model"],
+                    "mode":params["claudeMode"],"fast":params["fast"],"effort":params["effort"]})
+            };
             let input = &params["content"][0]["text"];
             let turn = if input == OVERVIEW {
                 "overview"
@@ -97,16 +118,24 @@ pub(crate) fn fixture() -> Result<()> {
                 "order"
             };
             println!("{}", json!({"id":id,"result":{"turn":{"id":turn}}}));
-            event(
-                turn,
-                json!({"type":"configuration","state":"confirmed","model":params["model"],
-                "mode":params["claudeMode"],"fast":params["fast"],"effort":params["effort"]}),
-            );
+            event(turn, configuration);
+            if open_code {
+                event(turn, json!({"type":"delivery","state":"submitted"}));
+                event(turn, json!({"type":"delivery","state":"queued"}));
+                if turn == "order" {
+                    fence(turn, 0)?;
+                }
+                event(turn, json!({"type":"delivery","state":"delivered"}));
+            }
             if turn == "overview" {
-                request_overview("overview-1");
+                if open_code {
+                    opencode::form("form-1");
+                } else {
+                    request_overview("overview-1", title);
+                }
                 continue;
             }
-            ensure!(input == PROMPT, "Claude draft changed");
+            ensure!(input == PROMPT, "SDK draft changed");
             for (index, text) in INTRO.iter().enumerate() {
                 order(json!({"type":"text","id":"intro","text":text}));
                 fence(turn, index as u64 + 1)?;
@@ -118,10 +147,23 @@ pub(crate) fn fixture() -> Result<()> {
                 );
             }
             fence(turn, 4)?;
-            for (index, path) in FILES.iter().enumerate().rev() {
+            if open_code {
+                order(json!({"type":"delivery","state":"reconciling"}));
+                advance(opencode::RECONCILE)?;
                 order(
-                    json!({"type":"tool","id":format!("read-{index}"),"title":"Read","kind":"read","path":path,"status":"completed"}),
+                    json!({"type":"snapshot","id":"intro","text":INTRO.concat(),"thought":false}),
                 );
+            }
+            for (index, path) in FILES.iter().enumerate().rev() {
+                let read = json!({"type":"tool","id":format!("read-{index}"),"title":"Read","kind":"read","path":path,"status":"completed"});
+                if open_code {
+                    // The first live notification after recovery can repeat a backfilled snapshot.
+                    order(read.clone());
+                }
+                order(read);
+            }
+            if open_code {
+                order(json!({"type":"delivery","state":"delivered"}));
             }
             fence(turn, 5)?;
             let patch = edit();
@@ -140,7 +182,7 @@ pub(crate) fn fixture() -> Result<()> {
             println!(
                 "{}",
                 json!({"id":"order-check","method":"approve","params":{
-                "turnId":turn,"id":"maven","title":"Bash","detail":format!("{PROJECT}\n{COMMAND}")}})
+                "turnId":turn,"sessionId":"sample","id":"maven","title":"Bash","detail":format!("{PROJECT}\n{COMMAND}")}})
             );
         } else if id == "order-check" {
             ensure!(result["allow"] == true, "command not approved");
@@ -168,13 +210,22 @@ pub(crate) fn fixture() -> Result<()> {
             );
             fence("order", 14)?;
             order(json!({"type":"text","id":"result","text":RESULT}));
-            let usage =
-                json!({"input":700,"output":220,"cacheRead":260,"cacheWrite":40,"costUsd":0.0123});
-            order(
-                json!({"type":"accounting","turn":usage,"cumulative":usage,"models":{"opus":usage},
-                "limit":{"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.83}}),
-            );
+            if open_code {
+                order(opencode::accounting(&display)?);
+            } else {
+                let usage = json!({"input":700,"output":220,"cacheRead":260,"cacheWrite":40,"costUsd":0.0123});
+                order(
+                    json!({"type":"accounting","turn":usage,"cumulative":usage,"models":{"opus":usage},
+                    "limit":{"status":"allowed_warning","rateLimitType":"five_hour","utilization":0.83}}),
+                );
+            }
             completed("order");
+        } else if open_code && id == "form-1" {
+            ensure!(result["action"] == "accept" && result["content"]["scope"] == "project");
+            opencode::form("form-2");
+        } else if open_code && id == "form-2" {
+            ensure!(result["action"] == "accept" && result["content"]["detail"] == "count");
+            request_overview("overview-1", title);
         } else if id == "overview-1" {
             let expected = json!({"version":1,"indexedFiles":FILES.len()});
             ensure!(
@@ -183,11 +234,11 @@ pub(crate) fn fixture() -> Result<()> {
             );
             event(
                 "overview",
-                json!({"type":"tool","id":id,"kind":"other","title":MCP_TITLE,
+                json!({"type":"tool","id":id,"kind":"other","title":title,
                 "status":"completed","output":expected.to_string()}),
             );
             fence("overview", 15)?;
-            request_overview("overview-2");
+            request_overview("overview-2", title);
         } else if id == "overview-2" {
             ensure!(
                 result["success"] == false && result.get("structuredContent").is_none(),
@@ -195,7 +246,7 @@ pub(crate) fn fixture() -> Result<()> {
             );
             event(
                 "overview",
-                json!({"type":"tool","id":id,"kind":"other","title":MCP_TITLE,"status":"failed"}),
+                json!({"type":"tool","id":id,"kind":"other","title":title,"status":"failed"}),
             );
             event(
                 "overview",
@@ -203,34 +254,61 @@ pub(crate) fn fixture() -> Result<()> {
             );
             completed("overview");
         } else {
-            bail!("unexpected Claude fixture call");
+            bail!("unexpected {provider:?} fixture call");
         }
     }
     Ok(())
 }
 
 pub(super) fn select_settings(
+    case: &str,
     recording: &mut Recording<'_>,
     cx: &mut VisualTestAppContext,
 ) -> Result<()> {
     let handle = recording.handle;
     let view = cx
         .read(|cx| recording.panel.read(cx).active_thread_view(cx))
-        .context("missing Claude view")?;
+        .context("missing SDK view")?;
     let config = cx
         .read(|cx| view.read(cx).config_options_view.clone())
-        .context("missing Claude model picker")?;
-    use acp_v2::SessionConfigOptionCategory::{Model, ThoughtLevel};
-    for (category, label, selected_label, expected) in [
-        (Model, "models", "selected", "opus"),
-        (ThoughtLevel, "efforts", "effort-selected", "max"),
-    ] {
+        .context("missing SDK model picker")?;
+    use acp_v2::SessionConfigOptionCategory::{Mode, Model, ModelConfig, Speed, ThoughtLevel};
+    let open_code = case.starts_with("opencode-");
+    let choices = if open_code {
+        let provider = opencode::provider(case);
+        ensure!(
+            cx.read(|cx| config.read(cx).selected_id(ThoughtLevel))
+                .is_none()
+        );
+        vec![
+            (Model, "models", "selected", format!("{provider}/base")),
+            (Mode, "agents", "agent-selected", "build".to_owned()),
+            (
+                ModelConfig,
+                "variants",
+                "variant-selected",
+                "variant:opaque-7".to_owned(),
+            ),
+            (
+                Speed,
+                "speeds",
+                "speed-selected",
+                format!("{provider}/quick"),
+            ),
+        ]
+    } else {
+        vec![
+            (Model, "models", "selected", "opus".to_owned()),
+            (ThoughtLevel, "efforts", "effort-selected", "max".to_owned()),
+        ]
+    };
+    for (category, label, selected_label, expected) in choices {
         let opened = cx.update_window(handle.into(), |_, window, cx| {
             config.update(cx, |config, cx| {
                 config.toggle_category_picker(category.clone(), window, cx)
             })
         })?;
-        ensure!(opened, "Claude picker unavailable: {label}");
+        ensure!(opened, "SDK picker unavailable: {label}");
         cx.update_window(handle.into(), |_, window, cx| {
             window.simulate_next_frame(cx)
         })?;
@@ -241,9 +319,20 @@ pub(super) fn select_settings(
         recording.frame(selected_label, 250, cx)?;
         let selected = cx.read(|cx| config.read(cx).selected_id(category));
         ensure!(
-            selected.as_deref() == Some(expected),
-            "unexpected Claude selection {selected:?} for {label}"
+            selected.as_ref() == Some(&expected),
+            "unexpected selection {selected:?} for {label}, expected {expected}"
         );
+        ensure!(
+            cx.read(|cx| view.read(cx).message_editor.read(cx).text(cx)) == PROMPT,
+            "changing {label} modified the draft"
+        );
+    }
+    if open_code {
+        let catalog = cx
+            .read(|cx| NativeCatalog::for_thread(&view.read(cx).thread, cx))
+            .context("missing OpenCode configuration")?;
+        ensure!(catalog.configuration.lines().next() == Some(ui::t("Applies next turn")));
+        return Ok(());
     }
     cx.update_window(handle.into(), |_, window, cx| {
         config.update(cx, |config, cx| config.toggle_fast_mode(window, cx));
@@ -292,6 +381,7 @@ pub(super) fn allow_once(recording: &Recording<'_>, cx: &mut VisualTestAppContex
 
 pub(super) fn verify(
     case: &str,
+    provider: NativeProvider,
     thread: &Entity<AcpThread>,
     recording: &mut Recording<'_>,
     cx: &mut VisualTestAppContext,
@@ -302,21 +392,34 @@ pub(super) fn verify(
         .context("missing completed view")?;
     let tools = cx
         .read(|cx| SessionTools::for_thread(thread, cx))
-        .context("missing Claude session facts")?;
+        .context("missing SDK session facts")?;
+    let open_code = provider == NativeProvider::OpenCode;
+    let version = if open_code { "2.6.7" } else { "2.1.358" };
     tools.facts.with(|facts| -> Result<()> {
-        ensure!(
-            facts.scope.agent == NativeProvider::Claude.id().as_ref()
-                && facts.runtime_version == "2.1.358"
-        );
+        ensure!(facts.scope.agent == provider.id().as_ref() && facts.runtime_version == version);
         ensure!(
             facts.pending.is_empty()
                 && facts.execution() == Some(Execution::Succeeded)
                 && facts.is_final_answer("result")
         );
+        ensure!(
+            facts
+                .turns
+                .last()
+                .and_then(|turn| turn.items.get("preview"))
+                .is_some_and(|item| matches!(
+                    item.content,
+                    Content::Attachment {
+                        user: false,
+                        count: 1
+                    }
+                )),
+            "late image did not reach the transcript"
+        );
         for (index, path) in FILES.iter().take(2).enumerate() {
             let tool = facts
                 .tool(&format!("edit-{index}"))
-                .context("missing Claude edit")?;
+                .context("missing SDK edit")?;
             ensure!(
                 tool.changes.len() == 1
                     && tool
@@ -325,7 +428,7 @@ pub(super) fn verify(
                         .is_some_and(|change| change.path == *path)
             );
         }
-        let command = facts.tool("maven").context("missing Claude shell call")?;
+        let command = facts.tool("maven").context("missing SDK shell call")?;
         ensure!(
             command.exit_code == Some(0)
                 && command.title == COMMAND
@@ -352,36 +455,40 @@ pub(super) fn verify(
     for text in [INTRO.concat().as_str(), RESULT] {
         ensure!(
             body.matches(text).count() == 1,
-            "missing or duplicated Claude text"
+            "missing or duplicated SDK text"
         );
     }
     let catalog = cx
         .read(|cx| NativeCatalog::for_thread(thread, cx))
-        .context("missing Claude catalog")?;
-    ensure!(catalog.claude_mode.as_deref() == Some("acceptEdits"));
-    let accounting = catalog.accounting.context("missing Claude accounting")?;
-    ensure!(accounting.turn.as_ref().and_then(|usage| usage.cache_read) == Some(260));
-    ensure!(
-        accounting
-            .cumulative
-            .as_ref()
-            .and_then(|usage| usage.cost_usd)
-            == Some(0.0123)
-    );
-    ensure!(
-        accounting
-            .models
-            .get("opus")
-            .and_then(|usage| usage.cache_write)
-            == Some(40)
-    );
-    ensure!(
-        accounting
-            .limit
-            .as_ref()
-            .and_then(|limit| limit.utilization)
-            == Some(0.83)
-    );
+        .context("missing SDK catalog")?;
+    if open_code {
+        opencode::verify_catalog(case, &catalog)?;
+    } else {
+        ensure!(catalog.claude_mode.as_deref() == Some("acceptEdits"));
+        let accounting = catalog.accounting.context("missing Claude accounting")?;
+        ensure!(accounting.turn.as_ref().and_then(|usage| usage.cache_read) == Some(260));
+        ensure!(
+            accounting
+                .cumulative
+                .as_ref()
+                .and_then(|usage| usage.cost_usd)
+                == Some(0.0123)
+        );
+        ensure!(
+            accounting
+                .models
+                .get("opus")
+                .and_then(|usage| usage.cache_write)
+                == Some(40)
+        );
+        ensure!(
+            accounting
+                .limit
+                .as_ref()
+                .and_then(|limit| limit.utilization)
+                == Some(0.83)
+        );
+    }
     let right = cx.read(|cx| view.read(cx).list_state.viewport_bounds().right());
     let click = |offset, top, cx: &mut VisualTestAppContext| {
         cx.simulate_click(
@@ -391,8 +498,8 @@ pub(super) fn verify(
         );
     };
     match case {
-        "claude-320-zoom" => click(74., 777., cx),
-        "claude-960-light" => click(108., 783., cx),
+        "claude-320-zoom" | "opencode-320-zoom" => click(74., 777., cx),
+        "claude-960-light" | "opencode-960-light" => click(108., 783., cx),
         _ => click(65., 783., cx),
     }
     recording.frame("usage", 250, cx)?;
@@ -411,7 +518,7 @@ pub(super) fn verify(
         },
     );
     recording.frame("usage-limits", 200, cx)?;
-    if case != "claude-420" {
+    if !case.ends_with("-420") {
         return Ok(());
     }
     click(76., 56., cx);
@@ -427,6 +534,9 @@ pub(super) fn verify(
             view.send(window, cx);
         });
     })?;
+    if open_code {
+        opencode::answer_forms(thread, recording, cx)?;
+    }
     wait(cx, |cx| {
         thread
             .read(cx)

@@ -6632,6 +6632,14 @@ impl ThreadView {
                     ),
                 )
             }
+            ForegroundActivity::Running
+                if thread.turn_progress().is_none()
+                    && self.agent_id == agent_servers::NativeProvider::OpenCode.id() =>
+            {
+                let delivery =
+                    agent_servers::NativeCatalog::for_thread(&self.thread, cx)?.delivery?;
+                ("opencode-delivery", delivery.into(), ui::t("Delivery"))
+            }
             ForegroundActivity::Running => match thread.turn_progress()? {
                 TurnProgress::Finalizing => (
                     "answer-received",
@@ -6661,6 +6669,8 @@ impl ThreadView {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
+                .role(gpui::Role::Label)
+                .aria_label(label.clone())
                 .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
                 .tooltip(Tooltip::text(tooltip)),
         )
@@ -9724,6 +9734,21 @@ impl ThreadView {
     }
 
     fn render_generating(&self, confirmation: bool, cx: &App) -> impl IntoElement {
+        if !confirmation
+            && self.agent_id == agent_servers::NativeProvider::OpenCode.id()
+            && !agent_servers::SessionTools::for_thread(&self.thread, cx).is_some_and(|session| {
+                session.facts.with(|facts| {
+                    let delivery = facts
+                        .turns
+                        .last()
+                        .and_then(|turn| facts.submissions.get(&turn.submission?).copied());
+                    open_code_generating(facts.connection, facts.execution(), delivery)
+                })
+            })
+        {
+            // The composer already shows the inbox state while delivery is pending.
+            return Empty.into_any_element();
+        }
         let show_stats = AgentSettings::get_global(cx).show_turn_stats
             || self.turn_fields.turn_started_at.is_some();
         let elapsed_label = show_stats
@@ -15716,6 +15741,27 @@ impl ThreadView {
     }
 }
 
+fn open_code_generating(
+    connection: agent_servers::session::ConnectionState,
+    execution: Option<agent_servers::session::Execution>,
+    delivery: Option<agent_servers::session::Delivery>,
+) -> bool {
+    use agent_servers::session::{ConnectionState, Delivery, Execution};
+    connection == ConnectionState::Ready
+        && execution == Some(Execution::Running)
+        && delivery == Some(Delivery::Delivered)
+}
+
+fn compact_composer(agent: &AgentId, width: Pixels, rem: Pixels) -> bool {
+    // The managed-permissions label and usage button would crowd out the model selector.
+    let minimum = if *agent == agent_servers::NativeProvider::OpenCode.id() {
+        33.
+    } else {
+        25.
+    };
+    width < rem * minimum
+}
+
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "test-support")]
@@ -15732,8 +15778,11 @@ impl Render for ThreadView {
             return gpui::container_query(cx.processor(
                 |view, size: gpui::Size<Pixels>, window, cx| {
                     let details = view.session_width(size.width, window);
-                    let compact =
-                        size.width - details.unwrap_or_default() < window.rem_size() * 25.;
+                    let compact = compact_composer(
+                        &view.agent_id,
+                        size.width - details.unwrap_or_default(),
+                        window.rem_size(),
+                    );
                     view.render_thread_layout(details, compact, window, cx)
                 },
             ))
@@ -15751,7 +15800,7 @@ impl Render for ThreadView {
         };
         self.render_thread_layout(
             None,
-            width.is_none_or(|width| width < window.rem_size() * 25.),
+            width.is_none_or(|width| compact_composer(&self.agent_id, width, window.rem_size())),
             window,
             cx,
         )
@@ -16894,6 +16943,47 @@ mod tests {
         acp_v2::AvailableCommand::Command(acp_v2::Command::new(name, "").meta(
             acp_thread::meta_with_command_category(acp_thread::CommandCategory::Mcp),
         ))
+    }
+
+    #[test]
+    fn open_code_generating_requires_delivery_even_after_http_acceptance() {
+        use agent_servers::session::{ConnectionState::*, Delivery, Execution};
+        let running = Some(Execution::Running);
+        for state in [
+            None,
+            Some(Delivery::Pending),
+            Some(Delivery::Accepted),
+            Some(Delivery::Unconfirmed),
+        ] {
+            assert!(!open_code_generating(Ready, running, state));
+        }
+        assert!(!open_code_generating(
+            Reconnecting,
+            running,
+            Some(Delivery::Delivered)
+        ));
+        assert!(!open_code_generating(
+            Ready,
+            Some(Execution::Submitting),
+            Some(Delivery::Delivered)
+        ));
+        assert!(open_code_generating(
+            Ready,
+            running,
+            Some(Delivery::Delivered)
+        ));
+    }
+
+    #[test]
+    fn open_code_composer_preserves_room_for_the_model_at_sidebar_widths() {
+        use agent_servers::NativeProvider;
+        let agent = NativeProvider::OpenCode.id();
+        assert!(compact_composer(&agent, px(320.), px(19.)));
+        assert!(compact_composer(&agent, px(420.), px(16.)));
+        assert!(!compact_composer(&agent, px(640.), px(16.)));
+        for provider in [NativeProvider::Claude, NativeProvider::Codex] {
+            assert!(!compact_composer(&provider.id(), px(420.), px(16.)));
+        }
     }
 
     #[test]

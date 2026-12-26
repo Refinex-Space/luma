@@ -1,7 +1,9 @@
 //! Drive isolated native protocol fixtures. Token usage is an ordered
 //! fence so a slow GPU cannot race ahead of the requested protocol snapshot.
-#[path = "agent_replay/claude.rs"]
-pub(super) mod claude;
+#[path = "agent_replay/opencode.rs"]
+mod opencode;
+#[path = "agent_replay/sdk.rs"]
+pub(super) mod sdk;
 
 use super::{acp_v2, visual_attachment};
 use acp_thread::{AcpThread, AgentThreadEntry, MessageKind, ThreadStatus};
@@ -545,6 +547,7 @@ pub(super) fn measure_resources(label: &str) -> Result<()> {
 
 pub(super) fn run(
     case: &str,
+    provider: NativeProvider,
     output: &Path,
     handle: WindowHandle<MultiWorkspace>,
     workspace: Entity<Workspace>,
@@ -557,10 +560,12 @@ pub(super) fn run(
         .and_then(|rest| rest.split_once('-'))
         .map(|(width, _)| width.parse::<f32>())
         .transpose()?;
-    let is_claude = case.starts_with("claude-");
+    let sdk = provider != NativeProvider::Codex;
+    let sdk_420 = sdk && case.ends_with("-420");
     let mixed_width = case
         .strip_prefix("mixed-")
         .or_else(|| case.strip_prefix("claude-"))
+        .or_else(|| case.strip_prefix("opencode-"))
         .and_then(|suffix| suffix.split('-').next())
         .map(|width| width.parse::<f32>())
         .transpose()?;
@@ -1154,12 +1159,15 @@ pub(super) fn run(
         })
     })?;
     recording.frame("input", 300, cx)?;
-    if is_claude {
-        claude::select_settings(&mut recording, cx)?;
+    if sdk {
+        sdk::select_settings(case, &mut recording, cx)?;
     }
     cx.update_window(handle.into(), |_, window, cx| {
         view.update(cx, |view, cx| view.send(window, cx))
     })?;
+    if provider == NativeProvider::OpenCode {
+        opencode::capture_delivery("queued", &thread, &mut recording, cx)?;
+    }
     for (number, label) in (1u64..).zip([
         "first",
         "more",
@@ -1176,6 +1184,9 @@ pub(super) fn run(
         "chart",
         "late-image",
     ]) {
+        if provider == NativeProvider::OpenCode && number == 5 {
+            opencode::capture_delivery("reconciling", &thread, &mut recording, cx)?;
+        }
         if number == 6 && case == "wide-native" {
             for label in ["ide-approval", "ide-revoke", "edit-approval"] {
                 wait(cx, |cx| {
@@ -1216,8 +1227,8 @@ pub(super) fn run(
             })
             .context("approval")?;
             recording.frame("approval", 200, cx)?;
-            if case == "claude-420" {
-                claude::allow_once(&recording, cx)?;
+            if sdk_420 {
+                sdk::allow_once(&recording, cx)?;
             } else {
                 thread.update(cx, |thread, cx| -> Result<()> {
                     let id = thread
@@ -1238,6 +1249,9 @@ pub(super) fn run(
                 == Some(1000 + number)
         })
         .with_context(|| format!("waiting for {label}"))?;
+        if provider == NativeProvider::OpenCode && matches!(number, 1 | 5) {
+            opencode::verify_delivery(&thread, number == 5, cx)?;
+        }
         recording.frame(label, 100, cx)?;
         if number == 1 && !case.starts_with("wide-") {
             let width = cx.read(|cx| view.read(cx).list_state.viewport_bounds().size.width);
@@ -1250,8 +1264,8 @@ pub(super) fn run(
             recording.click_row("read-0", 16., cx)?;
             recording.frame("expand", 50, cx)?;
             recording.frame("expanded", 125, cx)?;
-            if case == "narrow-targets" || case == "claude-420" {
-                let changes = if is_claude {
+            if case == "narrow-targets" || sdk_420 {
+                let changes = if sdk {
                     [("edit-0", 38.), ("edit-1", 38.)]
                 } else {
                     [("patch", 38.), ("patch", 60.)]
@@ -1295,7 +1309,7 @@ pub(super) fn run(
             recording.frame("scroll-up", 100, cx)?;
         }
         if number == 14 {
-            if recording.continuous || case == "narrow-targets" || is_claude {
+            if recording.continuous || case == "narrow-targets" || sdk {
                 let bounds = cx.read(|cx| view.read(cx).list_state.viewport_bounds());
                 let focused =
                     cx.update_window(handle.into(), |_, window, cx| window.focused(cx))?;
@@ -1322,8 +1336,8 @@ pub(super) fn run(
     }
     wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle).context("finish")?;
     recording.frame("complete", 450, cx)?;
-    if is_claude {
-        return claude::verify(case, &thread, &mut recording, cx);
+    if sdk {
+        return sdk::verify(case, provider, &thread, &mut recording, cx);
     }
     if case == "group-4" {
         for (target, x) in [("patch", 887.), ("maven", 693.)] {

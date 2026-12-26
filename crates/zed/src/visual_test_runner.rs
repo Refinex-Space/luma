@@ -135,14 +135,21 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--claude-fixture") {
-        if let Err(error) = agent_replay::claude::fixture() {
-            eprintln!("Claude replay fixture failed: {error:#}");
+    use agent_servers::NativeProvider;
+    let argument = std::env::args().nth(1);
+    let fixture = match argument.as_deref() {
+        Some("--claude-fixture") => Some(NativeProvider::Claude),
+        Some("--opencode-fixture") => Some(NativeProvider::OpenCode),
+        _ => None,
+    };
+    if let Some(provider) = fixture {
+        if let Err(error) = agent_replay::sdk::fixture(provider) {
+            eprintln!("SDK replay fixture failed: {error:#}");
             std::process::exit(1);
         }
         return;
     }
-    if std::env::args().nth(1).as_deref() == Some("app-server") {
+    if argument.as_deref() == Some("app-server") {
         if let Err(error) = native_runtime_fixture() {
             eprintln!("Native fixture failed: {error}");
             std::process::exit(1);
@@ -5466,17 +5473,26 @@ fn run_native_runtime_preview(
         })?;
     }
     let replay = std::env::var("LUMA_NATIVE_REPLAY").ok();
-    let provider = if replay
-        .as_deref()
-        .is_some_and(|case| case.starts_with("claude-"))
-    {
-        NativeProvider::use_claude_fixture(
-            std::env::current_exe()?,
-            vec!["--claude-fixture".into(), std::env::var("HOME")?],
-        )?;
-        NativeProvider::Claude
-    } else {
-        NativeProvider::Codex
+    let provider = match replay.as_deref().and_then(|case| case.split_once('-')) {
+        Some(("claude", _)) => {
+            NativeProvider::use_claude_fixture(
+                std::env::current_exe()?,
+                vec!["--claude-fixture".into(), std::env::var("HOME")?],
+            )?;
+            NativeProvider::Claude
+        }
+        Some(("opencode", display)) => {
+            NativeProvider::use_opencode_fixture(
+                std::env::current_exe()?,
+                vec![
+                    "--opencode-fixture".into(),
+                    std::env::var("HOME")?,
+                    display.to_owned(),
+                ],
+            )?;
+            NativeProvider::OpenCode
+        }
+        _ => NativeProvider::Codex,
     };
     let root = if replay.as_deref() == Some("wide-native") {
         project_path.join("orders-native")
@@ -5493,14 +5509,14 @@ fn run_native_runtime_preview(
     };
     std::fs::create_dir_all(output)?;
     std::fs::create_dir_all(&root)?;
-    if provider == NativeProvider::Claude {
+    if provider != NativeProvider::Codex {
         std::fs::File::create_new(root.join("Order.java"))?;
         std::fs::File::create_new(root.join("pom.xml"))?;
     }
     if replay.is_some() {
         for file in ["OrderService.java", "OrderServiceTest.java"] {
             let mut marker = std::fs::File::create_new(root.join(file))?;
-            if replay.as_deref() == Some("group-2") || provider == NativeProvider::Claude {
+            if replay.as_deref() == Some("group-2") || provider != NativeProvider::Codex {
                 use std::io::Write as _;
                 let (line, text) = if file == "OrderService.java" {
                     (12, "return empty ? ZERO : amount;")
@@ -5554,10 +5570,10 @@ fn run_native_runtime_preview(
         .is_some_and(|case| case.starts_with("wide-"))
     {
         1440.
-    } else if matches!(
-        replay.as_deref(),
-        Some("layout-960-light" | "mixed-960-light" | "claude-960-light")
-    ) {
+    } else if replay
+        .as_deref()
+        .is_some_and(|case| case.ends_with("-960-light"))
+    {
         1720.
     } else if gallery {
         1740.
@@ -5590,30 +5606,22 @@ fn run_native_runtime_preview(
     handle.update(cx, |multi, _, cx| multi.register_sidebar(sidebar, cx))?;
     cx.update(|cx| {
         use gpui::UpdateGlobal as _;
-        if matches!(
-            replay.as_deref(),
-            Some(
-                "layout-320-zoom"
-                    | "mixed-320-zoom"
-                    | "claude-320-zoom"
-                    | "motion-reduced"
-                    | "meter-reduced"
-            )
-        ) {
+        let zoom = replay
+            .as_deref()
+            .is_some_and(|case| case.ends_with("-320-zoom"));
+        let reduced_motion =
+            zoom || matches!(replay.as_deref(), Some("motion-reduced" | "meter-reduced"));
+        if reduced_motion {
             cx.set_reduce_motion(true);
         }
         settings::SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |content| {
-                if matches!(replay.as_deref(), Some("motion-reduced" | "meter-reduced")) {
+                if reduced_motion {
                     content.reduce_motion = Some(settings::ReduceMotionMode::On);
                 }
-                if matches!(
-                    replay.as_deref(),
-                    Some("layout-320-zoom" | "mixed-320-zoom" | "claude-320-zoom")
-                ) {
+                if zoom {
                     content.theme.ui_font_size = Some(19.0.into());
                     content.theme.agent_ui_font_size = Some(19.0.into());
-                    content.reduce_motion = Some(settings::ReduceMotionMode::On);
                 }
                 if replay.is_some() {
                     content
@@ -5739,7 +5747,7 @@ fn run_native_runtime_preview(
         cx.read(|cx| cx.theme().name.to_string())
     );
     if let Some(case) = replay {
-        agent_replay::run(&case, output, handle, workspace, panel, cx)?;
+        agent_replay::run(&case, provider, output, handle, workspace, panel, cx)?;
         cleanup_sidebar_test_window(handle, cx)?;
         cx.run_until_parked();
         agent_replay::measure_resources("after-window-close")?;

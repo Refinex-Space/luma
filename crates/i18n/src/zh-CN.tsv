@@ -7644,3 +7644,36 @@ New terminal with IDE pairing	新建终端并配对 IDE
 IDE overview · Ask every time	IDE 概览 · 逐次询问
 Revoke pairing	撤销配对
 Share the indexed file count with Claude Terminal?	允许向 Claude 终端提供索引文件数吗？
+Variant	变体
+Agents	智能体
+Model default	模型默认值
+Model ID	模型 ID
+Input types	输入类型
+Output types	输出类型
+Faster	更快
+Slower	更慢
+Delivery	送达状态
+Delivered	已送达
+Checking delivery	正在核对送达状态
+Latest step	最近一步
+Reasoning tokens	推理令牌
+OpenCode Go · Workspace	OpenCode Go · 工作区
+OpenCode Console · Monthly budgets	OpenCode 控制台 · 每月预算
+Rolling window	滚动周期
+Monthly	每月
+Per member	每位成员
+Pooled	合并计费
+Per model	按模型
+Model set	模型合计
+All services	全部服务
+Selected models	指定模型
+Shared budget	共享预算
+Third-party plan limits are not reported by OpenCode.	OpenCode 未提供第三方套餐额度。
+This OpenCode version does not report workspace limits.	此版本的 OpenCode 未提供工作区额度。
+OpenCode workspace limits	OpenCode 工作区额度
+Wait for OpenCode to finish before changing settings.	请等待 OpenCode 完成本轮任务后再更改设置。
+Choose an available OpenCode model before sending.	请先选择可用的 OpenCode 模型再发送。
+Choose an available OpenCode agent before sending.	请先选择可用的 OpenCode 智能体再发送。
+OpenCode did not submit your message. Check the agent, model and variant before retrying.	OpenCode 未发送消息。请检查智能体、模型和变体后再试。
+Share the indexed file count with OpenCode Terminal?	允许向 OpenCode 终端提供索引文件数吗？
+OpenCode configuration is already set. Start an unpaired terminal to keep it.	已设置 OpenCode 配置。请新建普通终端会话以保留原配置。

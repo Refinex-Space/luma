@@ -66,6 +66,7 @@ pub(super) enum Update {
     Quota(Box<QuotaSnapshot>),
     Configuration(ConfigurationEvent),
     Claude(Value),
+    OpenCode(Value),
     Skills(Vec<NativeCommand>),
     Ide(u64, Question, ide::Permit),
     Settled(Completion, Result<v1::StopReason>),
@@ -110,6 +111,8 @@ pub(super) struct Driver {
     cwd: PathBuf,
     ide_available: bool,
     claude: bool,
+    open_code: bool,
+    reconciling: bool,
     called: collections::HashSet<String>,
     starting: Option<Starting>,
     skills_read: Option<u64>,
@@ -173,26 +176,48 @@ impl Driver {
         } else {
             let mut params =
                 json!({"cwd":cwd,"sessionId":original,"fork":fork,"executable":executable});
+            params["ideTool"] = ide::definition();
             if provider == NativeProvider::Claude {
                 params["promptSuggestions"] = prompt_suggestions.into();
                 params["trustedConfig"] = json!(if trusted_config { "user" } else { "isolated" });
-                params["ideTool"] = ide::definition();
             }
             let result = wire.call("open", params).await.with_context(|| match provider {
                 NativeProvider::Claude => "Claude Agent SDK initialization failed. Check the API key and SDK installation.",
                 _ => "OpenCode initialization failed. Check OpenCode 2, Node 22+ and the project's provider configuration.",
             })?;
+            let ide_tool = match provider {
+                NativeProvider::Claude => Some("mcp__luma__luma_project_overview_v1".to_owned()),
+                NativeProvider::OpenCode => result["openCode"]["ideToolName"]
+                    .as_str()
+                    .filter(|name| {
+                        name.len() <= 128
+                            && name.starts_with("luma")
+                            && name.ends_with("_luma_project_overview_v1")
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+                    .map(str::to_owned),
+                NativeProvider::Codex => None,
+            };
             let mut info: SessionInfo = serde_json::from_value(result)
                 .map_err(|_| anyhow!("Invalid SDK session metadata"))?;
-            let mut projection = (provider == NativeProvider::Claude && info.claude.is_some())
-                .then(|| {
-                    super::events::Projection::claude(
-                        instance,
-                        &cwd,
-                        &info,
-                        original.filter(|_| fork),
-                    )
-                });
+            let sdk_session = match provider {
+                NativeProvider::Claude => info.claude.is_some(),
+                NativeProvider::OpenCode => info.open_code.is_some(),
+                NativeProvider::Codex => false,
+            };
+            if ide_tool.is_none() || !sdk_session {
+                info.capabilities.retain(|cap| cap != "ide-read");
+            }
+            let mut projection = sdk_session.then(|| {
+                super::events::Projection::sdk(
+                    provider,
+                    ide_tool,
+                    instance,
+                    &cwd,
+                    &info,
+                    original.filter(|_| fork),
+                )
+            });
             let mut history_turn: Option<String> = None;
             let mut budget = super::media::Budget::default();
             for mut frame in wire.queued() {
@@ -220,7 +245,7 @@ impl Driver {
                         projection.begin(&turn, None, Origin::History)?;
                         history_turn = Some(turn);
                     }
-                    let Some(mapped) = projection.claude_event(event, &params, true) else {
+                    let Some(mapped) = projection.sdk_event(event, &params, true) else {
                         continue;
                     };
                     event = mapped;
@@ -245,7 +270,10 @@ impl Driver {
             (None, info, projection)
         };
         let claude = provider == NativeProvider::Claude && projection.is_some();
-        let authority = if claude {
+        let open_code = provider == NativeProvider::OpenCode && projection.is_some();
+        let authority = if open_code {
+            ide::Authority::open_code(instance)
+        } else if claude {
             ide::Authority::claude(instance, key)
         } else {
             ide::Authority::new(instance)
@@ -270,6 +298,8 @@ impl Driver {
             Self {
                 authority,
                 claude,
+                open_code,
+                reconciling: false,
                 projection,
                 cwd,
                 called: Default::default(),
@@ -698,7 +728,9 @@ impl Driver {
                     self.resume_steering_timeout();
                     let result = if let Response::Ide(permit) = response {
                         if permit.valid(self.wire.instance_id())
+                            && !self.reconciling
                             && (self.claude
+                                || self.open_code
                                 || self
                                     .account
                                     .as_ref()
@@ -733,7 +765,7 @@ impl Driver {
             .as_mut()
             .filter(|start| start.submission == submission)
         {
-            if self.claude && !starting.stop {
+            if (self.claude || self.open_code) && !starting.stop {
                 self.wire
                     .control("turn/cancelStart", json!({"request":starting.request}))
                     .await?;
@@ -860,7 +892,11 @@ impl Driver {
         if let Some(error) = frame.get("error") {
             let code = error["code"].as_i64().context("Malformed runtime error")?;
             ensure!(frame.get("result").is_none(), "Ambiguous turn receipt");
-            let message = if self.claude {
+            let message = if self.open_code {
+                ui::t(
+                    "OpenCode did not submit your message. Check the agent, model and variant before retrying.",
+                )
+            } else if self.claude {
                 ui::t(
                     "Claude did not submit your message. Check the model and permissions before retrying.",
                 )
@@ -893,7 +929,7 @@ impl Driver {
         };
         if let Some(projection) = &mut self.projection {
             projection.begin(&id, Some(start.submission), Origin::Live)?;
-            if start.method == "turn/start" && !self.claude {
+            if start.method == "turn/start" && !self.claude && !self.open_code {
                 send(updates, Update::Configuration(ConfigurationEvent::Accepted)).await?;
             }
         }
@@ -1195,17 +1231,24 @@ impl Driver {
                 Some("failed") => Execution::Failed,
                 _ => Execution::Unconfirmed,
             };
-            if self.claude {
-                projection.finish_claude_text(status == Execution::Succeeded);
+            if self.claude || self.open_code {
+                projection.finish_sdk_text(status == Execution::Succeeded);
             }
             ensure!(
                 projection.core.settle(&turn.id, status, origin),
                 "Mismatched turn settlement"
             );
         }
+        if self.open_code {
+            self.reconciling = false;
+            send(updates, Update::Progress(None)).await?;
+        }
         let result = match completed["status"].as_str() {
             Some("completed") => Ok(v1::StopReason::EndTurn),
             Some("interrupted") => Ok(v1::StopReason::Cancelled),
+            Some("unconfirmed") if self.open_code => Err(anyhow!(ui::t(
+                "Result unconfirmed. Reopen and verify before retrying."
+            ))),
             _ => Err(anyhow!(
                 "Native agent turn failed. Check provider authentication, model and usage limits."
             )),
@@ -1319,7 +1362,13 @@ impl Driver {
             start.early.push_back(frame);
             return Ok(());
         }
-        let matches_thread = !is_codex || params["threadId"] == self.session;
+        let matches_thread = if is_codex {
+            params["threadId"] == self.session
+        } else if self.open_code && (frame.get("id").is_some() || method == "event") {
+            params["sessionId"] == self.session
+        } else {
+            true
+        };
         let turn_id = params["turnId"]
             .as_str()
             .or_else(|| params["turn"]["id"].as_str());
@@ -1329,6 +1378,7 @@ impl Driver {
             .is_some_and(|turn| turn_id == Some(&turn.id));
         if let Some(id) = frame.get("id") {
             if !matches_thread
+                || self.reconciling
                 || !current
                 || self
                     .turn
@@ -1339,7 +1389,7 @@ impl Driver {
                     !matches!(method.as_str(), "approve" | "form" | "ide/read")
                 } else {
                     matches!(method.as_str(), "approve" | "form")
-                        || (self.claude && method == "ide/read")
+                        || ((self.claude || self.open_code) && method == "ide/read")
                 })
             {
                 return self.wire.reject(id).await;
@@ -1349,15 +1399,17 @@ impl Driver {
                 "Duplicate pending approval"
             );
             ensure!(self.pending.len() < 128, "Too many pending native requests");
-            if method == "item/tool/call" && is_codex || method == "ide/read" && self.claude {
+            if method == "item/tool/call" && is_codex
+                || method == "ide/read" && (self.claude || self.open_code)
+            {
                 let call = ide::validate(params).and_then(|call| {
-                    if self.claude {
+                    if self.claude || self.open_code {
                         ensure!(
                             params["sessionId"] == self.session
                                 && (params["parentId"].is_null() || params["parentId"].is_string())
                                 && self.projection.as_mut().is_some_and(|projection| projection
                                     .consume_ide_call(&call, params["parentId"].as_str())),
-                            "Unknown or stale Claude IDE call"
+                            "Unknown or stale IDE call"
                         );
                     }
                     Ok(call)
@@ -1368,7 +1420,9 @@ impl Driver {
                         if self.called.len() < 256 && self.called.insert(call.clone()) =>
                     {
                         let permit = permit.structured(
-                            self.claude || params["supportedResultFormat"] == "structuredContent",
+                            self.claude
+                                || self.open_code
+                                || params["supportedResultFormat"] == "structuredContent",
                         );
                         self.next_ticket += 1;
                         let question = Question::Permission {
@@ -1517,6 +1571,49 @@ impl Driver {
             }
             return send(updates, Update::Event(Event::Refresh)).await;
         }
+        if self.open_code && method == "event" {
+            match params["type"].as_str() {
+                Some("delivery") if current => {
+                    let value = string(params, "state")?;
+                    let reconnect = value == "reconciling";
+                    if reconnect && !self.reconciling {
+                        self.authority.invalidate_pending();
+                        for (ticket, (_, answer)) in self.pending.drain() {
+                            answer.withdraw();
+                            send(updates, Update::Withdraw(ticket)).await?;
+                        }
+                        self.resume_steering_timeout();
+                    }
+                    self.reconciling = reconnect;
+                    if let Some(projection) = &mut self.projection {
+                        projection.open_code_delivery(&value);
+                    }
+                    send(
+                        updates,
+                        Update::Progress(
+                            reconnect.then_some(acp_thread::TurnProgress::Reconnecting),
+                        ),
+                    )
+                    .await?;
+                    return send(updates, Update::OpenCode(params.clone())).await;
+                }
+                Some("delivery") => return Ok(()),
+                Some("accounting" | "configuration" | "catalog" | "commands") => {
+                    if !current && turn_id.is_some() {
+                        return Ok(());
+                    }
+                    if matches!(params["type"].as_str(), Some("catalog" | "commands"))
+                        && params["commands"].is_array()
+                    {
+                        let commands = serde_json::from_value(params["commands"].clone())
+                            .context("Malformed OpenCode commands")?;
+                        send(updates, Update::Skills(commands)).await?;
+                    }
+                    return send(updates, Update::OpenCode(params.clone())).await;
+                }
+                _ => {}
+            }
+        }
         if self.claude && method == "event" {
             ensure!(
                 params.get("sessionId").is_none_or(|id| id == &self.session),
@@ -1632,10 +1729,10 @@ impl Driver {
         } else if method == "event" {
             let turn = self.turn.as_mut().context("Missing turn")?;
             let event = sdk_event(params.clone(), &mut turn.media)?;
-            if self.claude
+            if (self.claude || self.open_code)
                 && let Some(projection) = self.projection.as_mut()
             {
-                projection.claude_event(event, params, false)
+                projection.sdk_event(event, params, false)
             } else {
                 Some(event)
             }
@@ -1764,7 +1861,13 @@ pub(super) fn pump(
             let result = thread.update(cx, |thread, cx| -> Result<()> {
                 let permit=match &update {Update::Ide(_,_,permit)=>Some(permit.clone()),_=>None};
                 match update {
-                    Update::Configuration(event)=>{config.observe(event);cx.notify();}
+                    Update::Configuration(event)=>{
+                        let rejected=matches!(event,ConfigurationEvent::Rejected);
+                        config.observe(event);
+                        if rejected {config.finish_open_code_turn();}
+                        cx.notify();
+                    }
+                    Update::OpenCode(value)=>{config.observe_open_code(value);cx.notify();}
                     Update::Claude(value)=>{config.observe_claude(value);cx.notify();}
                     Update::Skills(commands)=>{config.replace_commands(commands);thread.update_available_commands(config.commands(),cx);}
                     Update::Suggestion(text) => {
@@ -1833,6 +1936,7 @@ pub(super) fn pump(
                         }
                     }
                     Update::Settled(reply, result) => {
+                        config.finish_open_code_turn();
                         let plan_id = acp::PlanId::new(super::domain::TURN_PLAN);
                         if thread.plan_by_id(&plan_id).is_some() {
                             thread.remove_plan(plan_id, cx);

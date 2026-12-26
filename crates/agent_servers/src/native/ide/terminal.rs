@@ -1,4 +1,5 @@
 use super::{Authority, Identity, Trust, definition, validate};
+use crate::NativeProvider;
 use anyhow::{Context as _, Result, ensure};
 use futures::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, io::BufReader};
 use gpui::{App, Entity, PromptButton, PromptLevel, Task, Window};
@@ -18,19 +19,25 @@ use uuid::Uuid;
 
 const RELAY: &str = "/usr/bin/nc";
 
-pub struct ClaudePairing {
+pub struct TerminalPairing {
+    provider: NativeProvider,
+    open_code_session: Option<String>,
     directory: tempfile::TempDir,
     listener: UnixListener,
     executable: PathBuf,
     session: Uuid,
 }
 
-impl ClaudePairing {
+impl TerminalPairing {
     pub fn available() -> bool {
         Path::new(RELAY).is_file()
     }
 
     pub fn prepare(command: &mut Command) -> Result<Self> {
+        Self::for_provider(NativeProvider::Claude, command)
+    }
+
+    pub fn for_provider(provider: NativeProvider, command: &mut Command) -> Result<Self> {
         ensure!(Self::available(), "Local MCP transport unavailable");
         let executable = Path::new(command.get_program()).canonicalize()?;
         let root = command.get_current_dir().context("Missing project")?;
@@ -42,15 +49,54 @@ impl ClaudePairing {
         let socket = directory.path().join("ide");
         let listener = UnixListener::bind(&socket)?;
         let session = Uuid::new_v4();
-        let config =
-            json!({"mcpServers":{"luma":{"type":"stdio","command":RELAY,"args":["-U",socket]}}});
-        command.args([
-            "--session-id",
-            &session.to_string(),
-            "--mcp-config",
-            &config.to_string(),
-        ]);
+        let open_code_session = match provider {
+            NativeProvider::Claude => {
+                let config = json!({"mcpServers":{"luma":{"type":"stdio","command":RELAY,"args":["-U",socket]}}});
+                command.args([
+                    "--session-id",
+                    &session.to_string(),
+                    "--mcp-config",
+                    &config.to_string(),
+                ]);
+                None
+            }
+            NativeProvider::OpenCode => {
+                ensure!(
+                    std::env::var_os("OPENCODE_CONFIG_CONTENT")
+                        .is_none_or(|value| value.is_empty())
+                        && !command
+                            .get_envs()
+                            .any(|(name, value)| name == "OPENCODE_CONFIG_CONTENT"
+                                && value.is_some()),
+                    ui::t(
+                        "OpenCode configuration is already set. Start an unpaired terminal to keep it."
+                    )
+                );
+                let id = format!("ses_{}", session.simple());
+                let server = format!(
+                    "luma{}",
+                    session
+                        .simple()
+                        .to_string()
+                        .chars()
+                        .take(12)
+                        .collect::<String>()
+                );
+                // The overlay belongs to this PTY and must never reach a shared background service.
+                let config = json!({"mcp":{"servers":{(server):{
+                    "type":"local","command":[RELAY,"-U",socket],"codemode":false,
+                    "protocol":"legacy","pool":false,"timeout":{"execution":95000}
+                }}}});
+                command
+                    .args(["--standalone", "--session", &id])
+                    .env("OPENCODE_CONFIG_CONTENT", config.to_string());
+                Some(id)
+            }
+            _ => anyhow::bail!("Unsupported terminal pairing"),
+        };
         Ok(Self {
+            provider,
+            open_code_session,
             directory,
             listener,
             executable,
@@ -76,27 +122,39 @@ impl ClaudePairing {
         let parent = terminal
             .read(cx)
             .pid_getter()
-            .context("Missing Claude process")?
+            .context("Missing terminal process")?
             .fallback_pid();
         let authority = Authority {
             identity: Identity::Terminal,
             ..Authority::new(self.session)
         };
-        let label = format!("Claude · {}\n{}", self.label(), root.display());
+        let label = format!(
+            "{} · {}\n{}",
+            self.provider.brand(),
+            self.label(),
+            root.display()
+        );
+        let prompt = if self.provider == NativeProvider::OpenCode {
+            ui::t("Share the indexed file count with OpenCode Terminal?")
+        } else {
+            ui::t("Share the indexed file count with Claude Terminal?")
+        };
+        let scope = self.open_code_session.clone();
+        let standalone = scope.is_some();
         let executable = self.executable.clone();
         Ok(window.spawn(cx, async move |cx| {
             let serving = async {
                 let stream = self.connect(parent).await?;
                 let peer = peer_pid(&stream)?;
-                serve(stream, async || {
+                serve_scoped(stream, scope.as_deref(), async || {
                     let expected = executable.clone();
-                    smol::unblock(move || verify_peer(peer, parent, &expected)).await?;
+                    smol::unblock(move || verify_peer(peer, parent, &expected, standalone)).await?;
                     let permit = authority.issue().context("Pairing revoked")?;
                     let approval = cx.update(|window, cx| {
                         trust.check(cx)?;
                         anyhow::Ok(window.prompt(
                             PromptLevel::Warning,
-                            ui::t("Share the indexed file count with Claude Terminal?"),
+                            prompt,
                             Some(&label),
                             &[
                                 PromptButton::cancel(ui::t("Deny")),
@@ -107,7 +165,7 @@ impl ClaudePairing {
                     })??;
                     ensure!(matches!(approval.await, Ok(1)), "Denied");
                     let expected = executable.clone();
-                    smol::unblock(move || verify_peer(peer, parent, &expected)).await?;
+                    smol::unblock(move || verify_peer(peer, parent, &expected, standalone)).await?;
                     cx.update(|_, cx| permit.read(&trust, cx))?
                 })
                 .await
@@ -122,7 +180,7 @@ impl ClaudePairing {
             .await
             .is_err()
             {
-                log::warn!("Claude terminal pairing closed without completing");
+                log::warn!("Terminal pairing closed without completing");
             }
             authority.revoke();
             cx.update(|_, cx| ended(cx)).log_err();
@@ -132,13 +190,14 @@ impl ClaudePairing {
     async fn connect(self, parent: Pid) -> Result<UnixStream> {
         let stream = smol::future::or(async { Ok(self.listener.accept().await?.0) }, async {
             smol::Timer::after(Duration::from_secs(60)).await;
-            anyhow::bail!("Claude pairing expired")
+            anyhow::bail!("Terminal pairing expired")
         })
         .await?;
         // The socket path identifies a listener, not its client. Check the OS
         // peer and its parent before reading even the initialize frame.
         let peer = peer_pid(&stream)?;
-        smol::unblock(move || verify_peer(peer, parent, &self.executable)).await?;
+        let standalone = self.open_code_session.is_some();
+        smol::unblock(move || verify_peer(peer, parent, &self.executable, standalone)).await?;
         self.directory.close()?;
         Ok(stream)
     }
@@ -180,7 +239,7 @@ fn peer_pid(stream: &UnixStream) -> Result<Pid> {
     Ok(Pid::from_u32(value as u32))
 }
 
-fn verify_peer(peer: Pid, parent: Pid, executable: &Path) -> Result<()> {
+fn verify_peer(peer: Pid, parent: Pid, executable: &Path, standalone: bool) -> Result<()> {
     let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[parent, peer]),
@@ -191,15 +250,41 @@ fn verify_peer(peer: Pid, parent: Pid, executable: &Path) -> Result<()> {
     );
     let relay = system.process(peer).context("Relay unavailable")?;
     ensure!(
-        relay.parent() == Some(parent)
-            && relay.exe() == Some(Path::new(RELAY))
+        relay.exe() == Some(Path::new(RELAY))
             && system.process(parent).and_then(|process| process.exe()) == Some(executable),
         "MCP client belongs to another terminal"
     );
+    let owner = relay.parent().context("Missing MCP owner")?;
+    if owner != parent {
+        // Standalone OpenCode runs its private server as a direct child.
+        // Neither a shared daemon nor a different CLI is an eligible parent.
+        ensure!(standalone, "Unexpected MCP process");
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[owner]),
+            true,
+            ProcessRefreshKind::nothing()
+                .with_exe(UpdateKind::Always)
+                .without_tasks(),
+        );
+        let service = system.process(owner).context("Local server exited")?;
+        ensure!(
+            service.parent() == Some(parent) && service.exe() == Some(executable),
+            "MCP client belongs to a different server"
+        );
+    }
     Ok(())
 }
 
-async fn serve(stream: UnixStream, mut read: impl AsyncFnMut() -> Result<usize>) -> Result<()> {
+#[cfg(test)]
+async fn serve(stream: UnixStream, read: impl AsyncFnMut() -> Result<usize>) -> Result<()> {
+    serve_scoped(stream, None, read).await
+}
+
+async fn serve_scoped(
+    stream: UnixStream,
+    session: Option<&str>,
+    mut read: impl AsyncFnMut() -> Result<usize>,
+) -> Result<()> {
     let (reader, mut writer) = stream.split();
     let mut reader = BufReader::new(reader);
     let mut initialized = false;
@@ -246,22 +331,26 @@ async fn serve(stream: UnixStream, mut read: impl AsyncFnMut() -> Result<usize>)
             }
             "tools/call" if initialized => {
                 let request = json!({"tool":params["name"],"arguments":params["arguments"],"callId":id.to_string()});
-                let answer =
-                    if validate(&request).is_ok() && seen.len() < 256 && seen.insert(id.clone()) {
-                        // Stop on disconnect, cancellation or pipelining. A late
-                        // answer cannot be reused on the next invocation.
-                        smol::future::or(
-                            async {
-                                let mut probe = [0];
-                                reader.read(&mut probe).await?;
-                                anyhow::bail!("Terminal request withdrawn")
-                            },
-                            async { Ok(read().await.ok()) },
-                        )
-                        .await?
-                    } else {
-                        None
-                    };
+                let answer = if session.is_none_or(|expected| {
+                    params["_meta"]["ai.opencode/sessionID"].as_str() == Some(expected)
+                }) && validate(&request).is_ok()
+                    && seen.len() < 256
+                    && seen.insert(id.clone())
+                {
+                    // Stop on disconnect, cancellation or pipelining. A late
+                    // answer cannot be reused on the next invocation.
+                    smol::future::or(
+                        async {
+                            let mut probe = [0];
+                            reader.read(&mut probe).await?;
+                            anyhow::bail!("Terminal request withdrawn")
+                        },
+                        async { Ok(read().await.ok()) },
+                    )
+                    .await?
+                } else {
+                    None
+                };
                 if let Some(files) = answer {
                     let value = json!({"version":1,"indexedFiles":files});
                     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value})
@@ -362,18 +451,39 @@ mod tests {
     #[test]
     #[ignore = "uses the installed Claude CLI with a sandboxed local Messages service"]
     fn real_claude_terminal_binds_only_its_own_mcp_process() -> Result<()> {
+        exercise_paired_cli(NativeProvider::Claude)
+    }
+
+    #[cfg(all(feature = "e2e", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires the installed OpenCode 2 CLI and a loopback test server"]
+    fn real_open_code_terminal_uses_its_own_session() -> Result<()> {
+        exercise_paired_cli(NativeProvider::OpenCode)
+    }
+
+    #[cfg(all(feature = "e2e", target_os = "macos"))]
+    fn exercise_paired_cli(provider: NativeProvider) -> Result<()> {
         use std::process::Stdio;
+        let open_code = provider == NativeProvider::OpenCode;
         smol::block_on(smol::future::or(
             async {
                 let directory = tempfile::tempdir()?;
                 let root = directory.path().canonicalize()?;
                 let project = root.join("orders");
                 std::fs::create_dir(&project)?;
-                let binary = which::which("claude")?.canonicalize()?;
+                let binary = if open_code {
+                    PathBuf::from(
+                        std::env::var_os("LUMA_TEST_OPENCODE_EXECUTABLE").context("Missing CLI")?,
+                    )
+                } else {
+                    which::which("claude")?
+                }
+                .canonicalize()?;
                 let node = which::which("node")?.canonicalize()?;
                 let mut cli = Command::new(&binary);
                 cli.current_dir(&project);
-                let pairing = ClaudePairing::prepare(&mut cli)?;
+                let pairing = TerminalPairing::for_provider(provider, &mut cli)?;
+                let scope = pairing.open_code_session.clone();
                 let socket = pairing.directory.path().canonicalize()?.join("ide");
                 let policy = format!(
                     r#"(version 1)
@@ -408,37 +518,71 @@ mod tests {
                     command
                 };
                 let messages = root.join("messages.mjs");
-                std::fs::write(&messages, include_str!("../fixtures/claude-messages.mjs"))?;
+                let source = if open_code {
+                    include_str!("../fixtures/opencode-chat.mjs")
+                } else {
+                    include_str!("../fixtures/claude-messages.mjs")
+                };
+                std::fs::write(&messages, source)?;
                 let mut server = local().arg(&node).arg(&messages).arg("port").spawn()?;
                 let mut port = String::new();
                 BufReader::new(server.stdout.take().context("Missing endpoint")?)
                     .read_line(&mut port)
                     .await?;
                 let port = port.trim().parse::<u16>()?;
-                let process = local()
-                    .arg(&binary)
-                    .args(cli.get_args())
-                    .args([
-                        "--strict-mcp-config",
-                        "--output-format",
-                        "json",
-                        "--allowedTools",
-                        "mcp__luma__luma_project_overview_v1",
-                        "-p",
-                        "--",
-                        "use the fixture tool",
-                    ])
-                    .env("CLAUDE_CONFIG_DIR", root.join("config"))
-                    .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-                    .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-                    .env("ANTHROPIC_API_KEY", "synthetic-fixture-value")
-                    .spawn()?;
+                let process = if open_code {
+                    let overlay = cli
+                        .get_envs()
+                        .find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT")
+                        .and_then(|(_, value)| value)
+                        .context("Missing terminal configuration")?;
+                    let mut config: Value = serde_json::from_str(
+                        overlay.to_str().context("Invalid terminal configuration")?,
+                    )?;
+                    config["enabled_providers"] = json!(["fixture"]);
+                    config["model"] = json!("fixture/test");
+                    config["provider"] = json!({"fixture":{"name":"Fixture","npm":"@ai-sdk/openai-compatible",
+                        "options":{"baseURL":format!("http://127.0.0.1:{port}/v1"),"apiKey":"fixture"},
+                        "models":{"test":{"name":"Test"}}}});
+                    local()
+                        .arg(&binary)
+                        .arg("run")
+                        .args(cli.get_args())
+                        .args(["--format", "json", "fixture"])
+                        .env("OPENCODE_CONFIG_CONTENT", config.to_string())
+                        .env("OPENCODE_TEST_HOME", &root)
+                        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+                        .env("OPENCODE_DISABLE_FILEWATCHER", "1")
+                        .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+                        .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+                        .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
+                        .spawn()?
+                } else {
+                    local()
+                        .arg(&binary)
+                        .args(cli.get_args())
+                        .args([
+                            "--strict-mcp-config",
+                            "--output-format",
+                            "json",
+                            "--allowedTools",
+                            "mcp__luma__luma_project_overview_v1",
+                            "-p",
+                            "--",
+                            "use the fixture tool",
+                        ])
+                        .env("CLAUDE_CONFIG_DIR", root.join("config"))
+                        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                        .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
+                        .env("ANTHROPIC_API_KEY", "synthetic-fixture-value")
+                        .spawn()?
+                };
                 let id = Pid::from_u32(process.id());
                 let reads = Cell::new(0);
                 let drive = async {
                     let stream = pairing.connect(id).await?;
                     ensure!(!socket.exists(), "Pairing listener was not retired");
-                    serve(stream, async || {
+                    serve_scoped(stream, scope.as_deref(), async || {
                         reads.set(reads.get() + 1);
                         Ok(3)
                     })
@@ -446,12 +590,26 @@ mod tests {
                 };
                 let (_, output) =
                     futures::try_join!(drive, async { anyhow::Ok(process.output().await?) })?;
-                ensure!(output.status.success(), "Claude CLI failed");
-                let receipt: Value = serde_json::from_slice(&output.stdout)?;
-                ensure!(
-                    receipt["result"] == "count received" && reads.get() == 1,
-                    "MCP read was not confirmed"
-                );
+                ensure!(output.status.success(), "Native CLI failed");
+                if open_code {
+                    let mut confirmed = false;
+                    for line in std::str::from_utf8(&output.stdout)?.lines() {
+                        let frame: Value = serde_json::from_str(line)?;
+                        if frame.to_string().contains("count received") {
+                            confirmed = true;
+                        }
+                    }
+                    ensure!(
+                        confirmed && reads.get() == 1,
+                        "OpenCode did not confirm MCP read"
+                    );
+                } else {
+                    let receipt: Value = serde_json::from_slice(&output.stdout)?;
+                    ensure!(
+                        receipt["result"] == "count received" && reads.get() == 1,
+                        "MCP read was not confirmed"
+                    );
+                }
                 server.kill()?;
                 server.status().await?;
                 Ok(())

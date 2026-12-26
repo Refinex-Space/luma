@@ -114,6 +114,9 @@ fn verify(project: &Entity<Project>, root: &Path, cx: &mut App) -> Result<Entity
 }
 
 #[cfg(feature = "test-support")]
+static OPENCODE_FIXTURE: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
+
+#[cfg(feature = "test-support")]
 static CLAUDE_FIXTURE: std::sync::OnceLock<(PathBuf, Vec<String>)> = std::sync::OnceLock::new();
 
 impl NativeProvider {
@@ -124,6 +127,17 @@ impl NativeProvider {
             "Missing fixture"
         );
         CLAUDE_FIXTURE
+            .set((program, args))
+            .map_err(|_| anyhow!("Fixture already installed"))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn use_opencode_fixture(program: PathBuf, args: Vec<String>) -> Result<()> {
+        ensure!(
+            program.is_absolute() && program.is_file(),
+            "Missing fixture"
+        );
+        OPENCODE_FIXTURE
             .set((program, args))
             .map_err(|_| anyhow!("Fixture already installed"))
     }
@@ -204,11 +218,16 @@ pub(super) async fn open(
         let root = trust.root.clone();
         let cwd = cx.background_spawn(async move { smol::fs::canonicalize(root).await }).await?;
         #[cfg(feature = "test-support")]
-        if provider == NativeProvider::Claude && let Some((program, args)) = CLAUDE_FIXTURE.get() {
+        if let Some((program,args)) = match provider {
+            NativeProvider::Claude => CLAUDE_FIXTURE.get(),
+            NativeProvider::OpenCode => OPENCODE_FIXTURE.get(),
+            NativeProvider::Codex => None,
+        } {
             cx.update(|cx| trust.check(cx))?;
             let executor = cx.background_executor().clone();
             let mut command = Command::new(program);
-            command.env_clear().env("LUMA_CLAUDE_FIXTURE", "1").env("PATH", "/usr/bin:/bin").args(args).current_dir(&cwd);
+            command.env_clear().env("PATH", "/usr/bin:/bin").args(args).current_dir(&cwd);
+            if provider==NativeProvider::Claude { command.env("LUMA_CLAUDE_FIXTURE","1"); }
             let launch = Launch { executor: executor.clone(), command, cwd, executable: None, module: None };
             return cx.background_spawn(async move {
                 Driver::open(provider, launch, session, fork, version, false).await
@@ -253,6 +272,7 @@ pub(super) struct Sdk {
     node: PathBuf,
     directory: PathBuf,
     source: &'static str,
+    open_code: Option<(PathBuf, &'static str)>,
 }
 
 struct SdkPackage {
@@ -272,9 +292,64 @@ const CLAUDE_SDK: SdkPackage = SdkPackage {
 const OPENCODE_CLIENT: SdkPackage = SdkPackage {
     provider: NativeProvider::OpenCode,
     name: "@opencode/client",
-    version: "2.6.4",
+    version: "2.6.7",
     source: include_str!("opencode.mjs"),
 };
+
+const OPEN_CODE_VERSIONS: [&str; 3] = ["2.4.4", "2.6.4", "2.6.7"];
+
+fn open_code_version(output: &[u8]) -> Result<&'static str> {
+    let version = std::str::from_utf8(output)?.trim();
+    let version = version.strip_prefix("opencode v").unwrap_or(version);
+    OPEN_CODE_VERSIONS.into_iter().find(|known|*known==version)
+        .context("Install a supported OpenCode 2 release (2.4.4, 2.6.4 or 2.6.7), or choose Terminal or ACP.")
+}
+
+async fn open_code_client(
+    cwd: &Path,
+    executor: gpui::BackgroundExecutor,
+) -> Result<(PathBuf, &'static str)> {
+    let path = search_path(Some(cwd))?;
+    let executable = resolve("opencode", &path, Some(cwd))?;
+    validate_terminal_program(&executable, cfg!(windows))?;
+    // The probe runs outside the project without loading the session's login,
+    // provider configuration or project plugins.
+    let home = tempfile::tempdir()?;
+    let mut probe = smol::process::Command::new(&executable);
+    probe
+        .arg("--version")
+        .current_dir(home.path())
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+        .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
+        .kill_on_drop(true);
+    for name in ["SystemRoot", "TEMP", "TMP", "TMPDIR", "PATHEXT"] {
+        if let Some(value) = env::var_os(name) {
+            probe.env(name, value);
+        }
+    }
+    let version = smol::future::or(
+        async {
+            let result = probe.output().await.context("Unable to start OpenCode 2")?;
+            ensure!(
+                result.status.success(),
+                "OpenCode version check failed. Update the CLI or choose Terminal."
+            );
+            open_code_version(&result.stdout)
+        },
+        async {
+            executor.timer(Duration::from_secs(8)).await;
+            anyhow::bail!("OpenCode version check timed out")
+        },
+    )
+    .await?;
+    Ok((executable, version))
+}
 
 impl SdkPackage {
     fn directory(&self) -> PathBuf {
@@ -282,6 +357,24 @@ impl SdkPackage {
             .join("native")
             .join(self.provider.id().as_ref())
             .join(self.version)
+    }
+
+    async fn installed_open_code() -> NativeSdkStatus {
+        // A passive settings lookup must not execute a CLI. The actual probe
+        // selects and verifies the matching version on connect.
+        let mut result = NativeSdkStatus::OnDemand;
+        for version in OPEN_CODE_VERSIONS {
+            let package = SdkPackage {
+                version,
+                ..OPENCODE_CLIENT
+            };
+            match package.status(&package.directory()).await {
+                NativeSdkStatus::Installed => return NativeSdkStatus::Installed,
+                NativeSdkStatus::Unavailable => result = NativeSdkStatus::Unavailable,
+                NativeSdkStatus::OnDemand => {}
+            }
+        }
+        result
     }
 
     async fn status(&self, directory: &Path) -> NativeSdkStatus {
@@ -366,7 +459,7 @@ impl NativeRuntimeDependencies {
                 anthropic_key_set: has_anthropic_key(),
                 claude_sdk: CLAUDE_SDK.status(&CLAUDE_SDK.directory()).await,
                 opencode_cli: opencode.is_some(),
-                opencode_client: OPENCODE_CLIENT.status(&OPENCODE_CLIENT.directory()).await,
+                opencode_client: SdkPackage::installed_open_code().await,
                 terminal_programs,
             }
         })
@@ -385,9 +478,21 @@ pub(super) async fn prepare_sdk(
     cx: &mut AsyncApp,
 ) -> Result<Sdk> {
     static INSTALL: Mutex<()> = Mutex::new(());
+    let mut open_code = None;
     let sdk = match provider {
         NativeProvider::Claude => CLAUDE_SDK,
-        NativeProvider::OpenCode => OPENCODE_CLIENT,
+        NativeProvider::OpenCode => {
+            let root = cwd.to_owned();
+            let executor = cx.background_executor().clone();
+            let (executable, version) = cx
+                .background_spawn(async move { open_code_client(&root, executor).await })
+                .await?;
+            open_code = Some((executable, version));
+            SdkPackage {
+                version,
+                ..OPENCODE_CLIENT
+            }
+        }
         NativeProvider::Codex => anyhow::bail!("Codex does not use a Node SDK"),
     };
     let (package, version, source) = (sdk.name, sdk.version, sdk.source);
@@ -470,8 +575,21 @@ pub(super) async fn prepare_sdk(
         cx.background_spawn(async move { verify_claude_package(&installed) })
             .await?;
     }
+    if provider == NativeProvider::OpenCode {
+        for name in ["@opencode/client", "@opencode/protocol", "@opencode/schema"] {
+            let modules = directory.join("node_modules");
+            ensure!(
+                modules.join(name).canonicalize()?.starts_with(&directory)
+                    && node_runtime::read_package_installed_version(modules, name)
+                        .await?
+                        .is_some_and(|actual| actual.to_string() == version),
+                "Missing or incompatible OpenCode client component"
+            );
+        }
+    }
     Ok(Sdk {
         node,
+        open_code,
         directory,
         source,
     })
@@ -664,10 +782,15 @@ pub(super) fn prepare(
 ) -> Result<Launch> {
     ensure!(cwd.is_dir(), "Native project folder is unavailable");
     let path = search_path(Some(&cwd))?;
+    let mut open_code = None;
     let (mut command, module) = if let Some(sdk) = sdk {
+        open_code = sdk.open_code;
         let mut file = tempfile::Builder::new()
             .suffix(".mjs")
             .tempfile_in(&sdk.directory)?;
+        if provider == NativeProvider::OpenCode {
+            writeln!(file, "{}", include_str!("opencode_ide.mjs"))?;
+        }
         writeln!(file, "{}\n{}", sdk.source, include_str!("host.mjs"))?;
         let mut node = Command::new(program(sdk.node, &cwd)?);
         node.current_dir(sdk.directory).arg(file.path());
@@ -724,7 +847,11 @@ pub(super) fn prepare(
                 .env("CLAUDE_CONFIG_DIR", directory)
                 .env("ANTHROPIC_API_KEY", key);
         }
-        NativeProvider::OpenCode => executable = Some(resolve("opencode", &path, Some(&cwd))?),
+        NativeProvider::OpenCode => {
+            let (binary, version) = open_code.context("OpenCode client was not selected")?;
+            executable = Some(program(binary, &cwd)?);
+            command.env("LUMA_OPENCODE_CLIENT_VERSION", version);
+        }
     }
     Ok(Launch {
         executor,
@@ -913,6 +1040,26 @@ mod tests {
             std::fs::create_dir(&alias)?;
             std::os::unix::fs::symlink(&first, alias.join("claude-config"))?;
             assert!(claude_config(&alias, &project, OsStr::new("fixture-b")).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_code_selects_only_matched_client_contracts() -> Result<()> {
+        for version in OPEN_CODE_VERSIONS {
+            assert_eq!(
+                open_code_version(format!("opencode v{version}\n").as_bytes())?,
+                version
+            );
+        }
+        for text in [
+            "1.19.6",
+            "opencode v2.4.4-dev",
+            "opencode v2.6.7\nother",
+            "2.17.9",
+            "",
+        ] {
+            assert!(open_code_version(text.as_bytes()).is_err());
         }
         Ok(())
     }

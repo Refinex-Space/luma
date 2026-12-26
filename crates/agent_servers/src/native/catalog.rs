@@ -1,4 +1,5 @@
 mod claude;
+mod opencode;
 
 use super::{
     Connection, NativeProvider,
@@ -13,6 +14,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use claude::ClaudeInfo;
 pub use claude::{ClaudeAccounting, ClaudeUsage};
 use gpui::{App, Entity, SharedString, Task, WeakEntity};
+use opencode::{Delivery, OpenCodeSelection};
+pub use opencode::{OpenCodeInfo, OpenCodeUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -44,6 +47,8 @@ pub(super) struct Model {
     auto_mode: bool,
     #[serde(default)]
     pub image: Option<bool>,
+    #[serde(flatten)]
+    open_code: Option<Arc<opencode::OpenCodeModel>>,
     #[serde(skip)]
     default: bool,
     #[serde(skip)]
@@ -79,6 +84,7 @@ pub(super) struct SessionInfo {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub(super) claude: Option<Arc<ClaudeInfo>>,
+    pub(super) open_code: Option<Arc<OpenCodeInfo>>,
     #[serde(skip)]
     pub service_tier: Option<Option<String>>,
     pub plan: Option<String>,
@@ -113,7 +119,10 @@ impl Speed {
 #[serde(rename_all = "camelCase")]
 struct Selection {
     model: Option<String>,
+    #[serde(skip)]
     effort: Option<String>,
+    #[serde(flatten)]
+    open_code: Option<OpenCodeSelection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fast: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,6 +134,7 @@ struct Selection {
 #[derive(Clone, Default)]
 pub(super) struct Settings {
     model: Option<String>,
+    open_code: Option<OpenCodeSelection>,
     effort: Option<Option<String>>,
     tier: Option<Option<String>>,
     fast: Option<bool>,
@@ -186,6 +196,8 @@ pub(super) struct Config {
     closed: Cell<bool>,
     quota: RefCell<Option<Rc<QuotaSnapshot>>>,
     accounting: RefCell<Rc<ClaudeAccounting>>,
+    open_code_usage: RefCell<Rc<OpenCodeUsage>>,
+    delivery: Cell<Option<Delivery>>,
     revision: Cell<u64>,
     capabilities: RefCell<watch::Sender<acp::PromptCapabilities>>,
     changes: RefCell<watch::Sender<()>>,
@@ -213,6 +225,11 @@ impl Config {
 
     pub fn new(provider: NativeProvider, mut info: SessionInfo) -> Self {
         let commands = std::mem::take(&mut info.commands);
+        if provider == NativeProvider::OpenCode {
+            info.prepare_open_code();
+        } else {
+            info.open_code = None;
+        }
         info.prepare_catalog(provider);
         if info.model.is_none() && provider == NativeProvider::Codex {
             info.model = info
@@ -224,14 +241,16 @@ impl Config {
         let claude = info.claude.as_deref();
         let claude_mode = claude.and_then(|claude| claude.mode.clone());
         let fast = claude.and_then(|claude| claude.fast);
+        let open_code = info.open_code.as_deref().map(OpenCodeSelection::from);
         let selected = Selection {
             model: info.model.clone(),
+            open_code: open_code.clone(),
             effort: info.effort.clone(),
-            fast: (provider != NativeProvider::Codex).then_some(fast.unwrap_or_default()),
+            fast: (provider == NativeProvider::Claude).then_some(fast.unwrap_or_default()),
             claude_mode: claude_mode.clone(),
             speed: Speed::Inherit,
         };
-        let configuration = Configuration {
+        let mut configuration = Configuration {
             state: if provider == NativeProvider::Codex && info.service_tier.is_none()
                 || provider == NativeProvider::Claude
                     && (info.model.is_none() || claude_mode.is_none())
@@ -242,6 +261,7 @@ impl Config {
             },
             applied: Settings {
                 model: info.model.clone(),
+                open_code,
                 effort: Some(info.effort.clone()),
                 tier: info.service_tier.take(),
                 fast,
@@ -250,6 +270,19 @@ impl Config {
             selected,
             ..Default::default()
         };
+        if provider == NativeProvider::OpenCode {
+            configuration.invalidated_choices =
+                info.reconcile_open_code(&mut configuration.selected);
+            if configuration.invalidated_choices
+                || info.model.is_none()
+                || !info
+                    .open_code
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.confirmed)
+            {
+                configuration.state = ApplyState::Unconfirmed;
+            }
+        }
         let config = Self {
             provider,
             plan: RefCell::new(info.plan.take()),
@@ -260,6 +293,8 @@ impl Config {
             configuration: RefCell::new(configuration),
             quota: RefCell::default(),
             accounting: RefCell::default(),
+            open_code_usage: RefCell::default(),
+            delivery: Cell::default(),
             revision: Cell::default(),
             closed: Cell::default(),
             capabilities: RefCell::new(watch::channel(acp::PromptCapabilities::new()).0),
@@ -323,7 +358,7 @@ impl Config {
     fn image(&self) -> bool {
         self.current()
             .and_then(|model| model.image)
-            .unwrap_or_else(|| self.provider != NativeProvider::Claude && self.supports("image"))
+            .unwrap_or_else(|| self.provider == NativeProvider::Codex && self.supports("image"))
     }
 
     fn refresh(&self) {
@@ -357,9 +392,12 @@ impl Config {
                 ui::t("Reasoning"),
             ),
             (
-                model
-                    .as_ref()
-                    .is_some_and(|model| model.fast || model.tiers.is_some()),
+                model.as_ref().is_some_and(|model| {
+                    model.fast
+                        || model.tiers.is_some()
+                        || self.provider == NativeProvider::OpenCode
+                            && !self.info.borrow().open_code_speeds(model).is_empty()
+                }),
                 ui::t("Response speed"),
             ),
             (self.supports("approval"), ui::t("Approvals")),
@@ -394,11 +432,7 @@ impl Config {
         if let Some(plan) = self.plan.borrow().as_deref() {
             lines.push(format!("ChatGPT · {plan}"));
         }
-        if matches!(
-            self.provider,
-            NativeProvider::Codex | NativeProvider::Claude
-        ) && !self.closed.get()
-        {
+        if !self.closed.get() {
             lines.push(self.configuration_status());
         }
         for (available, heading) in [(true, ui::t("Supported")), (false, ui::t("Unavailable"))] {
@@ -429,16 +463,20 @@ impl Config {
         };
         let mut lines = vec![label.to_owned()];
         let request = match state.state {
-            ApplyState::Requested | ApplyState::Unconfirmed => state.requested.as_ref(),
-            ApplyState::NextTurn if self.provider == NativeProvider::Claude => {
+            ApplyState::Unconfirmed if self.provider == NativeProvider::OpenCode => {
                 Some(&state.selected)
             }
+            ApplyState::Requested | ApplyState::Unconfirmed => state.requested.as_ref(),
+            ApplyState::NextTurn if self.provider != NativeProvider::Codex => Some(&state.selected),
             _ => None,
         };
         if let Some(request) = request {
             let mut requested = vec![request.model.as_deref().unwrap_or_else(|| ui::t("Default"))];
             if let Some(effort) = &request.effort {
                 requested.push(effort);
+            }
+            if let Some(open_code) = &request.open_code {
+                open_code.describe(&mut requested);
             }
             if self.provider == NativeProvider::Claude {
                 if let Some(mode) = &request.claude_mode {
@@ -457,11 +495,18 @@ impl Config {
                 Speed::Reset => requested.push(ui::t("Reset")),
                 Speed::Turn(id) | Speed::Session(id) => requested.push(id),
             }
-            lines.push(requested.join(" · "));
+            if request.open_code.is_some() {
+                lines.push(format!("{} · {}", ui::t("Selected"), requested.join(" · ")));
+            } else {
+                lines.push(requested.join(" · "));
+            }
         }
         let mut effective = Vec::new();
         if let Some(model) = &state.applied.model {
             effective.push(model.as_str());
+        }
+        if let Some(open_code) = &state.applied.open_code {
+            open_code.describe(&mut effective);
         }
         if let Some(Some(effort)) = &state.applied.effort {
             effective.push(effort);
@@ -479,7 +524,14 @@ impl Config {
                 ui::t("Standard")
             });
         }
-        if !effective.is_empty() {
+        if !effective.is_empty()
+            && self
+                .info
+                .borrow()
+                .open_code
+                .as_ref()
+                .is_none_or(|info| info.confirmed)
+        {
             lines.push(format!(
                 "{} · {}",
                 ui::t("Last reported"),
@@ -509,9 +561,10 @@ impl Config {
     }
 
     pub(super) fn requested(&self) {
-        if self.provider == NativeProvider::OpenCode || self.closed.get() {
+        if self.closed.get() {
             return;
         }
+        self.delivery.take();
         let request = self.for_request();
         let mut state = self.configuration.borrow_mut();
         state.requested = Some(request);
@@ -522,6 +575,12 @@ impl Config {
     }
 
     pub(super) fn observe(&self, event: ConfigurationEvent) {
+        if self.provider == NativeProvider::OpenCode {
+            if matches!(event, ConfigurationEvent::Rejected) && !self.closed.get() {
+                self.reject_open_code();
+            }
+            return;
+        }
         if self.provider == NativeProvider::Claude {
             if matches!(event, ConfigurationEvent::Rejected) && !self.closed.get() {
                 self.reject_claude();
@@ -619,6 +678,7 @@ impl Config {
         let model = self.lookup(settings.model.as_deref());
         Selection {
             model: settings.model.clone(),
+            open_code: settings.open_code.clone(),
             effort: settings
                 .effort
                 .clone()
@@ -660,6 +720,9 @@ impl Config {
         self.plan.take();
         self.commands.take();
         self.accounting.take();
+        self.open_code_usage.take();
+        self.delivery.take();
+        self.info.borrow_mut().open_code.take();
         self.info.borrow_mut().claude.take();
         self.configuration.take();
         self.refresh();
@@ -667,6 +730,9 @@ impl Config {
 
     pub(super) fn set(&self, id: &str, value: acp::SessionConfigOptionValue) -> Result<()> {
         ensure!(!self.closed.get(), "Native session is closed");
+        if self.provider == NativeProvider::OpenCode {
+            return self.set_open_code(id, value);
+        }
         let current = self.current();
         let mut state = self.configuration.borrow_mut();
         let mut selected = state.selected.clone();
@@ -860,6 +926,9 @@ impl AgentSessionConfigOptions for Config {
             SessionConfigOption as OptionSpec, SessionConfigOptionCategory as Category,
             SessionConfigSelectOption as Choice,
         };
+        if self.provider == NativeProvider::OpenCode {
+            return self.open_code_options();
+        }
         let state = self.configuration.borrow();
         let selected = &state.selected;
         let mut options = Vec::new();
@@ -889,10 +958,7 @@ impl AgentSessionConfigOptions for Config {
                     choices,
                 )
                 .category(Category::Model)
-                .description(
-                    (self.provider != NativeProvider::OpenCode)
-                        .then(|| self.configuration_status()),
-                ),
+                .description(self.configuration_status()),
             );
         }
         if let Some(model) = self.current() {
@@ -955,6 +1021,8 @@ impl AgentSessionConfigOptions for Config {
 
     fn is_read_only(&self) -> bool {
         self.closed.get()
+            || self.provider == NativeProvider::OpenCode
+                && self.configuration.borrow().requested.is_some()
     }
 
     fn watch(&self, _: &mut App) -> Option<watch::Receiver<()>> {
@@ -991,6 +1059,8 @@ pub(super) struct Input {
     permission_mode: Option<NativePermissionMode>,
     #[serde(flatten)]
     selection: Selection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<Option<String>>,
     #[serde(rename = "serviceTier", skip_serializing_if = "Option::is_none")]
     service_tier: Option<Option<String>>,
     #[serde(rename = "serviceTierForTurn", skip_serializing_if = "Option::is_none")]
@@ -1001,6 +1071,9 @@ impl Input {
     pub fn validate(content: &[acp::ContentBlock], config: &Config) -> Result<()> {
         ensure!(!config.closed.get(), "Native session is closed");
         ensure!(!content.is_empty(), "Empty native prompt");
+        if config.provider == NativeProvider::OpenCode {
+            config.validate_open_code()?;
+        }
         if config.provider == NativeProvider::Codex
             && let Some(acp::ContentBlock::Text(first)) = content.first()
             && first.text.split_whitespace().next() == Some("/compact")
@@ -1069,6 +1142,7 @@ impl Input {
             plain_prompt: matches!(blocks, [acp::ContentBlock::Text(block)]
                 if !block.text.trim().is_empty() && !block.text.trim_start().starts_with('/')),
             prompt_suggestions: None,
+            effort: (config.provider != NativeProvider::OpenCode).then(|| selection.effort.clone()),
             selection,
             service_tier,
             service_tier_for_turn,
@@ -1605,6 +1679,10 @@ pub struct NativeCatalog {
     pub claude: Option<Arc<ClaudeInfo>>,
     pub claude_mode: Option<String>,
     pub accounting: Option<Rc<ClaudeAccounting>>,
+    pub open_code: Option<Arc<OpenCodeInfo>>,
+    pub open_code_model: Option<Arc<opencode::OpenCodeModel>>,
+    pub open_code_usage: Option<Rc<OpenCodeUsage>>,
+    pub delivery: Option<&'static str>,
     pub quota: Option<Rc<QuotaSnapshot>>,
     pub can_refresh: bool,
     pub configuration: String,
@@ -1616,8 +1694,7 @@ impl NativeCatalog {
         let connection = state.connection().clone().downcast::<Connection>()?;
         let sessions = connection.sessions.borrow();
         let session = sessions.get(state.session_id())?;
-        if connection.provider == NativeProvider::OpenCode
-            || connection.closed.get()
+        if connection.closed.get()
             || connection.project != state.project().downgrade()
             || session.thread.entity_id() != thread.entity_id()
             || session.commands.is_closed()
@@ -1644,6 +1721,13 @@ impl NativeCatalog {
                 .clone(),
             accounting: (connection.provider == NativeProvider::Claude)
                 .then(|| session.config.accounting.borrow().clone()),
+            open_code: session.config.open_code_info(),
+            open_code_model: (connection.provider == NativeProvider::OpenCode)
+                .then(|| session.config.current()?.open_code.clone())
+                .flatten(),
+            open_code_usage: (connection.provider == NativeProvider::OpenCode)
+                .then(|| session.config.open_code_usage.borrow().clone()),
+            delivery: session.config.delivery.get().map(Delivery::label),
             quota: session.config.quota.borrow().clone(),
             can_refresh: connection.provider == NativeProvider::Codex
                 && session.config.supports("rate-limits"),
@@ -1851,6 +1935,242 @@ mod tests {
                 None
             })
             .context("No speed picker")
+    }
+
+    fn open_code_fixture() -> Value {
+        json!({
+            "sessionId":"fixture", "version":"2.6.7", "capabilities":["model","agent","usage"],
+            "models":[
+                {"id":"opencode/base","name":"Example","providerID":"opencode","modelID":"api-base",
+                 "variants":["default","opaque-7"],"defaultVariant":"opaque-7","image":true,
+                 "contextWindow":64000,"input":["text","image"],"output":["text"]},
+                {"id":"opencode/quick","name":"Example","providerID":"opencode","modelID":"api-quick",
+                 "speed":{"base":"base","id":"quick","faster":true},"variants":["default"]},
+                {"id":"opencode/eco","name":"Example","providerID":"opencode","modelID":"eco",
+                 "speed":{"base":"base","id":"eco","faster":false}},
+                {"id":"third/base","name":"Example","providerID":"third","modelID":"api-base"},
+                {"id":"third/quick","name":"Example","providerID":"third","modelID":"api-quick",
+                 "speed":{"base":"base","id":"quick","faster":true}}
+            ],
+            "model":"opencode/base","openCode":{
+                "agents":[{"id":"build","name":"Build"},{"id":"plan","name":"Plan"}],
+                "agent":"build","variant":null,"confirmed":true,"limitScope":"workspace","limits":null
+            }
+        })
+    }
+
+    #[test]
+    fn open_code_selection_preserves_native_ids_and_distinguishes_literal_default() -> Result<()> {
+        let config = Config::new(
+            NativeProvider::OpenCode,
+            serde_json::from_value(open_code_fixture())?,
+        );
+        let options = config.config_options();
+        assert!(
+            options
+                .iter()
+                .any(|option| option.config_id.0.as_ref() == "agent")
+        );
+        assert!(
+            !options
+                .iter()
+                .any(|option| option.category
+                    == Some(acp::SessionConfigOptionCategory::ThoughtLevel))
+        );
+        assert_eq!(speeds(&config)?.len(), 3);
+        assert!(select(&config, "speed", "third/quick").is_err());
+        select(&config, "agent", "plan")?;
+        select(&config, "variant", "variant:default")?;
+        select(&config, "speed", "opencode/quick")?;
+        let input = prompt(&config)?;
+        assert_eq!(input["model"], "opencode/quick");
+        assert_eq!(input["agent"], "plan");
+        assert_eq!(input["variant"], "default");
+        assert!(input.get("fast").is_none());
+        assert!(input.get("effort").is_none());
+        assert!(!config.image());
+        select(&config, "variant", "provider-default")?;
+        assert_eq!(prompt(&config)?.get("variant"), Some(&Value::Null));
+        select(&config, "variant", "variant:default")?;
+        select(&config, "speed", "opencode/eco")?;
+        assert!(config.configuration.borrow().invalidated_choices);
+        assert_eq!(prompt(&config)?["variant"], Value::Null);
+        assert!(select(&config, "variant", "variant:opaque-7").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn open_code_receipts_lock_only_one_session_and_require_complete_readback() -> Result<()> {
+        let mut initial = open_code_fixture();
+        initial["openCode"]["confirmed"] = json!(false);
+        let config = Config::new(
+            NativeProvider::OpenCode,
+            serde_json::from_value(initial.clone())?,
+        );
+        let other = Config::new(NativeProvider::OpenCode, serde_json::from_value(initial)?);
+        assert_eq!(config.configuration.borrow().state, ApplyState::Unconfirmed);
+        assert!(
+            !config
+                .configuration_status()
+                .contains(ui::t("Last reported"))
+        );
+        select(&config, "agent", "plan")?;
+        select(&config, "variant", "variant:opaque-7")?;
+        assert_eq!(config.configuration.borrow().state, ApplyState::NextTurn);
+        config.requested();
+        assert_eq!(config.configuration.borrow().state, ApplyState::Requested);
+        assert!(config.is_read_only() && !other.is_read_only());
+        assert!(select(&config, "model", "third/base").is_err());
+        assert_eq!(prompt(&other)?["agent"], "build");
+        config.observe_open_code(json!({"type":"configuration","state":"confirmed",
+            "model":"opencode/base","agent":"plan"}));
+        assert_eq!(config.configuration.borrow().state, ApplyState::Unconfirmed);
+        config.observe_open_code(json!({"type":"configuration","state":"confirmed",
+            "model":"opencode/base","agent":"plan","variant":"opaque-7"}));
+        assert_eq!(config.configuration.borrow().state, ApplyState::Confirmed);
+        assert!(config.is_read_only());
+        config.finish_open_code_turn();
+        assert!(!config.is_read_only());
+        let confirmed = prompt(&config)?;
+        let mut reopened = open_code_fixture();
+        reopened["openCode"]["agent"] = json!("plan");
+        reopened["openCode"]["variant"] = json!("opaque-7");
+        let reopened = Config::new(NativeProvider::OpenCode, serde_json::from_value(reopened)?);
+        assert_eq!(prompt(&reopened)?, confirmed);
+        select(&config, "agent", "build")?;
+        select(&config, "model", "third/base")?;
+        config.requested();
+        config.observe(ConfigurationEvent::Rejected);
+        config.finish_open_code_turn();
+        assert_eq!(config.configuration.borrow().state, ApplyState::Rejected);
+        assert_eq!(prompt(&config)?, confirmed);
+        config.observe_open_code(json!({"type":"configuration","state":"confirmed",
+            "model":"third/base","agent":"build","variant":null}));
+        assert_eq!(prompt(&config)?, confirmed);
+        config.requested();
+        config.observe_open_code(json!({"type":"configuration","state":"rejected",
+            "model":"opencode/base","agent":"build","variant":"opaque-7"}));
+        config.finish_open_code_turn();
+        assert_eq!(prompt(&config)?["agent"], "build");
+        assert_eq!(prompt(&config)?["variant"], "opaque-7");
+        config.requested();
+        config.observe_open_code(json!({"type":"configuration","state":"redirected",
+            "model":"opencode/quick","agent":"plan","variant":null}));
+        config.finish_open_code_turn();
+        assert_eq!(config.configuration.borrow().state, ApplyState::Adjusted);
+        assert_eq!(prompt(&config)?["model"], "opencode/quick");
+        assert!(config.configuration_status().contains("opencode/quick"));
+        Ok(())
+    }
+
+    #[test]
+    fn open_code_catalog_revocation_and_speed_family_do_not_silently_select_another_model()
+    -> Result<()> {
+        let mut fixture = open_code_fixture();
+        fixture["models"][1]["speed"]["base"] = json!("missing");
+        fixture["models"][2]["speed"]["base"] = json!("quick");
+        fixture["models"][0]["fast"] = json!(true);
+        fixture["models"][0]["efforts"] = json!(["fake"]);
+        let config = Config::new(
+            NativeProvider::OpenCode,
+            serde_json::from_value(fixture.clone())?,
+        );
+        assert!(speeds(&config).is_err());
+        assert!(select(&config, "effort", "fake").is_err());
+        assert!(
+            config
+                .set("fast", acp::SessionConfigOptionValue::boolean(true))
+                .is_err()
+        );
+        assert!(select(&config, "speed", "opencode/quick").is_err());
+        select(&config, "variant", "variant:opaque-7")?;
+        fixture["type"] = json!("catalog");
+        fixture["models"][0]["variants"] = json!([]);
+        fixture["openCode"]["agents"] = json!([{"id":"plan","name":"Plan"}]);
+        config.observe_open_code(fixture.clone());
+        assert!(prompt(&config).is_err());
+        select(&config, "agent", "plan")?;
+        assert!(prompt(&config)?["variant"].is_null());
+        fixture["models"] = json!([]);
+        config.observe_open_code(fixture.clone());
+        assert!(!config.image());
+        assert!(prompt(&config).is_err());
+        config.invalidate();
+        config.observe_open_code(fixture);
+        assert!(config.config_options().is_empty());
+        assert!(config.open_code_info().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn open_code_accounting_is_scoped_and_delivery_is_not_execution_success() -> Result<()> {
+        let mut fixture = open_code_fixture();
+        let meter = json!({"percent":33,"limited":false,"resetsAt":1924992000000_i64});
+        let limits = json!({
+            "go":{"rolling":meter,"weekly":meter,"monthly":meter},
+            "budgets":[{"limit":12.5,"spent":3.25,"scope":"each","per":"model",
+                "coverage":"models","shared":false,"resetsAt":1924992000000_i64}]
+        });
+        fixture["openCode"]["limits"] = limits.clone();
+        let config = Config::new(NativeProvider::OpenCode, serde_json::from_value(fixture)?);
+        let snapshot = config.open_code_info().context("OpenCode catalog")?;
+        assert_eq!(
+            snapshot
+                .limits
+                .as_ref()
+                .context("reported limits")?
+                .budgets
+                .len(),
+            1
+        );
+        select(&config, "model", "third/base")?;
+        let preview = config.open_code_info().context("third-party preview")?;
+        assert_eq!(preview.limit_scope.as_deref(), Some("thirdParty"));
+        assert!(preview.limits.is_none());
+        select(&config, "model", "opencode/base")?;
+        config.requested();
+        for (state, expected) in [
+            ("submitted", ui::t("Submitted")),
+            ("queued", ui::t("Queued")),
+            ("reconciling", ui::t("Checking delivery")),
+            ("delivered", ui::t("Delivered")),
+        ] {
+            config.observe_open_code(json!({"type":"delivery","state":state}));
+            assert_eq!(config.delivery.get().map(Delivery::label), Some(expected));
+            assert_eq!(config.configuration.borrow().state, ApplyState::Requested);
+        }
+        let step = json!({"type":"accounting","input":21,"output":9,"reasoning":3,
+            "cacheRead":2,"cacheWrite":7,"costUsd":0.000006});
+        config.observe_open_code(step.clone());
+        config.observe_open_code(step);
+        config
+            .observe_open_code(json!({"type":"accounting","limitScope":"workspace","limits":null}));
+        assert_eq!(config.open_code_usage.borrow().input, Some(21));
+        assert_eq!(config.open_code_usage.borrow().cost_usd, Some(0.000006));
+        assert!(
+            config
+                .open_code_info()
+                .context("empty limits")?
+                .limits
+                .is_none()
+        );
+        config.observe_open_code(
+            json!({"type":"accounting","limitScope":"unauthorized","limits":limits}),
+        );
+        assert!(
+            config
+                .open_code_info()
+                .context("revoked limits")?
+                .limits
+                .is_none()
+        );
+        config.finish_open_code_turn();
+        assert_eq!(config.configuration.borrow().state, ApplyState::Unconfirmed);
+        config.invalidate();
+        config.observe_open_code(json!({"type":"accounting","input":88}));
+        assert!(config.delivery.get().is_none());
+        assert!(config.open_code_usage.borrow().input.is_none());
+        Ok(())
     }
 
     #[test]

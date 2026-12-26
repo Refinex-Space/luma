@@ -91,7 +91,7 @@ function readiness(child, signal) {
   });
 }
 
-export async function serveOpenCode({ executable, cwd }, OpenCode) {
+export async function serveOpenCode({ executable, cwd, clientVersion }, OpenCode) {
   requireOpenCode(isAbsolute(executable) && isAbsolute(cwd));
   const password = randomBytes(32).toString("base64url");
   const lifetime = new AbortController();
@@ -121,9 +121,9 @@ export async function serveOpenCode({ executable, cwd }, OpenCode) {
     const baseUrl = await readiness(child, lifetime.signal);
     const client = OpenCode.make({ baseUrl, fetch: localFetch(baseUrl, password, lifetime.signal) });
     const info = await client.server.info();
-    requireOpenCode(/^2\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(info.version) &&
-      info.urls.every(url => endpoint(url) === baseUrl));
-    return { client, version: info.version, signal: lifetime.signal, close };
+    requireOpenCode(/^2\.\d+\.\d+$/.test(info.version) && (!clientVersion || clientVersion === info.version) &&
+      info.urls.length > 0 && info.urls.every(url => endpoint(url) === baseUrl));
+    return { client, version: info.version, signal: lifetime.signal, close, owned: true };
   } catch {
     await close();
     throw new Error("Cannot start a local OpenCode v2 server");
@@ -134,40 +134,230 @@ function modelId(model) {
   return model && model.providerID + "/" + model.id;
 }
 
-function matchesModel(actual, expected) {
-  return actual?.providerID === expected.providerID && actual.id === expected.id &&
-    (actual.variant ?? "default") === (expected.variant ?? "default");
+function selectedVariant(model, choice) {
+  // 2.4.4 and 2.6.7 can echo "default" for an omitted override. A variant
+  // actually listed under this name remains a distinct user selection.
+  if (model?.variant === "default" && choice && !choice.variants.includes("default")) return null;
+  return model?.variant ?? null;
+}
+
+function matchesModel(actual, turn) {
+  return actual?.providerID === turn.model.providerID && actual.id === turn.model.id &&
+    selectedVariant(actual, turn.choice) === (turn.model.variant ?? null);
 }
 
 async function checkDestination(client, turn, signal) {
   const { sessionID, cwd, projectID } = turn;
-  const [latest, pending] = await Promise.all([
+  const [latest, pending, active] = await Promise.all([
     client.session.get({ sessionID }, { signal }),
     client.session.inbox.list({ sessionID }, { signal }),
+    client.session.active({ signal }),
   ]);
   await verifySession(latest, cwd, sessionID);
-  requireOpenCode(latest.projectID === projectID && !pending.some(item => item.type === "user" || item.type === "move"));
-  return latest.model;
+  requireOpenCode(latest.projectID === projectID && latest.parentID === turn.parentID &&
+    (turn.submitted || !active[sessionID]) &&
+    !pending.some(item => ["user", "move", "compaction"].includes(item.type)));
+  return latest;
+}
+
+function scoped(response, location) {
+  requireOpenCode(!response.location || response.location.directory === location.directory);
+  return response.data;
+}
+
+function validName(value) {
+  return typeof value === "string" && value.trim().length && Buffer.byteLength(value) <= 512 &&
+    !/[\x00-\x1f\x7f]/.test(value);
 }
 
 async function catalog(client, location, signal) {
   // A cold location returns an empty snapshot until provider plugins finish activating.
   const activation = Date.now() + 5000;
-  while (!(await client.plugin.list({ location })).data.length && Date.now() < activation) {
+  let plugins;
+  do {
+    plugins = scoped(await client.plugin.list({ location }, { signal }), location);
+    if (plugins.length || Date.now() >= activation) break;
     await delay(100, null, { signal });
-  }
+  } while (true);
   const deadline = Date.now() + 10000;
   for (;;) {
-    const { data } = await client.model.list({ location });
-    const enabled = data.filter(model => model.enabled && (!model.type || model.type === "chat"));
-    const preferred = (await client.model.default({ location })).data;
+    const data = scoped(await client.model.list({ location }, { signal }), location);
+    const enabled = data.filter(model => model.enabled && (!model.type || model.type === "chat") &&
+      validName(model.id) && validName(model.providerID) && !model.providerID.includes("/"));
+    const preferred = scoped(await client.model.default({ location }, { signal }), location);
     if ((enabled.length && (!preferred || enabled.some(model => modelId(model) === modelId(preferred)))) ||
         Date.now() >= deadline) {
-      requireOpenCode(enabled.length > 0);
-      return { enabled, preferred };
+      requireOpenCode(enabled.length && new Set(enabled.map(modelId)).size === enabled.length);
+      return { enabled, preferred, plugins };
     }
     await delay(100, null, { signal });
   }
+}
+
+function describeModel(item, enabled) {
+  const variants = [...new Set(item.variants.map(variant => variant.id).filter(validName))];
+  const { speed, defaultVariant } = item.experimental ?? {};
+  const input = item.capabilities.input.filter(validName);
+  const output = (item.capabilities.output ?? []).filter(validName);
+  const model = {
+    id: modelId(item), providerID: item.providerID, modelID: item.modelID ?? item.id,
+    name: item.name + " · " + item.providerID,
+    input, output, image: input.includes("image"), efforts: [], variants,
+    contextWindow: item.limit.context > 0 ? item.limit.context : undefined,
+    defaultVariant: variants.includes(defaultVariant) ? defaultVariant : undefined,
+  };
+  if (validName(speed?.id) && typeof speed.faster === "boolean" &&
+      enabled.some(base => base.providerID === item.providerID && base.id === speed.base && !base.experimental?.speed)) {
+    model.speed = { base: speed.base, id: speed.id, faster: speed.faster };
+  }
+  return model;
+}
+
+function slashCommands(commands, skills) {
+  const actions = new Map();
+  const register = (name, action) => {
+    if (!validName(name) || Buffer.byteLength(name) > 128 || !/^[\p{L}\p{N}_:.-]+$/u.test(name) ||
+        ["login", "logout"].includes(name)) return;
+    actions.set(name, actions.has(name) ? null : action);
+  };
+  register("compact", { type: "compact" });
+  for (const { name, description } of commands) register(name, { type: "command", name, description });
+  for (const { name, description, id } of skills) register(name, { type: "skill", description, id });
+  // A command and a skill with the same name can do very different things.
+  for (const { name, description } of commands) {
+    if (actions.get(name) === null) register("command:" + name, { type: "command", name, description });
+  }
+  for (const { name, description, id } of skills) {
+    if (actions.get(name) === null) register("skill:" + name, { type: "skill", description, id });
+  }
+  if (!actions.get("compact")) register("session:compact", { type: "compact" });
+  return actions;
+}
+
+function workspaceLimits(data) {
+  if (!data) return null;
+  const amount = value => Number.isFinite(value) && value >= 0;
+  const meter = ({ percent, limited, resetsAt }) => {
+    requireOpenCode(amount(percent) && percent <= 100 && typeof limited === "boolean" && amount(resetsAt));
+    return { percent, limited, resetsAt };
+  };
+  const budgets = data.budgets.map(({ limit, spent, scope, per, coverage, shared, resetsAt }) => {
+    requireOpenCode(amount(limit) && amount(spent) && amount(resetsAt) && typeof shared === "boolean" &&
+      ["each", "combined"].includes(scope) && ["set", "model"].includes(per) && ["all", "models"].includes(coverage));
+    return { limit, spent, scope, per, coverage, shared, resetsAt };
+  });
+  const { go } = data;
+  return { budgets, ...(go ? { go: {
+    rolling: meter(go.rolling), weekly: meter(go.weekly), monthly: meter(go.monthly),
+  } } : {}) };
+}
+
+async function publicIdentity(client, location, providerID, signal) {
+  if (!client.integration?.get || !providerID) return null;
+  let result;
+  try {
+    result = await client.integration.get({ integrationID: providerID, location }, { signal });
+  } catch (error) {
+    // Custom providers need not register an integration. Never look up
+    // credential values or evaluate the provider's environment variables.
+    if (error?._tag === "IntegrationNotFoundError") return null;
+    throw error;
+  }
+  const info = scoped(result, location);
+  requireOpenCode(info.id === providerID && Array.isArray(info.connections));
+  return {
+    status: info.experimental?.status?.status,
+    connections: info.connections.map(connection => {
+      const status = connection.status?.status;
+      if (connection.type === "env") return { type: "env", name: connection.name, status };
+      requireOpenCode(connection.type === "credential" && validName(connection.id));
+      return { type: "credential", id: connection.id, method: connection.method, status,
+        identity: connection.experimental?.identity };
+    }),
+  };
+}
+
+function accessRefused(error) {
+  return error?._tag === "UnauthorizedError" || error?._tag === "ForbiddenError" ||
+    (error?.reason === "UnexpectedStatus" && [401, 403].includes(error.cause?.status));
+}
+
+function invalidateIdentity(turn) {
+  turn.identityChanged = true;
+  turn.emit({ type: "accounting", limitScope: "unauthorized", limits: null, turnId: turn.id });
+  if (turn.submitted) suspend(turn);
+  throw new Error("OpenCode sign-in changed");
+}
+
+async function verifyIdentity(turn, client, signal) {
+  const { providerID } = turn.model;
+  const actual = await publicIdentity(client, { directory: turn.cwd }, providerID, signal);
+  signal.throwIfAborted();
+  if (!turn.identities.has(providerID)) turn.identities.set(providerID, actual);
+  if (!isDeepStrictEqual(turn.identities.get(providerID), actual)) invalidateIdentity(turn);
+}
+
+async function allowances(server, location, providerID, signal) {
+  const { client, version } = server;
+  if (!["opencode", "opencode-go"].includes(providerID)) return { limits: null, limitScope: "thirdParty" };
+  if (!["2.4.4", "2.6.4", "2.6.7"].includes(version) || !client.usage?.limits) {
+    return { limits: null, limitScope: "unsupported" };
+  }
+  const unknown = { limits: null, limitScope: "unauthorized" };
+  signal = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+  try {
+    const identity = await publicIdentity(client, location, providerID, signal);
+    if (!identity || identity.status || !identity.connections.some(item => item.type === "credential" && !item.status)) {
+      return unknown;
+    }
+    const result = scoped(await client.usage.limits({ location }, { signal }), location);
+    if (!isDeepStrictEqual(identity, await publicIdentity(client, location, providerID, signal)) || signal.aborted) return unknown;
+    return { limits: workspaceLimits(result), limitScope: "workspace" };
+  } catch {
+    return unknown;
+  }
+}
+
+async function inventory(server, location, session, ide, ask, signal) {
+  const { client } = server;
+  const { enabled, preferred, plugins } = await catalog(client, location, signal);
+  const [agents, commands, skills, mcp] = await Promise.all([client.agent, client.command, client.skill, client.mcp]
+    .map(async api => scoped(await api.list({ location }, { signal }), location)));
+  const models = enabled.map(item => describeModel(item, enabled));
+  const model = modelId(session.model ?? preferred) ?? models[0]?.id;
+  const actions = slashCommands(commands, skills);
+  const capabilities = ["approval", "interrupt", "resume", "fork", "subagents", "mcp", "skills",
+    "terminal", "files", "compaction", "usage", "extensions", "steer", "model"];
+  if (ide) capabilities.push("ide-read");
+  if (ask) capabilities.push("questions");
+  if (models.some(item => item.image)) capabilities.push("image");
+  const openCode = {
+    agent: session.agent ?? null, confirmed: !!session.model,
+    skills: [...actions].filter(([, action]) => action?.type === "skill").map(([name]) => name),
+    agents: agents.filter(agent => !agent.hidden && ["primary", "all"].includes(agent.mode) &&
+      validName(agent.id) && validName(agent.name)).map(({ id, name }) => ({ id, name })),
+    variant: selectedVariant(session.model, models.find(item => item.id === model)),
+    plugins: plugins.map(plugin => plugin.id).filter(validName),
+    mcp: mcp.filter(item => validName(item.name) &&
+      ["connected", "pending", "disabled", "failed", "needs_auth"].includes(item.status?.status))
+      .map(({ name, status }) => ({ name, status: status.status })),
+    ...(ide ? { ideToolName: ide.name } : {}),
+  };
+  requireOpenCode(new Set(openCode.agents.map(agent => agent.id)).size === openCode.agents.length);
+  return {
+    actions,
+    limits: new Map(models.map(item => [item.id, item.contextWindow])),
+    info: {
+      models, model, openCode, capabilities, effort: null,
+      commands: [...actions].flatMap(([name, action]) => action ? [{ name, description: action.description ?? "" }] : []),
+    },
+  };
+}
+
+function accounting({ tokens, cost }) {
+  const { input, output, reasoning, cache } = tokens;
+  return { type: "accounting", input, output, reasoning, cacheRead: cache.read, cacheWrite: cache.write,
+    costUsd: Number.isFinite(cost) && cost >= 0 ? cost : undefined };
 }
 
 function usage(tokens, total) {
@@ -192,24 +382,37 @@ function outputPreview(output) {
   return (output.slice(0, 32766) + "\n…\n" + output.slice(-32767)).toWellFormed();
 }
 
-function tool(id, name, status, input, content) {
+function tool(id, name, status, input, content, metadata, cwd) {
   const kind = /^(bash|shell|terminal|exec_command|codemode)$/.test(name) ? "execute"
     : /^(edit|write|apply_patch|multiedit)$/.test(name) ? "edit"
+    : /^(task|agent|subagent)$/.test(name) ? "task"
     : /^(read|view)$/.test(name) ? "read"
     : /^(grep|glob|websearch|search|list)$/.test(name) ? "search" : "other";
-  const path = input?.filePath ?? input?.path;
+  const changes = kind === "edit" && status === "completed" && Array.isArray(metadata?.files)
+    ? metadata.files.filter(file => validName(file?.file)).map(file => ({
+      path: file.file,
+      patch: typeof file.patch === "string" && Buffer.byteLength(file.patch) <= 128 * 1024 ? file.patch : undefined,
+      operation: file.status === "added" ? "add" : file.status === "deleted" ? "delete" : "update",
+    })) : [];
+  const path = changes[0]?.path ?? input?.filePath ?? input?.path;
   const output = name === "question" || name === "env-secret" ? undefined :
     content?.filter(item => item.type === "text").map(item => item.text).join("\n");
   const images = output === undefined ? [] : content.filter(item => item.mime?.startsWith("image/")).map(historyImage);
   return {
     type: "tool", id, title: name, kind, status,
     ...(images.length ? { images } : {}),
+    ...(changes.length ? { changes, patch: changes[0].patch, operation: changes[0].operation } : {}),
+    ...(kind === "execute" ? {
+      command: typeof input?.command === "string" ? input.command : undefined,
+      cwd: typeof input?.cwd === "string" ? input.cwd : cwd,
+      exitCode: Number.isSafeInteger(metadata?.exit) ? metadata.exit : undefined,
+    } : {}),
     output: outputPreview(output),
     path: typeof path === "string" ? path : undefined,
   };
 }
 
-function* replay(message, limits) {
+function* replay(message, limits, sessionID) {
   if (message.type === "user") {
     if (message.files?.length) {
       const content = message.files.map(file => file.mime?.startsWith("image/") || file.uri?.startsWith("data:image/")
@@ -226,7 +429,8 @@ function* replay(message, limits) {
         yield { type: item.type === "text" ? "text" : "thought", text: item.text, id };
       } else if (item.type === "tool") {
         const { status, input, content } = item.state;
-        yield tool(id, item.name, status === "completed" ? "completed" : "failed", input, content);
+        yield tool(sessionID + ":" + id, item.name, status === "completed" ? "completed" :
+          status === "error" ? "failed" : "running", input, content, item.state.metadata);
       }
     }
     if (message.tokens) yield usage(message.tokens, limits.get(modelId(message.model)));
@@ -240,24 +444,30 @@ function* replay(message, limits) {
   }
 }
 
-async function readHistory(client, sessionID, limits) {
-  const history = [];
+async function listPages(read, first) {
+  const items = [];
   const cursors = new Set();
   let cursor;
   do {
-    // The cursor embeds order. V2 rejects a request containing both.
-    const page = await client.message.list({ sessionID, limit: 100, ...(cursor ? { cursor } : { order: "asc" }) });
-    for (const message of page.data) {
-      for (const event of replay(message, limits)) history.push(event);
-    }
+    // The cursor embeds order and filters. V2 rejects requests that repeat them.
+    const page = await read({ limit: 100, ...(cursor ? { cursor } : first) });
+    items.push(...page.data);
     cursor = page.cursor.next;
     requireOpenCode(!cursor || !cursors.has(cursor));
     cursors.add(cursor);
   } while (cursor);
-  return history;
+  return items;
 }
 
-function promptBody(content, model, skills) {
+function readMessages(client, sessionID, signal) {
+  return listPages(page => client.message.list({ sessionID, ...page }, { signal }), { order: "asc" });
+}
+
+function listChildren(client, parentID, signal) {
+  return listPages(page => client.session.list(page, { signal }), { parentID });
+}
+
+function promptBody(content, model, actions) {
   const files = [];
   let text = "";
   for (const item of content) {
@@ -270,8 +480,16 @@ function promptBody(content, model, skills) {
   }
   requireOpenCode(text || files.length);
   const match = /^\/([^\s]+)/.exec(text);
-  const skill = match && skills.find(item => item.name === match[1]);
-  return { text, files, ...(skill ? { skills: [{ id: skill.id }] } : {}) };
+  const action = match && actions.get(match[1]);
+  if (match) requireOpenCode(action !== null && !["login", "logout"].includes(match[1]));
+  if (action?.type === "compact") {
+    requireOpenCode(!files.length && !text.slice(match[0].length).trim());
+    return { method: "compact", body: {} };
+  }
+  if (action?.type === "command") {
+    return { method: "command", body: { name: action.name, text: text.slice(match[0].length).trimStart(), files } };
+  }
+  return { method: "prompt", body: { text, files, ...(action ? { skills: [{ id: action.id }] } : {}) } };
 }
 
 function projectEvent(turn, type, data) {
@@ -290,7 +508,11 @@ function projectEvent(turn, type, data) {
         withdraw(turn, data.sessionID, call);
       }
     }
-    if (data.sessionID === turn.sessionID && data.tokens) return usage(data.tokens, step?.limit);
+    if (data.sessionID === turn.sessionID && data.tokens && !turn.accounted.has(stepId)) {
+      turn.accounted.add(stepId);
+      turn.emit({ ...accounting(data), turnId: turn.id });
+      return usage(data.tokens, step?.limit);
+    }
     return;
   }
   if (data.sessionID !== turn.sessionID && !type.startsWith("session.tool.")) {
@@ -325,7 +547,7 @@ function projectEvent(turn, type, data) {
     if (!call) return;
     if (type === "session.tool.called") {
       call.active = !data.executed;
-      call.input = { path: data.input?.filePath ?? data.input?.path };
+      call.input = { path: data.input?.filePath ?? data.input?.path, command: data.input?.command, cwd: data.input?.cwd };
     }
     const status = type === "session.tool.success" ? "completed" : type === "session.tool.failed" ? "failed"
       : ["session.tool.called", "session.tool.input.started", "session.tool.progress"].includes(type) ? "running" : null;
@@ -333,8 +555,16 @@ function projectEvent(turn, type, data) {
       turn.tools.delete(id);
       withdraw(turn, data.sessionID, call);
     }
-    if (status) return tool(id, call.name, status, call.input, data.content);
+    if (status) {
+      const event = tool(id, call.name, status, call.input, data.content,
+        { exit: data.metadata?.exit, files: data.metadata?.files ?? call.files }, turn.cwd);
+      if (data.sessionID !== turn.sessionID) event.parentId = turn.sessions.get(data.sessionID)?.parentTool;
+      if (status !== "running") turn.finishedTools.add(id);
+      return event;
+    }
   } else if (type === "session.compaction.ended") {
+    if (turn.method === "compact") turn.compacted = true;
+    if (data.tokens) turn.emit({ ...accounting(data), turnId: turn.id });
     return { type: "compaction", text: data.text };
   } else if (type === "session.skill.activated") {
     return { type: "extension", title: "Skill · " + data.name };
@@ -352,12 +582,16 @@ function activeCall(turn, sessionID, source) {
   }
 }
 
-function ticket(turn, pool, sessionID, id, call) {
+function ticket(turn, pool, sessionID, id, call, detail) {
   requireOpenCode(typeof id === "string" && id.length && Buffer.byteLength(id) <= 512 && !/[\x00-\x1f\x7f]/.test(id));
   const key = sessionID + ":" + id;
-  if (pool.has(key)) return;
+  const previous = pool.get(key);
+  if (previous) {
+    if (!previous.signal.aborted && !isDeepStrictEqual(previous.detail, detail)) previous.controller.abort();
+    return;
+  }
   const controller = new AbortController();
-  const entry = { key, sessionID, call, controller, signal: AbortSignal.any([turn.signal, controller.signal]) };
+  const entry = { key, sessionID, call, detail, controller, signal: AbortSignal.any([turn.signal, controller.signal]) };
   pool.set(key, entry);
   return entry;
 }
@@ -373,7 +607,7 @@ function withdraw(turn, owner, call) {
     for (const entry of pool.values()) {
       if (entry.signal.aborted || (owner && entry.sessionID !== owner) || (call && entry.call !== call)) continue;
       entry.controller.abort();
-      if (entry.cancel) {
+      if (entry.cancel && !turn.suspended && !turn.signal.aborted) {
         // A form created directly by a plugin can outlive an interrupted model execution.
         turn.cancellations.push(entry.cancel().catch(error => {
           if (!formSettled(error)) {
@@ -405,7 +639,7 @@ function permissionDetail({ resources, metadata }) {
 async function permission(turn, client, approve, request) {
   const { sessionID, id, action, source } = request;
   const call = activeCall(turn, sessionID, source);
-  const entry = ticket(turn, turn.permissions, sessionID, id, call);
+  const entry = ticket(turn, turn.permissions, sessionID, id, call, request);
   if (!entry) return;
   const { key, signal } = entry;
   const detail = permissionDetail(request);
@@ -414,9 +648,14 @@ async function permission(turn, client, approve, request) {
   const allowed = known && await approve({ id: key, title: action, detail }, signal);
   if (signal.aborted || turn.stopping) return;
   try {
+    const latest = await client.permission.get({ sessionID, requestID: id }, { signal });
+    if (signal.aborted || turn.stopping || turn.suspended || !isDeepStrictEqual(latest, request)) return;
+    if (allowed === true && call && activeCall(turn, sessionID, source) !== call) return;
+    if (allowed === true && call && Array.isArray(request.metadata?.files)) call.files = request.metadata.files;
+    entry.sent = true;
     await client.permission.reply({ sessionID, requestID: id, decision: allowed === true ? "once" : "reject" }, { signal });
   } catch (error) {
-    if (!signal.aborted) throw error;
+    if (!signal.aborted && error?._tag !== "PermissionNotFoundError") throw error;
   }
 }
 
@@ -587,7 +826,7 @@ function formSettled(error) {
 async function interact(turn, client, emit, form) {
   const { sessionID, id } = form;
   const call = activeCall(turn, sessionID, form.metadata?.tool);
-  const entry = ticket(turn, turn.forms, sessionID, id, call);
+  const entry = ticket(turn, turn.forms, sessionID, id, call, form);
   if (!entry) return;
   const { signal } = entry;
   const target = { sessionID, formID: id };
@@ -596,7 +835,10 @@ async function interact(turn, client, emit, form) {
   // Register cancellation before the first await. Aborting a pending HTTP read
   // cannot dismiss a form retained independently by a provider plugin.
   let cancellation;
-  entry.cancel = () => cancellation ??= api.cancel(target);
+  entry.cancel = () => {
+    entry.sent = true;
+    return cancellation ??= api.cancel(target);
+  };
   try {
     const detail = await api.get(target, { signal });
     if (signal.aborted || detail.state.status !== "pending") return;
@@ -614,6 +856,7 @@ async function interact(turn, client, emit, form) {
     const latest = await api.get(target, { signal });
     if (signal.aborted || latest.state.status !== "pending") return;
     requireOpenCode(isDeepStrictEqual(latest, detail));
+    entry.sent = true;
     await api.reply({ ...target, answer }, { signal });
   } catch (error) {
     if (signal.aborted || formSettled(error)) return;
@@ -627,7 +870,7 @@ async function interact(turn, client, emit, form) {
 
 // The HTTP response only confirms admission. Delivery and the response can arrive in either order.
 async function steer(turn, client, body) {
-  requireOpenCode(turn.started && turn.delivered && !turn.stopping && !turn.ending && !turn.signal.aborted && !turn.steer);
+  requireOpenCode(!turn.suspended && turn.started && turn.delivered && !turn.stopping && !turn.ending && !turn.signal.aborted && !turn.steer);
   const id = "msg_luma_" + randomUUID();
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, turn.signal]);
@@ -637,8 +880,11 @@ async function steer(turn, client, body) {
   signal.addEventListener("abort", () => receipt.resolve(false), { once: true });
   async function submit() {
     const actual = await checkDestination(client, turn, signal);
-    requireOpenCode(matchesModel(actual, turn.model) && !signal.aborted);
+    await verifyIdentity(turn, client, signal);
+    requireOpenCode(matchesModel(actual.model, turn) && actual.agent === turn.agent &&
+      !signal.aborted && !turn.suspended && !turn.stopping && !turn.ending);
     pending.sent = true;
+    turn.steered.add(id);
     const payload = { sessionID: turn.sessionID, id, ...body, delivery: "steer" };
     const ack = await client.session.prompt(payload, { signal });
     requireOpenCode(ack.sessionID === turn.sessionID && ack.id === id && ack.delivery === "steer");
@@ -649,7 +895,7 @@ async function steer(turn, client, body) {
     submit().catch(receipt.reject);
     requireOpenCode(await receipt.promise && !signal.aborted && !turn.stopping && !turn.ending);
   } catch {
-    if (pending.sent && !pending.settled && !signal.aborted) turn.abort.abort();
+    if (turn.identityChanged || (pending.sent && !pending.settled && !signal.aborted)) turn.abort.abort();
     throw new Error("OpenCode did not confirm delivery");
   } finally {
     controller.abort();
@@ -661,160 +907,634 @@ async function retractSteer(turn, client) {
   const pending = turn.steer;
   if (!pending) return;
   pending.controller.abort();
-  if (!pending.sent || pending.settled || turn.signal.aborted) return;
+  if (!pending.sent || pending.settled || turn.signal.aborted || turn.suspended) return;
   // If admission is still in flight, the server may have accepted the message without our seeing its reply.
   pending.cancelling ??= client.session.inbox.cancel({ sessionID: turn.sessionID, inboxID: pending.id });
   await pending.cancelling;
 }
 
-function consume(turn, event, client, emit, approve) {
-  const { type, data, durable } = event;
-  if (!data || /^(?:auth|credential|integration|env_secret)\./.test(type)) return;
-  const sessionID = type === "form.created" ? data.form.sessionID : data.sessionID;
-  if (type === "form.created" && sessionID === "global" && turn.started) {
-    emit({ type: "extension", title: "OpenCode · Global form cannot be answered in this session", turnId: turn.id });
-    return;
+function delivery(turn, state) {
+  if (turn.delivery === state) return;
+  turn.delivery = state;
+  turn.emit({ type: "delivery", state, turnId: turn.id });
+}
+
+function configuration(turn, state, actual) {
+  turn.emit({ type: "configuration", state, turnId: turn.id, model: modelId(actual?.model) ?? null,
+    agent: actual?.agent ?? null, variant: selectedVariant(actual?.model, turn.choice) });
+}
+
+function markDelivered(turn) {
+  turn.enqueued = turn.delivered = true;
+  delivery(turn, "delivered");
+  clearTimeout(turn.startTimeout);
+}
+
+function settleSteer(turn, id, delivered) {
+  const pending = turn.steer;
+  if (!pending?.sent || pending.settled || pending.id !== id) return;
+  pending.settled = true;
+  pending.delivered = delivered;
+  if (!delivered || pending.accepted) pending.receipt.resolve(delivered);
+}
+
+function inScope(turn, event) {
+  const directory = event.location?.directory;
+  return (!directory || directory === turn.cwd) &&
+    (!event.data?.location || event.data.location.directory === turn.cwd) &&
+    (!event.data?.projectID || event.data.projectID === turn.projectID);
+}
+
+async function admitChild(turn, child, client) {
+  const { parentID, id } = child;
+  if (!turn.started || !turn.delivered || !validId(id) || turn.sessions.has(id) || turn.older.has(id) ||
+      !turn.sessions.has(parentID) || child.projectID !== turn.projectID || child.location?.directory !== turn.cwd ||
+      (turn.startedAt && child.time?.created < turn.startedAt)) return;
+  const actual = await client.session.get({ sessionID: id }, { signal: turn.signal });
+  if (actual.id !== id || actual.parentID !== parentID || actual.projectID !== turn.projectID ||
+      actual.location?.directory !== turn.cwd || (turn.startedAt && actual.time?.created < turn.startedAt)) return;
+  await verifySession(actual, turn.cwd, id);
+  const tasks = [...turn.tools].filter(([, call]) => call.sessionID === parentID && call.active &&
+    ["task", "agent", "subagent"].includes(call.name));
+  turn.sessions.set(id, { parentID, parentTool: tasks.length === 1 ? tasks[0][0] : undefined });
+}
+
+function retireChild(turn, sessionID) {
+  withdraw(turn, sessionID);
+  turn.sessions.delete(sessionID);
+  turn.older.add(sessionID);
+  for (const [childID, child] of turn.sessions) {
+    if (child.parentID === sessionID) retireChild(turn, childID);
   }
-  const root = sessionID === turn.sessionID;
-  if (!root && type === "session.created" && turn.started && validId(sessionID) && turn.sessions.has(data.parentID) &&
-      data.location?.directory === turn.cwd) turn.sessions.add(sessionID);
-  if (!turn.sessions.has(sessionID)) return;
-  requireOpenCode(type !== "session.moved" && !(type === "session.inbox.enqueued" && data.item?.type === "move"));
-  if (root && type === "session.model.selected") requireOpenCode(matchesModel(data.model, turn.model));
-  if (root && type === "session.inbox.enqueued" && data.inboxID === turn.id) turn.enqueued = true;
-  if (!turn.enqueued) return;
-  if (event.id) {
-    if (turn.recent.has(event.id)) return;
-    turn.recent.add(event.id);
-    if (turn.recent.size > 4096) turn.recent.delete(turn.recent.values().next().value);
-  }
-  if (root && durable) {
-    if (durable.seq <= turn.sequence) return;
-    turn.sequence = durable.seq;
-  }
-  if (root && type === "session.execution.started") turn.started = true;
-  if (root && type === "session.inbox.delivered" && data.inboxID === turn.id) turn.delivered = true;
-  if (root && turn.steer?.sent && !turn.steer.settled && data.inboxID === turn.steer.id &&
-      (type === "session.inbox.delivered" || type === "session.inbox.cancelled")) {
-    turn.steer.settled = true;
-    turn.steer.delivered = type === "session.inbox.delivered";
-    if (!turn.steer.delivered || turn.steer.accepted) turn.steer.receipt.resolve(turn.steer.delivered);
-  }
-  const projected = turn.started ? projectEvent(turn, type, data) : undefined;
-  // Native metadata, provider payloads and tool inputs can contain secrets.
-  const raw = { type, id: event.id, created: event.created, seq: durable?.seq, sessionID, turnId: turn.id };
-  emit({ ...(projected ?? { type: "raw" }), raw, turnId: turn.id });
-  if (root && type === "session.inbox.cancelled" && data.inboxID === turn.id) return "interrupted";
-  if (!turn.started) return;
+}
+
+function respond(turn, client, type, data) {
+  const { sessionID } = data;
   if (type === "permission.asked") {
-    if (!turn.stopping) permission(turn, client, approve, data).catch(() => turn.abort.abort());
+    if (!turn.stopping) permission(turn, client, turn.approve, data).catch(() => turn.abort.abort());
   } else if (type === "permission.replied") {
     settle(turn, turn.permissions, sessionID, data.requestID);
   } else if (type === "form.created") {
-    if (!turn.stopping) interact(turn, client, emit, data.form).catch(() => turn.abort.abort());
+    if (!turn.stopping) interact(turn, client, turn.emit, data.form).catch(() => turn.abort.abort());
   } else if (type === "form.replied" || type === "form.cancelled") {
     settle(turn, turn.forms, sessionID, data.id);
   } else if (type.endsWith(".asked") || type.endsWith(".requested")) {
     throw new Error("Unsupported OpenCode request");
   }
+}
+
+async function consume(turn, event, client, replaying = false) {
+  const { type, data, durable } = event;
+  if (!data) return;
+  // A move carries the destination, which is necessarily outside the old
+  // location filter. Revoke before discarding messages from that location.
+  if (type === "session.moved" && durable?.aggregateID === data.sessionID && turn.sessions.has(data.sessionID) &&
+      durable.seq > (turn.sessions.get(data.sessionID).seq ?? -1)) {
+    throw new Error("OpenCode session moved");
+  }
+  if (!inScope(turn, event)) return;
+  if (/^(credential\.switched|credential\.updated|integration\.updated)$/.test(type) &&
+      (!data.integrationID || data.integrationID === turn.model.providerID) &&
+      (data.integrationID || type === "integration.updated")) {
+    invalidateIdentity(turn);
+  }
+  if (/^(?:auth|credential|integration|env_secret)\./.test(type)) return;
+  const sessionID = type === "form.created" ? data.form.sessionID : data.sessionID;
+  if (type === "form.created" && sessionID === "global" && turn.started) {
+    turn.emit({ type: "extension", title: "OpenCode · Global form cannot be answered in this session", turnId: turn.id });
+    return;
+  }
+  const root = sessionID === turn.sessionID;
+  if (type.startsWith("session.") && !durable && turn.sessions.has(sessionID) &&
+      /^session\.(inbox\.|execution\.|tool\.(called|success|failed|input\.started)|step\.(started|ended|failed)|(?:text|reasoning)\.ended)/.test(type)) {
+    return "gap";
+  }
+  if (durable && (durable.aggregateID !== sessionID || !Number.isSafeInteger(durable.seq) || durable.seq < 0)) return;
+  if (!root && type === "session.created" && durable) await admitChild(turn, { ...data, id: sessionID }, client);
+  if (!root && turn.sessions.has(sessionID) && type === "session.step.started" &&
+      !(await client.session.active({ signal: turn.signal }))[sessionID]) return retireChild(turn, sessionID);
+  const owner = turn.sessions.get(sessionID);
+  if (!owner) return;
+  if (durable) {
+    if (durable.seq <= owner.seq) return;
+    if (owner.seq != null && durable.seq !== owner.seq + 1) return "gap";
+    owner.seq = durable.seq;
+  }
+  if (event.id) {
+    const key = sessionID + ":" + event.id;
+    if (turn.recent.has(key)) return;
+    turn.recent.add(key);
+    if (turn.recent.size > 4096) turn.recent.delete(turn.recent.values().next().value);
+  }
+  requireOpenCode(!["session.moved", "session.deleted", "session.revert.staged"].includes(type) &&
+    !(type === "session.inbox.enqueued" && data.item?.type === "move"));
+  if (root && type === "session.model.selected") requireOpenCode(matchesModel(data.model, turn));
+  if (root && type === "session.agent.selected") requireOpenCode(data.agent === turn.agent);
+  if (root && type === "session.inbox.enqueued") {
+    // command() has no caller-supplied ID. Bind the single new user input after
+    // the idle session's pre-submit watermark, never its HTTP 204 response.
+    if (turn.method === "command" && data.item?.type === "user" && !turn.inboxID && durable) {
+      requireOpenCode(validName(data.inboxID) && data.inboxID.startsWith("msg_"));
+      turn.inboxID = data.inboxID;
+    }
+    if (data.inboxID === turn.inboxID && !turn.enqueued) {
+      turn.enqueued = true;
+      delivery(turn, "queued");
+    } else if (data.item?.type === "user" && data.inboxID !== turn.steer?.id && data.inboxID !== turn.inboxID) {
+      throw new Error("Unexpected concurrent input");
+    }
+  }
+  if (!turn.enqueued) return;
+  if (root && type === "session.execution.started") {
+    turn.started = true;
+    turn.startedAt = event.created;
+  }
+  if (root && type === "session.inbox.delivered" && data.inboxID === turn.inboxID) markDelivered(turn);
+  if (root && (type === "session.inbox.delivered" || type === "session.inbox.cancelled")) {
+    settleSteer(turn, data.inboxID, type === "session.inbox.delivered");
+  }
+  if (root && type === "session.step.started" && data.model) {
+    const changed = !matchesModel(data.model, turn) || (turn.agent != null && turn.agent !== data.agent);
+    if (changed || (!turn.agent && data.agent)) configuration(turn, changed ? "redirected" : "confirmed", data);
+  }
+  const projected = turn.started ? projectEvent(turn, type, data) : undefined;
+  // Never attach provider fields, task payloads, form replies or credentials to diagnostics.
+  const raw = { type, seq: durable?.seq, sessionID, turnId: turn.id };
+  turn.emit({ ...(projected ?? { type: "raw" }), raw, turnId: turn.id });
+  if (root && type === "session.inbox.cancelled" && data.inboxID === turn.inboxID) return "interrupted";
+  if (!turn.started) return;
+  if (!replaying && !turn.suspended) {
+    if (root && durable && (type === "session.step.ended" || type === "session.step.failed")) {
+      turn.ide?.observe(event);
+    }
+    if (root && turn.delivered && !turn.stopping && durable && type.startsWith("session.tool.") && projected &&
+        (type !== "session.tool.called" || data.executed === false)) {
+      if (type === "session.tool.called") turn.observedCalls.add(projected.id);
+      turn.ide?.observe(event);
+    }
+    respond(turn, client, type, data);
+  }
   if (!root) {
     if (["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"].includes(type)) {
-      withdraw(turn, sessionID);
-      turn.sessions.delete(sessionID);
+      retireChild(turn, sessionID);
     }
     return;
   }
-  if (type === "session.execution.succeeded" && turn.delivered) return "completed";
+  if (type === "session.execution.succeeded") {
+    if (!turn.delivered || (turn.method === "compact" && !turn.compacted)) return "gap";
+    return "completed";
+  }
   if (type === "session.execution.interrupted") return "interrupted";
-  if (type === "session.execution.failed") throw new Error("OpenCode execution failed");
+  if (type === "session.execution.failed" || (type === "session.compaction.failed" && turn.method === "compact")) {
+    throw new Error("OpenCode execution failed");
+  }
 }
 
-async function stream(turn, client, input, emit, approve) {
-  const { signal, sessionID, id } = turn;
-  const watchdog = setTimeout(() => turn.abort.abort(), 45000);
-  const ready = setTimeout(() => turn.abort.abort(), 12000);
-  const events = client.event.subscribe({ signal, onActivity: () => watchdog.refresh() });
+async function readLog(turn, client, sessionID, after, signal) {
+  const events = [];
+  const query = { sessionID, follow: false };
+  if (after != null && after >= 0) query.after = after;
+  let previous = after;
+  for await (const event of client.session.log(query, { signal })) {
+    if (event.type === "log.synced") {
+      const seq = event.seq ?? -1;
+      requireOpenCode(event.aggregateID === sessionID && Number.isSafeInteger(seq) && seq >= (previous ?? -1) &&
+        (!events.length || previous === seq));
+      return { seq, events };
+    }
+    requireOpenCode(event.durable?.aggregateID === sessionID && event.data?.sessionID === sessionID &&
+      inScope(turn, event) && Number.isSafeInteger(event.durable.seq) && event.durable.seq >= 0 &&
+      (previous == null || event.durable.seq === previous + 1));
+    previous = event.durable.seq;
+    if (after != null) events.push(event);
+  }
+  throw new Error("Missing log watermark");
+}
+
+function revokeInteractions(turn) {
+  // Losing the subscription or seeing the execution end revokes local
+  // authority. Neither is a user request to cancel a server-side form.
+  for (const pool of [turn.permissions, turn.forms]) {
+    for (const entry of pool.values()) {
+      if (entry.signal.aborted) continue;
+      entry.controller.abort();
+      if (!entry.sent) pool.delete(entry.key);
+    }
+  }
+}
+
+function suspend(turn) {
+  if (turn.suspended || turn.ending) return;
+  turn.suspended = true;
+  turn.ide?.suspend();
+  revokeInteractions(turn);
+  delivery(turn, "reconciling");
+}
+
+function finishInteractions(turn) {
+  if (turn.ending) return;
+  turn.ending = true;
+  if (turn.submitted) turn.ide?.end();
+  revokeInteractions(turn);
+}
+
+async function snapshot(turn, client, sessionID, signal) {
+  const owner = turn.sessions.get(sessionID);
+  const query = { sessionID };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // Both installed versions can return only log.synced even with after.
+    // Bracket the other projections with watermarks so a moving snapshot
+    // cannot advance the cursor past an unseen write.
+    const log = await readLog(turn, client, sessionID, owner.seq, signal);
+    const [session, active, history, inbox, permissions, forms] = await Promise.all([
+      client.session.get(query, { signal }),
+      client.session.active({ signal }),
+      readMessages(client, sessionID, signal),
+      client.session.inbox.list(query, { signal }),
+      client.permission.list(query, { signal }),
+      client.session.form.list(query, { signal }),
+    ]);
+    await verifySession(session, turn.cwd, sessionID);
+    requireOpenCode(session.projectID === turn.projectID && session.parentID === owner.parentID &&
+      inbox.every(item => item.sessionID === sessionID && item.type !== "move"));
+    if (sessionID === turn.sessionID) {
+      requireOpenCode(matchesModel(session.model, turn) && session.agent === turn.agent);
+    }
+    const boundary = await readLog(turn, client, sessionID, log.seq, signal);
+    if (boundary.seq === log.seq) {
+      return { ...log, session, running: !!active[sessionID], history, inbox, permissions, forms };
+    }
+  }
+  throw new Error("Unstable OpenCode snapshot");
+}
+
+function recoverMessage(turn, sessionID, message) {
+  const publish = (type, data) => {
+    const projected = projectEvent(turn, type, { sessionID, assistantMessageID: message.id, ...data });
+    if (projected) turn.emit({ ...projected, turnId: turn.id });
+  };
+  if (message.type === "assistant") {
+    const stepID = sessionID + ":" + message.id;
+    const complete = message.time?.completed != null || !!message.finish || !!message.error;
+    if (!turn.messages.has(stepID)) publish("session.step.started", { model: message.model });
+    const ordinals = { text: 0, reasoning: 0 };
+    for (const item of message.content) {
+      if (item.type === "tool") {
+        const id = stepID + ":" + item.id;
+        if (turn.finishedTools.has(id)) continue;
+        const { status, input, content, metadata } = item.state;
+        if (!turn.tools.has(id)) publish("session.tool.input.started", { id: item.id, name: item.name });
+        if (status !== "streaming" && !turn.tools.get(id)?.active) {
+          publish("session.tool.called", { id: item.id, input, executed: item.executed });
+        }
+        if (status === "completed" || status === "error") {
+          publish(status === "completed" ? "session.tool.success" : "session.tool.failed", {
+            id: item.id, content, metadata,
+          });
+        }
+      } else if (item.type === "text" || item.type === "reasoning") {
+        const ordinal = ordinals[item.type]++;
+        // A text part can finish while a tool is still running. History is
+        // authoritative for that part even before the step has ended.
+        publish("session." + item.type + ".ended", { ordinal, text: item.text });
+      }
+    }
+    if (complete) publish(message.error ? "session.step.failed" : "session.step.ended", message);
+  } else if (sessionID === turn.sessionID && message.type === "compaction" && message.status === "completed" &&
+             !turn.compacted) {
+    publish("session.compaction.ended", { assistantMessageID: undefined, ...message, text: message.summary });
+  }
+}
+
+function reconcileHistory(turn, sessionID, state) {
+  const root = sessionID === turn.sessionID;
+  const { history, running, session, inbox } = state;
+  let start = 0;
+  if (root) {
+    start = history.findIndex(message => message.id === turn.inboxID &&
+      message.type === (turn.method === "compact" ? "compaction" : "user"));
+    if (start < 0) {
+      const pending = inbox.find(item => item.id === turn.inboxID);
+      if (pending && !turn.delivered) {
+        turn.enqueued = true;
+        delivery(turn, "queued");
+        return;
+      }
+      throw new Error("OpenCode delivery not proven");
+    }
+    turn.started = true;
+    markDelivered(turn);
+  }
+  for (const message of history.slice(start)) {
+    if (message.type === "idle") {
+      if (!root) return retireChild(turn, sessionID);
+      requireOpenCode(!running && (!session.outcome || session.outcome === message.outcome));
+      if (message.outcome === "interrupted") return "interrupted";
+      requireOpenCode(message.outcome === "succeeded" && (turn.method !== "compact" || turn.compacted));
+      return "completed";
+    }
+    if (root && message.type === "user") {
+      requireOpenCode(message.id === turn.inboxID || turn.steered.has(message.id));
+      settleSteer(turn, message.id, true);
+    }
+    recoverMessage(turn, sessionID, message);
+  }
+  requireOpenCode(running);
+}
+
+function pendingIdeCalls(turn, state) {
+  if (!turn.ide || !state.running || !turn.delivered || !state.session || state.session.id !== turn.sessionID) return [];
+  const start = state.history.findIndex(item => item.id === turn.inboxID && item.type === "user");
+  if (start < 0) return [];
+  const candidates = [];
+  for (const message of state.history.slice(start + 1)) {
+    if (message.type === "idle") return [];
+    if (message.type !== "assistant" || message.time?.completed || message.finish || message.error) continue;
+    for (const item of message.content) {
+      if (item.type !== "tool" || item.name !== turn.ide.name || item.state.status !== "running") continue;
+      const key = turn.sessionID + ":" + message.id + ":" + item.id;
+      const input = item.state.input;
+      if (turn.observedCalls.has(key) || item.executed === true || !input || typeof input !== "object" ||
+          Array.isArray(input) || Object.keys(input).length || !activeCall(turn, turn.sessionID,
+            { id: item.id, messageID: message.id })) return [];
+      candidates.push({ name: item.name, id: item.id, assistantMessageID: message.id, input: {} });
+    }
+  }
+  if (candidates.length !== 1) return [];
+  const [candidate] = candidates;
+  turn.observedCalls.add(turn.sessionID + ":" + candidate.assistantMessageID + ":" + candidate.id);
+  return candidates;
+}
+
+async function reconcile(turn, client, signal, gap) {
+  await verifyIdentity(turn, client, signal);
+  const pending = [];
+  let rootSnapshot;
+  let result;
+  for (const [sessionID, owner] of turn.sessions) {
+    const state = await snapshot(turn, client, sessionID, signal);
+    if (gap?.aggregateID === sessionID) requireOpenCode(state.seq >= gap.seq);
+    if (sessionID === turn.sessionID) rootSnapshot = state;
+    signal.throwIfAborted();
+    let terminal;
+    for (const event of state.events) {
+      terminal = await consume(turn, event, client, true);
+      if (terminal || !turn.sessions.has(sessionID)) break;
+    }
+    if (!turn.sessions.has(sessionID)) continue;
+    if (terminal === "gap" || !state.events.length) {
+      terminal = reconcileHistory(turn, sessionID, state);
+    }
+    if (terminal) {
+      requireOpenCode(!state.running && (!state.session.outcome ||
+        state.session.outcome === (terminal === "completed" ? "succeeded" : "interrupted")));
+    }
+    owner.seq = state.seq;
+    if (sessionID === turn.sessionID) {
+      result = terminal;
+      const children = await listChildren(client, sessionID, signal);
+      for (const child of children) await admitChild(turn, child, client);
+    }
+    if (!state.running) continue;
+    for (const request of state.permissions) {
+      if (request.sessionID !== sessionID || (request.source && !activeCall(turn, sessionID, request.source))) continue;
+      const detail = await client.permission.get({ sessionID, requestID: request.id }, { signal });
+      if (isDeepStrictEqual(detail, request)) pending.push(["permission.asked", detail]);
+    }
+    for (const form of state.forms) {
+      if (form.sessionID !== sessionID || (form.metadata?.tool && !activeCall(turn, sessionID, form.metadata.tool))) continue;
+      pending.push(["form.created", { form }]);
+    }
+  }
+  await verifyIdentity(turn, client, signal);
+  if (result) return result;
+  requireOpenCode(turn.enqueued);
+  turn.suspended = false;
+  delivery(turn, turn.delivered ? "delivered" : "queued");
+  if (!turn.stopping) {
+    turn.ide?.begin({ id: turn.id, signal: turn.signal, calls: pendingIdeCalls(turn, rootSnapshot) });
+    if (turn.started) for (const [type, data] of pending) respond(turn, client, type, data);
+  }
+}
+
+async function submit(turn, client, input, signal) {
+  const { sessionID, id } = turn;
+  const [baseline, children] = await Promise.all([
+    readLog(turn, client, sessionID, undefined, signal),
+    listChildren(client, sessionID, signal),
+  ]);
+  turn.sessions.get(sessionID).seq = baseline.seq;
+  turn.older = new Set(children.map(child => child.id));
+  const actual = await checkDestination(client, turn, signal);
+  requireOpenCode(matchesModel(actual.model, turn) && actual.agent === turn.agent);
+  await verifyIdentity(turn, client, signal);
+  if (turn.stopping) return "interrupted";
+  turn.ide?.begin({ id, signal: turn.signal });
+  const operation = input.method === "command" ? { sessionID, ...input.body } : { sessionID, id, ...input.body };
+  turn.inboxID = operation.id;
+  turn.submitted = true;
+  turn.onSubmitted?.(id);
+  delivery(turn, "submitted");
   try {
-    for await (const event of events) {
-      if (!turn.submitted) {
-        requireOpenCode(event.type === "server.connected");
+    const ack = await client.session[input.method](operation, { signal });
+    if (input.method !== "command") requireOpenCode(ack.sessionID === sessionID && ack.id === id);
+    turn.accepted.resolve(true);
+  } catch (error) {
+    if (accessRefused(error)) throw error;
+    // A transport failure may follow admission. Only the read side can retry.
+    return "gap";
+  }
+}
+
+async function observeStream(turn, client, input) {
+  const connection = new AbortController();
+  const signal = AbortSignal.any([turn.signal, connection.signal]);
+  const watchdog = setTimeout(() => connection.abort(), 45000);
+  const ready = setTimeout(() => connection.abort(), 12000);
+  turn.connection = connection;
+  let events;
+  function leave(outcome) {
+    if (outcome !== "gap") finishInteractions(turn);
+    return outcome;
+  }
+  try {
+    events = client.event.subscribe({ signal, onActivity: () => watchdog.refresh() })[Symbol.asyncIterator]();
+    let connected = false;
+    for (;;) {
+      let next;
+      try {
+        next = await events.next();
+      } catch (error) {
+        if (accessRefused(error)) throw error;
+        return "gap";
+      }
+      if (next.done || signal.aborted) return "gap";
+      const event = next.value;
+      if (!connected) {
+        if (event?.type !== "server.connected") return "gap";
+        connected = true;
         clearTimeout(ready);
-        const actual = await checkDestination(client, turn, signal);
-        requireOpenCode(matchesModel(actual, turn.model));
-        if (turn.stopping) return "interrupted";
-        turn.submitted = true;
-        const ack = await client.session.prompt({ sessionID, id, ...input });
-        requireOpenCode(ack.sessionID === sessionID && ack.id === id);
-        turn.accepted.resolve(true);
-        turn.startTimeout = setTimeout(() => turn.abort.abort(), 30000);
+        if (turn.submitted) {
+          const outcome = await reconcile(turn, client, signal);
+          turn.accepted.resolve(true);
+          if (outcome) return leave(outcome);
+        } else {
+          const outcome = await submit(turn, client, input, signal);
+          if (outcome) return leave(outcome);
+        }
+        if (!turn.delivered) turn.startTimeout = setTimeout(() => connection.abort(), 30000);
         continue;
       }
-      requireOpenCode(event.type !== "server.connected");
-      const outcome = consume(turn, event, client, emit, approve);
-      if (turn.started) clearTimeout(turn.startTimeout);
-      if (outcome) return outcome;
+      if (typeof event?.type !== "string" || !event.data ||
+          ["server.connected", "server.overflow", "event.overflow", "stream.overflow"].includes(event.type)) return "gap";
+      const outcome = await consume(turn, event, client);
+      if (outcome === "gap" && event.durable) {
+        // Title accounting advances the durable cursor without a public
+        // event. Keep this subscription buffering while we check the gap.
+        suspend(turn);
+        const recovered = await reconcile(turn, client, signal, event.durable);
+        if (recovered) return leave(recovered);
+      } else if (outcome) return leave(outcome);
     }
-    throw new Error("OpenCode event stream disconnected");
+  } catch (error) {
+    if (accessRefused(error)) invalidateIdentity(turn);
+    if (turn.suspended && !turn.identityChanged && !turn.signal.aborted &&
+        (error?.reason === "Transport" || error?._tag === "ServiceUnavailableError")) return "gap";
+    throw error;
   } finally {
-    turn.ending = true;
-    withdraw(turn);
+    // Iterator cleanup may wait on the transport. Stop approvals and IDE
+    // access synchronously, including on a rejected read or duplicate handshake.
+    if (turn.submitted && !turn.ending) suspend(turn);
+    clearTimeout(turn.startTimeout);
     clearTimeout(ready);
     clearTimeout(watchdog);
-    clearTimeout(turn.startTimeout);
+    try {
+      await events?.return?.();
+    } finally {
+      connection.abort();
+    }
+  }
+}
+
+async function stream(turn, client, input) {
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt) await delay(50 * 2 ** (attempt - 1), null, { signal: turn.signal });
+      const outcome = await observeStream(turn, client, input);
+      turn.signal.throwIfAborted();
+      if (outcome !== "gap") return outcome;
+    }
+    throw new Error("OpenCode reconciliation failed");
+  } catch (error) {
+    if (turn.submitted) {
+      suspend(turn);
+      delivery(turn, "unconfirmed");
+    }
+    throw error;
+  } finally {
+    finishInteractions(turn);
     await Promise.all([retractSteer(turn, client), ...turn.cancellations]);
     requireOpenCode(!turn.withdrawFailed);
   }
 }
 
-function driverForSession(server, options, session, models, model, limits, history, skills) {
-  const { client, signal, version, close } = server;
-  const { emit, approve, ask, cwd, disconnected } = options;
+function driverForSession(server, options, session, initial, history, ide) {
+  const { client, signal, version } = server;
+  const { emit, approve, ask, cwd, disconnected, onSubmitted } = options;
   if (disconnected) signal.addEventListener("abort", disconnected, { once: true });
   const sessionID = session.id;
-  let current;
-  let selected = session.model;
-  const capabilities = ["approval", "interrupt", "resume", "fork", "subagents", "mcp", "skills",
-    "terminal", "files", "compaction", "usage", "extensions", "steer"];
-  if (models.length) capabilities.push("model");
-  if (ask) capabilities.push("questions");
-  if (models.some(item => item.efforts.length)) capabilities.push("reasoning");
-  if (models.some(item => item.image)) capabilities.push("image");
-  return {
-    sessionId: sessionID, version, capabilities, models, model, history, close,
-    effort: models.find(item => item.id === model)?.efforts.includes(selected?.variant) ? selected.variant : null,
-    commands: skills.map(({name, description}) => ({name, description: description ?? ""})),
+  const location = { directory: cwd };
+  let current, closing;
+  let selected = session;
+  async function shutdown() {
+    if (disconnected && server.owned === false) signal.removeEventListener("abort", disconnected);
+    current?.abort.abort();
+    try {
+      await ide?.close();
+    } finally {
+      if (server.owned !== false) await server.close();
+    }
+  }
+  const close = () => closing ??= shutdown();
+  const driver = {
+    sessionId: sessionID, version, history, close, deferStart: true, ...initial.info,
     async prompt(input) {
-      requireOpenCode(!current && !signal.aborted && !input.fast);
-      const choice = models.find(item => item.id === (input.model || modelId(selected) || model));
-      requireOpenCode(choice && (!input.effort || choice.efforts.includes(input.effort)));
-      const body = promptBody(input.content, choice, skills);
+      requireOpenCode(!current && !signal.aborted && !closing);
       const abort = new AbortController();
       const turn = {
-        sessionID, cwd, projectID: session.projectID, id: "msg_luma_" + randomUUID(), choice, limits, abort, ask,
+        sessionID, cwd, projectID: session.projectID, parentID: session.parentID, id: "msg_luma_" + randomUUID(),
+        emit, approve, ask, onSubmitted, ide, abort, identities: initial.identities,
         signal: AbortSignal.any([abort.signal, signal]), accepted: Promise.withResolvers(),
-        sessions: new Set([sessionID]), sequence: -1, permissions: new Map(), forms: new Map(), cancellations: [],
-        messages: new Map(), parts: new Map(), tools: new Map(), recent: new Set(),
+        sessions: new Map([[sessionID, { parentID: session.parentID }]]), permissions: new Map(), forms: new Map(),
+        cancellations: [], messages: new Map(), parts: new Map(), tools: new Map(), recent: new Set(),
+        accounted: new Set(), finishedTools: new Set(), steered: new Set(), observedCalls: new Set(),
       };
       current = turn;
       try {
         const actual = await checkDestination(client, turn, turn.signal);
-        if (turn.stopping) return "interrupted";
-        const separator = choice.id.indexOf("/");
-        const next = {
-          providerID: choice.id.slice(0, separator), id: choice.id.slice(separator + 1),
-          // Luma sends null when the user explicitly resets the variant.
-          variant: input.effort === undefined && modelId(selected) === choice.id
-            ? selected.variant : input.effort ?? undefined,
+        const { info, actions, limits } = await inventory(server, location, actual, ide, ask, turn.signal);
+        const choice = info.models.find(item => item.id === (input.model || modelId(selected.model) || driver.model));
+        const agent = input.agent ?? selected.agent;
+        const variant = input.variant === undefined && modelId(selected.model) === choice?.id
+          ? selectedVariant(selected.model, choice) : input.variant ?? undefined;
+        requireOpenCode(!input.fast && input.effort == null && choice &&
+          (variant == null || choice.variants.includes(variant)) && (!agent || info.openCode.agents.some(item => item.id === agent)));
+        const request = promptBody(input.content, choice, actions);
+        const previous = promptBody(input.content, choice, initial.actions);
+        requireOpenCode(isDeepStrictEqual(request, previous));
+        const model = {
+          id: choice.id.slice(choice.providerID.length + 1), providerID: choice.providerID,
+          ...(variant == null ? {} : { variant }),
         };
-        if (!matchesModel(actual, next)) {
-          await client.session.switchModel({ sessionID, model: next });
+        Object.assign(turn, { choice, actions, limits, agent, model, method: request.method });
+        await verifyIdentity(turn, client, turn.signal);
+        configuration(turn, "requested", turn);
+        if (agent && actual.agent !== agent) {
+          await client.session.switchAgent({ sessionID, agent }, { signal: turn.signal });
         }
-        selected = turn.model = next;
-        if (turn.stopping) return "interrupted";
-        return await stream(turn, client, body, emit, approve);
+        if (!matchesModel(actual.model, turn) || actual.agent !== agent) {
+          await client.session.switchModel({ sessionID, model }, { signal: turn.signal });
+        }
+        selected = await checkDestination(client, turn, turn.signal);
+        if (!matchesModel(selected.model, turn) || selected.agent !== agent) {
+          turn.confirmation = !selected.model || (agent && !selected.agent) ? "unconfirmed" : "redirected";
+          throw new Error("OpenCode configuration changed");
+        }
+        const allowance = await allowances(server, location, model.providerID, turn.signal);
+        turn.signal.throwIfAborted();
+        Object.assign(info.openCode, allowance, { agent: agent ?? null, variant: variant ?? null, confirmed: true });
+        info.model = choice.id;
+        initial.actions = actions;
+        Object.assign(driver, info);
+        emit({ type: "catalog", ...info, turnId: turn.id });
+        configuration(turn, "confirmed", selected);
+        const outcome = await stream(turn, client, request);
+        if (current === turn && !turn.signal.aborted && !turn.stopping && allowance.limitScope === "workspace") {
+          const refreshed = await allowances(server, location, model.providerID, turn.signal);
+          if (current === turn && !turn.signal.aborted) {
+            Object.assign(driver.openCode, refreshed);
+            emit({ type: "accounting", ...refreshed, turnId: turn.id });
+          }
+        }
+        return outcome;
       } catch {
-        if (turn.stopping && !turn.submitted && !signal.aborted) return "interrupted";
-        await close();
+        if (!turn.submitted) {
+          if (turn.identityChanged) {
+            configuration(turn, "unconfirmed");
+            await close();
+            throw new Error("OpenCode sign-in changed before submission");
+          }
+          if (turn.stopping && !signal.aborted) return "interrupted";
+          try {
+            selected = await checkDestination(client, turn, turn.signal);
+            configuration(turn, turn.confirmation ?? "rejected", selected);
+          } catch {
+            configuration(turn, "unconfirmed");
+            await close();
+          }
+        } else {
+          await close();
+        }
         throw new Error("OpenCode turn failed. Reopen the session to inspect its history.");
       } finally {
         turn.accepted.resolve(false);
@@ -826,35 +1546,47 @@ function driverForSession(server, options, session, models, model, limits, histo
     async steer({ content }) {
       const turn = current;
       requireOpenCode(turn);
-      return steer(turn, client, promptBody(content, turn.choice, skills));
+      const input = promptBody(content, turn.choice, turn.actions);
+      requireOpenCode(input.method === "prompt");
+      return steer(turn, client, input.body);
     },
     async interrupt() {
       const turn = current;
-      if (!turn || turn.stopping) return;
+      if (!turn || turn.stopping || turn.ending) return;
       turn.stopping = true;
+      turn.ide?.suspend();
       withdraw(turn);
       if (!turn.submitted) return turn.abort.abort();
-      if (!(await turn.accepted.promise) || current !== turn) return;
+      if (!(await turn.accepted.promise) || current !== turn || turn.ending) return;
       turn.stopTimeout = setTimeout(() => turn.abort.abort(), 10000);
       try {
-        await Promise.all([retractSteer(turn, client), client.session.interrupt({ sessionID, resume: false })]);
+        const cancellations = [retractSteer(turn, client)];
+        if (!turn.delivered && turn.inboxID) {
+          cancellations.push(client.session.inbox.cancel({ sessionID, inboxID: turn.inboxID }));
+        }
+        cancellations.push(client.session.interrupt({ sessionID, resume: false }));
+        await Promise.all(cancellations);
       } catch {
         turn.abort.abort();
         throw new Error("OpenCode interrupt failed");
       }
     },
   };
+  return driver;
 }
 
 export async function openCodeSession(options, server) {
   const { cwd, sessionId, fork } = options;
   const { client, signal } = server;
+  let ide;
   try {
     const location = { directory: cwd };
     requireOpenCode(sessionId == null ? !fork : validId(sessionId));
     let session = sessionId == null ? await client.session.create({ location })
       : await client.session.get({ sessionID: sessionId });
     await verifySession(session, cwd, sessionId);
+    const destination = await client.location.get({ location }, { signal });
+    requireOpenCode(destination.directory === cwd && destination.project.id === session.projectID);
     if (fork) {
       const branch = await client.session.fork({ sessionID: sessionId });
       await verifySession(branch, cwd);
@@ -863,19 +1595,25 @@ export async function openCodeSession(options, server) {
       session = branch;
     }
     requireOpenCode(!(await client.session.active())[session.id]);
-    const { enabled, preferred } = await catalog(client, location, signal);
-    const models = enabled.map(item => ({
-      id: modelId(item), name: item.name + " · " + item.providerID,
-      image: item.capabilities.input.includes("image"), efforts: item.variants.map(variant => variant.id),
-    }));
-    const limits = new Map(enabled.map(item => [modelId(item), item.limit.context]));
-    const model = modelId(session.model ?? preferred) ?? models[0]?.id;
-    const history = sessionId == null ? [] : await readHistory(client, session.id, limits);
-    requireOpenCode(!signal.aborted);
-    const { data: skills } = await client.skill.list({ location });
-    return driverForSession(server, options, session, models, model, limits, history, skills);
+    if (server.owned !== false) ide = await options.connectIde?.({ server, session });
+    const initial = await inventory(server, location, session, ide, options.ask, signal);
+    const providerID = initial.info.models.find(item => item.id === initial.info.model)?.providerID;
+    initial.identities = new Map([[providerID, await publicIdentity(client, location, providerID, signal)]]);
+    Object.assign(initial.info.openCode, await allowances(server, location, providerID, signal));
+    const history = [];
+    if (sessionId != null) {
+      for (const message of await readMessages(client, session.id, signal)) {
+        for (const event of replay(message, initial.limits, session.id)) history.push(event);
+      }
+    }
+    signal.throwIfAborted();
+    return driverForSession(server, options, session, initial, history, ide);
   } catch {
-    await server.close();
+    try {
+      await ide?.close();
+    } finally {
+      if (server.owned !== false) await server.close();
+    }
     throw new Error("Cannot open this OpenCode session in the current project");
   }
 }
@@ -894,7 +1632,7 @@ export async function diagnose(options, server) {
     const { enabled, preferred } = await catalog(server.client, { directory: options.cwd }, server.signal);
     return { version: server.version, models: enabled.length, model: modelId(preferred) };
   } finally {
-    await server.close();
+    if (server.owned !== false) await server.close();
   }
 }
 

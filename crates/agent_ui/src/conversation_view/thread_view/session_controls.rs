@@ -622,6 +622,15 @@ impl ThreadView {
             )
     }
 
+    fn labeled_session_row(id: &'static str, title: &'static str, value: String) -> Stateful<Div> {
+        let label = format!("{title} · {value}");
+        Self::session_row(title, value)
+            .id(id)
+            .role(gpui::Role::Label)
+            .aria_label(label.clone())
+            .tooltip(Tooltip::text(label))
+    }
+
     fn open_project_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.as_native_thread(cx) else {
             return;
@@ -1141,17 +1150,48 @@ impl ThreadView {
                 }));
             }
         }
-        if let Some(claude) = agent_servers::NativeCatalog::for_thread(&self.thread, cx)
-            .and_then(|catalog| catalog.claude)
+        if let Some(catalog) = agent_servers::NativeCatalog::for_thread(&self.thread, cx)
+            && let Some((agents_title, agents, skills, plugins, mcp)) = catalog
+                .claude
+                .as_ref()
+                .map(|info| {
+                    (
+                        ui::t("Subagents"),
+                        info.agents.clone(),
+                        &info.skills,
+                        &info.plugins,
+                        &info.mcp,
+                    )
+                })
+                .or_else(|| {
+                    let info = catalog.open_code.as_ref()?;
+                    let agents = info
+                        .agents
+                        .iter()
+                        .map(|agent| {
+                            if agent.name == agent.id {
+                                agent.name.clone()
+                            } else {
+                                format!("{} · {}", agent.name, agent.id)
+                            }
+                        })
+                        .collect();
+                    Some((
+                        ui::t("Agents"),
+                        agents,
+                        &info.skills,
+                        &info.plugins,
+                        &info.mcp,
+                    ))
+                })
         {
-            let servers = claude
-                .mcp
+            let servers = mcp
                 .iter()
                 .map(|server| {
                     let status = match server.status.as_str() {
                         "connected" => ui::t("Connected"),
                         "failed" => ui::t("Failed"),
-                        "needs-auth" => ui::t("Authentication Required"),
+                        "needs-auth" | "needs_auth" => ui::t("Authentication Required"),
                         "pending" => ui::t("Pending"),
                         "disabled" => ui::t("Disabled"),
                         _ => server.status.as_str(),
@@ -1160,10 +1200,10 @@ impl ThreadView {
                 })
                 .collect::<Vec<_>>();
             for (id, title, names) in [
-                ("claude-agents", ui::t("Subagents"), &claude.agents),
-                ("claude-skills", ui::t("Skills"), &claude.skills),
-                ("claude-plugins", ui::t("Plugins"), &claude.plugins),
-                ("claude-mcp", ui::t("MCP Servers"), &servers),
+                ("native-agents", agents_title, &agents),
+                ("native-skills", ui::t("Skills"), skills),
+                ("native-plugins", ui::t("Plugins"), plugins),
+                ("native-mcp", ui::t("MCP Servers"), &servers),
             ] {
                 let mut results = names
                     .iter()
@@ -1183,7 +1223,7 @@ impl ThreadView {
                         .child(Self::section_heading(title, cx))
                         .children(results.enumerate().map(|(index, name)| {
                             div()
-                                .id(("claude-resource", index))
+                                .id(("native-resource", index))
                                 .px_1p5()
                                 .py_0p5()
                                 .min_w_0()

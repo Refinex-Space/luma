@@ -8,6 +8,7 @@ pub enum NewThreadChoice {
     NativeRuntime(NativeProvider),
     AgentTerminal(NativeProvider),
     PairedClaudeTerminal,
+    PairedOpenCodeTerminal,
     Terminal,
     External(AgentId),
     AddMoreAgents,
@@ -147,15 +148,19 @@ impl NewThreadChoice {
                                 .handler(choose(Self::AgentTerminal(provider))),
                         );
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        if provider == NativeProvider::Claude
+                        if matches!(provider, NativeProvider::Claude | NativeProvider::OpenCode)
                             && terminal_available
-                            && agent_servers::ClaudePairing::available()
+                            && agent_servers::TerminalPairing::available()
                         {
                             menu = menu.item(
                                 ContextMenuEntry::new(ui::t("New terminal with IDE pairing"))
                                     .icon(IconName::Terminal)
                                     .disabled(restriction.is_some())
-                                    .handler(choose(Self::PairedClaudeTerminal)),
+                                    .handler(choose(if provider == NativeProvider::OpenCode {
+                                        Self::PairedOpenCodeTerminal
+                                    } else {
+                                        Self::PairedClaudeTerminal
+                                    })),
                             );
                         }
                         if !terminal_available {
@@ -311,7 +316,7 @@ impl NewThreadChoice {
         match self {
             Self::Native => false,
             Self::AddMoreAgents | Self::Settings => true,
-            Self::PairedClaudeTerminal => {
+            Self::PairedClaudeTerminal | Self::PairedOpenCodeTerminal => {
                 cfg!(any(target_os = "macos", target_os = "linux"))
                     && native_runtime_available(project, cx)
             }
@@ -350,6 +355,9 @@ impl NewThreadChoice {
                     panel.choose_chat(Agent::NativeRuntime(provider), source, window, cx)
                 }
                 Self::External(id) => panel.choose_chat(Agent::Custom { id }, source, window, cx),
+                Self::PairedOpenCodeTerminal => {
+                    panel.start_agent_terminal(NativeProvider::OpenCode, true, source, window, cx)
+                }
                 Self::PairedClaudeTerminal => {
                     panel.start_agent_terminal(NativeProvider::Claude, true, source, window, cx)
                 }

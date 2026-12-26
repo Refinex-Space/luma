@@ -314,7 +314,11 @@ impl NativeRuntimesPage {
                             Some(report) if report.supports_project_overview => {
                                 ui::t("Project overview · Approve each request in Chat")
                             }
-                            _ if provider == NativeProvider::Claude => {
+                            _ if matches!(
+                                provider,
+                                NativeProvider::Claude | NativeProvider::OpenCode
+                            ) =>
+                            {
                                 ui::t("Check support on connection")
                             }
                             None if provider == NativeProvider::Codex => {

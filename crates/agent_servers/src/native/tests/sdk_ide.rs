@@ -6,17 +6,50 @@ use std::{fs, path::PathBuf};
 #[gpui::test]
 #[ignore = "requires the isolated, pinned npm install in LUMA_TEST_CLAUDE_ROOT"]
 async fn real_claude_reads_and_loses_the_project_index(cx: &mut gpui::TestAppContext) {
-    exercise_sdk(cx)
+    exercise_sdk(cx, NativeProvider::Claude)
         .await
         .expect("Claude SDK and native permit");
 }
 
-async fn exercise_sdk(cx: &mut gpui::TestAppContext) -> Result<()> {
-    let installed = PathBuf::from(
-        std::env::var_os("LUMA_TEST_CLAUDE_ROOT").context("Missing SDK test directory")?,
-    )
-    .canonicalize()?;
-    launch::verify_claude_package(&installed)?;
+#[gpui::test]
+#[ignore = "requires an isolated OpenCode client and installed OpenCode 2 executable"]
+async fn real_open_code_reads_and_loses_the_project_index(cx: &mut gpui::TestAppContext) {
+    exercise_sdk(cx, NativeProvider::OpenCode)
+        .await
+        .expect("OpenCode and native permit");
+}
+
+async fn exercise_sdk(cx: &mut gpui::TestAppContext, provider: NativeProvider) -> Result<()> {
+    let open_code = provider == NativeProvider::OpenCode;
+    let var = if open_code {
+        "LUMA_TEST_OPENCODE_ROOT"
+    } else {
+        "LUMA_TEST_CLAUDE_ROOT"
+    };
+    let installed = PathBuf::from(std::env::var_os(var).context("Missing test installation")?)
+        .canonicalize()?;
+    let executable = if open_code {
+        Some(
+            PathBuf::from(
+                std::env::var_os("LUMA_TEST_OPENCODE_EXECUTABLE")
+                    .context("Missing OpenCode CLI")?,
+            )
+            .canonicalize()?,
+        )
+    } else {
+        launch::verify_claude_package(&installed)?;
+        None
+    };
+    let version = if open_code {
+        serde_json::from_slice::<Value>(&fs::read(
+            installed.join("node_modules/@opencode/client/package.json"),
+        )?)?["version"]
+            .as_str()
+            .context("Missing client version")?
+            .to_owned()
+    } else {
+        "2.1.358".to_owned()
+    };
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let cwd = root.join("orders");
@@ -49,19 +82,37 @@ async fn exercise_sdk(cx: &mut gpui::TestAppContext) -> Result<()> {
             });
         launch::Trust::new(&project, &dirs, cx)
     })?;
-    fs::write(
-        root.join("claude-messages.mjs"),
-        include_str!("../fixtures/claude-messages.mjs"),
-    )?;
-    fs::write(root.join("claude.mjs"), include_str!("../claude.mjs"))?;
-    fs::write(
-        root.join("test.mjs"),
-        concat!(
-            include_str!("../fixtures/claude-ide.mjs"),
-            "\n",
-            include_str!("../host.mjs")
-        ),
-    )?;
+    if open_code {
+        fs::write(
+            root.join("opencode-chat.mjs"),
+            include_str!("../fixtures/opencode-chat.mjs"),
+        )?;
+        fs::write(
+            root.join("test.mjs"),
+            concat!(
+                "import './opencode-chat.mjs';\n",
+                include_str!("../opencode_ide.mjs"),
+                "\n",
+                include_str!("../opencode.mjs"),
+                "\n",
+                include_str!("../host.mjs")
+            ),
+        )?;
+    } else {
+        fs::write(
+            root.join("claude-messages.mjs"),
+            include_str!("../fixtures/claude-messages.mjs"),
+        )?;
+        fs::write(root.join("claude.mjs"), include_str!("../claude.mjs"))?;
+        fs::write(
+            root.join("test.mjs"),
+            concat!(
+                include_str!("../fixtures/claude-ide.mjs"),
+                "\n",
+                include_str!("../host.mjs")
+            ),
+        )?;
+    }
     std::os::unix::fs::symlink(installed.join("node_modules"), root.join("node_modules"))?;
     let node = which::which("node")?.canonicalize()?;
     let literal = |path: &Path| {
@@ -76,10 +127,11 @@ async fn exercise_sdk(cx: &mut gpui::TestAppContext) -> Result<()> {
         (allow network-inbound (local ip "localhost:*"))
         (deny file-read* file-write* (subpath "/Users"))
         (allow file-read-metadata (subpath "/Users"))
-        (allow file-read* (literal {}) (subpath {}) (subpath {}))
+        (allow file-read* (literal {}) (literal {}) (subpath {}) (subpath {}))
         (deny file-write*)
         (allow file-write* (subpath {}) (literal "/dev/null"))"#,
         literal(&node)?,
+        literal(executable.as_deref().unwrap_or(&node))?,
         literal(&installed)?,
         literal(&root)?,
         literal(&root)?
@@ -94,33 +146,40 @@ async fn exercise_sdk(cx: &mut gpui::TestAppContext) -> Result<()> {
         .env("HOME", &home)
         .env("TMPDIR", &root)
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("CLAUDE_CONFIG_DIR", config)
-        .env("ANTHROPIC_API_KEY", "synthetic-fixture-value")
-        .env("LUMA_CLAUDE_FIXTURE", "1");
+        .env("USERPROFILE", &home);
+    if open_code {
+        command
+            .env("LUMA_OPENCODE_CLIENT_VERSION", &version)
+            .env("OPENCODE_TEST_HOME", &home)
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+            .env("OPENCODE_DISABLE_FILEWATCHER", "1")
+            .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+            .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+            .env("OPENCODE_DISABLE_CLAUDE_CODE", "1");
+    } else {
+        command
+            .env("CLAUDE_CONFIG_DIR", config)
+            .env("ANTHROPIC_API_KEY", "synthetic-fixture-value")
+            .env("LUMA_CLAUDE_FIXTURE", "1");
+    }
     let launch = launch::Launch {
         executor: executor(),
         command,
         cwd,
-        executable: None,
+        executable,
         module: None,
     };
     smol::future::or(
         async {
-            let (driver, info) = runtime::Driver::open(
-                NativeProvider::Claude,
-                launch,
-                None,
-                false,
-                "fixture".into(),
-                false,
-            )
-            .await?;
-            assert_eq!(info.version, "2.1.358");
+            let (driver, info) =
+                runtime::Driver::open(provider, launch, None, false, "fixture".into(), false)
+                    .await?;
+            assert_eq!(info.version, version);
             assert!(info.capabilities.iter().any(|cap| cap == "ide-read"));
             let journal = driver.journal.clone();
             let authority = driver.authority.clone();
             let facts = driver.reader().context("Missing shared session")?;
-            let config = Config::new(NativeProvider::Claude, info);
+            let config = Config::new(provider, info);
             let (commands, receiver) = async_channel::bounded(16);
             let (updates, incoming) = async_channel::bounded(32);
             let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
@@ -192,7 +251,10 @@ async fn exercise_sdk(cx: &mut gpui::TestAppContext) -> Result<()> {
                     }
                 );
             }
-            assert_eq!((native_prompts, ide_prompts, reads), (3, 2, 1));
+            if !open_code {
+                assert_eq!(native_prompts, 3);
+            }
+            assert_eq!((ide_prompts, reads), (2, 1));
             facts.with(|snapshot| assert_eq!(snapshot.turns.len(), 3));
             assert!(
                 journal
@@ -205,7 +267,7 @@ async fn exercise_sdk(cx: &mut gpui::TestAppContext) -> Result<()> {
         },
         async {
             executor().timer(Duration::from_secs(45)).await;
-            anyhow::bail!("Claude IDE integration timed out")
+            anyhow::bail!("Native IDE integration timed out")
         },
     )
     .await

@@ -3,7 +3,9 @@ use crate::native::{NativeProvider, domain::SessionInfo};
 use crate::session::ConnectionState;
 
 impl Projection {
-    pub(in crate::native) fn claude(
+    pub(in crate::native) fn sdk(
+        provider: NativeProvider,
+        ide_tool: Option<String>,
         instance: Uuid,
         cwd: &Path,
         info: &SessionInfo,
@@ -14,15 +16,50 @@ impl Projection {
             cwd,
             &info.session_id,
             parent,
-            NativeProvider::Claude.id().as_ref(),
-            "anthropic-api",
+            provider.id().as_ref(),
+            if provider == NativeProvider::OpenCode {
+                "opencode"
+            } else {
+                "anthropic-api"
+            },
         );
+        projection.ide_tool = ide_tool;
         projection.core.update(|snapshot| {
             snapshot.connection = ConnectionState::Ready;
             snapshot.capabilities.clone_from(&info.capabilities);
             snapshot.runtime_version.clone_from(&info.version);
         });
         projection
+    }
+
+    pub(in crate::native) fn open_code_delivery(&mut self, status: &str) {
+        use crate::session::Delivery;
+        if status == "reconciling" {
+            self.ide_calls.clear();
+        }
+        self.core.update(|state| {
+            state.connection = if status == "reconciling" {
+                ConnectionState::Reconnecting
+            } else {
+                ConnectionState::Ready
+            };
+            let Some(submission) = state.turns.last().and_then(|turn| turn.submission) else {
+                return;
+            };
+            if status == "reconciling" {
+                state.pending.clear();
+            }
+            let delivery = match status {
+                "submitted" => Delivery::Pending,
+                "queued" => Delivery::Accepted,
+                "delivered" => Delivery::Delivered,
+                "unconfirmed" => Delivery::Unconfirmed,
+                _ => return,
+            };
+            if state.submissions.get(&submission) != Some(&Delivery::Delivered) {
+                state.submissions.insert(submission, delivery);
+            }
+        });
     }
 
     pub(in crate::native) fn consume_ide_call(&mut self, call: &str, parent: Option<&str>) -> bool {
@@ -33,7 +70,7 @@ impl Projection {
             .is_some_and(|expected| expected.as_deref() == parent)
     }
 
-    pub(in crate::native) fn finish_claude_text(&mut self, completed: bool) {
+    pub(in crate::native) fn finish_sdk_text(&mut self, completed: bool) {
         self.core.edit_turn(|turn| {
             if !completed {
                 return;
@@ -67,7 +104,7 @@ impl Projection {
         });
     }
 
-    pub(in crate::native) fn claude_event(
+    pub(in crate::native) fn sdk_event(
         &mut self,
         mut event: Event,
         frame: &Value,
@@ -144,6 +181,7 @@ impl Projection {
                 status,
                 output,
                 path,
+                additional_paths,
                 media,
                 ..
             } => {
@@ -159,17 +197,31 @@ impl Projection {
                 if done {
                     self.ide_calls.remove(id);
                 } else if !replay
-                    && title == "mcp__luma__luma_project_overview_v1"
+                    && self.ide_tool.as_deref() == Some(title.as_str())
                     && self.ide_calls.len() < 256
                 {
                     self.ide_calls.insert(id.clone(), parent.map(str::to_owned));
                 }
                 let task = kind == "task" || id.starts_with("task:");
                 let category = match kind.as_str() {
+                    _ if self.ide_tool.as_deref() == Some(title.as_str()) => ToolKind::Mcp {
+                        server: title
+                            .strip_suffix("_luma_project_overview_v1")
+                            .filter(|name| name.starts_with("luma"))
+                            .unwrap_or("luma")
+                            .into(),
+                        tool: "luma_project_overview_v1".into(),
+                    },
                     "execute" => ToolKind::Command,
                     "edit" => ToolKind::FileChange,
                     "read" => ToolKind::Read,
                     "search" => ToolKind::Search,
+                    _ if frame["server"].is_string() && frame["tool"].is_string() => {
+                        ToolKind::Mcp {
+                            server: frame["server"].as_str().unwrap_or_default().into(),
+                            tool: frame["tool"].as_str().unwrap_or_default().into(),
+                        }
+                    }
                     _ if task || matches!(title.as_str(), "Task" | "Agent") => ToolKind::Subagent {
                         action: title.clone(),
                         children: Vec::new(),
@@ -189,7 +241,7 @@ impl Projection {
                 {
                     *title = command.to_owned();
                 }
-                let changes: Vec<_> = path
+                let mut changes: Vec<_> = path
                     .as_ref()
                     .filter(|_| category == ToolKind::FileChange)
                     .map(|path| FileChange {
@@ -200,6 +252,31 @@ impl Projection {
                     })
                     .into_iter()
                     .collect();
+                if category == ToolKind::FileChange
+                    && let Some(files) = frame["changes"]
+                        .as_array()
+                        .filter(|files| !files.is_empty())
+                {
+                    changes = files
+                        .iter()
+                        .filter_map(|file| {
+                            Some(FileChange {
+                                path: file["path"].as_str()?.to_owned(),
+                                operation: file["operation"]
+                                    .as_str()
+                                    .unwrap_or("update")
+                                    .to_owned(),
+                                patch: file["patch"].as_str().unwrap_or_default().to_owned(),
+                                destination: file["destination"].as_str().map(str::to_owned),
+                            })
+                        })
+                        .collect();
+                    let mut targets = changes
+                        .iter()
+                        .map(|file| file.destination.as_ref().unwrap_or(&file.path).clone());
+                    *path = targets.next();
+                    *additional_paths = targets.collect();
+                }
                 if !changes.is_empty() && self.core.reader().with(|state| {
                     state.turns.last().and_then(|turn| turn.items.get(id)).is_none_or(|item|
                         !matches!(&item.content,Content::Tool(previous) if previous.changes==changes))
@@ -324,7 +401,9 @@ mod tests {
 
     #[test]
     fn a_late_task_cannot_change_another_turn_or_reopen_authority() -> Result<()> {
-        let mut projection = Projection::claude(
+        let mut projection = Projection::sdk(
+            NativeProvider::Claude,
+            None,
             Uuid::new_v4(),
             Path::new("orders"),
             &SessionInfo::default(),
@@ -333,7 +412,7 @@ mod tests {
         projection.begin("one", Some(1), Origin::Live)?;
         let frame = json!({"type":"tool","parentId":"agent"});
         projection
-            .claude_event(task("running", "")?, &frame, false)
+            .sdk_event(task("running", "")?, &frame, false)
             .context("missing task")?;
         assert!(
             projection
@@ -347,7 +426,7 @@ mod tests {
         );
         projection.begin("two", Some(2), Origin::Live)?;
         let second = projection
-            .claude_event(task("running", "new")?, &frame, false)
+            .sdk_event(task("running", "new")?, &frame, false)
             .context("missing task")?;
         let Event::Tool { id, .. } = second else {
             anyhow::bail!("missing tool")

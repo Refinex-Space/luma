@@ -1,4 +1,4 @@
-mod claude;
+mod sdk;
 use super::{
     codex::string,
     domain::Event,
@@ -34,6 +34,7 @@ pub(super) struct Projection {
     hidden_progress: HashSet<String>,
     background: HashMap<(String, String), String>,
     ide_calls: HashMap<String, Option<String>>,
+    ide_tool: Option<String>,
 }
 
 #[cfg(test)]
@@ -92,6 +93,7 @@ impl Projection {
             hidden_progress: Default::default(),
             background: Default::default(),
             ide_calls: Default::default(),
+            ide_tool: None,
         }
     }
 

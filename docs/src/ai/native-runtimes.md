@@ -70,9 +70,17 @@ On macOS or Linux with a compatible `/usr/bin/nc` and a CLI that supports `--mcp
 
 ## OpenCode {#opencode}
 
-Install OpenCode 2 and configure a working chat model with OpenCode. Check that `opencode --version` reports a 2.x version on Luma's `PATH`. Choose **OpenCode → Chat**. Luma installs the pinned [official client](https://opencode.ai/docs/build/client/) and starts a private loopback server for the thread. The server loads OpenCode configuration and uses native provider credentials. Keys saved for Luma models stay separate.
+Check `opencode --version` and configure a working provider in OpenCode. Choose **OpenCode → Chat**. This build pairs OpenCode 2.4.4, 2.6.4 and 2.6.7 with the same version of the [official client](https://opencode.ai/docs/build/client/). Each chat runs a private server in the selected project. If the version is unavailable, install a supported CLI, use a compatible ACP agent or start a [terminal thread](./terminal-threads.md).
 
-If the catalog is empty, enable a model in OpenCode and reopen the thread. For older installations, keep using a compatible ACP agent or a [terminal thread](./terminal-threads.md).
+Use the model menu to choose an Agent and an enabled model from a provider. **Variant** lists the provider’s names. **Model default** clears the override. A separately listed variant named `default` is an explicit choice. **Response speed** appears when OpenCode links different speeds to the same base model from that provider. Changing speed can change the model and its cost. Wait for the turn to end before changing the selection. If OpenCode cannot confirm it, check the draft and the last reported values before sending again.
+
+**Session details → Usage** shows reported step tokens, cache counts, cost and the context limit when available. The Go windows and Console budgets describe the OpenCode workspace. Third-party subscription limits are outside this view. Missing data appears as unavailable.
+
+A queued message is still waiting for delivery. If the connection drops, Luma checks the inbox, history, running session and pending requests before continuing. Review the current request if an approval reappears. When delivery remains uncertain, inspect the original session before retrying a command or edit.
+
+The IDE project overview shares the indexed file count after your approval. Revoke access under **Tools** to block new calls and withdraw pending ones. The MCP connection can stay listed after revocation.
+
+Choose **New terminal session** to use the CLI separately. On compatible macOS or Linux systems, **New terminal with IDE pairing** starts a private OpenCode instance with a fresh session ID. Match the short pairing label before approving a read. Choose **Revoke pairing** to close the tool connection. If the environment already supplies `OPENCODE_CONFIG_CONTENT`, use an unpaired terminal to keep that configuration.
 
 ## Images in history
 
@@ -90,7 +98,7 @@ Luma restores supported inline images from the native history. The runtime might
 
 Type `/` to see the commands the connected runtime reported. Codex and OpenCode supply their skill catalogs. Claude supplies the SDK's supported commands. If a name appears twice, choose the source you intend to run. The provider loads and executes the skill. Reopen the thread after changing the provider's skill configuration.
 
-In Codex, send `/compact` on its own after the current turn finishes. Wait for the compaction entry before continuing. Claude can expose its own `/compact` command. OpenCode handles compaction through its native settings.
+In Codex, send `/compact` on its own after the current turn finishes. Wait for the compaction entry before continuing. Claude can expose its own `/compact` command. In OpenCode, choose the session compaction action from the slash menu. If a command and a skill share a name, choose the entry with the explicit `command:` or `skill:` prefix.
 
 ## Steer a running agent {#steering}
 
@@ -100,7 +108,7 @@ Queue a message during a response and choose **Steer now**. You can still answer
 | ----------- | ------------------------------------------------------------------------------------------------- |
 | Codex       | App Server confirms the targeted turn.                                                            |
 | Claude Code | Claude reports that it started or consumed the matching message. A running tool may finish first. |
-| OpenCode    | The HTTP request succeeds and OpenCode reports delivery of the matching inbox item.               |
+| OpenCode    | OpenCode accepts the request and confirms delivery of that inbox item.                            |
 
 If you see **Delivery unconfirmed**, check the thread before sending again. **Stop** interrupts the current work. If Claude still has an unread message, Luma closes that query to prevent the SDK from starting the queued message after the interruption. Reconnect to the original thread to continue.
 

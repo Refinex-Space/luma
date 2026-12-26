@@ -162,8 +162,20 @@ impl RenderOnce for ChoiceCard {
         let (role, indicator) = match self.kind {
             ChoiceCardKind::Radio => (
                 Role::RadioButton,
-                Self::render_radio_indicator(self.is_selected, border_color, editor_background)
-                    .into_any_element(),
+                Self::render_radio_indicator(
+                    self.is_selected,
+                    if self.invalid || self.on_click.is_none() {
+                        border_color
+                    } else {
+                        crate::utils::ensure_minimum_contrast(
+                            colors.icon_muted,
+                            editor_background,
+                            45.,
+                        )
+                    },
+                    editor_background,
+                )
+                .into_any_element(),
             ),
             ChoiceCardKind::Checkbox => {
                 let checkbox_state = if self.is_selected {

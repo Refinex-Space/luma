@@ -727,15 +727,21 @@ fn extension_data_is_bounded_and_authentication_fields_are_removed() {
     for index in 0..555 {
         log.record(
             Some("turn"),
-            &json!({"nested":[{"request":index,"refreshToken":"removed","api_key":"removed"}]}),
+            &json!({"method":"event","params":{"type":"tool","text":"private prompt","path":"private path","output":"private output","nested":[{"request":index,"refreshToken":"removed","api_key":"removed"}]}}),
         );
     }
     let events = log.snapshot();
     assert_eq!(events.len(), 512);
+    let last = events.last().expect("latest");
+    assert_eq!(last.sequence, 555);
     assert_eq!(
-        events.last().expect("latest").payload["nested"][0],
-        json!({"request":554})
+        last.payload.as_ref(),
+        &json!({"method":"event","type":"tool"})
     );
+    let mut nested =
+        json!({"nested":[{"request":554,"refreshToken":"removed","api_key":"removed"}]});
+    domain::redact(&mut nested);
+    assert_eq!(nested["nested"][0], json!({"request":554}));
 }
 
 #[test]
@@ -2168,4 +2174,4 @@ fn claude_journal_never_retains_tool_payloads_or_prompts() {
 }
 
 #[cfg(all(target_os = "macos", feature = "e2e"))]
-mod claude_ide;
+mod sdk_ide;

@@ -50,6 +50,7 @@ enum Identity {
     Terminal,
     Codex(u64),
     Claude([u8; 32]),
+    OpenCode,
     #[cfg(any(test, feature = "test-support"))]
     Fixture,
     Unavailable,
@@ -81,6 +82,19 @@ impl Authority {
             last_read: Arc::default(),
         }
     }
+    // The bridge has a private process, not a shared CLI login. Its epoch
+    // is retired on identity change, trust loss or a broken connection.
+    pub fn open_code(instance: Uuid) -> Self {
+        Self {
+            identity: Identity::OpenCode,
+            ..Self::new(instance)
+        }
+    }
+
+    pub fn invalidate_pending(&self) {
+        self.epoch.fetch_add(2, Ordering::AcqRel);
+    }
+
     pub fn claude(instance: Uuid, key: Option<[u8; 32]>) -> Self {
         let identity = match key {
             Some(key) => Identity::Claude(key),
@@ -104,6 +118,7 @@ impl Authority {
         match self.identity {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Identity::Terminal => true,
+            Identity::OpenCode => true,
             Identity::Codex(epoch) => {
                 epoch.is_multiple_of(2) && epoch == super::auth::identity_epoch()
             }

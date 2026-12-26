@@ -1,5 +1,7 @@
 use super::*;
-use agent_servers::{ClaudeAccounting, ClaudeUsage, NativeCatalog, QuotaSnapshot};
+use agent_servers::{
+    ClaudeAccounting, ClaudeUsage, NativeCatalog, OpenCodeInfo, OpenCodeUsage, QuotaSnapshot,
+};
 use ui::utils::format_number_with_commas;
 
 pub(super) fn local_time(seconds: i64) -> String {
@@ -10,6 +12,27 @@ pub(super) fn local_time(seconds: i64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| ui::t("Not reported").to_owned())
+}
+
+enum QuotaDisplay {
+    Selected(bool),
+    UsedWithLabel,
+}
+
+fn reset_time(seconds: i64, now: i64) -> String {
+    let until = seconds.saturating_sub(now);
+    let relative = if until <= 0 {
+        ui::t("Expired · refresh to check").to_owned()
+    } else if until < 3600 {
+        ui::t("in {minutes} min").replace("{minutes}", &((until + 59) / 60).to_string())
+    } else if until < 86400 {
+        // The absolute timestamp is precise. Rounding down switches a
+        // two-hour label to one hour on the very next redraw.
+        ui::t("in {hours} h").replace("{hours}", &((until + 1800) / 3600).to_string())
+    } else {
+        return local_time(seconds);
+    };
+    format!("{} · {relative}", local_time(seconds))
 }
 
 fn tokens(count: u64) -> String {
@@ -304,9 +327,13 @@ impl ThreadView {
     fn quota_window(
         index: usize,
         window: &language_model::QuotaWindow,
-        show_used: bool,
+        display: QuotaDisplay,
         cx: &App,
     ) -> Stateful<Div> {
+        let show_used = matches!(
+            display,
+            QuotaDisplay::Selected(true) | QuotaDisplay::UsedWithLabel
+        );
         let duration = match window.duration_seconds {
             Some(18_000) => ui::t("5 hours").to_owned(),
             Some(604_800) => ui::t("Weekly").to_owned(),
@@ -317,21 +344,14 @@ impl ThreadView {
             None => ui::t("Usage window").to_owned(),
         };
         let name = match &window.name {
+            Some(name) if window.duration_seconds.is_none() => name.clone(),
             Some(name) => format!("{name} · {duration}"),
             None => duration,
         };
         let remaining = (100. - window.used_percent).clamp(0., 100.);
-        let reset = window.resets_at.map(|seconds| {
-            let until = seconds.saturating_sub(chrono::Utc::now().timestamp());
-            let relative = if until <= 0 {
-                ui::t("Expired · refresh to check").to_owned()
-            } else if until < 3600 {
-                ui::t("in {minutes} min").replace("{minutes}", &((until + 59) / 60).to_string())
-            } else {
-                ui::t("in {hours} h").replace("{hours}", &(until / 3600).to_string())
-            };
-            format!("{} · {relative}", local_time(seconds))
-        });
+        let reset = window
+            .resets_at
+            .map(|seconds| reset_time(seconds, chrono::Utc::now().timestamp()));
         let value = if show_used {
             window.used_percent.clamp(0., 100.)
         } else {
@@ -368,13 +388,17 @@ impl ThreadView {
                     .gap_2()
                     .child(Label::new(name).size(LabelSize::Small).truncate())
                     .child(
-                        Label::new(label)
-                            .size(LabelSize::Small)
-                            .color(if remaining <= 10. {
-                                Color::Warning
-                            } else {
-                                Color::Default
-                            }),
+                        Label::new(if matches!(display, QuotaDisplay::UsedWithLabel) {
+                            format!("{mode} {label}")
+                        } else {
+                            label
+                        })
+                        .size(LabelSize::Small)
+                        .color(if remaining <= 10. {
+                            Color::Warning
+                        } else {
+                            Color::Default
+                        }),
                     ),
             )
             .child(
@@ -486,11 +510,9 @@ impl ThreadView {
                     .when_some(bucket.model.as_ref(), |card, model| {
                         card.child(row("quota-model", ui::t("Model"), model.clone()))
                     })
-                    .children(
-                        bucket.windows().enumerate().map(|(index, window)| {
-                            Self::quota_window(index, &window, show_used, cx)
-                        }),
-                    )
+                    .children(bucket.windows().enumerate().map(|(index, window)| {
+                        Self::quota_window(index, &window, QuotaDisplay::Selected(show_used), cx)
+                    }))
                     .when_some(credits, |card, value| {
                         card.child(row("quota-credits", ui::t("Credits"), value))
                     })
@@ -526,7 +548,7 @@ impl ThreadView {
     }
 
     fn claude_counts(usage: &ClaudeUsage) -> Div {
-        let counts = [
+        Self::reported_counts([
             (ui::t("Input"), usage.input.map(tokens)),
             (ui::t("Output"), usage.output.map(tokens)),
             (ui::t("Cached input"), usage.cache_read.map(tokens)),
@@ -535,7 +557,10 @@ impl ThreadView {
                 ui::t("Reported cost"),
                 usage.cost_usd.map(|amount| format!("{amount} USD")),
             ),
-        ];
+        ])
+    }
+
+    fn reported_counts<const N: usize>(counts: [(&'static str, Option<String>); N]) -> Div {
         let fields = counts
             .into_iter()
             .enumerate()
@@ -544,7 +569,7 @@ impl ThreadView {
                 let label = format!("{name} · {value}");
                 Some(
                     h_flex()
-                        .id(("claude-count", index))
+                        .id(("native-count", index))
                         .role(gpui::Role::Label)
                         .aria_label(label.clone())
                         .tooltip(Tooltip::text(label))
@@ -563,17 +588,156 @@ impl ThreadView {
             .children(fields)
     }
 
-    fn claude_usage(accounting: &ClaudeAccounting, cx: &App) -> Div {
-        let section = |id: &'static str, title: &'static str| {
-            v_flex()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .role(gpui::Role::Group)
-                .aria_label(title)
-                .w_full()
-                .flex_none()
-                .child(Self::section_heading(title, cx))
+    fn usage_section(id: &'static str, title: &'static str, cx: &App) -> Stateful<Div> {
+        v_flex()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .role(gpui::Role::Group)
+            .aria_label(title)
+            .w_full()
+            .flex_none()
+            .child(Self::section_heading(title, cx))
+    }
+
+    fn open_code_usage(usage: &OpenCodeUsage, info: &OpenCodeInfo, cx: &App) -> Div {
+        let mut panel = v_flex().w_full().min_w_0().flex_none().gap_1();
+        if usage != &OpenCodeUsage::default() {
+            panel = panel.child(
+                Self::usage_section("opencode-step-usage", ui::t("Latest step"), cx).child(
+                    Self::reported_counts([
+                        (ui::t("Input"), usage.input.map(tokens)),
+                        (ui::t("Output"), usage.output.map(tokens)),
+                        (ui::t("Reasoning tokens"), usage.reasoning.map(tokens)),
+                        (ui::t("Cached input"), usage.cache_read.map(tokens)),
+                        (ui::t("Cache writes"), usage.cache_write.map(tokens)),
+                        (
+                            ui::t("Reported cost"),
+                            usage.cost_usd.map(|amount| format!("{amount} USD")),
+                        ),
+                    ]),
+                ),
+            );
+        }
+        let Some(limits) = info.limits.as_ref().filter(|limits| {
+            info.limit_scope.as_deref() == Some("workspace")
+                && (limits.go.is_some() || !limits.budgets.is_empty())
+        }) else {
+            let note = match info.limit_scope.as_deref() {
+                Some("thirdParty") => {
+                    ui::t("Third-party plan limits are not reported by OpenCode.")
+                }
+                Some("unsupported") => {
+                    ui::t("This OpenCode version does not report workspace limits.")
+                }
+                Some("unauthorized") => ui::t("This account cannot read usage limits."),
+                _ => ui::t("Not reported"),
+            };
+            let title = if info.limit_scope.as_deref() == Some("thirdParty") {
+                ui::t("Account quota")
+            } else {
+                ui::t("OpenCode workspace limits")
+            };
+            return panel.child(
+                Self::usage_section("opencode-limit-unavailable", title, cx).child(
+                    div()
+                        .id("limit-note")
+                        .role(gpui::Role::Label)
+                        .aria_label(note)
+                        .px_1p5()
+                        .text_ui_sm(cx)
+                        .text_color(cx.theme().colors().text_muted)
+                        .child(note),
+                ),
+            );
         };
+        if let Some(go) = &limits.go {
+            panel = panel.child(
+                Self::usage_section("opencode-go-limit", ui::t("OpenCode Go · Workspace"), cx)
+                    .gap_2()
+                    .children(
+                        [
+                            (ui::t("Rolling window"), &go.rolling),
+                            (ui::t("Weekly"), &go.weekly),
+                            (ui::t("Monthly"), &go.monthly),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (title, meter))| {
+                            let title = if meter.limited {
+                                format!("{title} · {}", ui::t("Blocked"))
+                            } else {
+                                title.to_owned()
+                            };
+                            Self::quota_window(
+                                index,
+                                &language_model::QuotaWindow {
+                                    name: Some(title),
+                                    duration_seconds: None,
+                                    used_percent: meter.percent,
+                                    resets_at: Some(meter.resets_at / 1000),
+                                },
+                                QuotaDisplay::UsedWithLabel,
+                                cx,
+                            )
+                        }),
+                    ),
+            );
+        }
+        if !limits.budgets.is_empty() {
+            panel = panel.child(
+                Self::usage_section(
+                    "opencode-console-budget",
+                    ui::t("OpenCode Console · Monthly budgets"),
+                    cx,
+                )
+                .gap_2()
+                .children(limits.budgets.iter().enumerate().map(|(index, budget)| {
+                    let mut scope = vec![
+                        if budget.scope == "each" {
+                            ui::t("Per member")
+                        } else {
+                            ui::t("Pooled")
+                        },
+                        if budget.per == "model" {
+                            ui::t("Per model")
+                        } else {
+                            ui::t("Model set")
+                        },
+                        if budget.coverage == "all" {
+                            ui::t("All services")
+                        } else {
+                            ui::t("Selected models")
+                        },
+                    ];
+                    if budget.shared {
+                        scope.push(ui::t("Shared budget"));
+                    }
+                    let name = scope.join(" · ");
+                    v_flex()
+                        .id(("opencode-budget", index))
+                        .role(gpui::Role::Group)
+                        .aria_label(name.clone())
+                        .w_full()
+                        .min_w_0()
+                        .child(div().px_1p5().text_ui_sm(cx).child(name))
+                        .child(Self::labeled_session_row(
+                            "budget-spending",
+                            ui::t("Spending"),
+                            format!("{} / {} USD", budget.spent, budget.limit),
+                        ))
+                        .child(Self::labeled_session_row(
+                            "budget-reset",
+                            ui::t("Resets"),
+                            local_time(budget.resets_at / 1000),
+                        ))
+                })),
+            );
+        }
+        panel
+    }
+
+    fn claude_usage(accounting: &ClaudeAccounting, cx: &App) -> Div {
+        let section = |id, title| Self::usage_section(id, title, cx);
         let totals = [
             ("claude-turn-usage", ui::t("Latest turn"), &accounting.turn),
             (
@@ -687,6 +851,7 @@ impl ThreadView {
             .map(|thread| thread.cumulative_token_usage().total_tokens())
             .filter(|tokens| *tokens > 0);
 
+        let catalog = NativeCatalog::for_thread(&self.thread, cx);
         let limit = usage
             .and_then(|usage| usage.max_tokens)
             .filter(|limit| *limit > 0)
@@ -694,9 +859,9 @@ impl ThreadView {
                 model
                     .map(|model| model.max_token_count())
                     .filter(|limit| *limit > 0)
-            });
+            })
+            .or_else(|| catalog.as_ref()?.open_code_model.as_ref()?.context_window);
         let account = details.account.as_ref().or_else(|| thread.reported_quota());
-        let catalog = NativeCatalog::for_thread(&self.thread, cx);
         let snapshot = catalog
             .as_ref()
             .and_then(|catalog| catalog.quota.as_deref());
@@ -813,6 +978,11 @@ impl ThreadView {
                     })),
                 )
             });
+        if let Some(catalog) = &catalog
+            && let (Some(usage), Some(info)) = (&catalog.open_code_usage, &catalog.open_code)
+        {
+            return content.child(Self::open_code_usage(usage, info, cx));
+        }
         if let Some(accounting) = catalog
             .as_ref()
             .and_then(|catalog| catalog.accounting.as_deref())
@@ -967,7 +1137,12 @@ impl ThreadView {
                             .when(snapshot.is_none(), |card| {
                                 card.children(account.windows.iter().enumerate().map(
                                     |(index, window)| {
-                                        Self::quota_window(index, window, details.show_used, cx)
+                                        Self::quota_window(
+                                            index,
+                                            window,
+                                            QuotaDisplay::Selected(details.show_used),
+                                            cx,
+                                        )
                                     },
                                 ))
                                 .when_some(
@@ -1010,6 +1185,102 @@ mod tests {
     struct TestUsage(QuotaSnapshot, bool);
 
     struct TestClaudeUsage(agent_servers::ClaudeAccounting);
+
+    struct TestOpenCodeUsage(OpenCodeUsage, OpenCodeInfo);
+
+    impl Render for TestOpenCodeUsage {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            ThreadView::open_code_usage(&self.0, &self.1, cx)
+        }
+    }
+
+    #[test]
+    fn open_code_quota_rollover_does_not_lose_an_hour_between_frames() {
+        let reset = 1924992000;
+        let time = reset_time(reset, reset - 7200);
+        assert_eq!(time, reset_time(reset, reset - 7199));
+        assert!(time.ends_with(&ui::t("in {hours} h").replace("{hours}", "2")));
+        assert!(reset_time(reset, reset).ends_with(ui::t("Expired · refresh to check")));
+    }
+
+    #[gpui::test]
+    fn open_code_usage_displays_step_cache_cost_and_scoped_limits_at_320px(
+        cx: &mut TestAppContext,
+    ) {
+        crate::conversation_view::tests::init_test(cx);
+        let meter = |percent| {
+            serde_json::json!({
+                "percent":percent,"limited":false,"resetsAt":1924992000000_i64
+            })
+        };
+        let info = serde_json::from_value(serde_json::json!({
+            "limitScope":"workspace","limits":{
+                "go":{"rolling":meter(17),"weekly":meter(38),"monthly":meter(89)},
+                "budgets":[{"spent":3.25,"limit":25.5,"shared":true,"scope":"combined",
+                    "per":"set","coverage":"all","resetsAt":1924992000000_i64}]
+            }
+        }))
+        .expect("OpenCode limits");
+        let usage = serde_json::from_value(serde_json::json!({
+            "input":246,"output":72,"reasoning":37,"cacheRead":821,"cacheWrite":329,"costUsd":0.000002
+        })).expect("OpenCode step");
+        let (view, cx) = cx.add_window_view(|_, _| TestOpenCodeUsage(usage, info));
+        cx.simulate_resize(gpui::size(px(320.), px(800.)));
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let step = cx.debug_bounds("opencode-step-usage").expect("step");
+        let go = cx.debug_bounds("opencode-go-limit").expect("Go");
+        let console = cx.debug_bounds("opencode-console-budget").expect("Console");
+        assert!(step.bottom() <= go.top() && go.bottom() <= console.top());
+        assert!(console.right() <= px(320.));
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().expect("usage tree"));
+        assert!(tree.contains(ui::t("Reasoning tokens")));
+        assert!(tree.contains(&format!("{} 17%", ui::t("Used"))));
+        assert!(!tree.contains(&format!("{} · 37", ui::t("Reasoning"))));
+        for label in [
+            "246",
+            "72",
+            "37",
+            "821",
+            "329",
+            "0.000002 USD",
+            "17%",
+            "38%",
+            "89%",
+            "3.25 / 25.5 USD",
+        ] {
+            assert!(tree.contains(label), "missing {label} in {tree}");
+        }
+        for (scope, label) in [
+            ("workspace", ui::t("Not reported")),
+            (
+                "thirdParty",
+                ui::t("Third-party plan limits are not reported by OpenCode."),
+            ),
+            (
+                "unauthorized",
+                ui::t("This account cannot read usage limits."),
+            ),
+            (
+                "unsupported",
+                ui::t("This OpenCode version does not report workspace limits."),
+            ),
+        ] {
+            view.update(cx, |view, cx| {
+                view.0 = Default::default();
+                view.1.limits = None;
+                view.1.limit_scope = Some(scope.to_owned());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let tree = cx.update(|window, _| window.debug_a11y_tree_json().expect("unavailable"));
+            assert!(tree.contains(label), "missing {label} in {tree}");
+            assert!(
+                !tree.contains('%') && !tree.contains("USD") && !tree.contains(ui::t("Unlimited"))
+            );
+            assert!(cx.debug_bounds("opencode-go-limit").is_none());
+        }
+    }
 
     impl Render for TestClaudeUsage {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
