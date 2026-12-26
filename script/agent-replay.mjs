@@ -1,0 +1,158 @@
+// Run from the repository root with Node 24. Every recording gets a fresh directory.
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), "01-baseline");
+const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
+    "history", "burst", "output", "parallel", "stream", "cancel", "switch"];
+const requested = process.argv.slice(2);
+assert.equal(new Set(requested).size, requested.length, "Duplicate case");
+assert(requested.every(name => name === "fixtures" || scenarios.includes(name)), "Unknown replay");
+mkdirSync(root, { recursive: true });
+const run = mkdtempSync(join(root, "run-"));
+console.log(run);
+const save = (name, value) => writeFileSync(join(run, name), JSON.stringify(value, null, 2) + "\n");
+const timestamp = "2024-01-01T00:00:00Z";
+const database = name => join(run, name + ".db");
+const threads = new DatabaseSync(database("threads"));
+threads.exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, summary TEXT NOT NULL,
+    updated_at TEXT NOT NULL, data_type TEXT NOT NULL, data BLOB NOT NULL,
+    parent_id TEXT, folder_paths TEXT, folder_paths_order TEXT, created_at TEXT)`);
+const sidebar = new DatabaseSync(database("sidebar"));
+sidebar.exec(`CREATE TABLE sidebar_threads (session_id TEXT PRIMARY KEY, agent_id TEXT,
+    title TEXT NOT NULL, updated_at TEXT NOT NULL, created_at TEXT, folder_paths TEXT,
+    folder_paths_order TEXT) STRICT`);
+for (const [id, parent] of [["legacy-雪", null], ["child", "legacy-雪"]]) {
+    const data = {
+        version: "0.3.0", title: id, messages: [], updated_at: timestamp,
+        ...(parent ? { subagent_context: { parent_thread_id: parent, depth: 1 } } : {
+            draft_prompt: [{ type: "text", text: "保留草稿" }],
+            sandbox_grants: { write_paths: ["/fixture/orders/build"], network_hosts: ["example.invalid"] },
+        }),
+    };
+    threads.prepare("INSERT INTO threads VALUES (?, ?, ?, 'json', ?, ?, NULL, NULL, NULL)")
+        .run(id, id, timestamp, Buffer.from(JSON.stringify(data)), parent);
+    if (!parent) sidebar.prepare("INSERT INTO sidebar_threads VALUES (?, 'Zed Agent', ?, ?, NULL, NULL, NULL)")
+        .run(id, id, timestamp);
+}
+threads.close();
+sidebar.close();
+const readOnly = name => new DatabaseSync(database(name), { readOnly: true });
+const legacy = readOnly("threads");
+const index = readOnly("sidebar");
+const indexed = index.prepare("SELECT session_id FROM sidebar_threads").all();
+assert.equal(indexed.length, 1);
+const rows = legacy.prepare("SELECT id, parent_id, data FROM threads ORDER BY parent_id").all();
+assert.equal(rows.length, 2);
+assert.equal(rows[0].id, indexed[0].session_id);
+assert.equal(rows[1].parent_id, rows[0].id);
+const [parent, child] = rows.map(row => JSON.parse(Buffer.from(row.data).toString()));
+assert.equal(child.subagent_context.parent_thread_id, rows[0].id);
+assert.equal(parent.draft_prompt[0].text, "保留草稿");
+assert(!child.sandbox_grants && parent.sandbox_grants.write_paths.length === 1);
+legacy.close();
+index.close();
+save("settings.json", { agent: { default_width: 420, default_profile: "write",
+    tool_permissions: { default: "confirm", tools: { terminal: { default: "deny" } } } } });
+save("disconnect.json", { session: "luma.native.codex:1:sample", turn: "order",
+    pending: ["order-check"], event: "disconnect", expected: { actionable: [], resubmit: false } });
+console.log("Verified 2 synthetic threads and 1 sidebar entry (pre-archive schema)");
+if (requested.length && !requested.some(name => name !== "fixtures")) process.exit(0);
+
+assert.equal(process.platform, "darwin", "The Metal runner requires macOS");
+const executable = resolve("target/debug/zed-visual-test-runner");
+function stats(values) {
+    const sorted = [...values].sort((a, b) => a - b);
+    const percentile = n => sorted[Math.ceil(n * sorted.length) - 1] / 1000;
+    return { count: values.length, p50Ms: percentile(0.5), p95Ms: percentile(0.95), maxMs: percentile(1) };
+}
+
+function measure(directory, scenario, log) {
+    const read = name => readFileSync(join(directory, name), "utf8").trim().split("\n").map(JSON.parse);
+    const frames = read("frames.jsonl");
+    const created = name => statSync(join(directory, name)).birthtimeMs;
+    const summary = {
+        startupMs: Math.round(created("frames.jsonl") - created("runner.log")),
+        frames: frames.length, readyKiB: Number(log.match(/ready rss_kib=(\d+)/)?.[1]),
+        closedKiB: Number(log.match(/after-window-close rss_kib=(\d+)/)?.[1]),
+        peakBytes: Number(log.match(/(\d+)\s+maximum resident set size/)?.[1]),
+    };
+    for (const [index, frame] of frames.entries()) {
+        assert(frame.script_ms > (frames[index - 1]?.script_ms ?? 0), "Timeline is out of order");
+        assert(statSync(join(directory, frame.frame + ".png")).size > 0, "Missing frame");
+    }
+    if (!scenario.includes("-")) {
+        const samples = read("samples.jsonl");
+        summary.work = stats(samples.map(sample => sample.work_us));
+        summary.interval = stats(samples.map(sample => sample.interval_us));
+        const first = samples.filter(sample => sample.first_chunk);
+        if (first.length) summary.firstTick = stats(first.map(sample => sample.work_us));
+        if (scenario === "output") summary.expandMs = Number(log.match(/expand_output_us=(\d+)/)?.[1]) / 1000;
+        return summary;
+    }
+    const at = name => {
+        const frame = frames.find(entry => entry.frame.endsWith("-" + name));
+        assert(frame, "Missing " + name);
+        return frame;
+    };
+    for (const label of ["input", "working", "changes", "expanded", "approval", "command",
+        "stream", "scroll-up", "late-image", "bottom", "complete", "reopened", "error"]) at(label);
+    const reading = frames.filter(frame => frame.script_ms >= at("scroll-up").script_ms
+        && frame.script_ms <= at("late-image").script_ms);
+    const positions = reading.map(frame => {
+        assert.equal(frame.state.following, false, "Unexpected return to tail");
+        const anchor = frame.state.tools.find(tool => tool[1] === "read-0");
+        assert(Number.isFinite(anchor?.[3]), "Reading anchor disappeared");
+        return anchor[3];
+    });
+    summary.width = at("first").state.width;
+    summary.anchorDriftPx = Math.max(...positions) - Math.min(...positions);
+    assert(at("bottom").state.following, "Did not resume following the tail");
+    return summary;
+}
+
+const metadata = { head: git("rev-parse", "HEAD"), branch: git("branch", "--show-current"),
+    hardware: execFileSync("sysctl", ["machdep.cpu.brand_string", "hw.memsize", "hw.ncpu"], { encoding: "utf8" }),
+    build: "dev visual-tests", seed: 1, results: {} };
+for (const scenario of requested.length ? requested : scenarios) {
+    if (scenario === "fixtures") continue;
+    const output = join(run, scenario);
+    mkdirSync(output);
+    const log = openSync(join(output, "runner.log"), "wx");
+    const temporary = mkdtempSync("/private/tmp/luma-replay-");
+    const start = performance.now();
+    // The runner keeps its project alive until all worktree tasks exit. Never use
+    // the real checkout or any of its ancestors for the fake project's Git store.
+    const result = spawnSync("/usr/bin/time", ["-l", executable], {
+        cwd: temporary, timeout: 300000, stdio: ["ignore", log, log],
+        env: { HOME: output, TMPDIR: temporary, USER: "test", LOGNAME: "test",
+            LANG: "en_US.UTF-8", PATH: "/usr/bin:/bin", SEED: "1", ZED_STATELESS: "1",
+            LUMA_NATIVE_VISUAL: output, LUMA_NATIVE_REPLAY: scenario,
+            ...(scenario.endsWith("light") ? { LUMA_NATIVE_LIGHT: "1" } : {}) },
+    });
+    closeSync(log);
+    if (!result.error) rmSync(temporary, { recursive: true, force: true });
+    const logText = readFileSync(join(output, "runner.log"), "utf8");
+    const runTime = Math.round(performance.now() - start);
+    let ok = result.status === 0 && logText.includes("Replay finished");
+    let summary;
+    if (ok) {
+        try {
+            summary = measure(output, scenario, logText);
+        } catch (error) {
+            console.error(scenario, error.message);
+            ok = false;
+        }
+    }
+    metadata.results[scenario] = { ok, runTime, ...summary };
+    save("run.json", metadata);
+    console.log(scenario, metadata.results[scenario]);
+    if (!ok) {
+        console.error(result.error?.message ?? logText.split("\n").slice(-32).join("\n"));
+        process.exitCode = 1;
+    }
+}

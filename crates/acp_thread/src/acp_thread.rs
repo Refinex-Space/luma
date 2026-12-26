@@ -4070,9 +4070,9 @@ impl StreamingTextBuffer {
     /// text is revealed.
     const TASK_UPDATE_MS: u64 = 16;
     fn reveal_budget(pending: usize) -> usize {
-        // Small deltas should not queue up behind a slow typewriter. Even a large
-        // burst should catch up within ten frames without dropping any source text.
-        pending.div_ceil(10).max(4)
+        // A short CJK phrase can arrive every 16 ms. A four-byte floor makes
+        // the display fall behind even when the sender is already pacing text.
+        pending.div_ceil(10).max(16)
     }
 
     fn reveal(&mut self, entries: &[AgentThreadEntry], max_bytes: usize, cx: &mut App) -> bool {
@@ -15712,6 +15712,33 @@ mod tests {
             // The agent has not echoed this prompt with an ID, so no cursor lies after it.
             thread.push_user_content_block(None, "Next".into(), cx);
             assert_eq!(thread.fork_cursor_at_end(), None);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_short_chinese_delta_reaches_markdown_on_next_tick(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        thread.update(cx, |thread, cx| {
+            for text in ["订单", "计算金额。"] {
+                thread
+                    .append_message_chunk(
+                        MessageKind::Assistant,
+                        acp_v2::ContentChunk::new(text.into(), "answer"),
+                        cx,
+                    )
+                    .expect("stream message");
+            }
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(Duration::from_millis(StreamingTextBuffer::TASK_UPDATE_MS));
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, cx| {
+            let content = only_keyed_message(thread).1;
+            let markdown = content.markdowns().next().expect("answer body");
+            assert_eq!(markdown.read(cx).source(), "订单计算金额。");
+            assert!(thread.streaming_text_buffer.is_none());
         });
     }
 

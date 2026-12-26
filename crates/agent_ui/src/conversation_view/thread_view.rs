@@ -714,6 +714,10 @@ pub struct ThreadView {
     predictions: predictions::Predictions,
     show_work_steps: bool,
     pub list_state: ListState,
+    #[cfg(feature = "test-support")]
+    pub timeline_renders: usize,
+    #[cfg(feature = "test-support")]
+    pub entry_renders: std::cell::Cell<usize>,
     pub(super) activity: activity::ActivityHistory,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
@@ -1322,6 +1326,10 @@ impl ThreadView {
             .map(|(submission_id, _)| submission_id)
             .collect();
         let mut this = Self {
+            #[cfg(feature = "test-support")]
+            timeline_renders: 0,
+            #[cfg(feature = "test-support")]
+            entry_renders: Default::default(),
             root_thread_id,
             session_id,
             parent_session_id,
@@ -8086,6 +8094,8 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        #[cfg(feature = "test-support")]
+        self.entry_renders.set(self.entry_renders.get() + 1);
         let is_thread_bottom = entry_ix + 1 == total_entries;
         let is_indented = entry.is_indented();
         let is_first_indented = is_indented
@@ -11229,6 +11239,9 @@ impl ThreadView {
                     )
                 }
             })
+            .when(is_edit && tool_call.locations.len() > 1 && !needs_confirmation, |body| {
+                body.child(self.render_edit_targets(entry_ix, tool_call, cx))
+            })
             .when_some(tool_output_display, |body, output| {
                 if needs_confirmation {
                     return body.child(output);
@@ -12708,6 +12721,115 @@ impl ThreadView {
             .when(show_summary && !has_summary, |this| {
                 this.child(gradient_overlay)
             })
+    }
+
+    fn edit_target_path(&self, path: &Path, cx: &App) -> Option<project::ProjectPath> {
+        let thread = self.thread.read(cx);
+        let project = thread.project().read(cx);
+        let [root] = thread.work_dirs()?.paths() else {
+            return None;
+        };
+        if project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
+            &project.worktree_store(),
+            cx,
+        ) {
+            return None;
+        }
+        let absolute = root.join(path);
+        let target = project_path_for_file_link(project, &absolute, cx)?;
+        let worktree = project.worktree_for_id(target.worktree_id, cx)?;
+        let entry = project.entry_for_path(&target, cx)?;
+        (worktree.read(cx).abs_path().as_ref() == root.as_path()
+            && entry.is_file()
+            && !entry.is_external
+            && !entry.is_private)
+            .then_some(target)
+    }
+
+    fn render_edit_targets(
+        &self,
+        entry_ix: usize,
+        tool_call: &ToolCall,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .id(("edit-targets", entry_ix))
+            .min_w_0()
+            .max_h_32()
+            .overflow_y_scroll()
+            .children(
+                tool_call
+                    .locations
+                    .iter()
+                    .enumerate()
+                    .map(|(index, location)| {
+                        let path = location.path.display().to_string();
+                        let name = location
+                            .path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or(&path)
+                            .to_owned();
+                        let expected = self.edit_target_path(&location.path, cx);
+                        let file = location.path.clone();
+                        ButtonLike::new(("edit-target", index))
+                            .disabled(expected.is_none())
+                            .full_width()
+                            .tab_index(0_isize)
+                            .aria_label(format!("{} · {path}", ui::t("Go to File")))
+                            .tooltip(move |_, cx| {
+                                Tooltip::with_meta(ui::t("Go to File"), None, path.clone(), cx)
+                            })
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .w_full()
+                                    .gap_1p5()
+                                    .child(
+                                        Icon::new(IconName::File)
+                                            .size(IconSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_left()
+                                            .overflow_hidden()
+                                            .child(
+                                                Label::new(name).size(LabelSize::Small).truncate(),
+                                            ),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                // A revised patch or a detached folder must not redirect a click.
+                                let current = this
+                                    .thread
+                                    .read(cx)
+                                    .entries()
+                                    .get(entry_ix)
+                                    .and_then(|entry| entry.location(index));
+                                if !current.is_some_and(|(location, _)| location.path == file) {
+                                    return;
+                                }
+                                if let Some(target) = this.edit_target_path(&file, cx)
+                                    && expected.as_ref() == Some(&target)
+                                {
+                                    this.workspace
+                                        .update(cx, |workspace, cx| {
+                                            workspace
+                                                .open_path(target, None, true, window, cx)
+                                                .detach_and_notify_err(
+                                                    workspace.weak_handle(),
+                                                    window,
+                                                    cx,
+                                                );
+                                        })
+                                        .log_err();
+                                }
+                            }))
+                    }),
+            )
     }
 
     fn open_tool_call_location(
@@ -15187,6 +15309,10 @@ impl ThreadView {
 
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "test-support")]
+        {
+            self.timeline_renders += 1;
+        }
         // Keep the message editor's local slash commands in sync with the
         // current availability of feedback/sharing, which can change between
         // renders (settings, connection state, feature flags).

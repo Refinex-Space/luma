@@ -7971,6 +7971,15 @@ impl AgentPanel {
         Self::new(workspace, window, cx)
     }
 
+    pub fn test_close_external_thread(
+        &mut self,
+        id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_external_thread(id, window, cx);
+    }
+
     pub fn test_handoff(
         source: &Entity<ConversationView>,
         target: &Entity<Workspace>,

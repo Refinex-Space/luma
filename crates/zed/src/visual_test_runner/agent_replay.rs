@@ -1,0 +1,691 @@
+//! Drive the same isolated Codex process as the gallery. Token usage is an ordered
+//! fence so a slow GPU cannot race ahead of the requested protocol snapshot.
+use super::{acp_v2, visual_attachment};
+use acp_thread::{AcpThread, AgentThreadEntry, MessageKind, ThreadStatus};
+use agent_servers::NativeProvider;
+use agent_ui::{Agent, AgentPanel, AgentThreadSource, NewThreadChoice};
+use anyhow::{Context as _, Result, ensure};
+use gpui::{
+    App, Entity, InputEvent as _, Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
+    VisualTestAppContext, WindowHandle, point, px,
+};
+use image::{
+    ImageEncoder as _,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use workspace::{MultiWorkspace, Workspace, dock::PanelSizeState};
+
+const PROMPT: &str = "修复 OrderServiceTest 的空订单失败，并运行单测。";
+const COMMAND: &str = "./mvnw -Dtest=OrderServiceTest test";
+const FILES: [&str; 4] = [
+    "OrderService.java",
+    "OrderServiceTest.java",
+    "Order.java",
+    "pom.xml",
+];
+const INTRO: [&str; 3] = ["先检查订单逻辑，", "再补空订单用例，", "最后运行指定测试。"];
+const CHART: [&str; 3] = [
+    "订单校验路径如下。\n\n```mermaid\nflowchart LR\n",
+    " A[Order] --> B{Empty}\n B -->|Yes| C[Zero]\n",
+    " B -->|No| D[Total]\n```\n\n| 用例 | 结果 |\n|---|---|\n| 空订单 | 通过 |\n| 普通订单 | 通过 |",
+];
+const RESULT: &str = "已修复空订单金额计算并补充回归用例。模拟测试通过 2 项，失败 0 项。";
+
+fn read_file(index: usize, path: &str, status: &str) -> Value {
+    let command = format!("cat {path}");
+    json!({"type":"commandExecution","id":format!("read-{index}"),"command":command,
+        "commandActions":[{"type":"read","command":command,"name":path,"path":path}],
+        "status":status})
+}
+
+fn edit() -> Value {
+    json!({"type":"fileChange","id":"patch","status":"completed","changes":[
+        {"path":"OrderService.java","kind":{"type":"update"},"diff":"@@ -12 +12 @@\n-return amount;\n+return empty ? ZERO : amount;"},
+        {"path":"OrderServiceTest.java","kind":{"type":"update"},"diff":"@@ -21 +21 @@\n-assertNull(total);\n+assertEquals(ZERO, total);"}
+    ]})
+}
+
+fn picture() -> Result<Value> {
+    Ok(
+        json!({"type":"imageGeneration","id":"preview","status":"completed","result":visual_attachment()?}),
+    )
+}
+
+fn output(index: usize) -> String {
+    match index {
+        0 => "[INFO] Running OrderServiceTest\n".into(),
+        3 => "[INFO] Tests run: 2, Failures: 0, Errors: 0\n[INFO] BUILD SUCCESS".into(),
+        _ => (0..10)
+            .map(|line| format!("[DEBUG] order sample {index}-{line}\n"))
+            .collect(),
+    }
+}
+
+fn test_command() -> Value {
+    json!({"type":"commandExecution","id":"maven","command":COMMAND,"status":"completed",
+        "exitCode":0,"aggregatedOutput":(0..4).map(output).collect::<String>()})
+}
+
+pub(super) fn history() -> Result<Value> {
+    let mut items = vec![
+        json!({"type":"userMessage","id":"request","content":[{"type":"text","text":PROMPT}]}),
+        json!({"type":"agentMessage","id":"intro","text":INTRO.concat()}),
+    ];
+    items.extend(
+        FILES
+            .iter()
+            .enumerate()
+            .map(|(index, path)| read_file(index, path, "completed")),
+    );
+    items.extend([
+        edit(),
+        test_command(),
+        json!({"type":"agentMessage","id":"chart","text":CHART.concat()}),
+        picture()?,
+        json!({"type":"agentMessage","id":"result","text":RESULT}),
+    ]);
+    Ok(json!([{"id":"order","status":"completed","itemsView":"full","items":items}]))
+}
+
+fn notify(method: &str, mut params: Value) {
+    params["threadId"] = json!("sample");
+    if params.get("turn").is_none() {
+        params["turnId"] = json!("order");
+    }
+    println!("{}", json!({"method":method,"params":params}));
+}
+
+fn fence(number: u64) -> Result<()> {
+    notify(
+        "thread/tokenUsage/updated",
+        json!({"tokenUsage":{"last":{"totalTokens":1000+number,
+        "inputTokens":1000,"outputTokens":number},"modelContextWindow":64000}}),
+    );
+    let path = gate(number)?;
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !path.try_exists()? {
+        ensure!(Instant::now() < deadline, "replay fence {number} timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+fn gate(number: u64) -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var("HOME")?).join(format!("advance-{number}")))
+}
+
+pub(super) fn respond(request: &Value, turns: &mut usize) -> Result<bool> {
+    let id = &request["id"];
+    if id == "order-check" {
+        ensure!(request["result"]["decision"] == "accept");
+        notify(
+            "item/started",
+            json!({"item":{"type":"commandExecution","id":"maven","command":COMMAND,"status":"inProgress"}}),
+        );
+        for index in 0..4 {
+            notify(
+                "item/commandExecution/outputDelta",
+                json!({"itemId":"maven","delta":output(index)}),
+            );
+            fence(7 + index as u64)?;
+        }
+        notify("item/completed", json!({"item":test_command()}));
+        for (index, text) in CHART.iter().enumerate() {
+            notify(
+                "item/agentMessage/delta",
+                json!({"itemId":"chart","delta":text}),
+            );
+            fence(11 + index as u64)?;
+        }
+        notify("item/completed", json!({"item":picture()?}));
+        fence(14)?;
+        notify(
+            "item/completed",
+            json!({"item":{"type":"agentMessage","id":"result","phase":"final_answer","text":RESULT}}),
+        );
+        notify(
+            "turn/completed",
+            json!({"turn":{"id":"order","status":"completed"}}),
+        );
+    } else if request["method"] == "turn/interrupt" {
+        println!("{}", json!({"id":id,"result":{}}));
+        notify(
+            "turn/completed",
+            json!({"turn":{"id":request["params"]["turnId"],"status":"interrupted"}}),
+        );
+    } else if request["method"] == "turn/start" {
+        *turns += 1;
+        let input = &request["params"]["input"][0]["text"];
+        if input == "disconnect" {
+            std::process::exit(0);
+        }
+        if input == "cancel" {
+            let turn = format!("stop-{turns}");
+            println!(
+                "{}",
+                json!({"id":id,"result":{"turn":{"id":turn,"status":"inProgress"}}})
+            );
+            println!(
+                "{}",
+                json!({"method":"item/agentMessage/delta","params":{"threadId":"sample","turnId":turn,"itemId":turn,"delta":"等待取消"}})
+            );
+            return Ok(true);
+        }
+        ensure!(input == PROMPT && request["params"]["sandboxPolicy"]["type"] == "readOnly");
+        println!(
+            "{}",
+            json!({"id":id,"result":{"turn":{"id":"order","status":"inProgress"}}})
+        );
+        notify(
+            "turn/plan/updated",
+            json!({"plan":[{"step":"检查订单逻辑","status":"inProgress"},{"step":"补用例并验证","status":"pending"}]}),
+        );
+        for (index, text) in INTRO.iter().enumerate() {
+            notify(
+                "item/agentMessage/delta",
+                json!({"itemId":"intro","delta":text}),
+            );
+            fence(index as u64 + 1)?;
+        }
+        for (index, path) in FILES.iter().enumerate() {
+            notify(
+                "item/started",
+                json!({"item":read_file(index,path,"inProgress")}),
+            );
+        }
+        fence(4)?;
+        for (index, path) in FILES.iter().enumerate().rev() {
+            notify(
+                "item/completed",
+                json!({"item":read_file(index,path,"completed")}),
+            );
+        }
+        fence(5)?;
+        notify("item/completed", json!({"item":edit()}));
+        fence(6)?;
+        println!(
+            "{}",
+            json!({"id":"order-check","method":"item/commandExecution/requestApproval",
+            "params":{"threadId":"sample","turnId":"order","itemId":"maven","cwd":"/fixture/orders",
+                "command":COMMAND,"reason":"在合成项目中运行订单测试。"}})
+        );
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn wait(cx: &mut VisualTestAppContext, ready: impl Fn(&App) -> bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if cx.read(&ready) {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "replay state timed out");
+        std::thread::yield_now();
+    }
+}
+
+struct Recording<'a> {
+    handle: WindowHandle<MultiWorkspace>,
+    panel: Entity<AgentPanel>,
+    output: &'a Path,
+    trace: fs::File,
+    start: Instant,
+    elapsed: u64,
+}
+
+impl Recording<'_> {
+    fn frame(&mut self, label: &str, delay: u64, cx: &mut VisualTestAppContext) -> Result<()> {
+        self.elapsed += delay;
+        let start = Instant::now();
+        cx.advance_clock(Duration::from_millis(delay));
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })?;
+        cx.run_until_parked();
+        let work = start.elapsed().as_micros();
+        let state = cx.read(|cx| {
+            let view = self.panel.read(cx).active_thread_view(cx)?;
+            let view = view.read(cx);
+            let list = &view.list_state;
+            let top = list.logical_scroll_top();
+            let thread = view.thread.read(cx);
+            let tools = thread.entries().iter().enumerate().filter_map(|(index, entry)| {
+                let AgentThreadEntry::ToolCall(tool) = entry else { return None };
+                let top = list.bounds_for_item(index).map(|bounds| f32::from(bounds.top()));
+                Some(json!([index, tool.id.0, format!("{:?}", tool.kind()), top]))
+            }).collect::<Vec<_>>();
+            Some(json!({
+                "entries": thread.entries().len(), "views": view.timeline_renders,
+                "rows": view.entry_renders.get(), "width": f32::from(list.viewport_bounds().size.width),
+                "item": top.item_ix, "offset": f32::from(top.offset_in_item),
+                "following": list.is_following_tail(), "tools": tools
+            }))
+        });
+        let name = format!("{:05}-{label}", self.elapsed);
+        let time = self.start.elapsed().as_millis();
+        let pixels = cx.capture_screenshot(self.handle.into())?;
+        let readback = start.elapsed().as_micros();
+        let file = fs::File::create_new(self.output.join(format!("{name}.png")))?;
+        PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub).write_image(
+            &pixels,
+            pixels.width(),
+            pixels.height(),
+            image::ExtendedColorType::Rgba8,
+        )?;
+        let row = json!({"frame":name,"script_ms":self.elapsed,"wall_ms":time,"tick_us":work,
+            "through_capture_us":readback,"state":state});
+        writeln!(self.trace, "{row}")?;
+        println!("{row}");
+        Ok(())
+    }
+
+    fn click_row(&self, id: &str, offset: f32, cx: &mut VisualTestAppContext) -> Result<()> {
+        let position = cx
+            .read(|cx| {
+                let view = self.panel.read(cx).active_thread_view(cx)?;
+                let view = view.read(cx);
+                let (index, _) = view
+                    .thread
+                    .read(cx)
+                    .tool_call(&acp_v2::ToolCallId::new(id.to_owned()))?;
+                let bounds = view.list_state.bounds_for_item(index)?;
+                Some(point(bounds.center().x, bounds.top() + px(offset)))
+            })
+            .with_context(|| format!("unmeasured tool {id}"))?;
+        cx.simulate_click(self.handle.into(), position, Modifiers::none());
+        cx.run_until_parked();
+        Ok(())
+    }
+}
+
+pub(super) fn measure_resources(label: &str) -> Result<()> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()?;
+    ensure!(output.status.success(), "RSS sample failed");
+    let kib = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
+    println!("{label} rss_kib={kib}");
+    Ok(())
+}
+
+pub(super) fn run(
+    case: &str,
+    output: &Path,
+    handle: WindowHandle<MultiWorkspace>,
+    workspace: Entity<Workspace>,
+    panel: Entity<AgentPanel>,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    measure_resources("ready")?;
+    if !case.starts_with("wide-") {
+        cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_agent_mode(false, window, cx);
+                workspace.focus_panel::<AgentPanel>(window, cx);
+                workspace.set_panel_size_state::<AgentPanel>(
+                    PanelSizeState {
+                        size: Some(px(420.)),
+                        flex: None,
+                    },
+                    window,
+                    cx,
+                );
+            })
+        })?;
+    }
+    cx.run_until_parked();
+    let view = cx
+        .read(|cx| panel.read(cx).active_thread_view(cx))
+        .context("missing Codex draft")?;
+    let thread = cx.read(|cx| view.read(cx).thread.clone());
+    let mut recording = Recording {
+        handle,
+        panel: panel.clone(),
+        output,
+        trace: fs::File::create_new(output.join("frames.jsonl"))?,
+        start: Instant::now(),
+        elapsed: 0,
+    };
+    if !case.contains('-') {
+        return stress(case, &thread, &workspace, &mut recording, cx);
+    }
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text(PROMPT, window, cx))
+        })
+    })?;
+    recording.frame("input", 300, cx)?;
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| view.send(window, cx))
+    })?;
+    for (number, label) in (1u64..).zip([
+        "first",
+        "more",
+        "plan",
+        "working",
+        "reads",
+        "changes",
+        "output",
+        "stream",
+        "reading",
+        "late-output",
+        "open-code",
+        "open-chart",
+        "chart",
+        "late-image",
+    ]) {
+        if number == 7 {
+            wait(cx, |cx| {
+                thread
+                    .read(cx)
+                    .pending_permission_requests()
+                    .next()
+                    .is_some()
+            })
+            .context("approval")?;
+            recording.frame("approval", 200, cx)?;
+            thread.update(cx, |thread, cx| -> Result<()> {
+                let id = thread
+                    .pending_permission_requests()
+                    .next()
+                    .context("no request")?
+                    .id;
+                thread.select_permission_option(id, "allow".into(), cx);
+                Ok(())
+            })?;
+        }
+        wait(cx, |cx| {
+            thread
+                .read(cx)
+                .token_usage()
+                .and_then(|usage| usage.used_tokens)
+                == Some(1000 + number)
+        })
+        .with_context(|| format!("waiting for {label}"))?;
+        recording.frame(label, 100, cx)?;
+        if number == 1 && !case.starts_with("wide-") {
+            let width = cx.read(|cx| view.read(cx).list_state.viewport_bounds().size.width);
+            ensure!(
+                (f32::from(width) - 420.).abs() <= 2.,
+                "sidebar width {width:?}"
+            );
+        }
+        if number == 6 {
+            recording.click_row("read-0", 16., cx)?;
+            recording.frame("expand", 50, cx)?;
+            recording.frame("expanded", 125, cx)?;
+            if case == "narrow-targets" {
+                for (offset, name) in [(38., "OrderService.java"), (60., "OrderServiceTest.java")] {
+                    recording.click_row("patch", offset, cx)?;
+                    wait(cx, |cx| {
+                        let workspace = workspace.read(cx);
+                        let expected = workspace.project().read(cx).find_project_path(name, cx);
+                        expected.is_some()
+                            && workspace
+                                .active_item(cx)
+                                .and_then(|item| item.project_path(cx))
+                                == expected
+                    })
+                    .with_context(|| format!("open {name}"))?;
+                    recording.frame(name, 100, cx)?;
+                }
+            }
+            view.update(cx, |view, cx| view.scroll_to_end(cx));
+        }
+        if number == 7 {
+            recording.click_row("maven", 16., cx)?;
+            recording.frame("command", 100, cx)?;
+        }
+        if number == 8 {
+            let position = cx.read(|cx| view.read(cx).list_state.viewport_bounds().center());
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.dispatch_event(
+                    ScrollEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(340.))),
+                        modifiers: Modifiers::none(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::Pointer,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })?;
+            recording.frame("scroll-up", 100, cx)?;
+        }
+        if number == 14 {
+            view.update(cx, |view, cx| view.scroll_to_end(cx));
+            recording.frame("bottom", 200, cx)?;
+        }
+        fs::write(gate(number)?, [])?;
+    }
+    wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle).context("finish")?;
+    recording.frame("complete", 450, cx)?;
+    let original = cx
+        .read(|cx| panel.read(cx).active_thread_id(cx))
+        .context("thread ID")?;
+    let dirs = cx.read(|cx| thread.read(cx).work_dirs().cloned());
+    cx.update_window(handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.test_close_external_thread(original, window, cx)
+        })
+    })?;
+    wait(cx, |cx| {
+        panel
+            .read(cx)
+            .conversation_view_for_id(&original, cx)
+            .is_none()
+    })
+    .context("close")?;
+    cx.update_window(handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.load_agent_thread(
+                Agent::NativeRuntime(NativeProvider::Codex),
+                original,
+                dirs,
+                None,
+                true,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            )
+        })
+    })?;
+    wait(cx, |cx| {
+        panel
+            .read(cx)
+            .active_agent_thread(cx)
+            .is_some_and(|current| {
+                current != thread && current.read(cx).tool_call(&"maven".into()).is_some()
+            })
+    })
+    .context("reopen")?;
+    recording.frame("reopened", 450, cx)?;
+    let restored = cx
+        .read(|cx| panel.read(cx).active_thread_view(cx))
+        .context("restored draft")?;
+    cx.update_window(handle.into(), |_, window, cx| {
+        restored.update(cx, |view, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text("disconnect", window, cx));
+            view.send(window, cx);
+        })
+    })?;
+    wait(cx, |cx| {
+        restored.read(cx).thread.read(cx).is_observation_closed()
+            || restored.read(cx).thread.read(cx).had_error()
+    })
+    .context("disconnect")?;
+    recording.frame("error", 450, cx)
+}
+
+fn stress(
+    case: &str,
+    thread: &Entity<AcpThread>,
+    workspace: &Entity<Workspace>,
+    recording: &mut Recording,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    let mut samples = fs::File::create_new(recording.output.join("samples.jsonl"))?;
+    let iterations = match case {
+        "stream" => 120,
+        "switch" => 12,
+        "cancel" => 10,
+        "parallel" => 24,
+        "history" => 10,
+        "burst" | "output" => 1,
+        _ => anyhow::bail!("unknown replay {case}"),
+    };
+    let view = cx
+        .read(|cx| recording.panel.read(cx).active_thread_view(cx))
+        .context("timeline")?;
+    let mut previous = Instant::now();
+    for index in 0..iterations {
+        if case == "stream" && index % 6 == 0 {
+            thread.update(cx, |thread, cx| {
+                thread.upsert_user_message(
+                    acp_v2::UserMessage::new(format!("sample-{index}"))
+                        .content(vec!["核对金额".into()]),
+                    cx,
+                )
+            })?;
+            cx.run_until_parked();
+        }
+        let start = Instant::now();
+        match case {
+            "cancel" => {
+                let count = cx.read(|cx| thread.read(cx).entries().len());
+                let submitted =
+                    thread.update(cx, |thread, cx| thread.send(vec!["cancel".into()], cx));
+                wait(cx, |cx| thread.read(cx).entries().len() >= count + 2)
+                    .context("cancel start")?;
+                let cancelled = thread.update(cx, |thread, cx| thread.cancel(cx));
+                wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle)
+                    .context("cancel end")?;
+                use futures::FutureExt as _;
+                cancelled.now_or_never().context("cancel receipt")??;
+                submitted.now_or_never().context("prompt receipt")??;
+            }
+            "switch" => {
+                let provider = NativeProvider::ALL
+                    .get(index % 3)
+                    .copied()
+                    .context("provider")?;
+                cx.update_window(recording.handle.into(), |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        NewThreadChoice::NativeRuntime(provider).open(
+                            workspace,
+                            AgentThreadSource::AgentPanel,
+                            window,
+                            cx,
+                        );
+                    })
+                })?;
+                cx.run_until_parked();
+                ensure!(
+                    cx.read(|cx| recording
+                        .panel
+                        .read(cx)
+                        .active_conversation_view()
+                        .is_some_and(
+                            |view| view.read(cx).agent_key() == &Agent::NativeRuntime(provider)
+                        )),
+                    "wrong runtime"
+                );
+            }
+            _ => thread.update(cx, |thread, cx| -> Result<()> {
+                match case {
+                    "history" => {
+                        for row in index * 100..(index + 1) * 100 {
+                            thread.upsert_user_message(
+                                acp_v2::UserMessage::new(format!("user-{row}"))
+                                    .content(vec![format!("核对第 {row} 项").into()]),
+                                cx,
+                            )?;
+                            thread.upsert_assistant_message(
+                                acp_v2::AgentMessage::new(format!("reply-{row}"))
+                                    .content(vec!["已完成订单检查。".into()]),
+                                cx,
+                            )?;
+                        }
+                    }
+                    "burst" => thread.upsert_assistant_message(
+                        acp_v2::AgentMessage::new("burst")
+                            .content(vec!["Order total = 0\n".repeat(6400).into()]),
+                        cx,
+                    )?,
+                    "output" => thread.upsert_local_tool_call(
+                        acp_v2::ToolCallUpdate::new("log")
+                            .title(COMMAND)
+                            .kind(acp_v2::ToolKind::Execute)
+                            .status(acp_v2::ToolCallStatus::InProgress)
+                            .content(vec![acp_v2::ToolCallContent::Content(Box::new(
+                                acp_v2::Content::new("[DEBUG] order\n".repeat(10000)),
+                            ))]),
+                        cx,
+                    )?,
+                    "parallel" => {
+                        let number = if index < 12 { index } else { 23 - index };
+                        thread.upsert_local_tool_call(
+                            acp_v2::ToolCallUpdate::new(format!("tool-{number}"))
+                                .title(format!("cat Order{number}.java"))
+                                .kind(acp_v2::ToolKind::Read)
+                                .status(if index < 12 {
+                                    acp_v2::ToolCallStatus::InProgress
+                                } else {
+                                    acp_v2::ToolCallStatus::Completed
+                                }),
+                            cx,
+                        )?;
+                    }
+                    _ => thread.append_message_chunk(
+                        MessageKind::Assistant,
+                        acp_v2::ContentChunk::new(
+                            "计算金额。".into(),
+                            format!("answer-{}", index / 6),
+                        ),
+                        cx,
+                    )?,
+                }
+                Ok(())
+            })?,
+        }
+        cx.advance_clock(Duration::from_micros(16667));
+        cx.update_window(recording.handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx)
+        })?;
+        cx.run_until_parked();
+        let end = Instant::now();
+        let row = cx.read(|cx| {
+            let view = view.read(cx);
+            json!({"index":index,"work_us":(end-start).as_micros(),"interval_us":(end-previous).as_micros(),
+            "first_chunk":case=="stream" && index%6==0,
+            "rows":view.entry_renders.get(),"views":view.timeline_renders,"entries":thread.read(cx).entries().len()})
+        });
+        writeln!(samples, "{row}")?;
+        previous = end;
+        if case == "output" {
+            let open = Instant::now();
+            recording.click_row("log", 16., cx)?;
+            println!("expand_output_us={}", open.elapsed().as_micros());
+        }
+        if case == "switch" && index < 3 || case == "parallel" && index == 11 {
+            recording.frame(&format!("{case}-{index}"), 100, cx)?;
+        }
+    }
+    if case == "history" {
+        ensure!(cx.read(|cx| thread.read(cx).entries().len() == 2000));
+    }
+    recording.frame(case, 450, cx)
+}

@@ -185,6 +185,13 @@ function historyImage(file) {
     data.length <= 16 * 1024 * 1024 ? { type: "image", mimeType, data } : { type:"unavailableImage" };
 }
 
+function outputPreview(output) {
+  if (output == null || output.length <= 65536) return output;
+  // Preserve the command header and final test summary within the existing limit.
+  // Cutting a surrogate pair would also make the Rust JSON decoder reject the frame.
+  return (output.slice(0, 32766) + "\n…\n" + output.slice(-32767)).toWellFormed();
+}
+
 function tool(id, name, status, input, content) {
   const kind = /^(bash|shell|terminal|exec_command|codemode)$/.test(name) ? "execute"
     : /^(edit|write|apply_patch|multiedit)$/.test(name) ? "edit"
@@ -197,7 +204,7 @@ function tool(id, name, status, input, content) {
   return {
     type: "tool", id, title: name, kind, status,
     ...(images.length ? { images } : {}),
-    output: output?.slice(0, 65536),
+    output: outputPreview(output),
     path: typeof path === "string" ? path : undefined,
   };
 }
@@ -227,7 +234,7 @@ function* replay(message, limits) {
     yield { type: "compaction", text: message.summary };
   } else if (message.type === "shell") {
     const status = message.status === "exited" && message.exit === 0 ? "completed" : "failed";
-    yield { ...tool(message.shellID, "shell", status), output: message.output?.output?.slice(0, 65536) };
+    yield { ...tool(message.shellID, "shell", status), output: outputPreview(message.output?.output) };
   } else if (message.type === "skill") {
     yield { type: "extension", title: "Skill · " + message.name };
   }
@@ -293,9 +300,21 @@ function projectEvent(turn, type, data) {
   if (/^session\.(text|reasoning)\.(delta|ended)$/.test(type)) {
     const kind = type.startsWith("session.text.") ? "text" : "thought";
     const id = message + ":" + kind + ":" + data.ordinal;
-    const previous = turn.parts.get(id) ?? 0;
-    const text = type.endsWith(".delta") ? data.delta : data.text.slice(previous);
-    turn.parts.set(id, previous + text.length);
+    const previous = turn.parts.get(id);
+    if (previous === false) return;
+    if (type.endsWith(".delta")) {
+      // A large part can be reconciled from the final snapshot without retaining a second copy.
+      const prefix = previous ?? "";
+      turn.parts.set(id, previous === null || prefix.length + data.delta.length > 1048576
+        ? null : prefix + data.delta);
+      if (data.delta) return { type: kind, text: data.delta, id };
+      return;
+    }
+    turn.parts.set(id, false);
+    if (previous === null || (previous && !data.text.startsWith(previous))) {
+      return { type: "snapshot", text: data.text, thought: kind === "thought", id };
+    }
+    const text = data.text.slice(previous?.length ?? 0);
     if (text) return { type: kind, text, id };
   } else if (type.startsWith("session.tool.")) {
     const id = stepId + ":" + data.id;
@@ -321,7 +340,7 @@ function projectEvent(turn, type, data) {
     return { type: "extension", title: "Skill · " + data.name };
   } else if (type === "session.shell.started" || type === "session.shell.ended") {
     const status = type.endsWith(".started") ? "running" : data.shell.exit === 0 ? "completed" : "failed";
-    return { ...tool(data.shell.id, "shell", status), output: data.output?.output?.slice(0, 65536) };
+    return { ...tool(data.shell.id, "shell", status), output: outputPreview(data.output?.output) };
   }
 }
 

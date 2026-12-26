@@ -300,6 +300,7 @@ fn can_group(
         }
         AgentThreadEntry::ToolCall(tool) => {
             tool.status() == ToolCallStatus::Completed
+                && !(tool.kind() == &acp_v2::ToolKind::Edit && tool.locations.len() > 1)
                 && !matches!(
                     tool.kind(),
                     acp_v2::ToolKind::Delete | acp_v2::ToolKind::Move

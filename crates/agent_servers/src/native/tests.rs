@@ -1509,3 +1509,133 @@ fn codex_reads_image_history_in_order_across_pages() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn order_replay_distinguishes_declared_reads_from_mixed_commands() -> Result<()> {
+    for (actions, expected) in [
+        (
+            json!([{"type":"read","path":"Order.java","command":"cat Order.java"}]),
+            "read",
+        ),
+        (
+            json!([{"type":"read","path":"Order.java"},{"type":"unknown","command":"make"}]),
+            "execute",
+        ),
+        (json!([]), "execute"),
+    ] {
+        let mut projection = codex::Projection::default();
+        let frame = json!({"item":{"id":"read","type":"commandExecution","command":"cat Order.java",
+            "commandActions":actions}});
+        for method in ["item/started", "item/completed"] {
+            let event = projection.notification(method, &frame)?;
+            assert!(matches!(event, Some(Event::Tool {kind, ..}) if kind==expected));
+        }
+    }
+    Ok(())
+}
+
+async fn order_replay_thread(cx: &mut gpui::TestAppContext) -> Entity<AcpThread> {
+    let (project, dirs, _trust) = trusted_fixture_project(cx).await;
+    let connection = Rc::new(acp_thread::StubAgentConnection::new());
+    cx.update(|cx| connection.new_session(project, dirs, cx))
+        .await
+        .expect("isolated session")
+}
+
+#[gpui::test]
+async fn order_replay_keeps_one_patch_and_both_file_targets(cx: &mut gpui::TestAppContext) {
+    let thread = order_replay_thread(cx).await;
+    let mut projection = codex::Projection::default();
+    let started = json!({"item":{
+        "type":"fileChange","id":"patch","changes":[{"path":"obsolete","diff":"-a"}]
+    }});
+    let revised = json!({"itemId":"patch","changes":[
+        {"path":"Order.java","diff":"+1"},{"path":"Test.java","diff":"+2"}
+    ]});
+    thread.update(cx, |thread, cx| {
+        for (method, frame) in [
+            ("item/started", started),
+            ("item/fileChange/patchUpdated", revised),
+        ] {
+            projection
+                .notification(method, &frame)
+                .expect("event")
+                .expect("patch")
+                .apply(thread, cx)
+                .expect("project patch");
+        }
+        let (_, tool) = thread.tool_call(&"patch".into()).expect("one patch");
+        assert_eq!(thread.entries().len(), 1);
+        let targets = tool
+            .locations
+            .iter()
+            .map(|location| location.path.as_path())
+            .collect::<Vec<_>>();
+        assert_eq!(targets, [Path::new("Order.java"), Path::new("Test.java")]);
+        assert_eq!(
+            projection.patches.get("patch").map(String::as_str),
+            Some("Order.java\n+1\nTest.java\n+2")
+        );
+    });
+}
+
+#[gpui::test]
+async fn order_replay_replaces_the_current_plan_without_stacking_notices(
+    cx: &mut gpui::TestAppContext,
+) {
+    let thread = order_replay_thread(cx).await;
+    let mut projection = codex::Projection::default();
+    thread.update(cx, |thread, cx| {
+        for status in ["inProgress", "completed"] {
+            let frame = json!({"turnId":"order","plan":[{"step":"Run tests","status":status}]});
+            projection
+                .notification("turn/plan/updated", &frame)
+                .expect("event")
+                .expect("plan")
+                .apply(thread, cx)
+                .expect("project plan");
+            let plan = thread.plan().expect("visible plan");
+            assert_eq!(plan.entries().len(), 1);
+            assert_eq!(plan.stats().completed, u32::from(status == "completed"));
+            assert!(thread.notices().is_empty());
+        }
+    });
+}
+
+#[gpui::test]
+async fn order_replay_keeps_extra_targets_relative_to_the_session_root(
+    cx: &mut gpui::TestAppContext,
+) {
+    let thread = order_replay_thread(cx).await;
+    let mut projection = codex::Projection::default();
+    let root = Path::new(util::path!("/project"));
+    let frame = json!({"item":{"id":"patch","type":"fileChange","changes":[
+        {"path":"main.rs","diff":"a"},
+        {"path":root.join("src/Order.java"),"diff":"b"},
+        {"path":root,"diff":"c"},
+        {"path":"../outside","diff":"d"},
+        {"path":util::path!("/other/Order.java"),"diff":"e"}
+    ]}});
+    thread.update(cx, |thread, cx| {
+        projection
+            .notification("item/completed", &frame)
+            .expect("completed")
+            .expect("patch")
+            .apply(thread, cx)
+            .expect("project patch");
+        let (_, tool) = thread.tool_call(&"patch".into()).expect("one patch");
+        assert_eq!(tool.locations.len(), 2);
+        assert_eq!(
+            tool.locations
+                .last()
+                .map(|location| location.path.as_path()),
+            Some(Path::new("src/Order.java"))
+        );
+    });
+    cx.run_until_parked();
+    thread.read_with(cx, |thread, _| {
+        let (_, tool) = thread.tool_call(&"patch".into()).expect("resolved patch");
+        assert_eq!(tool.resolved_locations.len(), 2);
+        assert!(tool.resolved_locations.iter().all(Option::is_none));
+    });
+}

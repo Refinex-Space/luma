@@ -1097,3 +1097,40 @@ test("OpenCode replays native inline file bytes without dereferencing paths", as
   assert(!JSON.stringify(driver.history).includes("not-allowed"));
   await driver.close();
 });
+
+test("corrected final text and reasoning replace the exact streamed part", async context => {
+  const state = fixture();
+  const driver = await state.open();
+  context.after(() => driver.close());
+  const pending = driver.prompt(input);
+  await state.submitted;
+  state.start();
+  for (const kind of ["text", "reasoning"]) {
+    state.send("session." + kind + ".delta", { ...message, delta: "draft" });
+    state.send("session." + kind + ".ended", { ...message, text: kind === "text" ? "fixed" : "" });
+  }
+  state.send("session.execution.succeeded");
+  assert.equal(await pending, "completed");
+  const corrections = state.events.filter(event => event.type === "snapshot");
+  assert.deepEqual(corrections.map(({ id, text, thought }) => [id, text, thought]), [
+    ["msg_assistant:text:0", "fixed", false],
+    ["msg_assistant:thought:0", "", true],
+  ]);
+});
+
+test("long tool previews bound the payload and retain the result at the end", async context => {
+  const state = fixture();
+  const driver = await state.open();
+  context.after(() => driver.close());
+  const pending = driver.prompt(input);
+  await state.submitted;
+  state.start();
+  state.call("tool1", "bash");
+  state.send("session.tool.success", { ...message, id: "tool1",
+    content: [{ type: "text", text: "START" + "🧪".repeat(35000) + "TEST PASS" }] });
+  state.send("session.execution.succeeded");
+  assert.equal(await pending, "completed");
+  const preview = state.events.filter(event => event.type === "tool").at(-1).output;
+  assert(preview.length <= 65536 && preview.isWellFormed());
+  assert(preview.startsWith("START") && preview.includes("…") && preview.endsWith("TEST PASS"));
+});

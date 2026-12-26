@@ -892,16 +892,13 @@ impl Projection {
                     .into_iter()
                     .flatten()
                     .filter_map(|step| {
-                        Some(format!(
-                            "- {} · {}",
-                            step["step"].as_str()?,
-                            step["status"].as_str()?
+                        Some((
+                            step["step"].as_str()?.to_owned(),
+                            step["status"].as_str()?.to_owned(),
                         ))
                     })
-                    .collect::<Vec<_>>();
-                Some(Event::Extension {
-                    title: steps.join("\n"),
-                })
+                    .collect();
+                Some(Event::TurnPlan { steps })
             }
             "model/rerouted" => Some(Event::Extension {
                 title: format!("Codex · {}", string(params, "toModel")?),
@@ -922,6 +919,7 @@ impl Projection {
         let mut output = self.output.remove(&id);
         let mut media = super::media::Blocks::default();
         let mut path = None;
+        let mut additional_paths = Vec::new();
         let (title, tool_kind) = match kind.as_str() {
             "userMessage" if replay => {
                 let blocks = item["content"].as_array().context("Missing user content")?;
@@ -994,7 +992,13 @@ impl Projection {
                     .as_str()
                     .map(str::to_owned)
                     .or(output);
-                (string(item, "command")?, "execute")
+                let command = string(item, "command")?;
+                // A single declared read is unambiguous. A pipeline with even one
+                // unknown action must keep the original executable command visible.
+                let read = matches!(item["commandActions"].as_array().map(Vec::as_slice),
+                    Some([action]) if action["type"] == "read" && action["command"] == command
+                        && action["path"].as_str().is_some_and(|path| !path.is_empty()));
+                (command, if read { "read" } else { "execute" })
             }
             "fileChange" => {
                 let changes = item["changes"].as_array().context("Missing file changes")?;
@@ -1017,6 +1021,12 @@ impl Projection {
                         .first()
                         .and_then(|change| change["path"].as_str())
                         .map(str::to_owned);
+                    additional_paths.extend(
+                        changes
+                            .iter()
+                            .skip(1)
+                            .filter_map(|change| change["path"].as_str().map(str::to_owned)),
+                    );
                     if !done {
                         self.patches.insert(id.clone(), details.clone());
                     }
@@ -1024,6 +1034,7 @@ impl Projection {
                 }
                 (
                     path.clone()
+                        .filter(|_| additional_paths.is_empty())
                         .unwrap_or_else(|| ui::t("File changes").to_owned()),
                     "edit",
                 )
@@ -1106,6 +1117,7 @@ impl Projection {
             status: status.to_owned(),
             output,
             path,
+            additional_paths,
             media,
         }))
     }

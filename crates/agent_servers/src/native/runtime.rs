@@ -929,6 +929,10 @@ pub(super) fn pump(
                         }
                     }
                     Update::Settled(reply, result) => {
+                        let plan_id = acp::PlanId::new(super::domain::TURN_PLAN);
+                        if thread.plan_by_id(&plan_id).is_some() {
+                            thread.remove_plan(plan_id, cx);
+                        }
                         let submission = if matches!(result, Ok(v1::StopReason::EndTurn)) && !reply.is_canceled() {
                             config.prediction_submission.get().filter(|id| Some(*id) == thread.latest_submission_id())
                         } else {

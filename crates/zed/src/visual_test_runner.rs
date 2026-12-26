@@ -71,6 +71,7 @@
 //!   (target/java-integration/complete), LUMA_TEST_SPRING_JAR, LUMA_TEST_SPRING_JDK,
 //!   JAVA_8_HOME and MAVEN_REPO_LOCAL to absolute paths, as in the integration test.
 //!   LUMA_NATIVE_VISUAL - Capture the isolated native runtime scenario into this directory.
+//!   LUMA_NATIVE_REPLAY - Synthetic timeline or stress case (see script/agent-replay.mjs).
 //!   LUMA_NATIVE_HISTORY - With LUMA_NATIVE_VISUAL, capture Classic chat and thread history.
 //!   LUMA_NATIVE_GALLERY - Check inline images, turn boundaries, menus and permissions.
 //!   LUMA_NATIVE_DETAILS - Exercise the session inspector and native runtime settings.
@@ -84,6 +85,10 @@ mod annotation_processing;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/git_workbench.rs"]
 mod git_workbench;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/agent_replay.rs"]
+mod agent_replay;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/gradle.rs"]
@@ -2277,6 +2282,7 @@ fn native_runtime_fixture() -> Result<()> {
     use serde_json::{Value, json};
     use std::io::BufRead as _;
     let cwd = std::env::current_dir()?;
+    let replay = cwd.ends_with("orders");
     let logged_out = cwd.ends_with("signed-out");
     let details = cwd.ends_with("inspector");
     let gallery = cwd.ends_with("gallery");
@@ -2287,6 +2293,9 @@ fn native_runtime_fixture() -> Result<()> {
         let request: Value = serde_json::from_str(&line?)?;
         let id = &request["id"];
         let method = request["method"].as_str().unwrap_or_default();
+        if replay && agent_replay::respond(&request, &mut turns)? {
+            continue;
+        }
         if id == "approval" {
             anyhow::ensure!(request["result"]["decision"] == "decline");
             println!(
@@ -2341,12 +2350,14 @@ fn native_runtime_fixture() -> Result<()> {
                 json!({"data":[{"model":"test-model","displayName":"Codex Test","inputModalities":["text","image"],"additionalSpeedTiers":["fast"],"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]}]})
             }
             "skills/list" => json!({"data":[{"cwd":cwd,"skills":[]}]}),
-            "thread/read" if gallery => {
+            "thread/read" if gallery || replay => {
                 json!({"thread":{"id":"sample","cwd":cwd,"modelProvider":"openai","model":"test-model","reasoningEffort":"high","status":{"type":"idle"}}})
             }
             "thread/start" | "thread/resume" => {
                 let mut thread = json!({"id":"sample","cwd":cwd,"modelProvider":"openai"});
-                if method == "thread/resume" {
+                if method == "thread/resume" && replay {
+                    thread["turns"] = agent_replay::history()?;
+                } else if method == "thread/resume" {
                     anyhow::ensure!(gallery && request["params"]["threadId"] == "sample");
                     anyhow::ensure!(request["params"]["model"] == "test-model");
                     anyhow::ensure!(
@@ -5399,7 +5410,10 @@ fn run_native_runtime_preview(
             Ok(())
         })?;
     }
-    let root = if logged_out {
+    let replay = std::env::var("LUMA_NATIVE_REPLAY").ok();
+    let root = if replay.is_some() {
+        project_path.join("orders")
+    } else if logged_out {
         project_path.join("signed-out")
     } else if gallery {
         project_path.join("gallery")
@@ -5410,6 +5424,12 @@ fn run_native_runtime_preview(
     };
     std::fs::create_dir_all(output)?;
     std::fs::create_dir_all(&root)?;
+    if replay.is_some() {
+        // Empty markers let the editor verify navigation without changing a real project.
+        for file in ["OrderService.java", "OrderServiceTest.java"] {
+            std::fs::File::create_new(root.join(file))?;
+        }
+    }
     let project = create_project_with_worktree(&root, &app_state, cx)?;
     cx.update(|cx| -> Result<()> {
         trusted_worktrees::init(Default::default(), cx);
@@ -5429,7 +5449,16 @@ fn run_native_runtime_preview(
         Ok(())
     })?;
     // Leave real space between the centered message column and the scroll track.
-    let width = if gallery { 1740. } else { 1100. };
+    let width = if replay
+        .as_deref()
+        .is_some_and(|case| case.starts_with("wide-"))
+    {
+        1440.
+    } else if gallery {
+        1740.
+    } else {
+        1100.
+    };
     let handle = open_visual_window(
         cx,
         WindowOptions {
@@ -5458,6 +5487,12 @@ fn run_native_runtime_preview(
         use gpui::UpdateGlobal as _;
         settings::SettingsStore::update_global(cx, |store, cx| {
             store.update_user_settings(cx, |content| {
+                if replay.is_some() {
+                    content
+                        .agent
+                        .get_or_insert_default()
+                        .set_flexible_size(false);
+                }
                 if gallery {
                     content
                         .agent
@@ -5511,7 +5546,7 @@ fn run_native_runtime_preview(
         }
     };
     cx.run_until_parked();
-    if !logged_out {
+    if !logged_out && replay.is_none() {
         for index in 0..2 {
             cx.update_window(handle.into(), |_, window, cx| {
                 panel.update(cx, |panel, cx| {
@@ -5540,6 +5575,14 @@ fn run_native_runtime_preview(
             .active_conversation_view()
             .is_some_and(|view| !view.read(cx).is_loading())
     })?;
+    if let Some(case) = replay {
+        agent_replay::run(&case, output, handle, workspace, panel, cx)?;
+        cleanup_sidebar_test_window(handle, cx)?;
+        cx.run_until_parked();
+        agent_replay::measure_resources("after-window-close")?;
+        println!("Replay finished");
+        return Ok(());
+    }
     if logged_out {
         capture("sign-in", cx)?;
         return cleanup_sidebar_test_window(handle, cx);

@@ -441,6 +441,10 @@ pub(super) enum Event {
         text: String,
         thought: bool,
     },
+    #[serde(skip)]
+    TurnPlan {
+        steps: Vec<(String, String)>,
+    },
     ToolDelta {
         id: String,
         text: String,
@@ -452,6 +456,8 @@ pub(super) enum Event {
         status: String,
         output: Option<String>,
         path: Option<String>,
+        #[serde(skip)]
+        additional_paths: Vec<String>,
         #[serde(skip)]
         media: Blocks,
     },
@@ -469,6 +475,8 @@ pub(super) enum Event {
     },
     Raw,
 }
+
+pub(super) const TURN_PLAN: &str = "native-turn";
 
 impl Event {
     pub fn apply(self, thread: &mut AcpThread, cx: &mut Context<AcpThread>) -> Result<()> {
@@ -509,6 +517,22 @@ impl Event {
             Self::Text { text, id } => v1::SessionUpdate::AgentMessageChunk(chunk(text, id)),
             Self::Thought { text, id } => v1::SessionUpdate::AgentThoughtChunk(chunk(text, id)),
             Self::User { text, id } => v1::SessionUpdate::UserMessageChunk(chunk(text, id)),
+            Self::TurnPlan { steps } => {
+                let entries = steps
+                    .into_iter()
+                    .map(|(step, status)| {
+                        let status = match status.as_str() {
+                            "pending" => acp::PlanEntryStatus::Pending,
+                            "inProgress" => acp::PlanEntryStatus::InProgress,
+                            "completed" => acp::PlanEntryStatus::Completed,
+                            _ => acp::PlanEntryStatus::Other(status),
+                        };
+                        acp::PlanEntry::new(step, acp::PlanEntryPriority::Medium, status)
+                    })
+                    .collect();
+                thread.upsert_plan_items(acp::PlanItems::new(TURN_PLAN, entries), None, cx);
+                return Ok(());
+            }
             Self::ToolDelta { id, text } => {
                 let block = acp::ContentBlock::Text(acp::TextContent::new(text));
                 let chunk = acp::ToolCallContentChunk::new(
@@ -524,6 +548,7 @@ impl Event {
                 status,
                 output,
                 path,
+                additional_paths,
                 media,
             } => {
                 let kind = match kind.as_str() {
@@ -552,7 +577,31 @@ impl Event {
                     tool = tool.content(content);
                 }
                 if let Some(path) = path {
-                    tool = tool.locations(vec![v1::ToolCallLocation::new(path)]);
+                    let mut locations = vec![v1::ToolCallLocation::new(path)];
+                    // Absolute locations are resolved eagerly. Keep extra patch targets
+                    // worktree-relative so replay alone cannot open additional files.
+                    for target in additional_paths {
+                        let target = std::path::Path::new(&target);
+                        let relative = if target.is_absolute() {
+                            let Some([root]) = thread.work_dirs().map(|dirs| dirs.paths()) else {
+                                continue;
+                            };
+                            let Ok(relative) = target.strip_prefix(root) else {
+                                continue;
+                            };
+                            relative
+                        } else {
+                            target
+                        };
+                        if !relative.as_os_str().is_empty()
+                            && relative
+                                .components()
+                                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                        {
+                            locations.push(v1::ToolCallLocation::new(relative));
+                        }
+                    }
+                    tool = tool.locations(locations);
                 }
                 return Ok(thread.upsert_tool_call(tool, cx)?);
             }
