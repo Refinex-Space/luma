@@ -104,7 +104,10 @@ impl CodexSession {
         let state = thread.read(cx);
         let connection = state.connection();
         let agent = connection.agent_id();
+        // The App Server restores its own settings. Reapplying a cached picker choice
+        // here could undo a downgrade or select a paid tier after an account change.
         if state.parent_session_id().is_some()
+            || agent_servers::NativeCatalog::for_thread(thread, cx).is_some()
             || (agent.as_ref() != agent_servers::CODEX_ID
                 && agent != agent_servers::NativeProvider::Codex.id())
         {

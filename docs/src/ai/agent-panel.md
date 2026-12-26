@@ -32,11 +32,11 @@ Drag the left edge of the inspector to resize it. Double-click the divider to re
 
 Hover over the context indicator below the composer to see the percentage used and token counts. Click it to open **Usage** directly. In the model picker, click outside the menu or press Escape to dismiss it without changing models.
 
-With the ChatGPT subscription provider in **Luma Agent**, opening **Usage** queries the account for its plan, quota windows and local reset times. Use **Refresh quota** for a new reading. A failed quota check leaves chat available. **Codex · ChatGPT** shows the latest limits reported by its own App Server. Other external agents can report quota through ACP. For supported five-hour and weekly windows, switch between **Remaining** and **Used** without refreshing. Other reported limits and balances appear below.
+With the ChatGPT subscription provider in **Luma Agent**, opening **Usage** queries the account for its plan, quota windows and local reset times. Use **Refresh quota** for a new reading. A failed quota check leaves chat available. **Codex · App Server** reads ChatGPT limits on connection and lets you refresh the available buckets from App Server. Other external agents can report quota through ACP. For supported five-hour and weekly windows, switch between **Remaining** and **Used** without refreshing. Other reported limits and balances appear below.
 
 Open the permissions menu in the built-in agent's composer to review the current mode or change the tool rules. **Full Access** requires confirmation. Choose **Default Permissions** to restore the configured rules for future tool calls.
 
-The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. For the Codex runtime and ChatGPT sign-in, choose **Codex · ChatGPT** under **Native runtimes**. See [Native agent runtimes](./native-runtimes.md) for Claude Code, OpenCode, approvals and editable handoff drafts. You can also use an installed ACP adapter or a terminal thread.
+The built-in agent runs Luma tools with the provider you choose. Selecting a ChatGPT subscription here leaves Codex sessions separate. For the Codex runtime and ChatGPT sign-in, choose **Codex · App Server** under **Native runtimes**. See [Native agent runtimes](./native-runtimes.md) for Claude Code, OpenCode, approvals and editable handoff drafts. You can also use an installed ACP adapter or a terminal thread.
 
 When an agent is waiting for web sign-in, choose **Cancel** or press Escape in the panel to stop waiting. You can choose a sign-in method again later. For a login running in a terminal, stop it in that terminal.
 
@@ -123,7 +123,7 @@ For example, if the agent fixed a photo import bug and mentioned an untested for
 | Agent                                            | How Luma gets the suggestion                                                                                                    |
 | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
 | Luma Agent                                       | Uses the current model for a separate text request. **Prediction Model** overrides it for predictions only.                     |
-| Codex · ChatGPT                                  | Asks a compatible App Server for an experimental sample on the last completed turn. The main thread keeps its model and effort. |
+| Codex · App Server                                  | Asks a compatible App Server for an experimental sample on the last completed turn. The main thread keeps its model and effort. |
 | Claude Code · SDK                                | Listens for the SDK's optional follow-up after the result. Claude controls when to generate one.                                |
 | Claude Code via ACP and other ACP agents         | Offers experimental ACP support on connection. The agent can send, replace or withdraw suggestions.                             |
 | OpenCode · Server and other unsupported runtimes | Uses **External Prediction Fallback** only when you turn it on and choose a prediction model.                                   |

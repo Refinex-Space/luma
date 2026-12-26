@@ -6,9 +6,9 @@ use std::fs;
 
 const SAMPLE_MARKER: &str = "luma-sample-fixture";
 
-async fn respond(listener: TcpListener, sample: bool) -> Result<()> {
+async fn respond(listener: TcpListener, sample: bool, dynamic: bool) -> Result<()> {
     let mut index = 0;
-    let expected = if sample { 3 } else { 2 };
+    let expected = if sample || dynamic { 3 } else { 2 };
     while index < expected {
         let (stream, _) = listener.accept().await?;
         let mut stream = BufReader::new(stream);
@@ -58,6 +58,19 @@ async fn respond(listener: TcpListener, sample: bool) -> Result<()> {
                 );
             }
         }
+        if dynamic {
+            let request = std::str::from_utf8(&request)?;
+            ensure!(
+                request.contains("luma_project_overview_v1"),
+                "dynamic tool missing from actual request"
+            );
+            if index == 2 {
+                ensure!(
+                    request.contains("luma-ide-read-denied"),
+                    "missing IDE denial in follow-up request"
+                );
+            }
+        }
         let message = json!({"id":format!("msg_{index}"),"type":"message","role":"assistant","phase":"final_answer","content":[]});
         let mut body = String::new();
         for (kind, mut value) in [
@@ -76,6 +89,15 @@ async fn respond(listener: TcpListener, sample: bool) -> Result<()> {
                 json!({"response":{"id":format!("resp_{index}"),"usage":{"input_tokens":16,"output_tokens":4,"total_tokens":20}}}),
             ),
         ] {
+            if dynamic && index == 1 {
+                match kind {
+                    "response.output_text.delta" => continue,
+                    "response.output_item.added" | "response.output_item.done" => {
+                        value["item"] = json!({"type":"function_call","id":"fc_project","name":"luma_project_overview_v1","call_id":"call_project","arguments":"{}"});
+                    }
+                    _ => {}
+                }
+            }
             value["type"] = kind.into();
             body.push_str(&format!("event: {kind}\ndata: {value}\n\n"));
         }
@@ -94,7 +116,7 @@ async fn respond(listener: TcpListener, sample: bool) -> Result<()> {
 // account, user configuration or public endpoint is available to the fixture.
 #[test]
 fn codex_finishes_two_turns_with_real_stop_hooks() -> Result<()> {
-    smol::block_on(smol::future::or(run(false), async {
+    smol::block_on(smol::future::or(run(false, false), async {
         executor().timer(Duration::from_secs(25)).await;
         anyhow::bail!("Codex hook fixture timed out")
     }))
@@ -102,13 +124,21 @@ fn codex_finishes_two_turns_with_real_stop_hooks() -> Result<()> {
 
 #[test]
 fn codex_sampling_keeps_a_real_app_server_thread_unchanged() -> Result<()> {
-    smol::block_on(smol::future::or(run(true), async {
+    smol::block_on(smol::future::or(run(true, false), async {
         executor().timer(Duration::from_secs(30)).await;
         anyhow::bail!("Codex sampling fixture timed out")
     }))
 }
 
-async fn run(sample: bool) -> Result<()> {
+#[test]
+fn real_app_server_discovers_ide_tool_and_returns_decline_without_execution() -> Result<()> {
+    smol::block_on(smol::future::or(run(false, true), async {
+        executor().timer(Duration::from_secs(30)).await;
+        anyhow::bail!("Codex IDE discovery timed out")
+    }))
+}
+
+async fn run(sample: bool, dynamic: bool) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
     let cwd = root.join("workspace");
@@ -117,7 +147,7 @@ async fn run(sample: bool) -> Result<()> {
     fs::create_dir(&home)?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    let model = smol::spawn(respond(listener, sample));
+    let model = smol::spawn(respond(listener, sample, dynamic));
     let binary = which::which("codex")?.canonicalize()?;
     let sandbox = format!(
         r#"(version 1)
@@ -209,17 +239,26 @@ stream_max_retries = 0
         "mergeStrategy": "upsert"
     });
     wire.call("config/value/write", accept_fixture).await?;
-    let start = json!({
+    let mut start = json!({
         "cwd":cwd, "modelProvider":"fixture", "sandbox":"read-only",
         "approvalPolicy":"on-request", "approvalsReviewer":"user"
     });
+    if dynamic {
+        start["dynamicTools"] = json!([ide::definition()]);
+        start["historyMode"] = json!("paginated");
+    }
     let opened = wire.call("thread/start", start).await?;
     ensure!(opened["modelProvider"] == "fixture", "unexpected model");
     let thread = codex::string(&opened["thread"], "id")?;
+    let mut projection = codex::Projection::new(wire.instance_id(), &cwd, &thread, None);
+    let mut calls = 0;
+    // Only export the isolated first turn. Construct every field from an
+    // allowlist; never persist raw frames, home paths, arguments, or IDs.
+    let mut visible = Vec::new();
     for question in ["first", "followup"] {
         // The fixture returns only text and runs under an outer OS sandbox. Exercise the
         // granular approval handshake, then explicitly return to read-only on the same wire.
-        let mode = if question == "first" {
+        let mode = if question == "first" && !dynamic {
             "full-access"
         } else {
             "read-only"
@@ -229,6 +268,7 @@ stream_max_retries = 0
             .call("turn/start", codex::turn_params(&thread, input, None)?)
             .await?;
         let id = codex::string(&started["turn"], "id")?;
+        projection.begin(&id, None, crate::session::Origin::Live)?;
         let mut hook_started = false;
         let mut hook_completed = false;
         loop {
@@ -237,7 +277,60 @@ stream_max_retries = 0
             if params["threadId"] != thread {
                 continue;
             }
+            if params["turnId"] == id && event.get("id").is_none() {
+                projection.notification(event["method"].as_str().context("event type")?, params)?;
+            }
+            if !sample
+                && !dynamic
+                && question == "first"
+                && std::env::var_os("LUMA_TEST_CAPTURE_STOP").is_some()
+            {
+                let method = event["method"].as_str().context("notification")?;
+                let item = &params["item"];
+                let payload = match method {
+                    "item/agentMessage/delta" if params["turnId"] == id => {
+                        let delta = codex::string(params, "delta")?;
+                        ensure!("ready".contains(&delta), "unexpected model delta");
+                        Some(json!({"itemId":"answer","delta":delta}))
+                    }
+                    "item/completed"
+                        if params["turnId"] == id && item["type"] == "agentMessage" =>
+                    {
+                        ensure!(item["text"] == "ready");
+                        Some(
+                            json!({"item":{"id":"answer","type":"agentMessage","text":item["text"],
+                            "phase":item["phase"].as_str().filter(|phase| *phase=="final_answer")}}),
+                        )
+                    }
+                    "hook/started" | "hook/completed"
+                        if params["turnId"] == id && params["run"]["eventName"] == "stop" =>
+                    {
+                        let run = &params["run"];
+                        ensure!(run["executionMode"] == "sync");
+                        Some(
+                            json!({"run":{"id":"stop","eventName":"stop","executionMode":"sync",
+                            "status":run["status"].as_str().filter(|status|matches!(*status,"running"|"inProgress"|"completed"))}}),
+                        )
+                    }
+                    "turn/completed"
+                        if params["turn"]["id"] == id
+                            && params["turn"]["status"] == "completed" =>
+                    {
+                        Some(json!({"turn":{"id":"order","status":"completed"}}))
+                    }
+                    _ => None,
+                };
+                if let Some(params) = payload {
+                    visible.push(json!({"method":method,"params":params}));
+                }
+            }
             match event["method"].as_str() {
+                Some("item/tool/call") if dynamic => {
+                    ensure!(params["turnId"] == id, "unrelated turn");
+                    ide::validate(params)?;
+                    calls += 1;
+                    wire.write(json!({"id":event["id"],"result":ide::response(Err("luma-ide-read-denied"))})).await?;
+                }
                 Some("error") => {
                     anyhow::bail!("Local fixture error: {}", params["error"]["codexErrorInfo"])
                 }
@@ -260,6 +353,11 @@ stream_max_retries = 0
                         hook_started && hook_completed && params["turn"]["status"] == "completed",
                         "missing successful hook or turn"
                     );
+                    ensure!(projection.core.settle(
+                        &id,
+                        crate::session::Execution::Succeeded,
+                        crate::session::Origin::Live
+                    ));
                     break;
                 }
                 _ => {}
@@ -303,7 +401,21 @@ stream_max_retries = 0
             );
         }
     }
+    ensure!(
+        calls == usize::from(dynamic),
+        "unexpected number of actual calls"
+    );
+    projection.core.reader().with(|snapshot|{
+        assert_eq!(snapshot.turns.len(),2);
+        for turn in &snapshot.turns {
+            assert!(turn.state.terminal());
+            assert!(turn.items.values().any(|item|matches!(&item.content,crate::session::Content::Text{text,..} if text=="ready")));
+        }
+    });
     model.await?;
     wire.shutdown().await;
+    if !visible.is_empty() {
+        println!("LUMA_STOP_TRACE {}", Value::Array(visible));
+    }
     Ok(())
 }

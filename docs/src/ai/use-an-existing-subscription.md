@@ -20,7 +20,7 @@ Some subscriptions work as Zed model providers. Others are used through an Exter
 
 ## ChatGPT Plus / Pro {#chatgpt}
 
-To use your eligible ChatGPT plan with Codex tools and history, select [Codex · ChatGPT](./native-runtimes.md#codex) in **New Thread**. Codex manages sign-in. The separate **ChatGPT Subscription** model provider keeps the Luma Agent loop and uses its own credentials.
+To use your eligible ChatGPT plan with Codex tools and history, select [Codex · App Server](./native-runtimes.md#codex) in **New Thread**. Codex manages sign-in. The separate **ChatGPT Subscription** model provider keeps the Luma Agent loop and uses its own credentials.
 
 OpenAI API access is separate. If you have OpenAI API credits or API billing, use [Use API Access](./use-api-access.md#openai).
 

@@ -1,6 +1,10 @@
 mod acp;
 mod custom;
 mod native;
+pub mod session;
+pub use native::catalog::{NativeCatalog, QuotaSnapshot};
+pub use native::ide::SessionTools;
+pub use native::operations as session_operations;
 
 pub use native::{
     NativeProvider,

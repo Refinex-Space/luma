@@ -1,8 +1,13 @@
+mod auth;
+pub(crate) mod catalog;
 mod codex;
 mod domain;
+mod events;
+pub(crate) mod ide;
 mod interaction;
 pub(crate) mod launch;
 mod media;
+pub mod operations;
 pub(crate) mod permissions;
 mod runtime;
 pub(crate) mod status;
@@ -56,7 +61,7 @@ impl NativeProvider {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Codex => "Codex · ChatGPT",
+            Self::Codex => "Codex · App Server",
             Self::Claude => "Claude Code · SDK",
             Self::OpenCode => "OpenCode · Server",
         }
@@ -113,10 +118,7 @@ impl AgentServer for NativeProvider {
         Task::ready(Ok(Rc::new(Connection {
             provider: *self,
             auth: if *self == Self::Codex {
-                vec![acp::AuthMethod::Agent(acp::AuthMethodAgent::new(
-                    "chatgpt",
-                    ui::t("Sign in with ChatGPT"),
-                ))]
+                auth::methods()
             } else {
                 Vec::new()
             },
@@ -138,6 +140,9 @@ struct Connection {
 }
 
 struct Session {
+    authority: ide::Authority,
+    facts: Option<crate::session::Reader>,
+    submission: Cell<u64>,
     thread: WeakEntity<AcpThread>,
     config: Rc<Config>,
     commands: async_channel::Sender<Command>,
@@ -239,10 +244,14 @@ impl Connection {
         title: Option<SharedString>,
         id: acp::SessionId,
         trust: launch::Trust,
-        driver: runtime::Driver,
+        mut driver: runtime::Driver,
         info: SessionInfo,
         cx: &mut App,
     ) -> Result<Entity<AcpThread>> {
+        driver.bind_host(
+            project.entity_id().as_u64(),
+            trust.project_root(cx)?.entity_id().as_u64(),
+        );
         let trust = Rc::new(trust);
         let config = Rc::new(Config::new(self.provider, info));
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
@@ -269,6 +278,8 @@ impl Connection {
         let (updates, incoming) = async_channel::bounded(128);
         let revoked = trust.revoked.clone();
         let journal = driver.journal.clone();
+        let authority = driver.authority.clone();
+        let facts = driver.reader();
         let closing = commands.clone();
         let worker = cx.background_spawn(async move {
             smol::future::or(
@@ -321,6 +332,9 @@ impl Connection {
         self.sessions.borrow_mut().insert(
             id,
             Session {
+                authority,
+                facts,
+                submission: Cell::new(0),
                 thread: weak,
                 _activity: status::SessionActivity::connected(self.provider, commands.clone(), cx),
                 commands,
@@ -358,6 +372,22 @@ impl Connection {
             );
         }
         let (reply, response) = oneshot::channel();
+        let submission = if steer {
+            session.submission.get()
+        } else {
+            session
+                .submission
+                .get()
+                .checked_add(1)
+                .context("Submission limit reached")?
+        };
+        let configure = !steer
+            && self.provider == NativeProvider::Codex
+            && !input
+                .content
+                .first()
+                .and_then(|block| block["text"].as_str())
+                .is_some_and(|text| matches!(text.trim(), "/compact" | "/review"));
         let command = if steer {
             ensure!(
                 self.provider != NativeProvider::Codex
@@ -369,17 +399,26 @@ impl Connection {
                 "Steering is unavailable for this runtime"
             );
             Command::Steer {
+                submission,
                 input,
                 content: params.prompt,
                 reply,
             }
         } else {
-            Command::Prompt { input, reply }
+            Command::Prompt {
+                submission,
+                input,
+                reply,
+            }
         };
         session
             .commands
             .try_send(command)
             .map_err(|_| anyhow!("Native runtime is busy or disconnected"))?;
+        session.submission.set(submission);
+        if configure {
+            session.config.requested();
+        }
         Ok(response)
     }
 }
@@ -456,14 +495,23 @@ impl AgentConnection for Connection {
         &self.auth
     }
     fn authenticate(&self, method: acp::AuthMethodId, cx: &mut App) -> Task<Result<()>> {
-        if !self.closed.get()
-            && self.provider == NativeProvider::Codex
-            && method.0.as_ref() == "chatgpt"
-        {
-            return launch::login(self.project.clone(), cx);
+        if !self.closed.get() && self.provider == NativeProvider::Codex {
+            return launch::login(self.project.clone(), method, cx);
         }
         Task::ready(Err(anyhow!("Use the provider's native authentication")))
     }
+
+    fn supports_logout(&self) -> bool {
+        !self.closed.get() && self.provider == NativeProvider::Codex
+    }
+
+    fn logout(&self, cx: &mut App) -> Task<Result<()>> {
+        if self.supports_logout() {
+            return launch::logout(self.project.clone(), cx);
+        }
+        Task::ready(Err(anyhow!("No active Codex connection")))
+    }
+
     fn shutdown(&self) {
         self.closed.set(true);
         self.sessions.borrow_mut().clear();
@@ -508,6 +556,7 @@ impl AgentConnection for Connection {
         };
         // Keep trust observation alive while the provider flushes its own history.
         // Revocation still drops the worker immediately, even during a graceful close.
+        session.authority.revoke();
         session.commands.close();
         let opening = self.opening.clone();
         let id = id.clone();
@@ -611,7 +660,7 @@ impl AgentConnection for Connection {
         let session = sessions.get(id).context("Unknown native session")?;
         session
             .commands
-            .try_send(Command::Interrupt)
+            .try_send(Command::Interrupt(session.submission.get()))
             .map_err(|_| anyhow!("Failed to interrupt native runtime"))
     }
     fn session_config_options(

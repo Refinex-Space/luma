@@ -1,0 +1,237 @@
+//! The transport advertises a schema, never a grant. The host reads only an
+//! in-memory count from the exact project entity that opened this instance.
+use super::{Connection, launch::Trust, runtime::Command};
+use crate::session::Reader;
+use acp_thread::AcpThread;
+use anyhow::{Context as _, Result, ensure};
+use gpui::{App, Entity, WeakEntity};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const OVERVIEW: &str = "luma_project_overview_v1";
+pub(super) const TIMEOUT: Duration = Duration::from_secs(90);
+
+pub(super) fn definition() -> Value {
+    json!({"type":"function","name":OVERVIEW,
+        "description":"Read the IDE index count of non-ignored files for this project. Requires one user approval. No file contents, paths or names.",
+        "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
+        "outputSchema":{"type":"object","properties":{"version":{"type":"integer","const":1},"indexedFiles":{"type":"integer","minimum":0}},"required":["version","indexedFiles"],"additionalProperties":false},
+        "deferLoading":false})
+}
+
+pub(super) fn validate(params: &Value) -> Result<String> {
+    ensure!(
+        params["namespace"].is_null() && params["tool"] == OVERVIEW,
+        "Unknown IDE tool"
+    );
+    ensure!(
+        params["arguments"]
+            .as_object()
+            .is_some_and(|arguments| arguments.is_empty()),
+        "Invalid IDE tool arguments"
+    );
+    let id = super::codex::string(params, "callId")?;
+    ensure!(id.len() <= 256, "Invalid IDE call identifier");
+    Ok(id)
+}
+
+#[derive(Clone)]
+pub(super) struct Authority {
+    instance: Uuid,
+    epoch: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+pub(super) struct Permit {
+    authority: Authority,
+    revision: u64,
+    identity: u64,
+    structured: bool,
+    cancelled: Arc<AtomicBool>,
+    pub deadline: Instant,
+}
+
+impl Authority {
+    pub fn new(instance: Uuid) -> Self {
+        Self {
+            instance,
+            epoch: Arc::default(),
+        }
+    }
+    fn revision(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+    pub fn issue(&self) -> Option<Permit> {
+        let revision = self.revision();
+        (revision % 2 == 0).then(|| Permit {
+            authority: self.clone(),
+            revision,
+            identity: super::auth::identity_epoch(),
+            structured: false,
+            cancelled: Arc::default(),
+            deadline: Instant::now() + TIMEOUT,
+        })
+    }
+    pub fn revoke(&self) {
+        self.epoch.fetch_or(1, Ordering::AcqRel);
+    }
+}
+
+impl Permit {
+    pub fn structured(mut self, enabled: bool) -> Self {
+        self.structured = enabled;
+        self
+    }
+
+    pub fn result(&self, files: Result<usize, &str>) -> Value {
+        if self.structured {
+            match files {
+                Ok(count) => {
+                    json!({"success":true,"structuredContent":{"version":1,"indexedFiles":count}})
+                }
+                Err(message) => json!({"success":false,"errorMessage":message}),
+            }
+        } else {
+            response(files)
+        }
+    }
+
+    pub fn withdraw(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn valid(&self, instance: Uuid) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && self.identity % 2 == 0
+            && self.identity == super::auth::identity_epoch()
+            && self.authority.instance == instance
+            && self.authority.revision() == self.revision
+            && Instant::now() < self.deadline
+    }
+
+    pub fn read(&self, trust: &Trust, cx: &mut App) -> Result<usize> {
+        ensure!(self.valid(self.authority.instance), "IDE access expired");
+        let tree = trust.project_root(cx)?;
+        let tree = tree.read(cx);
+        ensure!(
+            tree.root_entry().is_some() && !tree.is_single_file() && tree.completed_scan_id() > 0,
+            "Project index unavailable"
+        );
+        Ok(tree.visible_file_count())
+    }
+}
+
+pub(super) fn response(files: Result<usize, &str>) -> Value {
+    let text = match files {
+        Ok(files) => json!({"version":1,"indexedFiles":files}).to_string(),
+        Err(reason) => reason.to_owned(),
+    };
+    json!({"success":files.is_ok(),"contentItems":[{"type":"inputText","text":text}]})
+}
+
+#[derive(Clone)]
+pub struct SessionTools {
+    thread: WeakEntity<AcpThread>,
+    authority: Authority,
+    revision: u64,
+    pub facts: Reader,
+    pub available: bool,
+}
+
+impl SessionTools {
+    pub fn for_thread(thread: &Entity<AcpThread>, cx: &App) -> Option<Self> {
+        let current = thread.read(cx);
+        let connection = current.connection().clone().downcast::<Connection>()?;
+        let sessions = connection.sessions.borrow();
+        let session = sessions.get(current.session_id())?;
+        if session.thread != thread.downgrade()
+            || session.commands.is_closed()
+            || session.trust.revoked.is_closed()
+        {
+            return None;
+        }
+        Some(Self {
+            thread: thread.downgrade(),
+            authority: session.authority.clone(),
+            revision: session.authority.revision(),
+            facts: session.facts.clone()?,
+            available: session.config.supports("ide-read"),
+        })
+    }
+
+    pub fn revoked(&self) -> bool {
+        self.revision % 2 == 1
+    }
+
+    pub fn toggle(&self, cx: &mut App) -> Result<()> {
+        let thread = self.thread.upgrade().context("Session is closed")?;
+        let current = thread.read(cx);
+        let connection = current
+            .connection()
+            .clone()
+            .downcast::<Connection>()
+            .context("Session changed")?;
+        let sessions = connection.sessions.borrow();
+        let session = sessions
+            .get(current.session_id())
+            .context("Session expired")?;
+        session.check(cx)?;
+        ensure!(
+            self.available
+                && session.thread == self.thread
+                && session.authority.instance == self.authority.instance,
+            "Session changed"
+        );
+        // Invalidate even already enqueued answers before scheduling the withdrawal.
+        session
+            .authority
+            .epoch
+            .compare_exchange(
+                self.revision,
+                self.revision + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| anyhow::anyhow!("IDE access changed"))?;
+        session
+            .commands
+            .try_send(Command::AccessChanged)
+            .map_err(|_| anyhow::anyhow!("Native runtime is busy"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn discovery_and_reopening_never_authorize_a_read() {
+        let first = Authority::new(Uuid::new_v4());
+        let second = Authority::new(Uuid::new_v4());
+        let ticket = first.issue().expect("prompt");
+        assert!(!ticket.valid(second.instance));
+        let concurrent = first.issue().expect("second call");
+        concurrent.withdraw();
+        assert!(!concurrent.valid(first.instance));
+        assert!(ticket.valid(first.instance));
+        first.revoke();
+        assert!(!ticket.valid(first.instance));
+        assert!(first.issue().is_none());
+        assert!(second.issue().is_some());
+        assert!(
+            validate(&json!({"callId":"same","tool":OVERVIEW,"arguments":{"session":"other"}}))
+                .is_err()
+        );
+        assert!(
+            validate(&json!({"callId":"same","tool":OVERVIEW,"arguments":{"path":"/"}})).is_err()
+        );
+        assert_eq!(response(Err("denied"))["success"], false);
+    }
+}

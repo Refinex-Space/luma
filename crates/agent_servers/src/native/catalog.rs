@@ -1,0 +1,1995 @@
+use super::{
+    Connection, NativeProvider,
+    domain::Event,
+    permissions::{NativePermissionMode, Policy, SessionPermissions},
+    runtime::Command,
+    wire::Wire,
+};
+use acp_thread::{AcpThread, AgentSessionConfigOptions};
+use agent_client_protocol::v2::schema as acp;
+use anyhow::{Context as _, Result, bail, ensure};
+use gpui::{App, Entity, SharedString, Task, WeakEntity};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug)]
+struct ServiceTier {
+    id: String,
+    name: String,
+    description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Model {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
+    #[serde(default)]
+    pub image: Option<bool>,
+    #[serde(skip)]
+    default: bool,
+    #[serde(skip)]
+    description: Option<String>,
+    #[serde(skip)]
+    effort_descriptions: BTreeMap<String, String>,
+    #[serde(skip)]
+    tiers: Option<Vec<ServiceTier>>,
+    #[serde(skip)]
+    legacy_fast_alias: bool,
+    #[serde(skip)]
+    default_tier: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct NativeCommand {
+    pub name: String,
+    pub description: String,
+    #[serde(skip)]
+    pub codex_skill_path: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SessionInfo {
+    pub session_id: String,
+    pub version: String,
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub commands: Vec<NativeCommand>,
+    #[serde(default)]
+    pub models: Vec<Model>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    #[serde(skip)]
+    pub service_tier: Option<Option<String>>,
+    pub plan: Option<String>,
+    #[serde(skip)]
+    pub permissions: Policy,
+    #[serde(default)]
+    pub history: Vec<Event>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Speed {
+    #[default]
+    Inherit,
+    Reset,
+    Session(String),
+    Turn(String),
+}
+
+impl Speed {
+    fn id(&self) -> String {
+        match self {
+            Self::Inherit => "inherit".into(),
+            Self::Reset => "reset".into(),
+            Self::Session(id) if id == "default" => "standard".into(),
+            Self::Session(id) => format!("tier:{id}"),
+            Self::Turn(id) => format!("turn:{id}"),
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Selection {
+    model: Option<String>,
+    effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fast: Option<bool>,
+    #[serde(skip)]
+    speed: Speed,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Settings {
+    model: Option<String>,
+    effort: Option<Option<String>>,
+    tier: Option<Option<String>>,
+}
+
+pub(super) enum ConfigurationEvent {
+    Accepted,
+    Rejected,
+    Settings(Settings),
+    Rerouted(String),
+}
+
+impl ConfigurationEvent {
+    pub(super) fn settings(value: &Value) -> Self {
+        let nullable = |key| match value.get(key) {
+            Some(Value::Null) => Some(None),
+            Some(value) => identifier(value).map(Some),
+            None => None,
+        };
+        Self::Settings(Settings {
+            model: identifier(&value["model"]),
+            effort: nullable("effort"),
+            tier: nullable("serviceTier"),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ApplyState {
+    #[default]
+    Confirmed,
+    NextTurn,
+    Requested,
+    Unconfirmed,
+    Rejected,
+    Adjusted,
+}
+
+#[derive(Default)]
+struct Configuration {
+    selected: Selection,
+    requested: Option<Selection>,
+    applied: Settings,
+    state: ApplyState,
+    reroute: Option<String>,
+    invalidated_choices: bool,
+}
+
+pub(super) struct Config {
+    provider: NativeProvider,
+    info: SessionInfo,
+    pub(super) plan: RefCell<Option<String>>,
+    pub(super) prediction_submission: Cell<Option<acp_thread::SubmissionId>>,
+    pub(super) permissions: SessionPermissions,
+    commands: RefCell<Vec<NativeCommand>>,
+    configuration: RefCell<Configuration>,
+    closed: Cell<bool>,
+    quota: RefCell<Option<Rc<QuotaSnapshot>>>,
+    capabilities: RefCell<watch::Sender<acp::PromptCapabilities>>,
+    changes: RefCell<watch::Sender<()>>,
+}
+
+impl Config {
+    pub fn replace_commands(&self, mut commands: Vec<NativeCommand>) {
+        // A bare slash name must resolve to exactly one provider command.
+        let mut counts = collections::HashMap::default();
+        for command in &commands {
+            *counts.entry(command.name.clone()).or_insert(0) += 1;
+        }
+        commands.retain(|command| {
+            counts.get(&command.name) == Some(&1)
+                && !command.name.is_empty()
+                && command.name.len() <= 128
+                && !matches!(command.name.as_str(), "login" | "logout")
+                && command
+                    .name
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.'))
+        });
+        self.commands.replace(commands);
+    }
+
+    pub fn new(provider: NativeProvider, mut info: SessionInfo) -> Self {
+        let commands = std::mem::take(&mut info.commands);
+        let mut seen = collections::HashSet::default();
+        info.models.retain(|model| seen.insert(model.id.clone()));
+        if info.model.is_none() && provider == NativeProvider::Codex {
+            info.model = info
+                .models
+                .iter()
+                .find(|model| model.default)
+                .map(|model| model.id.clone());
+        }
+        let selected = Selection {
+            model: info.model.clone(),
+            effort: info.effort.clone(),
+            fast: (provider != NativeProvider::Codex).then_some(false),
+            speed: Speed::Inherit,
+        };
+        let configuration = Configuration {
+            state: if provider == NativeProvider::Codex && info.service_tier.is_none() {
+                ApplyState::Unconfirmed
+            } else {
+                ApplyState::Confirmed
+            },
+            applied: Settings {
+                model: info.model.clone(),
+                effort: Some(info.effort.clone()),
+                tier: info.service_tier.take(),
+            },
+            selected,
+            ..Default::default()
+        };
+        let config = Self {
+            provider,
+            plan: RefCell::new(info.plan.take()),
+            prediction_submission: Cell::new(None),
+            permissions: SessionPermissions::new(info.permissions),
+            info,
+            commands: RefCell::default(),
+            configuration: RefCell::new(configuration),
+            quota: RefCell::default(),
+            closed: Cell::default(),
+            capabilities: RefCell::new(watch::channel(acp::PromptCapabilities::new()).0),
+            changes: RefCell::new(watch::channel(()).0),
+        };
+        config.replace_commands(commands);
+        config.refresh();
+        config
+    }
+
+    pub fn commands(&self) -> Vec<acp::AvailableCommand> {
+        self.commands
+            .borrow()
+            .iter()
+            .map(|command| {
+                acp::AvailableCommand::Command(
+                    acp::Command::new(command.name.clone(), command.description.clone()).input(
+                        acp::AvailableCommandInput::Text(acp::TextCommandInput::new("")),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    pub fn supports(&self, key: &str) -> bool {
+        !self.closed.get() && self.info.capabilities.iter().any(|item| item == key)
+    }
+
+    pub fn can_steer(&self) -> bool {
+        self.supports("steer")
+    }
+
+    fn current(&self) -> Option<&Model> {
+        let selected = &self.configuration.borrow().selected;
+        self.lookup(selected.model.as_deref())
+    }
+
+    fn lookup(&self, id: Option<&str>) -> Option<&Model> {
+        if self.closed.get() {
+            return None;
+        }
+        self.info
+            .models
+            .iter()
+            .find(|item| Some(item.id.as_str()) == id)
+    }
+
+    fn image(&self) -> bool {
+        self.current()
+            .and_then(|model| model.image)
+            .unwrap_or_else(|| self.supports("image"))
+    }
+
+    fn refresh(&self) {
+        let mut caps = acp::PromptCapabilities::new()
+            .embedded_context(acp::PromptEmbeddedContextCapabilities::new());
+        if self.image() {
+            caps = caps.image(acp::PromptImageCapabilities::new());
+        }
+        // The initial value is set before AcpThread creates its receiver.
+        if self.capabilities.borrow_mut().send(caps).is_err() {
+            log::trace!("Native prompt capability snapshot has no observer");
+        }
+        if self.changes.borrow_mut().send(()).is_err() {
+            log::trace!("Native configuration has no observer");
+        }
+    }
+
+    pub fn prompt_capabilities(&self) -> watch::Receiver<acp::PromptCapabilities> {
+        self.capabilities.borrow().receiver()
+    }
+
+    pub fn summary(&self) -> SharedString {
+        let model = self.current();
+        let features = [
+            (self.supports("model"), ui::t("Model")),
+            (
+                model.is_some_and(|model| !model.efforts.is_empty()),
+                ui::t("Reasoning"),
+            ),
+            (
+                model.is_some_and(|model| model.fast || model.tiers.is_some()),
+                ui::t("Response speed"),
+            ),
+            (self.supports("approval"), ui::t("Approvals")),
+            (self.supports("questions"), ui::t("Interactive questions")),
+            (self.supports("sandbox"), ui::t("Sandbox")),
+            (self.can_steer(), ui::t("Steering")),
+            (self.supports("interrupt"), ui::t("Interrupt")),
+            (self.supports("resume"), ui::t("Resume")),
+            (self.supports("fork"), ui::t("Fork")),
+            (self.supports("subagents"), ui::t("Subagents")),
+            (self.supports("mcp"), "MCP"),
+            (self.supports("skills"), ui::t("Skills")),
+            (self.image(), ui::t("Images")),
+            (self.supports("terminal"), ui::t("Terminal")),
+            (self.supports("files"), ui::t("File changes")),
+            (self.supports("compaction"), ui::t("Context compaction")),
+            (self.supports("usage"), ui::t("Token usage")),
+            (self.supports("extensions"), ui::t("Native extensions")),
+        ];
+        let mut lines = vec![format!("{} · {}", self.provider.label(), self.info.version)];
+        if let Some(plan) = self.plan.borrow().as_deref() {
+            lines.push(format!("ChatGPT · {plan}"));
+        }
+        if self.provider == NativeProvider::Codex && !self.closed.get() {
+            lines.push(self.configuration_status());
+        }
+        for (available, heading) in [(true, ui::t("Supported")), (false, ui::t("Unavailable"))] {
+            let names = features
+                .iter()
+                .filter_map(|(enabled, name)| (*enabled == available).then_some(*name))
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                lines.push(format!("{heading} · {}", names.join(", ")));
+            }
+        }
+        lines.join("\n").into()
+    }
+
+    fn turn_speed_supported(&self) -> bool {
+        super::codex::at_least(&self.info.version, 179)
+    }
+
+    fn configuration_status(&self) -> String {
+        let state = self.configuration.borrow();
+        let label = match state.state {
+            ApplyState::Confirmed => ui::t("Confirmed"),
+            ApplyState::NextTurn => ui::t("Applies next turn"),
+            ApplyState::Requested => ui::t("Requested"),
+            ApplyState::Unconfirmed => ui::t("Not yet confirmed"),
+            ApplyState::Rejected => ui::t("Declined"),
+            ApplyState::Adjusted => ui::t("Adjusted by the runtime"),
+        };
+        let mut lines = vec![label.to_owned()];
+        if let Some(request) = &state.requested
+            && matches!(state.state, ApplyState::Requested | ApplyState::Unconfirmed)
+        {
+            let mut requested = vec![request.model.as_deref().unwrap_or_else(|| ui::t("Default"))];
+            if let Some(effort) = &request.effort {
+                requested.push(effort);
+            }
+            match &request.speed {
+                Speed::Inherit => {}
+                Speed::Reset => requested.push(ui::t("Reset")),
+                Speed::Turn(id) | Speed::Session(id) => requested.push(id),
+            }
+            lines.push(requested.join(" · "));
+        }
+        let mut effective = Vec::new();
+        if let Some(model) = &state.applied.model {
+            effective.push(model.as_str());
+        }
+        if let Some(Some(effort)) = &state.applied.effort {
+            effective.push(effort);
+        }
+        if let Some(tier) = &state.applied.tier {
+            effective.push(tier.as_deref().unwrap_or_else(|| ui::t("Default")));
+        }
+        if !effective.is_empty() {
+            lines.push(format!(
+                "{} · {}",
+                ui::t("Last reported"),
+                effective.join(" · ")
+            ));
+        }
+        if let Some(model) = &state.reroute {
+            lines.push(format!("{} · {model}", ui::t("Rerouted to")));
+        }
+        if state.invalidated_choices {
+            lines.push(ui::t("Some choices were reset for this model.").to_owned());
+        }
+        lines.join("\n")
+    }
+
+    pub(super) fn requested(&self) {
+        if self.provider != NativeProvider::Codex || self.closed.get() {
+            return;
+        }
+        let request = self.for_request();
+        let mut state = self.configuration.borrow_mut();
+        state.requested = Some(request);
+        state.state = ApplyState::Requested;
+        state.reroute = None;
+        drop(state);
+        self.refresh();
+    }
+
+    pub(super) fn observe(&self, event: ConfigurationEvent) {
+        if self.provider != NativeProvider::Codex || self.closed.get() {
+            return;
+        }
+        let mut state = self.configuration.borrow_mut();
+        let unchanged = state.state == ApplyState::Requested && state.requested.is_some();
+        match event {
+            ConfigurationEvent::Rerouted(model) => {
+                // Reroutes describe the active turn. They don't change the next turn's model.
+                state.reroute = Some(model);
+            }
+            ConfigurationEvent::Rejected => {
+                if unchanged {
+                    state.selected = self.confirmed_selection(&state.applied);
+                    state.state = ApplyState::Rejected;
+                    state.requested = None;
+                }
+            }
+            ConfigurationEvent::Accepted => {
+                // turn/start only acknowledges the turn ID. Never claim it confirmed a tier.
+                if unchanged {
+                    if matches!(state.selected.speed, Speed::Turn(_) | Speed::Reset) {
+                        state.selected.speed = Speed::Inherit;
+                    }
+                    state.state = ApplyState::Unconfirmed;
+                }
+            }
+            ConfigurationEvent::Settings(settings) => {
+                let observed = settings.model.is_some()
+                    && settings.effort.is_some()
+                    && settings.tier.is_some();
+                if let Some(model) = settings.model {
+                    if state.applied.model.as_ref() != Some(&model) {
+                        state.applied.effort = None;
+                        state.applied.tier = None;
+                    }
+                    state.applied.model = Some(model);
+                }
+                if settings.effort.is_some() {
+                    state.applied.effort = settings.effort;
+                }
+                if settings.tier.is_some() {
+                    state.applied.tier = settings.tier;
+                }
+                // A reply can race a fresh edit for the next turn.
+                if state.state != ApplyState::NextTurn {
+                    let requested = state.requested.take();
+                    let adjusted = requested.as_ref().is_some_and(|request| {
+                        request.model != state.applied.model
+                            || request.effort.as_ref().is_some_and(|effort| {
+                                state
+                                    .applied
+                                    .effort
+                                    .as_ref()
+                                    .is_some_and(|actual| actual.as_ref() != Some(effort))
+                            })
+                            || match &request.speed {
+                                Speed::Session(tier) => {
+                                    state.applied.tier.as_ref().is_some_and(|actual| {
+                                        actual.as_deref().map(|id| {
+                                            self.lookup(state.applied.model.as_deref())
+                                                .map_or(id, |model| model.tier_id(id))
+                                        }) != Some(tier.as_str())
+                                    })
+                                }
+                                Speed::Reset => {
+                                    state.applied.tier.as_ref().is_some_and(Option::is_some)
+                                }
+                                _ => false,
+                            }
+                    });
+                    state.selected = self.confirmed_selection(&state.applied);
+                    state.state = if adjusted {
+                        ApplyState::Adjusted
+                    } else if !observed
+                        || requested.is_some_and(|request| matches!(request.speed, Speed::Turn(_)))
+                    {
+                        ApplyState::Unconfirmed
+                    } else {
+                        ApplyState::Confirmed
+                    };
+                }
+            }
+        }
+        drop(state);
+        self.refresh();
+    }
+
+    fn confirmed_selection(&self, settings: &Settings) -> Selection {
+        let model = self.lookup(settings.model.as_deref());
+        Selection {
+            model: settings.model.clone(),
+            effort: settings
+                .effort
+                .clone()
+                .flatten()
+                .filter(|effort| model.is_some_and(|model| model.efforts.contains(effort))),
+            // The effective value already belongs to the thread. Do not re-send a paid override.
+            speed: Speed::Inherit,
+            fast: None,
+        }
+    }
+
+    fn for_request(&self) -> Selection {
+        let mut selection = self.configuration.borrow().selected.clone();
+        // App Server treats null as "keep the previous turn's effort override".
+        if self.provider == NativeProvider::Codex && selection.effort.is_none() {
+            selection.effort = self
+                .current()
+                .and_then(|model| model.default_effort.clone());
+        }
+        selection
+    }
+
+    pub(super) fn update_quota(&self, quota: QuotaSnapshot) -> language_model::AccountQuota {
+        let reported = quota.reported();
+        if !self.closed.get() {
+            self.quota.replace(Some(Rc::new(quota)));
+        }
+        reported
+    }
+
+    pub(super) fn clear_quota(&self) {
+        self.quota.take();
+    }
+
+    pub(super) fn invalidate(&self) {
+        self.closed.set(true);
+        self.clear_quota();
+        self.plan.take();
+        self.commands.take();
+        self.configuration.take();
+        self.refresh();
+    }
+
+    pub(super) fn set(&self, id: &str, value: acp::SessionConfigOptionValue) -> Result<()> {
+        ensure!(!self.closed.get(), "Native session is closed");
+        let current = self.current();
+        let mut state = self.configuration.borrow_mut();
+        let mut selected = state.selected.clone();
+        match (id, value) {
+            ("model", acp::SessionConfigOptionValue::Id { value }) if self.supports("model") => {
+                if value.0.as_ref() == "provider-default" && current.is_none() {
+                    return Ok(());
+                }
+                let model = self
+                    .lookup(Some(value.0.as_ref()))
+                    .context("Unknown native model")?;
+                if selected.model.as_ref() == Some(&model.id) {
+                    return Ok(());
+                }
+                selected.model = Some(model.id.clone());
+                if self.provider == NativeProvider::Codex {
+                    let unsupported_effort = selected
+                        .effort
+                        .as_ref()
+                        .is_some_and(|effort| !model.efforts.contains(effort));
+                    if unsupported_effort {
+                        selected.effort = None;
+                    }
+                    let tier = match &selected.speed {
+                        Speed::Session(tier) | Speed::Turn(tier) => Some(tier),
+                        Speed::Inherit => state.applied.tier.as_ref().and_then(Option::as_ref),
+                        Speed::Reset => None,
+                    };
+                    let unsupported_tier = tier.is_some_and(|id| !model.supports_tier(id));
+                    if unsupported_tier {
+                        selected.speed = Speed::Reset;
+                    }
+                    state.invalidated_choices = unsupported_effort || unsupported_tier;
+                } else {
+                    selected.effort = None;
+                    selected.fast = Some(false);
+                }
+            }
+            ("effort", acp::SessionConfigOptionValue::Id { value }) => {
+                let model = current
+                    .filter(|model| !model.efforts.is_empty())
+                    .context("Unsupported reasoning effort")?;
+                let effort = value.0.to_string();
+                ensure!(
+                    effort == "provider-default" || model.efforts.contains(&effort),
+                    "Unsupported reasoning effort"
+                );
+                selected.effort = (effort != "provider-default").then_some(effort);
+            }
+            ("speed", acp::SessionConfigOptionValue::Id { value })
+                if self.provider == NativeProvider::Codex =>
+            {
+                let model = current.context("Unknown Codex model")?;
+                selected.speed = model
+                    .speed_choices(self.turn_speed_supported(), &state.applied)
+                    .into_iter()
+                    .find(|(speed, _)| speed.id() == value.0.as_ref())
+                    .map(|(speed, _)| speed)
+                    .context("Unsupported response speed")?;
+            }
+            ("fast", acp::SessionConfigOptionValue::Boolean { value })
+                if self.provider != NativeProvider::Codex
+                    && current.is_some_and(|model| model.fast) =>
+            {
+                selected.fast = Some(value)
+            }
+            _ => bail!("Unsupported native configuration option"),
+        }
+        if selected != state.selected {
+            state.selected = selected;
+            state.state = ApplyState::NextTurn;
+        }
+        drop(state);
+        self.refresh();
+        Ok(())
+    }
+}
+
+impl Model {
+    fn tier_id<'a>(&self, id: &'a str) -> &'a str {
+        // Older catalogs offered "fast" while some thread receipts called it "priority".
+        // Modern catalogs may intentionally advertise both as distinct choices.
+        if self.legacy_fast_alias && id == "priority" {
+            "fast"
+        } else {
+            id
+        }
+    }
+
+    fn supports_tier(&self, id: &str) -> bool {
+        let id = self.tier_id(id);
+        self.tiers
+            .as_ref()
+            .is_some_and(|tiers| id == "default" || tiers.iter().any(|tier| tier.id == id))
+    }
+
+    fn speed_choices(
+        &self,
+        for_turn: bool,
+        applied: &Settings,
+    ) -> Vec<(Speed, acp::SessionConfigSelectOption)> {
+        use acp::SessionConfigSelectOption as Choice;
+        let Some(tiers) = &self.tiers else {
+            return Vec::new();
+        };
+        let current = applied.tier.as_ref().and_then(Option::as_deref);
+        let inherited = current.or(self.default_tier.as_deref());
+        let label = |id: &str| {
+            let id = self.tier_id(id);
+            tiers
+                .iter()
+                .find(|tier| tier.id == id)
+                .map(|tier| tier.name.clone())
+                .unwrap_or_else(|| {
+                    if id == "default" {
+                        ui::t("Standard").to_owned()
+                    } else {
+                        id.to_owned()
+                    }
+                })
+        };
+        let inherited = match inherited {
+            Some(id) => format!("{} · {}", ui::t("Inherit"), label(id)),
+            None => ui::t("Inherit").to_owned(),
+        };
+        let mut choices = Vec::new();
+        if applied.model.as_ref() == Some(&self.id)
+            || current.is_none_or(|id| self.supports_tier(id))
+        {
+            choices.push((Speed::Inherit, Choice::new("inherit", inherited)));
+        }
+        let standard = tiers.iter().find(|tier| tier.id == "default");
+        for turn in [false, true] {
+            if turn && !for_turn {
+                continue;
+            }
+            let mut add = |id: &str, name: String, description: Option<String>| {
+                let (speed, name) = if turn {
+                    (
+                        Speed::Turn(id.to_owned()),
+                        format!("{} · {name}", ui::t("Next turn only")),
+                    )
+                } else {
+                    (Speed::Session(id.to_owned()), name)
+                };
+                let choice = Choice::new(speed.id(), name).description(description);
+                choices.push((speed, choice));
+            };
+            add(
+                "default",
+                label("default"),
+                standard.and_then(|tier| tier.description.clone()),
+            );
+            for tier in tiers.iter().filter(|tier| tier.id != "default") {
+                add(&tier.id, tier.name.clone(), tier.description.clone());
+            }
+            if !turn {
+                let reset = self
+                    .default_tier
+                    .as_deref()
+                    .map(label)
+                    .unwrap_or_else(|| ui::t("Default").to_owned());
+                choices.push((
+                    Speed::Reset,
+                    Choice::new("reset", format!("{} · {reset}", ui::t("Reset"))),
+                ));
+            }
+        }
+        choices
+    }
+}
+
+impl AgentSessionConfigOptions for Config {
+    fn config_options(&self) -> Vec<acp::SessionConfigOption> {
+        use acp::{
+            SessionConfigOption as OptionSpec, SessionConfigOptionCategory as Category,
+            SessionConfigSelectOption as Choice,
+        };
+        let state = self.configuration.borrow();
+        let selected = &state.selected;
+        let mut options = Vec::new();
+        if self.supports("model") && !self.info.models.is_empty() {
+            let mut choices = self
+                .info
+                .models
+                .iter()
+                .map(|model| {
+                    Choice::new(model.id.clone(), model.name.clone())
+                        .description(model.description.clone())
+                })
+                .collect::<Vec<_>>();
+            if self.current().is_none() {
+                let fallback = selected
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| ui::t("Default").to_owned());
+                choices.insert(0, Choice::new("provider-default", fallback));
+            }
+            options.push(
+                OptionSpec::select(
+                    "model",
+                    ui::t("Model"),
+                    self.current()
+                        .map_or("provider-default", |model| model.id.as_str())
+                        .to_owned(),
+                    choices,
+                )
+                .category(Category::Model)
+                .description(
+                    (self.provider == NativeProvider::Codex).then(|| self.configuration_status()),
+                ),
+            );
+        }
+        if let Some(model) = self.current() {
+            if !model.efforts.is_empty() {
+                let mut choices = model
+                    .efforts
+                    .iter()
+                    .map(|effort| {
+                        Choice::new(effort.clone(), effort.clone())
+                            .description(model.effort_descriptions.get(effort).cloned())
+                    })
+                    .collect::<Vec<_>>();
+                let default = match &model.default_effort {
+                    Some(effort) => format!("{} · {effort}", ui::t("Default")),
+                    None => ui::t("Default").to_owned(),
+                };
+                choices.insert(0, Choice::new("provider-default", default));
+                options.push(
+                    OptionSpec::select(
+                        "effort",
+                        ui::t("Reasoning"),
+                        selected
+                            .effort
+                            .clone()
+                            .unwrap_or_else(|| "provider-default".into()),
+                        choices,
+                    )
+                    .category(Category::ThoughtLevel),
+                );
+            }
+            if self.provider == NativeProvider::Codex && model.tiers.is_some() {
+                let choices = model
+                    .speed_choices(self.turn_speed_supported(), &state.applied)
+                    .into_iter()
+                    .map(|(_, option)| option)
+                    .collect::<Vec<_>>();
+                options.push(
+                    OptionSpec::select(
+                        "speed",
+                        ui::t("Response speed"),
+                        selected.speed.id(),
+                        choices,
+                    )
+                    .category(Category::Speed)
+                    .description(self.configuration_status()),
+                );
+            } else if model.fast && self.provider != NativeProvider::Codex {
+                options.push(
+                    OptionSpec::boolean(
+                        "fast",
+                        ui::t("Fast mode"),
+                        selected.fast.unwrap_or_default(),
+                    )
+                    .category(Category::Speed),
+                );
+            }
+        }
+        options
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.closed.get()
+    }
+
+    fn watch(&self, _: &mut App) -> Option<watch::Receiver<()>> {
+        Some(self.changes.borrow().receiver())
+    }
+
+    fn set_config_option(
+        &self,
+        id: acp::SessionConfigId,
+        value: acp::SessionConfigOptionValue,
+        _: &mut App,
+    ) -> Task<Result<Vec<acp::SessionConfigOption>>> {
+        Task::ready(
+            self.set(id.0.as_ref(), value)
+                .map(|()| self.config_options()),
+        )
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Input {
+    pub content: Vec<Value>,
+    #[serde(skip)]
+    pub plain_prompt: bool,
+    #[serde(rename = "promptSuggestions", skip_serializing_if = "Option::is_none")]
+    pub prompt_suggestions: Option<bool>,
+    #[serde(rename = "permissionMode", skip_serializing_if = "Option::is_none")]
+    permission_mode: Option<NativePermissionMode>,
+    #[serde(flatten)]
+    selection: Selection,
+    #[serde(rename = "serviceTier", skip_serializing_if = "Option::is_none")]
+    service_tier: Option<Option<String>>,
+    #[serde(rename = "serviceTierForTurn", skip_serializing_if = "Option::is_none")]
+    service_tier_for_turn: Option<String>,
+}
+
+impl Input {
+    pub fn validate(content: &[acp::ContentBlock], config: &Config) -> Result<()> {
+        ensure!(!config.closed.get(), "Native session is closed");
+        ensure!(!content.is_empty(), "Empty native prompt");
+        if config.provider == NativeProvider::Codex
+            && let Some(acp::ContentBlock::Text(first)) = content.first()
+            && first.text.split_whitespace().next() == Some("/compact")
+        {
+            ensure!(
+                content.len() == 1 && first.text.trim() == "/compact",
+                "Codex compaction requires /compact without arguments or attachments"
+            );
+        }
+        for block in content {
+            match block {
+                acp::ContentBlock::Text(_) | acp::ContentBlock::ResourceLink(_) => {}
+                acp::ContentBlock::Resource(resource)
+                    if matches!(
+                        resource.resource,
+                        acp::EmbeddedResourceResource::TextResourceContents(_)
+                    ) => {}
+                acp::ContentBlock::Image(image)
+                    if config.image()
+                        && matches!(
+                            image.mime_type.0.as_ref(),
+                            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                        ) => {}
+                _ => bail!("The selected native model cannot receive this content"),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn from_blocks(blocks: &[acp::ContentBlock], config: &Config) -> Result<Self> {
+        Self::validate(blocks, config)?;
+        let mut content = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let text = match block {
+                acp::ContentBlock::Text(text) => text.text.clone(),
+                acp::ContentBlock::ResourceLink(link) => format!("{} ({})", link.name, link.uri),
+                acp::ContentBlock::Resource(resource) => {
+                    let acp::EmbeddedResourceResource::TextResourceContents(text) =
+                        &resource.resource
+                    else {
+                        bail!("Unsupported binary resource")
+                    };
+                    format!("{}\n{}", text.uri, text.text)
+                }
+                acp::ContentBlock::Image(image) => {
+                    content
+                        .push(json!({"type":"image","mimeType":image.mime_type,"data":image.data}));
+                    continue;
+                }
+                _ => bail!("Unsupported native content"),
+            };
+            content.push(json!({"type":"text","text":text}));
+        }
+        if config.provider == NativeProvider::Codex {
+            super::codex::attach_skill(&mut content, &config.commands.borrow());
+        }
+        let selection = config.for_request();
+        let (service_tier, service_tier_for_turn) = match &selection.speed {
+            Speed::Inherit => (None, None),
+            Speed::Reset => (Some(None), None),
+            Speed::Session(id) => (Some(Some(id.clone())), None),
+            Speed::Turn(id) => (None, Some(id.clone())),
+        };
+        Ok(Self {
+            content,
+            plain_prompt: matches!(blocks, [acp::ContentBlock::Text(block)]
+                if !block.text.trim().is_empty() && !block.text.trim_start().starts_with('/')),
+            prompt_suggestions: None,
+            selection,
+            service_tier,
+            service_tier_for_turn,
+            permission_mode: (config.provider == NativeProvider::Codex)
+                .then(|| config.permissions.mode()),
+        })
+    }
+}
+
+fn identifier(value: &Value) -> Option<String> {
+    let value = value.as_str()?;
+    (!value.trim().is_empty() && value.len() <= 256 && !value.contains(char::is_control))
+        .then(|| value.to_owned())
+}
+
+pub(super) fn apply_speed(input: &Value, params: &mut Value) -> Result<()> {
+    ensure!(
+        input.get("serviceTier").is_none() || input.get("serviceTierForTurn").is_none(),
+        "Ambiguous Codex service tier"
+    );
+    for field in ["serviceTier", "serviceTierForTurn"] {
+        if let Some(value) = input.get(field) {
+            ensure!(
+                value.is_null() || identifier(value).is_some(),
+                "Invalid Codex service tier"
+            );
+            params[field] = value.clone();
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn model(item: Value) -> Option<Model> {
+    if item["hidden"] == true
+        || item["modelProvider"]
+            .as_str()
+            .is_some_and(|provider| provider != "openai")
+    {
+        return None;
+    }
+    let id = identifier(&item["model"]).or_else(|| identifier(&item["id"]))?;
+    let description = |item: &Value| {
+        item["description"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let mut effort_descriptions = BTreeMap::new();
+    let mut efforts = Vec::new();
+    for option in item["supportedReasoningEfforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(effort) = identifier(&option["reasoningEffort"])
+            && !efforts.contains(&effort)
+        {
+            if let Some(text) = description(option) {
+                effort_descriptions.insert(effort.clone(), text);
+            }
+            efforts.push(effort);
+        }
+    }
+    let default_effort =
+        identifier(&item["defaultReasoningEffort"]).filter(|effort| efforts.contains(effort));
+    // The legacy list is deprecated. An explicit empty modern list must not resurrect its entries.
+    let modern = item["serviceTiers"].as_array();
+    let tiers = modern
+        .or_else(|| item["additionalSpeedTiers"].as_array())
+        .map(|items| {
+            let mut seen = collections::HashSet::default();
+            items
+                .iter()
+                .filter_map(|tier| {
+                    let id = identifier(if modern.is_some() { &tier["id"] } else { tier })?;
+                    if !seen.insert(id.clone()) {
+                        return None;
+                    }
+                    let name = identifier(&tier["name"]).unwrap_or_else(|| match id.as_str() {
+                        "fast" | "priority" => ui::t("Fast mode").to_owned(),
+                        "default" => ui::t("Standard").to_owned(),
+                        _ => id.clone(),
+                    });
+                    Some(ServiceTier {
+                        id,
+                        name,
+                        description: description(tier),
+                    })
+                })
+                .collect()
+        });
+    Some(Model {
+        name: identifier(&item["displayName"]).unwrap_or_else(|| id.clone()),
+        description: description(&item),
+        default: item["isDefault"] == true,
+        default_effort,
+        effort_descriptions,
+        efforts,
+        tiers,
+        legacy_fast_alias: modern.is_none()
+            && item["additionalSpeedTiers"]
+                .as_array()
+                .is_some_and(|items| {
+                    items.iter().any(|id| id == "fast") && !items.iter().any(|id| id == "priority")
+                }),
+        default_tier: identifier(&item["defaultServiceTier"]),
+        image: Some(
+            item["inputModalities"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|value| value == "image")),
+        ),
+        id,
+        ..Default::default()
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct WindowPatch {
+    percent: Option<f64>,
+    // Omitted window fields retain their prior value. Explicit null removes the estimate.
+    duration: Option<Option<u64>>,
+    reset: Option<Option<i64>>,
+}
+
+impl WindowPatch {
+    fn parse(value: &Value) -> Self {
+        if value.get("usedPercent").is_some()
+            && !value["usedPercent"]
+                .as_f64()
+                .is_some_and(|number| (0.0..=100.0).contains(&number))
+        {
+            return Self::default();
+        }
+        Self {
+            percent: value["usedPercent"].as_f64(),
+            duration: value.get("windowDurationMins").map(|minutes| {
+                minutes
+                    .as_u64()
+                    .filter(|value| *value > 0)
+                    .and_then(|value| value.checked_mul(60))
+            }),
+            reset: value
+                .get("resetsAt")
+                .map(|reset| reset.as_i64().filter(|value| *value > 0)),
+        }
+    }
+
+    fn merge(&mut self, patch: &Self) {
+        self.percent = patch.percent.or(self.percent);
+        self.duration = patch.duration.or(self.duration);
+        self.reset = patch.reset.or(self.reset);
+    }
+
+    fn window(&self) -> Option<language_model::QuotaWindow> {
+        Some(language_model::QuotaWindow {
+            name: None,
+            used_percent: self.percent?,
+            duration_seconds: self.duration.flatten(),
+            resets_at: self.reset.flatten(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuotaBucket {
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub plan: Option<String>,
+    pub reason: Option<String>,
+    pub spend_control_reached: Option<bool>,
+    pub has_credits: Option<bool>,
+    pub unlimited: Option<bool>,
+    pub balance: Option<Option<String>>,
+    pub spend: Option<String>,
+    primary: WindowPatch,
+    secondary: WindowPatch,
+}
+
+impl QuotaBucket {
+    fn parse(value: &Value) -> Self {
+        let credits = &value["credits"];
+        let spend = &value["individualLimit"];
+        let spending = identifier(&spend["used"])
+            .zip(identifier(&spend["limit"]))
+            .map(|(used, limit)| {
+                let unit =
+                    identifier(&spend["unit"]).unwrap_or_else(|| ui::t("Credits").to_owned());
+                format!("{used} / {limit} {unit}")
+            });
+        Self {
+            name: identifier(&value["limitName"]),
+            model: identifier(&value["normalModelSlug"]),
+            plan: identifier(&value["planType"]),
+            reason: identifier(&value["rateLimitReachedType"]),
+            spend_control_reached: value["spendControlReached"].as_bool(),
+            has_credits: credits["hasCredits"].as_bool(),
+            unlimited: credits["unlimited"].as_bool(),
+            balance: credits.get("balance").map(identifier),
+            spend: spending,
+            primary: WindowPatch::parse(&value["primary"]),
+            secondary: WindowPatch::parse(&value["secondary"]),
+        }
+    }
+
+    fn merge(&mut self, patch: &Self) {
+        // Rolling notifications may carry null account metadata for unrelated windows.
+        // Only a full read replaces that metadata, including explicit clears.
+        self.primary.merge(&patch.primary);
+        self.secondary.merge(&patch.secondary);
+        for (target, source) in [
+            (&mut self.name, &patch.name),
+            (&mut self.model, &patch.model),
+            (&mut self.plan, &patch.plan),
+            (&mut self.reason, &patch.reason),
+            (&mut self.spend, &patch.spend),
+        ] {
+            if source.is_some() {
+                target.clone_from(source);
+            }
+        }
+        self.spend_control_reached = patch.spend_control_reached.or(self.spend_control_reached);
+        self.has_credits = patch.has_credits.or(self.has_credits);
+        self.unlimited = patch.unlimited.or(self.unlimited);
+        if patch.balance.is_some() {
+            self.balance.clone_from(&patch.balance);
+        }
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = language_model::QuotaWindow> {
+        [self.primary.window(), self.secondary.window()]
+            .into_iter()
+            .flatten()
+    }
+
+    pub fn reached(&self) -> bool {
+        self.spend_control_reached == Some(true) || self.reason.is_some()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QuotaSnapshot {
+    pub plan: Option<String>,
+    pub buckets: BTreeMap<String, QuotaBucket>,
+    pub windows: Vec<language_model::QuotaWindow>,
+    pub ordinary_usage_allowed: Option<bool>,
+    pub reset_credits: Option<u64>,
+    pub loading: bool,
+    pub error: Option<&'static str>,
+    pub exhausted: bool,
+    pub(super) clear_previous: bool,
+    current: Option<String>,
+}
+
+impl QuotaSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.buckets.is_empty()
+            && self.ordinary_usage_allowed.is_none()
+            && self.reset_credits.is_none()
+    }
+
+    fn reported(&self) -> language_model::AccountQuota {
+        let current = self.current.as_ref().and_then(|id| self.buckets.get(id));
+        language_model::AccountQuota {
+            plan: self.plan.clone(),
+            windows: self.windows.clone(),
+            exhausted: self.exhausted,
+            credits: current
+                .and_then(|bucket| bucket.balance.as_ref()?.as_ref()?.parse::<f64>().ok())
+                .filter(|value| value.is_finite()),
+            unlimited_credits: current.and_then(|bucket| bucket.unlimited) == Some(true),
+        }
+    }
+}
+
+struct QuotaRead {
+    id: u64,
+    deadline: Instant,
+    // Retain only the fields changed since this request. The initial read can still
+    // supply other buckets and unreported values without undoing a newer event.
+    changes: BTreeMap<String, QuotaBucket>,
+}
+
+#[derive(Default)]
+pub(super) struct RateLimits {
+    buckets: BTreeMap<String, QuotaBucket>,
+    ordinary_usage_allowed: Option<bool>,
+    reset_credits: Option<u64>,
+    pending: Option<QuotaRead>,
+    error: Option<&'static str>,
+    model: Option<String>,
+    account: Option<String>,
+    scope_changed: bool,
+    clear_previous: bool,
+}
+
+impl RateLimits {
+    pub(super) fn set_model(&mut self, model: Option<&str>) {
+        self.model = model.map(str::to_owned);
+    }
+
+    fn current(&self) -> Option<&str> {
+        if let Some(model) = self.model.as_deref()
+            && self.buckets.contains_key(model)
+        {
+            return Some(model);
+        }
+        self.buckets
+            .get("codex")
+            .filter(|bucket| bucket.model.is_none() || bucket.model == self.model)
+            .map(|_| "codex")
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        let bucket = self.current().and_then(|id| self.buckets.get(id));
+        if bucket.is_some_and(QuotaBucket::reached) {
+            return true;
+        }
+        if let Some(allowed) = self.ordinary_usage_allowed {
+            return !allowed;
+        }
+        // Missing authorization never becomes a successful refresh just because a clock advanced.
+        bucket.is_some_and(|bucket| bucket.windows().any(|window| window.used_percent >= 100.0))
+    }
+
+    pub(super) fn snapshot(&self, plan: Option<String>) -> QuotaSnapshot {
+        let current = self.current();
+        let windows = self
+            .buckets
+            .iter()
+            .flat_map(|(id, bucket)| {
+                bucket.windows().map(move |mut window| {
+                    window.name = Some(bucket.name.clone().unwrap_or_else(|| id.clone()));
+                    window
+                })
+            })
+            .collect();
+        QuotaSnapshot {
+            plan: plan.or_else(|| self.buckets.get(current?)?.plan.clone()),
+            current: current.map(str::to_owned),
+            buckets: self.buckets.clone(),
+            windows,
+            ordinary_usage_allowed: self.ordinary_usage_allowed,
+            reset_credits: self.reset_credits,
+            loading: self.pending.is_some(),
+            error: self.error,
+            exhausted: self.exhausted(),
+            clear_previous: self.clear_previous,
+        }
+    }
+
+    pub(super) async fn start_read(&mut self, wire: &mut Wire, session: &str) -> Result<()> {
+        if self.pending.is_some() {
+            return Ok(());
+        }
+        if !wire.can_probe() {
+            self.error = Some(ui::t("Failed to load quota"));
+            return Ok(());
+        }
+        let id = wire
+            .control(
+                "account/rateLimits/read",
+                json!({
+                    "threadId": session, "excludeResetCreditDetails": true
+                }),
+            )
+            .await?;
+        self.begin(id);
+        Ok(())
+    }
+
+    fn begin(&mut self, id: u64) {
+        self.pending = Some(QuotaRead {
+            id,
+            deadline: Instant::now() + Duration::from_secs(12),
+            changes: BTreeMap::new(),
+        });
+        self.error = None;
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.pending.as_ref().map(|read| read.deadline)
+    }
+
+    pub(super) fn expire(&mut self) -> bool {
+        if self
+            .deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.pending = None;
+            self.error = Some(ui::t("Quota request timed out"));
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn consume(&mut self, frame: &Value, account_id: Option<&str>) -> bool {
+        if frame["method"] == "account/rateLimits/updated" && frame.get("id").is_none() {
+            if self.scope_changed || !self.same_scope(&frame["params"]["accountId"], account_id) {
+                return false;
+            }
+            return self.update(&frame["params"]["rateLimits"]);
+        }
+        if frame.get("method").is_some()
+            || !self
+                .pending
+                .as_ref()
+                .is_some_and(|read| frame["id"] == read.id)
+        {
+            return false;
+        }
+        let Some(read) = self.pending.take() else {
+            return false;
+        };
+        self.error = Some(ui::t("Failed to load quota"));
+        if read.deadline <= Instant::now() {
+            self.error = Some(ui::t("Quota request timed out"));
+            return true;
+        }
+        let result = &frame["result"];
+        if frame.get("error").is_some() || !result.is_object() {
+            return true;
+        }
+        if !self.same_scope(&result["accountId"], account_id) {
+            self.scope_changed = true;
+            self.clear_previous = true;
+            self.buckets.clear();
+            self.ordinary_usage_allowed = None;
+            self.reset_credits = None;
+            return true;
+        }
+        if let Some(id) = identifier(&result["accountId"]) {
+            self.account = Some(id);
+            self.scope_changed = false;
+        }
+        let mut buckets = BTreeMap::new();
+        if let Some(entries) = result["rateLimitsByLimitId"].as_object() {
+            for (id, entry) in entries {
+                if id.is_empty()
+                    || id.len() > 256
+                    || id.contains(char::is_control)
+                    || !entry.is_object()
+                    || !(entry["limitId"].is_null() || entry["limitId"] == *id)
+                {
+                    continue;
+                }
+                buckets.insert(id.clone(), QuotaBucket::parse(entry));
+            }
+        } else if result["rateLimitsByLimitId"].is_null()
+            && let Some(value) = result.get("rateLimits").filter(|value| value.is_object())
+            && let Some(id) = Self::bucket_id(value)
+        {
+            buckets.insert(id, QuotaBucket::parse(value));
+        } else {
+            return true;
+        }
+        for (id, changes) in read.changes {
+            buckets.entry(id).or_default().merge(&changes);
+        }
+        self.clear_previous = buckets.is_empty()
+            && (!self.buckets.is_empty()
+                || self.ordinary_usage_allowed.is_some()
+                || self.reset_credits.is_some());
+        self.buckets = buckets;
+        self.ordinary_usage_allowed = result["ordinaryUsageAllowed"].as_bool();
+        self.reset_credits = result["rateLimitResetCredits"]["availableCount"].as_u64();
+        self.error = None;
+        true
+    }
+
+    fn same_scope(&self, id: &Value, expected: Option<&str>) -> bool {
+        if self
+            .account
+            .as_deref()
+            .zip(expected)
+            .is_some_and(|(previous, current)| previous != current)
+        {
+            return false;
+        }
+        if id.is_null() {
+            return !self.scope_changed;
+        }
+        identifier(id).is_some_and(|id| {
+            expected.is_none_or(|current| current == id)
+                && self.account.as_ref().is_none_or(|previous| previous == &id)
+        })
+    }
+
+    fn bucket_id(value: &Value) -> Option<String> {
+        match value.get("limitId") {
+            None | Some(Value::Null) => Some("codex".to_owned()),
+            Some(id) => identifier(id),
+        }
+    }
+
+    fn update(&mut self, value: &Value) -> bool {
+        let Some(id) = Self::bucket_id(value) else {
+            return false;
+        };
+        let patch = QuotaBucket::parse(value);
+        if patch == QuotaBucket::default() {
+            return false;
+        }
+        if let Some(read) = &mut self.pending {
+            read.changes.entry(id.clone()).or_default().merge(&patch);
+        }
+        self.clear_previous = false;
+        let bucket = self.buckets.entry(id).or_default();
+        let previous = bucket.clone();
+        bucket.merge(&patch);
+        *bucket != previous
+    }
+}
+
+pub struct NativeCatalog {
+    thread: WeakEntity<AcpThread>,
+    pub quota: Option<Rc<QuotaSnapshot>>,
+    pub can_refresh: bool,
+    pub configuration: String,
+}
+
+impl NativeCatalog {
+    pub fn for_thread(thread: &Entity<AcpThread>, cx: &App) -> Option<Self> {
+        let state = thread.read(cx);
+        let connection = state.connection().clone().downcast::<Connection>()?;
+        let sessions = connection.sessions.borrow();
+        let session = sessions.get(state.session_id())?;
+        if connection.provider != NativeProvider::Codex
+            || connection.closed.get()
+            || connection.project != state.project().downgrade()
+            || session.thread.entity_id() != thread.entity_id()
+            || session.commands.is_closed()
+            || session.config.closed.get()
+            || session.trust.revoked.is_closed()
+        {
+            return None;
+        }
+        Some(Self {
+            thread: thread.downgrade(),
+            quota: session.config.quota.borrow().clone(),
+            can_refresh: session.config.supports("rate-limits"),
+            configuration: session.config.configuration_status(),
+        })
+    }
+
+    pub fn refresh(&self, cx: &mut App) -> Result<()> {
+        let message = ui::t("Failed to load quota");
+        let thread = self.thread.upgrade().context(message)?;
+        let state = thread.read(cx);
+        let connection = state
+            .connection()
+            .clone()
+            .downcast::<Connection>()
+            .context(message)?;
+        let sessions = connection.sessions.borrow();
+        let session = sessions.get(state.session_id()).context(message)?;
+        ensure!(
+            session.thread.entity_id() == thread.entity_id()
+                && session.config.supports("rate-limits")
+                && !connection.closed.get(),
+            message
+        );
+        session.check(cx)?;
+        session
+            .commands
+            .try_send(Command::RefreshQuota)
+            .map_err(|_| anyhow::anyhow!(message))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn sample_config(version: &str) -> Config {
+    let models = [
+        json!({"id":"hidden", "hidden":true, "isDefault":true}),
+        json!({"id":"foreign", "modelProvider":"other"}),
+        json!({
+            "model":"fixture", "displayName":"Fixture", "isDefault":true,
+            "inputModalities":["text","image"],
+            "supportedReasoningEfforts":[{"reasoningEffort":"high","description":"Detailed"}],
+            "defaultReasoningEffort":"high",
+            "additionalSpeedTiers":["fast"],
+            "serviceTiers":[
+                {"id":"priority","name":"Prompt","description":"Low latency"},
+                {"id":"group-7","name":"Batch","description":"Lower cost"}
+            ],
+            "defaultServiceTier":"group-7"
+        }),
+        json!({"model":"standard-only", "inputModalities":["text"], "serviceTiers":[], "additionalSpeedTiers":["fast"]}),
+        json!({"model":"legacy", "additionalSpeedTiers":["fast"]}),
+    ].into_iter().filter_map(model).collect();
+    Config::new(
+        NativeProvider::Codex,
+        SessionInfo {
+            version: version.into(),
+            capabilities: vec!["model".into(), "rate-limits".into()],
+            models,
+            plan: Some("sample".into()),
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn sample_quota() -> Value {
+    json!({
+        "id": 9,
+        "result": {
+            "ordinaryUsageAllowed": true, "accountId":"sample-account",
+            "rateLimits": {"limitId":"codex", "primary":{"usedPercent":99}},
+            "rateLimitsByLimitId":{
+                "codex": {
+                    "limitName":"Main", "planType":"sample",
+                    "primary":{"usedPercent":45, "windowDurationMins":370, "resetsAt":123},
+                    "secondary":{"usedPercent":25, "windowDurationMins":10080},
+                    "credits":{"balance":"7.25", "hasCredits":true, "unlimited":false}
+                },
+                "other": {
+                    "limitName":"Other workload", "primary":{"usedPercent":100, "windowDurationMins":30},
+                    "spendControlReached":true, "rateLimitReachedType":"rate_limit_reached"
+                }
+            },
+            "rateLimitResetCredits":{"availableCount":2}
+        }
+    })
+}
+
+#[cfg(feature = "test-support")]
+impl NativeCatalog {
+    pub fn test_options() -> std::rc::Rc<dyn AgentSessionConfigOptions> {
+        std::rc::Rc::new(sample_config("0.179.0"))
+    }
+
+    pub fn test_limits() -> QuotaSnapshot {
+        let mut limits = RateLimits::default();
+        limits.begin(9);
+        limits.consume(&sample_quota(), Some("sample-account"));
+        limits.snapshot(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn select(config: &Config, id: &'static str, value: &'static str) -> Result<()> {
+        config.set(id, acp::SessionConfigOptionValue::id(value))
+    }
+
+    fn prompt(config: &Config) -> Result<Value> {
+        let input = Input::from_blocks(
+            &[acp::ContentBlock::Text(acp::TextContent::new("question"))],
+            config,
+        )?;
+        Ok(serde_json::to_value(input)?)
+    }
+
+    fn speeds(config: &Config) -> Result<Vec<acp::SessionConfigSelectOption>> {
+        config
+            .config_options()
+            .into_iter()
+            .find_map(|option| {
+                if option.category != Some(acp::SessionConfigOptionCategory::Speed) {
+                    return None;
+                }
+                if let acp::SessionConfigKind::Select(select) = option.kind
+                    && let acp::SessionConfigSelectOptions::Ungrouped(options) = select.options
+                {
+                    return Some(options);
+                }
+                None
+            })
+            .context("No speed picker")
+    }
+
+    #[test]
+    fn codex_fast_mode_recognizes_the_priority_tier() -> Result<()> {
+        let config = sample_config("0.179.0");
+        assert_eq!(config.info.models.len(), 3);
+        assert!(config.image());
+        let choices = speeds(&config)?;
+        let ids = choices
+            .iter()
+            .map(|choice| choice.value.0.as_ref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "inherit",
+                "standard",
+                "tier:priority",
+                "tier:group-7",
+                "reset",
+                "turn:default",
+                "turn:priority",
+                "turn:group-7"
+            ]
+        );
+        let priority = choices.get(2).context("priority")?;
+        assert_eq!(priority.name, "Prompt");
+        assert_eq!(priority.description.as_deref(), Some("Low latency"));
+        assert!(choices.first().context("inherit")?.name.contains("Batch"));
+        assert!(select(&config, "speed", "tier:fast").is_err());
+        select(&config, "speed", "tier:priority")?;
+        let params = super::super::codex::turn_params("thread", prompt(&config)?, None)?;
+        assert_eq!(params["serviceTier"], "priority");
+        config.requested();
+        config.observe(ConfigurationEvent::Accepted);
+        assert_eq!(config.configuration.borrow().state, ApplyState::Unconfirmed);
+        config.observe(ConfigurationEvent::settings(&json!({
+            "model":"fixture", "effort":"high", "serviceTier":"priority"
+        })));
+        assert_eq!(config.configuration.borrow().state, ApplyState::Confirmed);
+        assert!(
+            speeds(&config)?
+                .first()
+                .context("inherit")?
+                .name
+                .contains("Prompt")
+        );
+        assert!(prompt(&config)?.get("serviceTier").is_none());
+        select(&config, "model", "standard-only")?;
+        assert!(!config.image());
+        assert!(config.configuration.borrow().invalidated_choices);
+        assert!(select(&config, "speed", "tier:priority").is_err());
+        assert!(select(&config, "effort", "high").is_err());
+        assert_eq!(prompt(&config)?.get("serviceTier"), Some(&Value::Null));
+        let legacy = sample_config("0.177.3");
+        select(&legacy, "model", "legacy")?;
+        assert!(select(&legacy, "speed", "turn:fast").is_err());
+        select(&legacy, "speed", "tier:fast")?;
+        assert_eq!(prompt(&legacy)?["serviceTier"], "fast");
+        legacy.requested();
+        legacy.observe(ConfigurationEvent::settings(&json!({
+            "model":"legacy", "effort":null, "serviceTier":"priority"
+        })));
+        assert_eq!(legacy.configuration.borrow().state, ApplyState::Confirmed);
+        assert!(legacy.configuration_status().contains("priority"));
+        assert!(
+            speeds(&legacy)?
+                .first()
+                .context("inherit")?
+                .name
+                .contains(ui::t("Fast mode"))
+        );
+        assert!(prompt(&legacy)?.get("serviceTier").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_speed_single_turn_never_modifies_steering_or_resubmits_a_paid_choice() -> Result<()> {
+        let config = sample_config("0.179.0");
+        for (choice, tier) in [("turn:default", "default"), ("turn:group-7", "group-7")] {
+            select(&config, "speed", choice)?;
+            let input = prompt(&config)?;
+            let steer = super::super::codex::turn_params("a", input.clone(), Some("turn"))?;
+            assert!(
+                steer.get("serviceTierForTurn").is_none() && steer.get("serviceTier").is_none()
+            );
+            let params = super::super::codex::turn_params("a", input, None)?;
+            assert!(params.get("serviceTier").is_none());
+            assert_eq!(params["serviceTierForTurn"], tier);
+            config.requested();
+            config.observe(ConfigurationEvent::Accepted);
+            assert!(prompt(&config)?.get("serviceTierForTurn").is_none());
+        }
+        let mut params = json!({});
+        apply_speed(&json!({"serviceTierForTurn":null}), &mut params)?;
+        assert_eq!(params.get("serviceTierForTurn"), Some(&Value::Null));
+        assert!(
+            apply_speed(
+                &json!({"serviceTierForTurn":"default","serviceTier":"fast"}),
+                &mut params
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_rejection_reroute_downgrade_and_late_acknowledgment_stay_local() -> Result<()> {
+        let config = sample_config("0.179.0");
+        select(&config, "model", "standard-only")?;
+        assert_eq!(config.configuration.borrow().state, ApplyState::NextTurn);
+        config.requested();
+        assert_eq!(config.configuration.borrow().state, ApplyState::Requested);
+        config.observe(ConfigurationEvent::Rejected);
+        assert_eq!(config.configuration.borrow().state, ApplyState::Rejected);
+        assert_eq!(prompt(&config)?["model"], "fixture");
+        select(&config, "speed", "tier:priority")?;
+        config.requested();
+        config.observe(ConfigurationEvent::Rerouted("alternate".into()));
+        assert!(config.configuration_status().contains("alternate"));
+        assert_eq!(prompt(&config)?["model"], "fixture");
+        config.observe(ConfigurationEvent::settings(&json!({
+            "model":"fixture", "effort":"high", "serviceTier":"default"
+        })));
+        assert_eq!(config.configuration.borrow().state, ApplyState::Adjusted);
+        assert!(prompt(&config)?.get("serviceTier").is_none());
+        config.requested();
+        select(&config, "speed", "tier:group-7")?;
+        config.observe(ConfigurationEvent::settings(&json!({
+            "model":"fixture", "effort":"high", "serviceTier":null
+        })));
+        assert_eq!(prompt(&config)?["serviceTier"], "group-7");
+        config.invalidate();
+        assert!(prompt(&config).is_err());
+        assert!(config.is_read_only());
+        assert!(config.config_options().is_empty());
+        let clean = sample_config("0.179.0");
+        assert!(prompt(&clean)?.get("serviceTier").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_quota_reads_on_open_and_refreshes_without_starting_a_turn() -> Result<()> {
+        use super::super::{
+            runtime::Update,
+            tests::{executor, open},
+        };
+        smol::block_on(smol::future::or(
+            async {
+                let (driver, info) = open("catalog", false, false).await?;
+                let config = Config::new(NativeProvider::Codex, info);
+                assert!(config.supports("rate-limits"));
+                let (commands, receiver) = async_channel::bounded(4);
+                let (updates, incoming) = async_channel::bounded(4);
+                let worker = smol::spawn(driver.run(receiver, updates, std::future::pending()));
+                let next = async || -> Result<QuotaSnapshot> {
+                    let Update::Quota(snapshot) = incoming.recv().await? else {
+                        bail!("Unexpected turn event while reading account usage");
+                    };
+                    Ok(*snapshot)
+                };
+                for expected in [31., 32.] {
+                    if expected == 32. {
+                        commands.send(Command::RefreshQuota).await?;
+                        let refreshing = next().await?;
+                        assert!(refreshing.loading);
+                        assert_eq!(
+                            refreshing
+                                .windows
+                                .first()
+                                .context("last known window")?
+                                .used_percent,
+                            31.
+                        );
+                    }
+                    let snapshot = next().await?;
+                    assert!(!snapshot.loading && snapshot.error.is_none());
+                    assert_eq!(snapshot.buckets.len(), 2);
+                    assert!(snapshot.buckets.contains_key("more"));
+                    let window = snapshot
+                        .buckets
+                        .get("codex")
+                        .context("main bucket")?
+                        .windows()
+                        .next()
+                        .context("reported quota window")?;
+                    assert_eq!(window.duration_seconds, Some(18_000));
+                    assert_eq!(window.used_percent, expected);
+                    assert_eq!(config.update_quota(snapshot).windows.len(), 2);
+                }
+                drop(commands);
+                worker.await
+            },
+            async {
+                executor().timer(Duration::from_secs(6)).await;
+                bail!("No reply to the account usage request")
+            },
+        ))
+    }
+
+    #[test]
+    fn codex_quota_keeps_distinct_windows_and_ignores_other_buckets() -> Result<()> {
+        let mut limits = RateLimits::default();
+        assert!(limits.update(&json!({"limitId":"codex","primary":{"windowDurationMins":300,"usedPercent":26,"resetsAt":123}})));
+        assert!(limits.update(&json!({"limitId":"another","primary":{"usedPercent":100}})));
+        assert!(limits.update(&json!({"secondary":{"windowDurationMins":10080,"usedPercent":42}})));
+        let snapshot = limits.snapshot(None);
+        assert_eq!(snapshot.buckets.len(), 2);
+        assert_eq!(snapshot.windows.len(), 3);
+        assert!(
+            !limits.exhausted(),
+            "unrelated products cannot block the primary model"
+        );
+        let values = snapshot
+            .buckets
+            .get("codex")
+            .context("codex")?
+            .windows()
+            .map(|window| {
+                (
+                    window.duration_seconds,
+                    window.used_percent,
+                    window.resets_at,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            [(Some(18000), 26., Some(123)), (Some(604800), 42., None)]
+        );
+        for invalid in [
+            json!({"primary":{"usedPercent":110}}),
+            json!({"primary":{"usedPercent":-5}}),
+            json!({"secondary":null}),
+        ] {
+            assert!(!limits.update(&invalid));
+        }
+        limits.set_model(Some("another"));
+        assert!(limits.exhausted());
+        limits.set_model(Some("fixture"));
+        assert!(!limits.exhausted());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_quota_merges_inflight_notifications_and_respects_null_semantics() -> Result<()> {
+        let mut limits = RateLimits::default();
+        limits.begin(9);
+        assert!(limits.snapshot(None).loading);
+        let notification = json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+            "limitId":"codex","primary":{"usedPercent":62},"credits":null,"planType":null
+        }}});
+        assert!(limits.consume(&notification, Some("sample-account")));
+        assert!(limits.consume(&sample_quota(), Some("sample-account")));
+        let snapshot = limits.snapshot(None);
+        assert_eq!(snapshot.windows.len(), 3);
+        assert_eq!(snapshot.plan.as_deref(), Some("sample"));
+        assert_eq!(snapshot.reported().credits, Some(7.25));
+        assert!(!snapshot.loading && !snapshot.exhausted);
+        let window = snapshot.windows.first().context("current window")?;
+        assert_eq!(window.used_percent, 62.);
+        assert_eq!(window.duration_seconds, Some(370 * 60));
+        assert_eq!(window.resets_at, Some(123));
+        assert_eq!(snapshot.reset_credits, Some(2));
+        assert!(!limits.consume(&notification, Some("sample-account")));
+        assert!(limits.update(&json!({"primary":{"resetsAt":null}, "credits":null})));
+        assert_eq!(
+            limits
+                .snapshot(None)
+                .windows
+                .first()
+                .context("window")?
+                .resets_at,
+            None
+        );
+        assert_eq!(limits.snapshot(None).reported().credits, Some(7.25));
+        limits.begin(10);
+        assert!(limits.consume(&json!({"id":10,"result":{"ordinaryUsageAllowed":false,
+            "rateLimitsByLimitId":null, "rateLimits":{"primary":null, "credits":null, "planType":null}
+        }}), Some("sample-account")));
+        let snapshot = limits.snapshot(None);
+        assert!(snapshot.exhausted);
+        assert!(snapshot.windows.is_empty() && snapshot.plan.is_none());
+        assert!(snapshot.reported().credits.is_none() && snapshot.reset_credits.is_none());
+        assert!(limits.update(&json!({"primary":{"usedPercent":1,"resetsAt":1}})));
+        assert!(
+            limits.exhausted(),
+            "a past reset must not infer restored permission"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_quota_rejects_expired_duplicate_and_cross_account_reads() -> Result<()> {
+        let mut limits = RateLimits::default();
+        limits.begin(9);
+        limits.pending.as_mut().context("read")?.deadline = Instant::now();
+        assert!(limits.expire());
+        assert!(!limits.consume(&sample_quota(), Some("sample-account")));
+        assert!(limits.snapshot(None).error.is_some());
+        limits.begin(10);
+        assert!(!limits.consume(&sample_quota(), Some("sample-account")));
+        assert!(limits.consume(&json!({"id":10, "error":{"code":-32601}}), None));
+        assert!(limits.snapshot(None).is_empty());
+        let mut fresh = RateLimits::default();
+        assert!(fresh.update(&json!({"primary":{"usedPercent":39}})));
+        fresh.begin(9);
+        assert!(fresh.consume(&sample_quota(), Some("new-account")));
+        assert!(fresh.snapshot(None).is_empty());
+        assert!(fresh.snapshot(None).clear_previous);
+        assert!(!fresh.consume(
+            &json!({"method":"account/rateLimits/updated", "params":{"rateLimits":{
+                "primary":{"usedPercent":88}
+            }}}),
+            Some("new-account")
+        ));
+        assert!(!fresh.consume(&sample_quota(), Some("new-account")));
+        fresh.begin(10);
+        assert!(fresh.consume(
+            &json!({"id":10, "result":{
+                "accountId":"new-account", "rateLimitsByLimitId":{}
+            }}),
+            Some("new-account")
+        ));
+        assert!(fresh.update(&json!({"primary":{"usedPercent":100,"resetsAt":1}})));
+        assert!(fresh.exhausted(), "old timestamps must not grant usage");
+        fresh.begin(11);
+        assert!(fresh.consume(
+            &json!({"id":11, "result":{
+                "accountId":"new-account", "rateLimitsByLimitId":{}
+            }}),
+            Some("new-account")
+        ));
+        assert!(fresh.snapshot(None).clear_previous);
+        assert!(fresh.snapshot(None).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn codex_speed_preserves_catalog_ids_and_distinguishes_inheritance() -> Result<()> {
+        let config = Config::new(
+            NativeProvider::Codex,
+            SessionInfo {
+                version: "0.179.0".into(),
+                capabilities: vec!["model".into()],
+                model: Some("fixture".into()),
+                models: model(json!({
+                    "model":"fixture",
+                    "serviceTiers":[
+                        {"id":"priority","name":"Prompt","description":"Low latency"},
+                        {"id":"batch","name":"Batch","description":"Lower cost"}
+                    ],
+                    "defaultServiceTier":"batch"
+                }))
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        );
+        let params = || -> Result<Value> {
+            let input = Input::from_blocks(
+                &[acp::ContentBlock::Text(acp::TextContent::new("question"))],
+                &config,
+            )?;
+            super::super::codex::turn_params("fixture", serde_json::to_value(input)?, None)
+        };
+        assert!(
+            params()?.get("serviceTier").is_none(),
+            "inherit must omit the service tier"
+        );
+        config.set("speed", acp::SessionConfigOptionValue::id("tier:priority"))?;
+        assert_eq!(params()?["serviceTier"], "priority");
+        config.set("speed", acp::SessionConfigOptionValue::id("tier:batch"))?;
+        assert_eq!(params()?["serviceTier"], "batch");
+        config.set("speed", acp::SessionConfigOptionValue::id("standard"))?;
+        assert_eq!(params()?["serviceTier"], "default");
+        config.set("speed", acp::SessionConfigOptionValue::id("reset"))?;
+        assert_eq!(params()?.get("serviceTier"), Some(&Value::Null));
+        Ok(())
+    }
+}

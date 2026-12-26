@@ -1284,9 +1284,11 @@ pub struct ConnectedServerState {
 
 enum AuthState {
     Ok,
+    SigningOut,
     Unauthenticated {
         description: Option<Entity<Markdown>>,
         pending_auth_method: Option<acp_v2::AuthMethodId>,
+        device_code: Option<SharedString>,
     },
 }
 
@@ -2308,6 +2310,7 @@ impl ConversationView {
                 .map(|desc| agent_error_markdown(desc.into(), connection.protocol_version(), cx));
             let auth_state = AuthState::Unauthenticated {
                 pending_auth_method: None,
+                device_code: None,
                 description,
             };
             if let Some(connected) = this.as_connected_mut() {
@@ -3005,6 +3008,143 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.change_account(Some(method), window, cx);
+    }
+
+    fn change_account(
+        &mut self,
+        method: Option<acp_v2::AuthMethodId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connection) = self.as_connected().map(|state| state.connection.clone()) else {
+            return;
+        };
+        let shared =
+            agent_servers::NativeProvider::changes_codex_home(connection.as_ref(), method.as_ref());
+        let signing_in = method.is_some();
+        if (shared
+            && method.as_ref().is_some_and(|method| {
+                !connection.auth_methods().iter().any(|advertised| {
+                    advertised.method_id() == method
+                        && acp_thread::auth_methods::is_supported(advertised)
+                })
+            }))
+            || (!signing_in && !self.supports_logout())
+            || (self.auth_task.is_some()
+                && connection.agent_id() == agent_servers::NativeProvider::Codex.id())
+        {
+            return;
+        }
+        let apply = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if let Some(method) = method {
+                view.begin_authentication(method, window, cx);
+            } else {
+                view.begin_logout(window, cx);
+            }
+        };
+        if !shared {
+            return apply(self, window, cx);
+        }
+        let (title, confirm) = if signing_in {
+            (
+                ui::t("Sign in to the shared Codex account?"),
+                ui::t("Sign In"),
+            )
+        } else {
+            (
+                ui::t("Sign out of the shared Codex account?"),
+                ui::t("Sign Out"),
+            )
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            title,
+            Some(ui::t("Changing sign-in affects the Codex CLI and other clients that share CODEX_HOME. Open Codex sessions may need to be reopened.")),
+            &[
+                gpui::PromptButton::cancel(ui::t("Cancel")),
+                gpui::PromptButton::new(confirm),
+            ],
+            cx,
+        );
+        self.auth_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let confirmed = matches!(answer.await, Ok(1));
+            let current = |view: &Self| {
+                view.as_connected().is_some_and(|state| {
+                    Rc::ptr_eq(&connection, &state.connection)
+                        && !state.closing
+                        && (!signing_in
+                            || matches!(
+                                state.auth_state,
+                                AuthState::Unauthenticated {
+                                    pending_auth_method: None,
+                                    ..
+                                }
+                            ))
+                })
+            };
+            let Ok(Some(close)) = this.update(cx, |view, cx| {
+                if !confirmed || !current(view) {
+                    view.auth_task.take();
+                    return None;
+                }
+                Some(view.retire_account_sessions(signing_in, cx))
+            }) else {
+                return;
+            };
+            let closed = close.await;
+            this.update_in(cx, |view, window, cx| {
+                view.auth_task.take();
+                if !current(view) {
+                    return;
+                }
+                if let Err(error) = closed {
+                    view.handle_load_error(LoadError::Other(error.to_string().into()), window, cx);
+                } else {
+                    apply(view, window, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn retire_account_sessions(
+        &mut self,
+        signing_in: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        // Changing the shared identity disconnects every old runtime. Detach
+        // its callbacks before login so they cannot cancel the new attempt.
+        if let Some(view) = self.root_thread_view() {
+            let thread = view.read(cx).thread.clone();
+            thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+            if let Some(recovery) = view.read(cx).snapshot_recovery(false, cx) {
+                self.draft_prompt_persist_task.take();
+                self.recovery = Some(recovery);
+            }
+        }
+        self.codex_session = None;
+        let Some(state) = self.as_connected_mut() else {
+            return Task::ready(Err(anyhow!("Codex connection closed")));
+        };
+        let closing = state.release_sessions(cx);
+        state.threads.clear();
+        state.active_id = None;
+        state.conversation = cx.new(|_| Conversation::default());
+        if !signing_in {
+            state.auth_state = AuthState::SigningOut;
+        }
+        cx.emit(StateChange);
+        cx.notify();
+        closing
+    }
+
+    fn begin_authentication(
+        &mut self,
+        method: acp_v2::AuthMethodId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -3086,12 +3226,64 @@ impl ConversationView {
         pending_auth_method.replace(method.clone());
 
         self.focus_handle.focus(window, cx);
-        let authenticate = connection.authenticate(method, cx);
+        let (deliver, code) = futures::channel::oneshot::channel();
+        let authenticate = agent_servers::NativeProvider::authenticate_device_code(
+            &connection,
+            &method,
+            deliver,
+            cx,
+        )
+        .unwrap_or_else(|| connection.authenticate(method.clone(), cx));
         cx.emit(StateChange);
         cx.notify();
         self.auth_task = Some(cx.spawn_in(window, {
             async move |this, cx| {
-                let result = authenticate.await;
+                if let Ok(code) = code.await {
+                    let displayed = this.update(cx, |view, cx| {
+                        let Some(state) = view.as_connected_mut() else {
+                            return false;
+                        };
+                        let AuthState::Unauthenticated {
+                            pending_auth_method: Some(pending),
+                            device_code,
+                            ..
+                        } = &mut state.auth_state
+                        else {
+                            return false;
+                        };
+                        if !Rc::ptr_eq(&connection, &state.connection) || pending != &method {
+                            return false;
+                        }
+                        *device_code = Some(code.into());
+                        cx.notify();
+                        true
+                    });
+                    if !matches!(displayed, Ok(true)) {
+                        return;
+                    }
+                }
+                let current = |view: &Self| {
+                    view.as_connected().is_some_and(|state| {
+                        Rc::ptr_eq(&connection, &state.connection) && !state.closing
+                            && matches!(
+                                &state.auth_state,
+                                AuthState::Unauthenticated { pending_auth_method: Some(pending), .. }
+                                    if pending == &method
+                            )
+                    })
+                };
+                let mut result = authenticate.await;
+                // Rechecking an existing API identity is read-only. Preserve
+                // the previous thread until the check actually succeeds.
+                if result.is_ok()
+                    && connection.agent_id() == agent_servers::NativeProvider::Codex.id()
+                    && let Ok(Some(close)) = this.update(cx, |view, cx| {
+                        (current(view) && view.root_thread_view().is_some())
+                            .then(|| view.retire_account_sessions(true, cx))
+                    })
+                {
+                    result = close.await;
+                }
 
                 match &result {
                     Ok(_) => telemetry::event!(
@@ -3104,6 +3296,9 @@ impl ConversationView {
                 }
 
                 this.update_in(cx, |this, window, cx| {
+                    if !current(this) {
+                        return this.auth_task.take();
+                    }
                     if let Err(err) = result {
                         this.authentication_failed(err, cx);
                     } else {
@@ -3140,6 +3335,7 @@ impl ConversationView {
             auth_state:
                 AuthState::Unauthenticated {
                     pending_auth_method,
+                    device_code,
                     ..
                 },
             ..
@@ -3148,6 +3344,7 @@ impl ConversationView {
             return;
         };
         pending_auth_method.take();
+        device_code.take();
         // Dropping the login future cancels its scoped ACP request. Keep any deferred
         // startup so the same draft can continue after a subsequent sign-in.
         self.auth_task.take();
@@ -3165,12 +3362,14 @@ impl ConversationView {
                 AuthState::Unauthenticated {
                     pending_auth_method,
                     description,
+                    device_code,
                 },
             connection,
             ..
         }) = self.as_connected_mut()
         {
             pending_auth_method.take();
+            device_code.take();
             *description = Some(agent_error_markdown(
                 format!("Sign-in did not complete: {message}").into(),
                 connection.protocol_version(),
@@ -3505,6 +3704,7 @@ impl ConversationView {
         connection: &Rc<dyn AgentConnection>,
         description: Option<&Entity<Markdown>>,
         pending_auth_method: Option<&acp_v2::AuthMethodId>,
+        device_code: Option<&SharedString>,
         window: &mut Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -3560,6 +3760,20 @@ impl ConversationView {
             return Callout::new()
                 .icon(IconName::Info)
                 .title(format!("{} · {}", agent_display_name, ui::t("Signing in…")))
+                .when_some(device_code, |callout, code| {
+                    callout.description_slot(
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new(code.clone()).weight(gpui::FontWeight::SEMIBOLD))
+                            .child(
+                                Label::new(ui::t(
+                                    "Enter this code only at auth.openai.com. Never share it.",
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                            ),
+                    )
+                })
                 .actions_slot(
                     h_flex()
                         .gap_1()
@@ -4741,6 +4955,13 @@ impl ConversationView {
     }
 
     pub(crate) fn reauthenticate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.auth_task.is_some()
+            && self.as_connected().is_some_and(|state| {
+                state.connection.agent_id() == agent_servers::NativeProvider::Codex.id()
+            })
+        {
+            return;
+        }
         self.cancel_request_elicitations(cx);
         if let Some(active) = self.root_thread_view() {
             active.update(cx, |active, cx| active.clear_thread_error(cx));
@@ -4756,10 +4977,10 @@ impl ConversationView {
     }
 
     pub(crate) fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.supports_logout() {
-            return;
-        }
+        self.change_account(None, window, cx);
+    }
 
+    fn begin_logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(active) = self.root_thread_view() {
             active.update(cx, |active, cx| active.clear_thread_error(cx));
         }
@@ -4777,6 +4998,12 @@ impl ConversationView {
                     if let Err(err) = result {
                         if let Some(active) = this.root_thread_view() {
                             active.update(cx, |active, cx| active.handle_thread_error(err, cx));
+                        } else {
+                            this.handle_load_error(
+                                LoadError::Other(err.to_string().into()),
+                                window,
+                                cx,
+                            );
                         }
                     } else {
                         this.cancel_request_elicitations(cx);
@@ -4785,6 +5012,7 @@ impl ConversationView {
                             connected.auth_state = AuthState::Unauthenticated {
                                 description: None,
                                 pending_auth_method: None,
+                                device_code: None,
                             };
                             cx.emit(StateChange);
                             if let Some(view) = connected.active_view()
@@ -4953,11 +5181,21 @@ impl Render for ConversationView {
                 .child(Label::new(ui::t("Closing thread…")).color(Color::Muted))
                 .into_any_element(),
             ServerState::Connected(ConnectedServerState {
+                auth_state: AuthState::SigningOut,
+                ..
+            }) => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(Label::new(ui::t("Signing out…")).color(Color::Muted))
+                .into_any_element(),
+            ServerState::Connected(ConnectedServerState {
                 connection,
                 auth_state:
                     AuthState::Unauthenticated {
                         description,
                         pending_auth_method,
+                        device_code,
                     },
                 ..
             }) => v_flex()
@@ -4968,6 +5206,7 @@ impl Render for ConversationView {
                     connection,
                     description.as_ref(),
                     pending_auth_method.as_ref(),
+                    device_code.as_ref(),
                     window,
                     cx,
                 ))
@@ -7812,6 +8051,125 @@ pub(crate) mod tests {
             );
             assert!(connection.take_receipt_prompt().is_none());
         }
+    }
+
+    #[gpui::test]
+    async fn codex_shared_home_confirmation_precedes_login(cx: &mut TestAppContext) {
+        init_test(cx);
+        let method = acp_v2::AuthMethodId::new("chatgptDeviceCode");
+        let connection = StubAgentConnection::new()
+            .with_agent_id(agent_servers::NativeProvider::Codex.id())
+            .with_auth_methods(vec![acp_v2::AuthMethod::Agent(
+                acp_v2::AuthMethodAgent::new(method.clone(), "Device"),
+            )]);
+        let (view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let old = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        let editor = message_editor(&view, cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("unsent draft", window, cx);
+        });
+        view.update_in(cx, |view, window, cx| view.reauthenticate(window, cx));
+        cx.run_until_parked();
+        let pending = connection.defer_next_authenticate_response();
+        view.update_in(cx, |view, window, cx| {
+            view.authenticate(method.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        let (_, detail) = cx.pending_prompt().expect("shared home warning");
+        assert!(detail.contains("CODEX_HOME"));
+        assert!(!view.read_with(cx, |view, _| view.can_cancel_login()));
+        cx.simulate_prompt_answer(ui::t("Cancel"));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.auth_task.is_none()));
+        assert!(!old.read_with(cx, |thread, _| thread.is_observation_closed()));
+        view.update_in(cx, |view, window, cx| view.authenticate(method, window, cx));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(ui::t("Sign In"));
+        cx.run_until_parked();
+        old.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.has_saved_input()));
+        assert!(view.read_with(cx, |view, _| view.can_cancel_login()));
+        view.update(cx, |view, cx| view.cancel_pending_login(cx));
+        cx.run_until_parked();
+        assert!(pending.send(Ok(())).is_err());
+    }
+
+    #[gpui::test]
+    async fn codex_logout_requires_confirmation_and_preserves_unsent_input(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let mut connection = AuthGatedAgentConnection::new();
+        connection.agent_id = agent_servers::NativeProvider::Codex.id();
+        *connection.authenticated.lock() = true;
+        let (view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        message_editor(&view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("unsent draft", window, cx);
+        });
+        for choice in [ui::t("Cancel"), ui::t("Sign Out")] {
+            view.update_in(cx, |view, window, cx| view.logout(window, cx));
+            cx.run_until_parked();
+            let (_, detail) = cx.pending_prompt().expect("shared home warning");
+            assert!(detail.contains("CODEX_HOME"));
+            assert!(*connection.authenticated.lock());
+            cx.simulate_prompt_answer(choice);
+            cx.run_until_parked();
+        }
+        assert!(!*connection.authenticated.lock());
+        view.read_with(cx, |view, _| {
+            assert!(view.has_saved_input());
+            assert!(view.root_thread_view().is_none());
+            assert!(matches!(
+                view.as_connected().expect("signed out").auth_state,
+                AuthState::Unauthenticated {
+                    pending_auth_method: None,
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[gpui::test]
+    async fn rechecking_codex_api_identity_keeps_the_draft_and_does_not_send(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let method = acp_v2::AuthMethodId::new("apiKey");
+        let connection = StubAgentConnection::new()
+            .with_agent_id(agent_servers::NativeProvider::Codex.id())
+            .with_supports_load_session(true)
+            .with_auth_methods(vec![acp_v2::AuthMethod::Agent(
+                acp_v2::AuthMethodAgent::new(method.clone(), "API"),
+            )]);
+        let (view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(view.clone(), true, cx);
+        let old = active_thread(&view, cx).read_with(cx, |view, _| view.thread.clone());
+        message_editor(&view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("unsent draft", window, cx);
+        });
+        view.update_in(cx, |view, window, cx| view.reauthenticate(window, cx));
+        cx.run_until_parked();
+        let pending = connection.defer_next_authenticate_response();
+        view.update_in(cx, |view, window, cx| view.authenticate(method, window, cx));
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(!old.read_with(cx, |thread, _| thread.is_observation_closed()));
+        pending.send(Ok(())).expect("account check pending");
+        cx.run_until_parked();
+        assert!(old.read_with(cx, |thread, _| thread.is_observation_closed()));
+        assert_eq!(
+            message_editor(&view, cx).read_with(cx, |editor, cx| editor.text(cx)),
+            "unsent draft"
+        );
+        active_thread(&view, cx).read_with(cx, |view, cx| {
+            assert!(view.thread.read(cx).latest_submission_id().is_none());
+        });
     }
 
     #[gpui::test]
@@ -11359,6 +11717,7 @@ pub(crate) mod tests {
             let AuthState::Unauthenticated {
                 description,
                 pending_auth_method,
+                ..
             } = &connected.auth_state
             else {
                 panic!("Auth state should be Unauthenticated");
@@ -13665,6 +14024,7 @@ pub(crate) mod tests {
     /// called with the correct method, after which sessions are created normally.
     #[derive(Clone)]
     struct AuthGatedAgentConnection {
+        agent_id: AgentId,
         authenticated: Arc<Mutex<bool>>,
         auth_status: Option<watch::Receiver<Option<acp_v2::AuthStatusResponse>>>,
         new_session_calls: Arc<Mutex<usize>>,
@@ -13681,6 +14041,7 @@ pub(crate) mod tests {
 
         fn new() -> Self {
             Self {
+                agent_id: AgentId::new("auth-gated"),
                 authenticated: Arc::new(Mutex::new(false)),
                 auth_status: None,
                 new_session_calls: Default::default(),
@@ -13729,7 +14090,7 @@ pub(crate) mod tests {
 
     impl AgentConnection for AuthGatedAgentConnection {
         fn agent_id(&self) -> AgentId {
-            AgentId::new("auth-gated")
+            self.agent_id.clone()
         }
 
         fn agent_display_name(&self) -> Option<&str> {

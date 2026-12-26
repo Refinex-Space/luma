@@ -22,7 +22,7 @@ For detailed setup, follow the links in the `Setup` column. This page answers ro
 | -------------------- | ----------------- | ----------------------------------------------------- | --------------------- | ------------------------------------------------------------------------- |
 | ChatGPT Subscription | Configured in Zed | Subscription-backed OpenAI models for Zed AI features | ChatGPT Plus or Pro   | [Use an Existing Subscription](./use-an-existing-subscription.md#chatgpt) |
 | OpenAI API           | Configured in Zed | OpenAI models through API access                      | OpenAI API billing    | [Use API Access](./use-api-access.md#openai)                              |
-| Codex · ChatGPT      | Native runtime    | Codex App Server                                      | ChatGPT account       | [Codex setup](./native-runtimes.md#codex)                                 |
+| Codex · App Server      | Native runtime    | Codex App Server                                      | ChatGPT or API key    | [Codex setup](./native-runtimes.md#codex)                                 |
 | Codex via ACP        | Hosted in Zed     | Codex in an External Agent thread                     | Owned by Codex/OpenAI | [External Agents](./external-agents.md#codex-cli)                         |
 | Codex CLI            | Run in terminal   | Native Codex CLI experience in a Terminal Thread      | Owned by Codex/OpenAI | [Terminal Threads](./terminal-threads.md)                                 |
 

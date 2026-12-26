@@ -21,11 +21,13 @@ pub(super) enum Question {
 }
 
 pub(super) enum Response {
+    Ide(super::ide::Permit),
     Decision,
     Patch {
         item: String,
         reason: String,
         preview: String,
+        revision: u64,
     },
     McpTool,
     Permissions(Value),
@@ -36,9 +38,16 @@ pub(super) enum Response {
 }
 
 impl Response {
+    pub fn withdraw(&self) {
+        if let Self::Ide(permit) = self {
+            permit.withdraw();
+        }
+    }
+
     pub fn result(self, answer: Value) -> Value {
         let allow = answer == true;
         match self {
+            Self::Ide(_) => super::ide::response(Err("IDE access denied")),
             Self::McpTool => {
                 json!({"action":if allow {"accept"} else {"decline"},"content":null,"_meta":null})
             }
@@ -156,6 +165,7 @@ pub(super) fn question(method: &str, params: &Value) -> Result<(Question, Respon
                     item: string(params, "itemId")?,
                     reason: reason.to_owned(),
                     preview: root,
+                    revision: params["patchRevision"].as_u64().unwrap_or_default(),
                 },
             )
         }

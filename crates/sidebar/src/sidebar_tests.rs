@@ -4187,7 +4187,7 @@ async fn agent_workspace_thread_menus_create_only_in_the_requested_project(
     simulate_frames(cx);
     for label in [
         "MENU_ITEM-Luma Agent",
-        "MENU_ITEM-Codex · ChatGPT",
+        "MENU_ITEM-Codex · App Server",
         "MENU_ITEM-Claude Code · SDK",
         "MENU_ITEM-OpenCode · Server",
         if ui::is_chinese() {

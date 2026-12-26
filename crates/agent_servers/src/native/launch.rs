@@ -1,5 +1,11 @@
-use super::{NativeProvider, domain::SessionInfo, runtime::Driver};
+use super::{
+    NativeProvider, acp,
+    auth::{self, Action},
+    domain::SessionInfo,
+    runtime::Driver,
+};
 use anyhow::{Context as _, Result, anyhow, ensure};
+use futures::channel::oneshot;
 use gpui::{App, AppContext as _, AsyncApp, Entity, EntityId, Subscription, WeakEntity};
 use managed_resources::{ExecutionBillRoot, ManagedResourceStore, ResourceExecutionBill};
 use project::{
@@ -62,6 +68,16 @@ impl Trust {
             revoked,
             _subscriptions: [restriction, changed],
         })
+    }
+
+    pub(super) fn project_root(&self, cx: &mut App) -> Result<Entity<project::Worktree>> {
+        self.check(cx)?;
+        let project = self.project.upgrade().context("Project was closed")?;
+        project
+            .read(cx)
+            .visible_worktrees(cx)
+            .find(|tree| tree.entity_id() == self.tree)
+            .context("Project is no longer available")
     }
 
     pub fn check(&self, cx: &mut App) -> Result<()> {
@@ -488,72 +504,119 @@ fn prepare(
     })
 }
 
-pub(super) fn login(project: WeakEntity<Project>, cx: &mut App) -> gpui::Task<Result<()>> {
+pub(super) fn login(
+    project: WeakEntity<Project>,
+    method: acp::AuthMethodId,
+    cx: &mut App,
+) -> gpui::Task<Result<()>> {
+    match Action::login(method) {
+        Ok(action) => authenticate(project, action, cx),
+        Err(error) => gpui::Task::ready(Err(error)),
+    }
+}
+
+pub(super) fn logout(project: WeakEntity<Project>, cx: &mut App) -> gpui::Task<Result<()>> {
+    authenticate(project, Action::Logout, cx)
+}
+
+pub(super) fn authenticate(
+    project: WeakEntity<Project>,
+    action: Action,
+    cx: &mut App,
+) -> gpui::Task<Result<()>> {
     let version = release_channel::AppVersion::global(cx).to_string();
+    let epoch = auth::identity_epoch();
     cx.spawn(async move |cx| {
         let project = project.upgrade().context("Project was closed")?;
         let trust =
             cx.update(|cx| Trust::new(&project, &project.read(cx).default_path_list(cx), cx))?;
+        drop(project);
         let cwd = trust.root.clone();
         let revoked = trust.revoked.clone();
-        smol::future::or(
-            async {
-                let executor = cx.background_executor().clone();
-                let (mut wire, id, url) = cx
-                    .background_spawn(async move {
-                        let launch =
-                            prepare(NativeProvider::Codex, cwd.canonicalize()?, None, executor)?;
-                        let mut wire = super::wire::Wire::spawn(launch)?;
-                        super::codex::initialize_login(&mut wire, &version).await?;
-                        let result = wire
-                            .call("account/login/start", serde_json::json!({"type":"chatgpt"}))
-                            .await?;
-                        let (id, url) = super::codex::login_details(&result)?;
-                        anyhow::Ok((wire, id, url))
-                    })
+        let executor = cx.background_executor().clone();
+        let mut wire = cx
+            .background_spawn(async move {
+                let launch = prepare(NativeProvider::Codex, cwd.canonicalize()?, None, executor)?;
+                ensure!(!revoked.is_closed(), "Project access was revoked");
+                let mut wire = super::wire::Wire::spawn(launch)?;
+                super::codex::initialize_login(&mut wire, &version).await?;
+                anyhow::Ok(wire)
+            })
+            .await?;
+        cx.update(|cx| trust.check(cx))?;
+        let (device_code, logout) = match action {
+            Action::ApiKey => {
+                cx.background_spawn(async move { auth::reuse_api_key(&mut wire).await })
                     .await?;
                 cx.update(|cx| {
                     trust.check(cx)?;
-                    cx.open_url(&url);
+                    super::status::NativeRuntimeActivity::signed_in(cx);
                     anyhow::Ok(())
                 })?;
-                let executor = cx.background_executor().clone();
-                cx.background_spawn(async move {
-                    smol::future::or(
-                        async {
-                            loop {
-                                let frame = wire.next().await?;
-                                if frame["method"] == "account/login/completed"
-                                    && frame["params"]["loginId"] == id
-                                {
-                                    ensure!(
-                                        frame["params"]["success"] == true,
-                                        "Codex could not complete ChatGPT sign-in"
-                                    );
-                                    super::codex::account(&mut wire).await?;
-                                    return Ok(());
-                                }
-                                if frame.get("id").is_some() {
-                                    wire.reject(&frame["id"]).await?;
-                                }
-                            }
-                        },
-                        async {
-                            executor.timer(Duration::from_secs(300)).await;
-                            Err(anyhow!("Codex sign-in timed out"))
-                        },
-                    )
-                    .await
-                })
+                return Ok(());
+            }
+            Action::Logout => (None, true),
+            Action::Browser => (None, false),
+            Action::Device(code) => (Some(code), false),
+        };
+
+        let change = auth::AccountChange::begin(epoch)?;
+        let (present, challenge) = oneshot::channel();
+        let (mut finish, result) = oneshot::channel();
+        let revoked = trust.revoked.clone();
+        let device = device_code.is_some();
+        // Keep the wire alive after the view drops its Task. login/start can
+        // still be in flight, so only this owner knows which loginId to cancel.
+        cx.background_spawn(async move {
+            let outcome = if finish.is_canceled() || revoked.is_closed() {
+                Err(anyhow!("Codex account operation canceled"))
+            } else if logout {
+                auth::logout(&mut wire).await
+            } else {
+                let canceled = smol::future::or(finish.cancellation(), async {
+                    revoked.recv().await.ok();
+                });
+                auth::sign_in(
+                    &mut wire,
+                    device,
+                    present,
+                    canceled,
+                    Duration::from_secs(300),
+                )
                 .await
-            },
-            async move {
-                revoked.recv().await.ok();
-                Err(anyhow!("Project access was revoked"))
-            },
-        )
-        .await
-        .inspect(|_| cx.update(super::status::NativeRuntimeActivity::signed_in))
+            };
+            drop(change);
+            if finish.send(outcome).is_err() {
+                log::debug!("Codex account operation ended after its view closed");
+            }
+        })
+        .detach();
+
+        if !logout && let Ok(challenge) = challenge.await {
+            cx.update(|cx| {
+                trust.check(cx)?;
+                if let Some(code) = device_code {
+                    code.send(challenge.code.context("Missing Codex device code")?)
+                        .map_err(|_| anyhow!("Sign-in view closed"))?;
+                }
+                cx.open_url(&challenge.url);
+                anyhow::Ok(())
+            })?;
+        }
+        result.await??;
+        cx.update(|cx| {
+            trust.check(cx)?;
+            if logout {
+                super::status::NativeRuntimeActivity::failed(
+                    NativeProvider::Codex,
+                    &acp_thread::AuthRequired::new().into(),
+                    cx,
+                );
+            } else {
+                super::status::NativeRuntimeActivity::signed_in(cx);
+            }
+            Ok(())
+        })
     })
 }
 

@@ -2282,11 +2282,12 @@ fn native_runtime_fixture() -> Result<()> {
     use serde_json::{Value, json};
     use std::io::BufRead as _;
     let cwd = std::env::current_dir()?;
-    let replay = cwd.ends_with("orders");
+    let replay = cwd.ends_with("orders") || cwd.ends_with("orders-native");
     let logged_out = cwd.ends_with("signed-out");
     let details = cwd.ends_with("inspector");
     let gallery = cwd.ends_with("gallery");
     let mut turns = 0;
+    let mut quota_reads = 0;
     let mut resumed = false;
     let mut pending_steer = None;
     for line in std::io::stdin().lock().lines() {
@@ -2324,7 +2325,28 @@ fn native_runtime_fixture() -> Result<()> {
             continue;
         }
         let result = match method {
+            "initialize" if replay => json!({"userAgent":"fixture/0.179.0"}),
             "initialize" => json!({"userAgent":"fixture/0.177.3"}),
+            "account/rateLimits/read" if replay => {
+                quota_reads += 1;
+                json!({"rateLimitsByLimitId":{
+                "codex":{"limitId":"codex","limitName":"Codex","primary":{"usedPercent":if quota_reads==1{31}else{33},"windowDurationMins":300},"secondary":{"usedPercent":42,"windowDurationMins":10080}},
+                "more":{"limitId":"more","limitName":"Build","primary":{"usedPercent":85,"windowDurationMins":60}}
+            },"ordinaryUsageAllowed":true})
+            }
+            "account/rateLimits/read" => json!({}),
+            "thread/list" if replay || gallery => {
+                anyhow::ensure!(request["params"]["currentAccountOnly"] == true);
+                json!({"data":[{"id":"sample","cwd":cwd,"modelProvider":"openai","name":"OrderServiceTest","status":{"type":"idle"}}],"nextCursor":null})
+            }
+            "thread/turns/list" if replay => {
+                json!({"data":agent_replay::history()?,"nextCursor":null})
+            }
+            "model/list" if replay => {
+                json!({"data":[{"id":"test-model","model":"test-model","displayName":"Codex Test","inputModalities":["text","image"],
+                "serviceTiers":[{"id":"priority","name":"Fast","description":"Low latency"},{"id":"ultrafast","name":"Ultrafast","description":"Synthetic tier"}],
+                "defaultServiceTier":"priority","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]}]})
+            }
             "configRequirements/read" => json!({"requirements":null}),
             "permissionProfile/list" => {
                 json!({"data":[{"id":":read-only","allowed":true},{"id":":workspace","allowed":true},{"id":":danger-full-access","allowed":true}],"nextCursor":null})
@@ -2355,8 +2377,13 @@ fn native_runtime_fixture() -> Result<()> {
             }
             "thread/start" | "thread/resume" => {
                 let mut thread = json!({"id":"sample","cwd":cwd,"modelProvider":"openai"});
-                if method == "thread/resume" && replay {
-                    thread["turns"] = agent_replay::history()?;
+                if replay && method == "thread/start" {
+                    anyhow::ensure!(
+                        request["params"]["dynamicTools"][0]["name"] == "luma_project_overview_v1"
+                    );
+                } else if method == "thread/resume" && replay {
+                    anyhow::ensure!(request["params"]["excludeTurns"] == true);
+                    thread["turns"] = json!([]);
                 } else if method == "thread/resume" {
                     anyhow::ensure!(gallery && request["params"]["threadId"] == "sample");
                     anyhow::ensure!(request["params"]["model"] == "test-model");
@@ -5411,7 +5438,9 @@ fn run_native_runtime_preview(
         })?;
     }
     let replay = std::env::var("LUMA_NATIVE_REPLAY").ok();
-    let root = if replay.is_some() {
+    let root = if replay.as_deref() == Some("wide-native") {
+        project_path.join("orders-native")
+    } else if replay.is_some() {
         project_path.join("orders")
     } else if logged_out {
         project_path.join("signed-out")

@@ -7,7 +7,7 @@ Start with [Native agent runtimes](../ai/native-runtimes.md) for setup. To trace
 | Selection         | Entry point under `crates/`                                | Execution and storage                                                                                 |
 | ----------------- | ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
 | Luma Agent        | `agent/src/thread.rs`, `agent/src/db.rs`                   | Luma runs the turn, tools, permissions, subagents and compaction. Luma stores the conversation.       |
-| Codex · ChatGPT   | `agent_servers/src/native/codex.rs`                        | Codex App Server owns the thread, model, approval policy, sandbox, tools and history.                 |
+| Codex · App Server   | `agent_servers/src/native/codex.rs`                        | Codex App Server owns the thread, model, approval policy, sandbox, tools and history.                 |
 | Claude Code · SDK | `agent_servers/src/native/claude.mjs`                      | The official SDK runs Claude Code with streaming input, permission callbacks and persistent sessions. |
 | OpenCode · Server | `agent_servers/src/native/opencode.mjs`                    | OpenCode runs its own HTTP server, event stream, model plugins, sessions and permissions.             |
 | ACP               | `agent_servers/src/custom.rs` and `agent_servers/src/acp/` | Registry and custom command agents negotiate capabilities. The agent owns any supported history.      |
@@ -26,7 +26,7 @@ The driver launches `codex app-server --listen stdio://`. It sends `initialize` 
 
 An explicit `modelProvider` can override the saved selection on resume. The driver reads the thread before resuming or forking, validates the provider, directory and ID, and checks the stored model and effort against `model/list`. It passes only `model` and `config.model_reasoning_effort` from that selection. The server response determines the displayed settings. An RPC refusal of `turn/start` or `thread/compact/start` reaches the composer with the method and error code. Luma never resends the prompt automatically.
 
-`account/read` must return a ChatGPT identity. The driver checks the identity again before each turn and steering request. An explicit change of authentication mode stops the session. When the user chooses sign-in, `account/login/start` requests managed ChatGPT authentication. Luma checks the HTTPS origin, opens the browser and waits for the matching `loginId`. Codex owns OAuth, credential storage and renewal. Cancelling the login drops its dedicated process. Closing a session leaves the shared Codex account signed in.
+`account/read` must identify a managed ChatGPT user or an API key session. Check the runtime instance, authentication generation and workspace route before reuse. A user-confirmed identity change retires older sessions. Browser and device sign-in use the official App Server flow. Only the initiating view receives a device code. Cancellation targets its login ID. Luma verifies an existing API key identity through Codex and never collects the key. Only a scoped ChatGPT history lookup can authorize preview, resume or fork.
 
 The separate [Sign in with ChatGPT host flow](https://developers.openai.com/siwc/token-sharing-open-source) requires host identity, client registration, consent, token validation and renewal by the host. Its [App Server configuration](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server) uses a host-authorized Responses provider. Luma uses the managed Codex path and supplies no OAuth token. The older `openai_subscribed` model client retains its own OAuth, refresh and backend endpoints for compatibility. Those endpoints are private implementation details of that path. Do not copy them or its credentials into the native driver.
 
@@ -38,7 +38,13 @@ On Unix, `wire.rs` unblocks `SIGCHLD` in the child immediately before exec. macO
 
 The driver normally settles a turn on `turn/completed`. A final message or a thread status change schedules a metadata check if the terminal event is missing. `thread/read` must report the same thread as idle or in error. `thread/turns/list` must then return the exact turn ID, a completion timestamp and an explicit terminal status. Both requests share the asynchronous control channel so approvals, interruptions and late completions remain usable. A slow read cannot by itself cancel a turn. Further output clears the progress hint.
 
-The Usage tab merges numeric windows from `account/rateLimits/updated` in memory for the attached process. Luma excludes these frames from the event journal. The global settings view counts live sessions by runtime and tracks dependency availability separately.
+The Usage tab loads `account/rateLimits/read` after opening a ChatGPT session. Manual refreshes merge in-flight notifications by bucket and field. Account limits and thread token counts have separate lifecycles. The model catalog supplies selectable service tiers. A successful `turn/start` alone cannot confirm which tier was applied.
+
+The Codex driver owns the single writer in `agent_servers/src/session.rs`. The adapter in `native/events.rs` translates live and replayed items before applying view changes. Only public reasoning summaries enter this path. The foreground pump materializes approved changes in the existing GPUI views. A turn ID binds one local submission. A stop received before acknowledgement waits for that submission. Control traffic continues while adjacent output waits in a bounded queue.
+
+The versioned project overview uses the experimental dynamic tool channel. Discovery supplies an empty-argument schema. Only a live per-call permit can query the trusted project index. A resolved request, revocation, stop or identity change invalidates it. All other tools still run under the provider's own policies. See [native runtime controls](../ai/native-runtimes.md#codex).
+
+For offline checks on macOS, use `node script/check-codex-session.mjs` to inspect the installed schema, then build the visual runner as described below. Use `node script/agent-replay.mjs --phase=02` for the synthetic timeline and `node script/agent-replay.mjs --phase=02 recorded` to replay the sanitized Stop hook trace from the installed App Server and local model fixture.
 
 ### Claude Code and OpenCode {#sdks}
 

@@ -1,4 +1,5 @@
 use super::*;
+mod operations;
 mod overview;
 mod permissions;
 mod usage;
@@ -22,6 +23,7 @@ enum ResourceGroup {
 
 #[derive(Default)]
 pub(super) struct SessionDetails {
+    operations: operations::Operations,
     quota: Vec<String>,
     pub(super) account: Option<language_model::AccountQuota>,
     quota_source: Option<QuotaSource>,
@@ -1670,3 +1672,73 @@ impl ThreadView {
 }
 
 mod work_steps;
+
+impl ThreadView {
+    fn session_facts(&self, cx: &Context<Self>) -> Option<Div> {
+        use agent_servers::session::{Content, Execution, Origin, ToolKind};
+        let tools = agent_servers::SessionTools::for_thread(&self.thread, cx)?;
+        let (phase, changes, command, history, routes) = tools.facts.with(|state| {
+            let turn = state.turns.last();
+            let phase = if !state.pending.is_empty() {
+                Some(format!(
+                    "{} · {}",
+                    ui::t("Needs input"),
+                    state.pending.len()
+                ))
+            } else {
+                state.execution().map(|status| {
+                    match status {
+                        Execution::Submitting => ui::t("Sending"),
+                        Execution::Running => ui::t("Running"),
+                        Execution::Stopping => ui::t("Stopping"),
+                        Execution::Finalizing => ui::t("Finalizing"),
+                        Execution::Succeeded => ui::t("Completed"),
+                        Execution::Failed => ui::t("Failed"),
+                        Execution::Cancelled => ui::t("Canceled"),
+                        Execution::Unconfirmed => ui::t("Result unconfirmed"),
+                    }
+                    .to_owned()
+                })
+            };
+            let items = turn
+                .into_iter()
+                .flat_map(|turn| turn.order.iter().filter_map(|id| turn.items.get(id)));
+            let mut changes = 0;
+            let mut command = None;
+            for item in items {
+                if let Content::Tool(tool) = &item.content {
+                    changes += tool.changes.len();
+                    if tool.kind == ToolKind::Command
+                        && let Some(exit) = tool.exit_code
+                    {
+                        command = Some(format!("{} {exit} · {}", ui::t("Exit code"), tool.title));
+                    }
+                }
+            }
+            (
+                phase,
+                changes,
+                command,
+                turn.is_some_and(|turn| turn.origin == Origin::History),
+                state.capabilities.contains(&"plan-mode".to_owned()),
+            )
+        });
+        Some(v_flex().min_w_0().flex_none()
+            .when_some(phase, |column,phase|column.child(Self::session_row(ui::t("Current turn"),phase)))
+            .when(changes>0,|column|column.child(Self::session_row(ui::t("File changes"),changes.to_string())))
+            .when_some(command,|column,command|column.child(Self::session_row(ui::t("Command"),command)))
+            .when(history,|column|column.child(Self::session_row(ui::t("History"),ui::t("Temporary output may be unavailable").into())))
+            .when(routes,|column|column.child(Self::session_row(ui::t("Plan mode"),"/plan".into())))
+            .when(tools.available, |column| {
+                let label=if tools.revoked(){ui::t("Ask again")}else{ui::t("Revoke access")};
+                column.child(h_flex().min_w_0().justify_between().px_1p5()
+                    .child(Label::new(ui::t("IDE project overview")).size(LabelSize::Small).color(Color::Muted))
+                    .child(Button::new("ide-project-authorization",label).label_size(LabelSize::Small)
+                        .tooltip(Tooltip::text(ui::t("Each read requires approval. Access ends when the session closes.")))
+                        .on_click(cx.listener(move |this,_,_,cx|{
+                            if let Err(error)=tools.toggle(cx){ this.handle_thread_error(error,cx); }
+                            cx.notify();
+                        }))))
+            }))
+    }
+}

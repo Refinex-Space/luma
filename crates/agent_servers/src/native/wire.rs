@@ -27,6 +27,8 @@ impl Drop for Owner {
 
 pub(super) struct Wire {
     owner: Owner,
+    instance: uuid::Uuid,
+    pub(super) experimental: bool,
     pub executor: gpui::BackgroundExecutor,
     input: smol::process::ChildStdin,
     frames: BoxStream<'static, Result<(Value, usize)>>,
@@ -37,6 +39,10 @@ pub(super) struct Wire {
 }
 
 impl Wire {
+    pub(super) fn instance_id(&self) -> uuid::Uuid {
+        self.instance
+    }
+
     pub fn spawn(launch: Launch) -> Result<Self> {
         #[cfg(unix)]
         let launch = {
@@ -92,6 +98,8 @@ impl Wire {
         .boxed();
         Ok(Self {
             owner,
+            instance: uuid::Uuid::new_v4(),
+            experimental: false,
             executor: launch.executor,
             input,
             frames,
@@ -133,6 +141,11 @@ impl Wire {
             Some(frame) => Ok(frame),
             None => Ok(self.read().await?.0),
         }
+    }
+
+    pub(super) fn restore(&mut self, mut frames: VecDeque<Value>) {
+        frames.append(&mut self.queued);
+        self.queued = frames;
     }
 
     pub async fn next(&mut self) -> Result<Value> {

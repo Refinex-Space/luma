@@ -109,7 +109,7 @@ impl NativeRuntimesPage {
                             ))
                         })
                         .child(detail(
-                            ui::t("ChatGPT sign-in"),
+                            ui::t("Codex sign-in"),
                             if status.last_failure == Some(NativeRuntimeFailure::SignIn) {
                                 ui::t("Sign in from a new thread")
                             } else if status.connected > 0 {

@@ -2134,7 +2134,7 @@ impl AgentPanel {
         }
     }
 
-    fn external_thread_by_session(
+    pub(crate) fn external_thread_by_session(
         &mut self,
         agent: Agent,
         session_id: acp_v2::SessionId,
@@ -9042,7 +9042,7 @@ mod tests {
             assert!(NewThreadChoice::NativeRuntime(provider).available_in(workspace, cx));
         });
         for label in [
-            "MENU_ITEM-Codex · ChatGPT",
+            "MENU_ITEM-Codex · App Server",
             "MENU_ITEM-Claude Code · SDK",
             "MENU_ITEM-OpenCode · Server",
         ] {

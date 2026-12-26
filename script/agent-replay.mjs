@@ -6,12 +6,16 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
-const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), "01-baseline");
+const args = process.argv.slice(2);
+const current = args[0] === "--phase=02";
+if (current) args.shift();
+const root = resolve(git("rev-parse", "--git-path", "luma-agent-rebuild"), current ? "02-codex" : "01-baseline");
 const scenarios = ["narrow-dark", "narrow-light", "wide-dark", "wide-light", "narrow-targets",
     "history", "burst", "output", "parallel", "stream", "cancel", "switch"];
-const requested = process.argv.slice(2);
+if (current) scenarios.push("wide-native");
+const requested = args;
 assert.equal(new Set(requested).size, requested.length, "Duplicate case");
-assert(requested.every(name => name === "fixtures" || scenarios.includes(name)), "Unknown replay");
+assert(requested.every(name => name === "fixtures" || (current && name === "recorded") || scenarios.includes(name)), "Unknown replay");
 mkdirSync(root, { recursive: true });
 const run = mkdtempSync(join(root, "run-"));
 console.log(run);
@@ -85,6 +89,12 @@ function measure(directory, scenario, log) {
         assert(frame.script_ms > (frames[index - 1]?.script_ms ?? 0), "Timeline is out of order");
         assert(statSync(join(directory, frame.frame + ".png")).size > 0, "Missing frame");
     }
+    if (scenario === "recorded") {
+        assert.equal(frames.length, 2);
+        assert.equal(frames[0].state.entries, 2, "Duplicated streamed text");
+        assert.equal(frames[1].state.entries, 2);
+        return summary;
+    }
     if (!scenario.includes("-")) {
         const samples = read("samples.jsonl");
         summary.work = stats(samples.map(sample => sample.work_us));
@@ -101,6 +111,10 @@ function measure(directory, scenario, log) {
     };
     for (const label of ["input", "working", "changes", "expanded", "approval", "command",
         "stream", "scroll-up", "late-image", "bottom", "complete", "reopened", "error"]) at(label);
+    if (scenario === "wide-native") {
+        for (const name of ["ide-approval", "ide-revoke", "edit-approval", "tiers", "overview", "ask-again",
+            "revoke-control", "operations", "history-picker", "usage", "refreshed"]) at(name);
+    }
     const reading = frames.filter(frame => frame.script_ms >= at("scroll-up").script_ms
         && frame.script_ms <= at("late-image").script_ms);
     const positions = reading.map(frame => {
@@ -122,8 +136,22 @@ for (const scenario of requested.length ? requested : scenarios) {
     if (scenario === "fixtures") continue;
     const output = join(run, scenario);
     mkdirSync(output);
-    const log = openSync(join(output, "runner.log"), "wx");
+    let captured;
+    if (scenario === "recorded") {
+        const trace = execFileSync("cargo", ["test", "--locked", "-p", "agent_servers", "--features", "e2e",
+            "--lib", "codex_finishes_two_turns_with_real_stop_hooks", "--", "--nocapture"],
+            { env: { ...process.env, LUMA_TEST_CAPTURE_STOP: "1" }, encoding: "utf8" });
+        const lines = trace.match(/^LUMA_STOP_TRACE (.+)$/m);
+        assert(lines, "No isolated Stop trace");
+        const events = JSON.parse(lines[1]);
+        assert(events.some(event => event.method === "hook/started"));
+        assert(events.at(-1).method === "turn/completed");
+        save("stop-trace.json", events);
+        captured = events;
+    }
     const temporary = mkdtempSync("/private/tmp/luma-replay-");
+    if (captured) writeFileSync(join(temporary, "stop-trace.json"), JSON.stringify(captured));
+    const log = openSync(join(output, "runner.log"), "wx");
     const start = performance.now();
     // The runner keeps its project alive until all worktree tasks exit. Never use
     // the real checkout or any of its ancestors for the fake project's Git store.

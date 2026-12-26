@@ -1,4 +1,5 @@
 use super::*;
+use agent_servers::{NativeCatalog, QuotaSnapshot};
 use ui::utils::format_number_with_commas;
 
 fn tokens(count: u64) -> String {
@@ -290,7 +291,12 @@ impl ThreadView {
             })
     }
 
-    fn quota_window(window: &language_model::QuotaWindow, show_used: bool, cx: &App) -> Div {
+    fn quota_window(
+        index: usize,
+        window: &language_model::QuotaWindow,
+        show_used: bool,
+        cx: &App,
+    ) -> Stateful<Div> {
         let duration = match window.duration_seconds {
             Some(18_000) => ui::t("5 hours").to_owned(),
             Some(604_800) => ui::t("Weekly").to_owned(),
@@ -323,7 +329,18 @@ impl ThreadView {
         } else {
             format!("{}%", value.floor())
         };
+        let mode = if show_used {
+            ui::t("Used")
+        } else {
+            ui::t("Remaining")
+        };
         v_flex()
+            .id(("quota-window", index))
+            .role(gpui::Role::Label)
+            .aria_label(format!("{name} · {mode} {label}"))
+            .when_some(reset.as_ref(), |row, time| {
+                row.aria_description(format!("{} {time}", ui::t("Resets")))
+            })
             .w_full()
             .gap_1()
             .px_1p5()
@@ -374,6 +391,127 @@ impl ThreadView {
             })
     }
 
+    fn native_limits(snapshot: &QuotaSnapshot, show_used: bool, cx: &App) -> Div {
+        let row = |id: &'static str, heading: &'static str, value: String| {
+            let label = format!("{heading} · {value}");
+            Self::session_row(heading, value)
+                .id(id)
+                .role(gpui::Role::Label)
+                .aria_label(label)
+        };
+        v_flex()
+            .w_full()
+            .flex_none()
+            .gap_2()
+            .when_some(snapshot.ordinary_usage_allowed, |panel, allowed| {
+                let value = if allowed {
+                    ui::t("Allowed")
+                } else {
+                    ui::t("Blocked")
+                };
+                panel.child(row(
+                    "quota-status",
+                    ui::t("Included usage"),
+                    value.to_owned(),
+                ))
+            })
+            .when_some(snapshot.reset_credits, |panel, count| {
+                panel.child(row("quota-resets", ui::t("Reset credits"), tokens(count)))
+            })
+            .children(snapshot.buckets.iter().map(|(id, bucket)| {
+                let name = match bucket.name.as_deref() {
+                    Some(name) if name != id => format!("{name} · {id}"),
+                    _ => id.clone(),
+                };
+                let credits = if bucket.unlimited == Some(true) {
+                    Some(ui::t("Unlimited").to_owned())
+                } else if let Some(Some(balance)) = &bucket.balance {
+                    Some(balance.clone())
+                } else {
+                    bucket.has_credits.map(|has_credits| {
+                        if has_credits {
+                            ui::t("Available")
+                        } else {
+                            ui::t("None")
+                        }
+                        .to_owned()
+                    })
+                };
+                let label = match &bucket.reason {
+                    Some(reason) => Some(reason.replace('_', " ")),
+                    None if bucket.spend_control_reached == Some(true) => {
+                        Some(ui::t("Spending limit reached").to_owned())
+                    }
+                    _ => None,
+                };
+                let id = id.clone();
+                v_flex()
+                    .id(gpui::ElementId::Name(format!("quota-bucket-{id}").into()))
+                    .role(gpui::Role::Group)
+                    .aria_label(name.clone())
+                    .debug_selector(move || format!("quota-bucket-{id}"))
+                    .w_full()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .pt_2()
+                    .gap_1p5()
+                    .child(
+                        div().px_1p5().child(
+                            Label::new(name)
+                                .weight(gpui::FontWeight::MEDIUM)
+                                .line_clamp(2),
+                        ),
+                    )
+                    .when_some(
+                        bucket
+                            .plan
+                            .as_ref()
+                            .filter(|plan| snapshot.plan.as_ref() != Some(*plan)),
+                        |card, plan| card.child(row("quota-plan", ui::t("Plan"), plan.clone())),
+                    )
+                    .when_some(bucket.model.as_ref(), |card, model| {
+                        card.child(row("quota-model", ui::t("Model"), model.clone()))
+                    })
+                    .children(
+                        bucket.windows().enumerate().map(|(index, window)| {
+                            Self::quota_window(index, &window, show_used, cx)
+                        }),
+                    )
+                    .when_some(credits, |card, value| {
+                        card.child(row("quota-credits", ui::t("Credits"), value))
+                    })
+                    .when_some(bucket.spend.as_ref(), |card, spend| {
+                        card.child(row("quota-spending", ui::t("Spending"), spend.clone()))
+                    })
+                    .when_some(label, |card, label| {
+                        card.child(
+                            div().px_1p5().child(
+                                Label::new(label)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Warning)
+                                    .line_clamp(3),
+                            ),
+                        )
+                    })
+            }))
+    }
+
+    fn request_usage_refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(catalog) = NativeCatalog::for_thread(&self.thread, cx) {
+            let result = catalog.refresh(cx);
+            if let Some(details) = &mut self.details {
+                details.quota.clear();
+                if result.is_err() {
+                    details.quota.push(ui::t("Failed to load quota").to_owned());
+                }
+                cx.notify();
+            }
+        } else {
+            self.refresh_quota(cx);
+        }
+    }
+
     pub(super) fn render_usage(
         &self,
         content: Stateful<Div>,
@@ -398,18 +536,29 @@ impl ThreadView {
                     .filter(|limit| *limit > 0)
             });
         let account = details.account.as_ref().or_else(|| thread.reported_quota());
-        let quota = if details.loading.is_some() {
+        let catalog = NativeCatalog::for_thread(&self.thread, cx);
+        let snapshot = catalog
+            .as_ref()
+            .and_then(|catalog| catalog.quota.as_deref());
+        let can_refresh =
+            details.can_refresh || catalog.as_ref().is_some_and(|catalog| catalog.can_refresh);
+        let loading = details.loading.is_some() || snapshot.is_some_and(|quota| quota.loading);
+        let quota = if loading {
             Some(ui::t("Loading…").to_owned())
         } else if !details.quota.is_empty() {
             Some(details.quota.join("\n"))
+        } else if let Some(error) = snapshot.and_then(|quota| quota.error) {
+            Some(error.to_owned())
         } else if account.is_none()
             && agent_servers::NativeProvider::from_id(&self.agent_id).is_some()
         {
             Some(ui::t("Not reported").to_owned())
-        } else if !details.can_refresh && account.is_none() {
+        } else if !can_refresh && account.is_none() {
             Some(ui::t("This provider does not report account limits.").to_owned())
         } else if account.is_some_and(|account| account.exhausted) {
             Some(ui::t("Quota exceeded").to_owned())
+        } else if snapshot.is_some_and(|quota| !quota.is_empty()) {
+            None
         } else if account.is_none_or(|account| {
             account.windows.is_empty() && account.credits.is_none() && !account.unlimited_credits
         }) {
@@ -434,6 +583,16 @@ impl ThreadView {
                 });
         content
             .child(self.session_identity(cx))
+            .when_some(catalog.as_ref(), |panel, catalog| {
+                panel.child(
+                    div()
+                        .debug_selector(|| "native-configuration".into())
+                        .px_1p5()
+                        .text_ui_sm(cx)
+                        .text_color(cx.theme().colors().text_muted)
+                        .child(gpui::text!(catalog.configuration.clone())),
+                )
+            })
             .child(
                 div()
                     .mx_1p5()
@@ -533,18 +692,20 @@ impl ThreadView {
                                     )
                                 },
                             )
-                            .when(details.can_refresh, |row| {
+                            .when(can_refresh, |row| {
                                 row.child(
-                                    IconButton::new("reload-quota", IconName::RotateCw)
-                                        .icon_color(Color::Muted)
-                                        .icon_size(IconSize::Small)
-                                        .tab_index(0isize)
-                                        .disabled(details.loading.is_some())
-                                        .aria_label(ui::t("Refresh quota"))
-                                        .tooltip(Tooltip::text(ui::t("Refresh quota")))
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.refresh_quota(cx)),
-                                        ),
+                                    div().debug_selector(|| "reload-quota".into()).child(
+                                        IconButton::new("reload-quota", IconName::RotateCw)
+                                            .icon_color(Color::Muted)
+                                            .icon_size(IconSize::Small)
+                                            .tab_index(0isize)
+                                            .disabled(loading)
+                                            .aria_label(ui::t("Refresh quota"))
+                                            .tooltip(Tooltip::text(ui::t("Refresh quota")))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.request_usage_refresh(cx)
+                                            })),
+                                    ),
                                 )
                             }),
                     )
@@ -593,21 +754,26 @@ impl ThreadView {
                                         ),
                                 )
                             })
-                            .children(
-                                account.windows.iter().map(|window| {
-                                    Self::quota_window(window, details.show_used, cx)
-                                }),
-                            )
-                            .when_some(
-                                if account.unlimited_credits {
-                                    Some(ui::t("Unlimited").to_owned())
-                                } else {
-                                    account.credits.map(|value| value.to_string())
-                                },
-                                |card, value| {
-                                    card.child(Self::session_row(ui::t("Credits"), value))
-                                },
-                            )
+                            .when(snapshot.is_none(), |card| {
+                                card.children(account.windows.iter().enumerate().map(
+                                    |(index, window)| {
+                                        Self::quota_window(index, window, details.show_used, cx)
+                                    },
+                                ))
+                                .when_some(
+                                    if account.unlimited_credits {
+                                        Some(ui::t("Unlimited").to_owned())
+                                    } else {
+                                        account.credits.map(|value| value.to_string())
+                                    },
+                                    |card, value| {
+                                        card.child(Self::session_row(ui::t("Credits"), value))
+                                    },
+                                )
+                            })
+                    })
+                    .when_some(snapshot, |panel, snapshot| {
+                        panel.child(Self::native_limits(snapshot, details.show_used, cx))
                     })
                     .when_some(quota, |card, quota| {
                         card.child(
@@ -629,6 +795,56 @@ impl ThreadView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
+
+    struct TestUsage(QuotaSnapshot, bool);
+
+    impl Render for TestUsage {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            ThreadView::native_limits(&self.0, self.1, cx)
+        }
+    }
+
+    #[gpui::test]
+    fn native_quota_shows_separate_buckets_without_guessing_account_status(
+        cx: &mut TestAppContext,
+    ) {
+        crate::conversation_view::tests::init_test(cx);
+        let snapshot = NativeCatalog::test_limits();
+        assert!(!snapshot.exhausted);
+        let (view, cx) = cx.add_window_view(|_, _| TestUsage(snapshot, false));
+        cx.simulate_resize(gpui::size(px(320.), px(720.)));
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let main = cx
+            .debug_bounds("quota-bucket-codex")
+            .expect("primary account");
+        let other = cx
+            .debug_bounds("quota-bucket-other")
+            .expect("other product");
+        assert!(main.bottom() <= other.top());
+        assert!(cx.debug_bounds("quota-window-370m").is_some());
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().expect("rendered quotas"));
+        for label in [
+            "Main · codex",
+            "Other workload · other",
+            "55%",
+            "75%",
+            "7.25",
+        ] {
+            assert!(tree.contains(label), "missing {label} in {tree}");
+        }
+        assert!(!tree.contains("Unlimited"));
+        view.update(cx, |view, cx| {
+            view.1 = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let updated = cx.update(|window, _| window.debug_a11y_tree_json().expect("used quotas"));
+        for label in ["45%", "25%", "100%"] {
+            assert!(updated.contains(label), "missing {label}");
+        }
+    }
 
     #[test]
     fn context_segments_keep_unreported_and_inconsistent_totals_distinct() {

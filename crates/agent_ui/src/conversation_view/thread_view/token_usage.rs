@@ -34,6 +34,38 @@ impl ThreadView {
             .into_iter()
             .flatten()
             .join(" · ");
+            if agent_servers::NativeCatalog::for_thread(&self.thread, cx)
+                .is_some_and(|catalog| catalog.can_refresh || catalog.quota.is_some())
+            {
+                let title = ui::t("Account quota");
+                return Some(
+                    h_flex()
+                        .debug_selector(|| "agent-account-usage".into())
+                        .child(
+                            ButtonLike::new("account-usage")
+                                .size(ButtonSize::Medium)
+                                .tab_index(0isize)
+                                .aria_label(title)
+                                .tooltip(Tooltip::text(title))
+                                .child(
+                                    Icon::new(IconName::AgentActivity)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .when(!label.is_empty(), |button| {
+                                    button.child(
+                                        Label::new(label)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.open_session_usage(cx)),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
             return (!label.is_empty()).then(|| {
                 ui::LabelLike::new()
                     .size(LabelSize::Small)

@@ -10,7 +10,7 @@ Open one trusted local folder. In the Agent Panel or Threads Sidebar, open **New
 | Choose                    | What runs                                                        | What to set up                                            |
 | ------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------- |
 | Luma Agent                | Luma's built-in agent                                            | A [model provider](./llm-providers.md) and a Luma profile |
-| Codex · ChatGPT           | Codex App Server                                                 | Local Codex installation and ChatGPT login                |
+| Codex · App Server           | Codex App Server                                                 | Codex CLI with ChatGPT or a managed API key                |
 | Claude Code · SDK         | Claude Agent SDK                                                 | Anthropic API access and Node.js 22 or later              |
 | OpenCode · Server         | Local OpenCode 2 server                                          | OpenCode provider configuration and Node.js 22 or later   |
 | An entry under ACP agents | An installed [Agent Client Protocol agent](./external-agents.md) | The agent's registry or custom configuration              |
@@ -19,11 +19,11 @@ A project with several root folders, a shared project or a remote connection can
 
 Check **Settings → AI → General → Native Runtimes** for local dependencies and live connections. From a native thread, open the list icon at the upper right and choose **Context → Runtime settings**. Configure each agent’s tools and permissions through its own runtime.
 
-## Codex with ChatGPT {#codex}
+## Codex with ChatGPT or API access {#codex}
 
 1. Install [Codex CLI](https://developers.openai.com/codex/cli/) and check that Luma can find `codex` on `PATH`. This path uses the installed executable. The ACP adapter can have its own bundled version.
-2. Choose **Codex · ChatGPT**. If prompted, select **Sign in with ChatGPT** and finish in your browser. Codex manages the browser callback, stored credentials and refresh. Signing in can change the account other Codex clients using the same Codex home see.
-3. Check the model and reasoning effort. Fast mode appears for models whose catalog advertises it. Your account and workspace determine actual access and usage limits.
+2. Choose **Codex · App Server**. The session uses the identity managed by Codex CLI. If prompted, sign in with ChatGPT in a browser, use a device code where supported, or check the API key already configured in Codex CLI. Signing in or out affects other clients sharing the same Codex home. Confirm the change before continuing.
+3. Check the model and reasoning effort. Select a speed from the model catalog. You can inherit the current setting, choose standard speed, reset the session override or select an offered tier. On compatible versions, choose an override for the next turn only. Check **Usage** for the latest server confirmation and ChatGPT quota windows. Faster tiers can cost more.
 4. Use the permission menu beside the attachment button. New, resumed and forked Codex sessions start in **Read-only** mode. Wait for the current turn and queue to finish before changing permissions.
 
 | Mode             | What Codex can do                                                                                                                |
@@ -39,7 +39,11 @@ When you reopen or fork a Codex thread, Luma restores the model and reasoning ef
 
 If Codex rejects a request before starting the turn, the conversation stays open. Check your model, reasoning effort and permissions, then retry. If the connection drops, reopen the thread and check what ran before resending.
 
-The **ChatGPT Subscription** entry in LLM Providers powers the Luma Agent loop. Its sign-in and history remain separate. Switching to **Codex · ChatGPT** starts a Codex thread and uses Codex authentication. If Codex is using an API key, this path asks for ChatGPT sign-in. For API billing, see [Use API Access](./use-api-access.md#openai).
+The **ChatGPT Subscription** entry in LLM Providers powers the Luma Agent loop. Its sign-in and history remain separate. Switching to **Codex · App Server** starts a Codex thread and uses Codex authentication. Codex API usage is billed separately. [Use API Access](./use-api-access.md#openai) describes the separate setup for Luma model providers.
+
+Open **Session details → Overview → Session actions** on a compatible App Server to browse history, preview the last turn, manage threads, inspect MCP servers and plugins or start a read-only review. History operations require a verified ChatGPT account, project and provider. API key sessions cannot prove ownership of saved threads. Removing the last turn from a paginated history leaves files on disk unchanged. Reopen the session to load the updated history. Saved goals start paused.
+
+Use `/plan` followed by a request on a compatible session to plan the next turn. When the experimental **IDE project overview** tool is available, Codex can request the indexed file count. Each read needs your approval. Choose **Revoke access** in the overview to withdraw outstanding reads and block further requests in this session. **Ask again** only enables new requests. Reopening a thread never restores a previous approval.
 
 A final answer can appear before Codex finishes a hook or starts a follow-up step. **Finalizing** means the answer has arrived and the turn is still open. **Reconnecting** means Codex is retrying its connection. You can queue another message or select **Interrupt turn**. Luma waits for the native result before starting another turn.
 

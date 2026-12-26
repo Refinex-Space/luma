@@ -235,6 +235,8 @@ impl ThreadView {
         };
         panel
             .children(self.session_workspace(cx))
+            .children(self.session_facts(cx))
+            .children(self.session_operations(&details.operations, cx))
             .when(changed > 0, |panel| {
                 panel.child(
                     Self::detail_action(

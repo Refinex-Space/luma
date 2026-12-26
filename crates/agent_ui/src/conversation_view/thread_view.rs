@@ -3486,7 +3486,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.thread.read(cx).is_observation_closed()
+        if agent_servers::SessionTools::for_thread(&self.thread, cx)
+            .is_some_and(|session| !session.facts.with(|state| state.can_advance_queue()))
+            || self.thread.read(cx).is_observation_closed()
             || self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
             || self.is_loading_contents
         {
@@ -10247,7 +10249,18 @@ impl ThreadView {
         cx: &Context<Self>,
     ) -> Div {
         let id = tool.id.clone();
-        let summary = command_summary(tool.label.read(cx).source());
+        let summary = agent_servers::SessionTools::for_thread(&self.thread, cx)
+            .and_then(|session| {
+                session.facts.with(|state| {
+                    let command = state.tool(&id.0)?;
+                    Some(if let Some(code) = command.exit_code {
+                        format!("{} {code} · {}", ui::t("Exit code"), command.title)
+                    } else {
+                        command.title.clone()
+                    })
+                })
+            })
+            .unwrap_or_else(|| command_summary(tool.label.read(cx).source()));
         let toggle = if expanded {
             ui::t("Hide command details")
         } else {

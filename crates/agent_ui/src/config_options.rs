@@ -227,7 +227,7 @@ impl ConfigOptionsView {
         selector.update(cx, |selector, cx| selector.toggle_picker(window, cx))
     }
 
-    pub fn toggle_fast_mode(&self, window: &Window, cx: &mut App) {
+    pub fn toggle_fast_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(option) = self
             .config_options
             .config_options()
@@ -237,6 +237,8 @@ impl ConfigOptionsView {
                     && matches!(option.kind, acp::SessionConfigKind::Boolean(_))
             })
         else {
+            // A catalog may have several paid options. Let the user pick the exact tier.
+            self.toggle_category_picker(acp::SessionConfigOptionCategory::Speed, window, cx);
             return;
         };
 
@@ -559,6 +561,8 @@ impl ConfigOptionSelector {
             && match toolbar_category(&option) {
                 Some(acp::SessionConfigOptionCategory::Speed) => {
                     matches!(option.kind, acp::SessionConfigKind::Boolean(_))
+                        || agent_servers::NativeProvider::from_id(&agent_server.agent_id())
+                            .is_some()
                 }
                 Some(acp::SessionConfigOptionCategory::ThoughtLevel) => true,
                 _ => false,
@@ -727,6 +731,12 @@ impl Render for ConfigOptionSelector {
 
                     if let Some(category) = &option_category {
                         match category {
+                            acp::SessionConfigOptionCategory::Speed => {
+                                content = content.child(action_tooltip_container(
+                                    ui::t("Response speed"),
+                                    KeyBinding::for_action(&ToggleFastMode, cx),
+                                ));
+                            }
                             acp::SessionConfigOptionCategory::Mode => {
                                 content = content
                                     .child(action_tooltip_container(
@@ -1934,6 +1944,78 @@ mod tests {
                 assert_eq!(picker.read(cx).delegate.icon, expected);
             });
         }
+    }
+
+    #[gpui::test]
+    async fn native_speed_picker_applies_catalog_choice_and_rebuilds_on_model_change(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(init_test_ui);
+        let config = agent_servers::NativeCatalog::test_options();
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        let (composer, cx) = cx.add_window_view({
+            let config = config.clone();
+            move |window, cx| {
+                let options = cx.new(|cx| {
+                    ConfigOptionsView::new(
+                        config,
+                        Rc::new(agent_servers::NativeProvider::Codex),
+                        fs,
+                        window,
+                        cx,
+                    )
+                });
+                cx.observe(&options, |_, _, cx| cx.notify()).detach();
+                TestConfigComposer { options }
+            }
+        });
+        cx.run_until_parked();
+        let options = composer.read_with(cx, |composer, _| composer.options.clone());
+        let speed = cx
+            .debug_bounds("selector-trigger-config-option-speed")
+            .expect("speed trigger");
+        let model = cx
+            .debug_bounds("selector-trigger-config-option-model")
+            .expect("model trigger");
+        assert!(speed.right() < model.left());
+        let selected = |cx: &mut VisualTestContext| {
+            options.read_with(cx, |view, _| {
+                view.selected_id(acp::SessionConfigOptionCategory::Speed)
+            })
+        };
+        assert_eq!(selected(cx).as_deref(), Some("inherit"));
+        options.update_in(cx, |view, window, cx| view.toggle_fast_mode(window, cx));
+        draw_menu_frames(cx);
+        assert_eq!(
+            selected(cx).as_deref(),
+            Some("inherit"),
+            "opening must not change the tier"
+        );
+        assert!(cx.debug_bounds("selector-current-0").is_some());
+        cx.dispatch_action(menu::SelectLast);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(selected(cx).as_deref(), Some("turn:group-7"));
+        cx.update(|_, cx| {
+            config.set_config_option(
+                "model".into(),
+                acp::SessionConfigOptionValue::id("standard-only"),
+                cx,
+            )
+        })
+        .await
+        .expect("change model");
+        cx.run_until_parked();
+        assert_eq!(selected(cx).as_deref(), Some("reset"));
+        assert!(
+            cx.debug_bounds("selector-trigger-config-option-effort")
+                .is_none()
+        );
+        cx.update(|_, cx| {
+            let choices = extract_options(&config, &"speed".into());
+            assert!(choices.iter().all(|choice| !choice.name.contains("Batch")));
+            assert!(!options.read(cx).is_read_only());
+        });
     }
 
     #[gpui::test]

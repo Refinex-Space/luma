@@ -1,10 +1,10 @@
 use super::{
-    domain::{Event, Model, NativeCommand, SessionInfo},
+    domain::{Event, NativeCommand, SessionInfo},
     wire::Wire,
 };
 use acp_thread::{PromptSample, TurnProgress};
 use anyhow::{Context as _, Result, bail, ensure};
-use collections::{HashMap, HashSet};
+use collections::HashSet;
 use futures::channel::oneshot;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -21,7 +21,16 @@ pub(super) fn string(value: &Value, key: &str) -> Result<String> {
 pub(super) async fn initialize(wire: &mut Wire, version: &str) -> Result<String> {
     // The granular approval policy used for full access needs experimentalApi.
     // Negotiation happens once, before the user can select a permission mode.
-    handshake(wire, version, true).await
+    match handshake(wire, version, true).await {
+        Err(error)
+            if error
+                .downcast_ref::<super::wire::Rejection>()
+                .is_some_and(|error| error.code == -32602) =>
+        {
+            handshake(wire, version, false).await
+        }
+        result => result,
+    }
 }
 
 pub(super) async fn initialize_login(wire: &mut Wire, version: &str) -> Result<()> {
@@ -40,6 +49,7 @@ async fn handshake(wire: &mut Wire, version: &str, experimental_api: bool) -> Re
         )
         .await?;
     wire.write(json!({"method":"initialized"})).await?;
+    wire.experimental = experimental_api;
     let agent = string(&result, "userAgent")?;
     Ok(agent
         .split_whitespace()
@@ -49,58 +59,9 @@ async fn handshake(wire: &mut Wire, version: &str, experimental_api: bool) -> Re
         .to_owned())
 }
 
-pub(super) fn login_details(result: &Value) -> Result<(String, String)> {
-    ensure!(
-        result["type"] == "chatgpt",
-        "Unexpected Codex authentication method"
-    );
-    let text = string(result, "authUrl")?;
-    let url =
-        http_client::Url::parse(&text).map_err(|_| anyhow::anyhow!("Invalid Codex login URL"))?;
-    ensure!(
-        url.scheme() == "https"
-            && url.host_str() == Some("auth.openai.com")
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none(),
-        "Unexpected Codex login origin"
-    );
-    Ok((string(result, "loginId")?, text))
-}
-
-#[derive(PartialEq)]
-pub(super) struct Account {
-    identity: String,
-    pub(super) plan: Option<String>,
-}
-
-pub(super) async fn account(wire: &mut Wire) -> Result<Account> {
-    let result = wire
-        .call("account/read", json!({"refreshToken":false}))
-        .await?;
-    parse_account(&result)
-}
-
-fn parse_account(result: &Value) -> Result<Account> {
-    let account = &result["account"];
-    if account["type"] != "chatgpt" {
-        return Err(acp_thread::AuthRequired::new()
-            .with_description(
-                ui::t("Use Codex with ChatGPT. API keys and Luma model credentials are separate.")
-                    .to_owned(),
-            )
-            .into());
-    }
-    Ok(Account {
-        identity: result["userId"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .or_else(|| account["email"].as_str().filter(|email| !email.is_empty()))
-            .context("Codex did not identify the signed-in ChatGPT account")?
-            .to_owned(),
-        plan: account["planType"].as_str().map(str::to_owned),
-    })
-}
+#[cfg(test)]
+pub(super) use super::auth::login_details;
+pub(super) use super::auth::{Account, account, parse_account};
 
 pub(super) fn supports_sample(version: &str) -> bool {
     at_least(version, 164)
@@ -192,7 +153,11 @@ impl Sample {
         }
         let result = &frame["result"];
         if let Some(params) = self.pending_params.take() {
-            if !wire.can_probe() || !parse_account(result).ok()?.identity_matches(account) {
+            if !wire.can_probe()
+                || !parse_account(result, wire.instance_id())
+                    .ok()?
+                    .identity_matches(account)
+            {
                 return None;
             }
             self.request_id = wire.control("thread/sample", params).await.ok()?;
@@ -267,45 +232,9 @@ async fn for_each_page(
     Ok(())
 }
 
-pub(super) fn model(item: Value) -> Option<Model> {
-    if item["hidden"] == true {
-        return None;
-    }
-    let id = item["model"]
-        .as_str()
-        .or_else(|| item["id"].as_str())?
-        .to_owned();
-    Some(Model {
-        name: item["displayName"].as_str().unwrap_or(&id).to_owned(),
-        default_effort: item["defaultReasoningEffort"].as_str().map(str::to_owned),
-        efforts: item["supportedReasoningEfforts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|option| option["reasoningEffort"].as_str().map(str::to_owned))
-            .collect(),
-        fast: item["additionalSpeedTiers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|value| value == "fast")
-            || item["serviceTiers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|value| value["id"] == "fast" || value["id"] == "priority"),
-        image: Some(
-            item["inputModalities"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|value| value == "image"),
-        ),
-        id,
-    })
-}
+pub(super) use super::catalog::{RateLimits, model};
 
-fn verify_thread(thread: &Value, id: Option<&str>, cwd: &Path) -> Result<String> {
+pub(super) fn verify_thread(thread: &Value, id: Option<&str>, cwd: &Path) -> Result<String> {
     let actual = string(thread, "id")?;
     ensure!(
         id.is_none_or(|id| id == actual)
@@ -322,7 +251,7 @@ pub(super) async fn open(
     original: Option<String>,
     fork: bool,
     version: &str,
-) -> Result<(Account, SessionInfo)> {
+) -> Result<(Account, SessionInfo, Projection)> {
     let version = initialize(wire, version).await?;
     let account = account(wire).await?;
     let mut models = Vec::new();
@@ -336,36 +265,18 @@ pub(super) async fn open(
         },
     )
     .await?;
-    let mut commands = vec![NativeCommand {
-        name: "compact".into(),
-        description: ui::t("Context compaction").to_owned(),
-        codex_skill_path: None,
-    }];
+    let mut commands = commands_from_skills(&Value::Null, cwd)?;
     let skills = wire.call("skills/list", json!({"cwds":[cwd]})).await;
     let supports_skills = match skills {
         Ok(catalog) => {
-            for entry in catalog["data"].as_array().into_iter().flatten() {
-                if entry["cwd"].as_str().map(Path::new) != Some(cwd) {
-                    continue;
-                }
-                for skill in entry["skills"].as_array().into_iter().flatten() {
-                    if skill["enabled"] == true && skill["name"] != "compact" {
-                        commands.push(NativeCommand {
-                            name: string(skill, "name")?,
-                            description: skill["description"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                            codex_skill_path: Some(string(skill, "path")?),
-                        });
-                    }
-                }
-            }
+            commands = commands_from_skills(&catalog, cwd)?;
             true
         }
         Err(error) if error.is::<super::wire::Rejection>() => false,
         Err(error) => return Err(error),
     };
+    let modern = at_least(&version, 179);
+    let experimental = wire.experimental && modern;
     let mut params = json!({
         "cwd":cwd,"modelProvider":"openai","sandbox":"read-only",
         "approvalPolicy":"on-request","approvalsReviewer":"user"
@@ -373,6 +284,10 @@ pub(super) async fn open(
     let mut saved_model = None;
     let mut saved_effort = None;
     let method = if let Some(original) = &original {
+        super::operations::verify_owner(wire, original, cwd, &account).await?;
+        if modern {
+            params["excludeTurns"] = json!(true);
+        }
         let previous = wire
             .call(
                 "thread/read",
@@ -401,6 +316,10 @@ pub(super) async fn open(
         params["threadId"] = original.clone().into();
         if fork { "thread/fork" } else { "thread/resume" }
     } else {
+        if experimental {
+            params["dynamicTools"] = json!([super::ide::definition()]);
+            params["historyMode"] = json!("paginated");
+        }
         "thread/start"
     };
     let response = wire.call(method, params).await?;
@@ -416,39 +335,21 @@ pub(super) async fn open(
         "Unexpected Codex permission or provider settings"
     );
     let mut history = Vec::new();
+    let mut projection = Projection::new(
+        wire.instance_id(),
+        cwd,
+        &session_id,
+        thread["parentThreadId"]
+            .as_str()
+            .or_else(|| thread["forkedFromId"].as_str())
+            .map(str::to_owned),
+    );
     if original.is_some() {
-        // Release each page after projection. In particular, do not build a
-        // second complete copy of long conversations with image attachments.
-        let mut budget = super::media::Budget::default();
-        let mut project_turns = |turns: &[Value]| -> Result<()> {
-            for turn in turns {
-                ensure!(
-                    turn["status"] != "inProgress",
-                    "Codex thread is still active"
-                );
-                let mut projection = Projection {
-                    media: std::mem::take(&mut budget),
-                    ..Default::default()
-                };
-                for item in turn["items"]
-                    .as_array()
-                    .context("Missing Codex turn items")?
-                {
-                    if let Some(event) = projection.item(item, true, true)? {
-                        ensure!(
-                            history.len() < 100_000,
-                            "Native history exceeds the replay limit"
-                        );
-                        history.push(event);
-                    }
-                }
-                budget = projection.media;
-            }
-            Ok(())
-        };
-        if !response["turnsBackwardsCursor"].is_null()
+        let turns = thread["turns"].as_array();
+        if modern
+            || !response["turnsBackwardsCursor"].is_null()
             || !response["itemsBackwardsCursor"].is_null()
-            || thread["turns"].as_array().is_some_and(|turns| {
+            || turns.is_some_and(|turns| {
                 turns.iter().any(|turn| {
                     turn["itemsView"]
                         .as_str()
@@ -456,19 +357,11 @@ pub(super) async fn open(
                 })
             })
         {
-            for_each_page(
-                wire,
-                "thread/turns/list",
-                json!({"threadId":session_id,"sortDirection":"asc","itemsView":"full","limit":32}),
-                |page| project_turns(&page),
-            )
-            .await?;
+            replay_pages(wire, &session_id, &mut projection, &mut history).await?;
         } else {
-            project_turns(
-                thread["turns"]
-                    .as_array()
-                    .context("Missing Codex thread history")?,
-            )?;
+            for turn in turns.context("Missing Codex thread history")? {
+                projection.replay(turn, &mut history)?;
+            }
         }
     }
     let mut capabilities = [
@@ -489,10 +382,22 @@ pub(super) async fn open(
     ]
     .map(str::to_owned)
     .to_vec();
+    if account.is_chatgpt() {
+        capabilities.push("rate-limits".into());
+    }
+    if modern {
+        capabilities.push("session-operations".into());
+        if account.is_chatgpt() {
+            capabilities.push("account-history".into());
+        }
+    }
+    if experimental {
+        capabilities.extend(["ide-read", "plan-mode"].map(str::to_owned));
+    }
     if supports_skills {
         capabilities.push("skills".into());
     }
-    if supports_sample(&version) {
+    if wire.experimental && supports_sample(&version) {
         capabilities.push("thread/sample".into());
     }
     if !models.is_empty() {
@@ -514,12 +419,19 @@ pub(super) async fn open(
             title: ui::t("Codex could not restore the saved model or reasoning effort. Check the current selection before sending.").to_owned(),
         });
     }
-    let fast = matches!(response["serviceTier"].as_str(), Some("fast" | "priority"))
-        && models.iter().any(|entry| entry.id == model && entry.fast);
+    if original.is_some() {
+        ensure!(
+            super::auth::account(wire).await?.identity_matches(&account),
+            "Codex account changed during history load"
+        );
+    }
+    let service_tier = response
+        .get("serviceTier")
+        .map(|tier| tier.as_str().map(str::to_owned));
     let permissions = super::permissions::load(wire, cwd, &session_id).await?;
     let info = SessionInfo {
         permissions,
-        fast,
+        service_tier,
         commands,
         session_id,
         version,
@@ -530,7 +442,13 @@ pub(super) async fn open(
         plan: account.plan.clone(),
         history,
     };
-    Ok((account, info))
+    projection.core.update(|state| {
+        state.read_only_verified = true;
+        state.runtime_version = info.version.clone();
+        state.capabilities = info.capabilities.clone();
+        state.connection = crate::session::ConnectionState::Ready;
+    });
+    Ok((account, info, projection))
 }
 
 pub(super) fn attach_skill(content: &mut Vec<Value>, commands: &[NativeCommand]) {
@@ -543,6 +461,9 @@ pub(super) fn attach_skill(content: &mut Vec<Value>, commands: &[NativeCommand])
     else {
         return;
     };
+    if text.trim() == "review" || text.trim() == "compact" || text.starts_with("plan ") {
+        return;
+    }
     let Some(name) = text.split_whitespace().next() else {
         return;
     };
@@ -581,58 +502,11 @@ pub(super) fn turn_params(thread: &str, input: Value, steer: Option<&str>) -> Re
     }
     let mut params = json!({
         "threadId": thread, "input": content, "model": input["model"], "effort": input["effort"],
-        "serviceTier": if input["fast"] == true { Some("fast") } else { None },
+
     });
+    super::catalog::apply_speed(&input, &mut params)?;
     super::permissions::apply_turn(&input, &mut params)?;
     Ok(params)
-}
-
-#[derive(Default)]
-pub(super) struct RateLimits {
-    windows: [Option<language_model::QuotaWindow>; 2],
-}
-
-impl RateLimits {
-    pub(super) fn exhausted(&self) -> bool {
-        self.windows.iter().flatten().any(|window| {
-            window.used_percent >= 100.0
-                && window
-                    .resets_at
-                    .is_none_or(|reset| reset > chrono::Utc::now().timestamp())
-        })
-    }
-
-    // Rolling notifications can omit one window or describe a different
-    // metered product. Keep only Codex's numeric counters for this process.
-    pub(super) fn update(&mut self, value: &Value) -> Option<Vec<language_model::QuotaWindow>> {
-        if !value["limitId"].is_null() && value["limitId"] != "codex" {
-            return None;
-        }
-        let mut changed = false;
-        for (window, key) in self.windows.iter_mut().zip(["primary", "secondary"]) {
-            let source = &value[key];
-            let Some(used_percent) = source["usedPercent"]
-                .as_f64()
-                .filter(|percent| (0.0..=100.).contains(percent))
-            else {
-                continue;
-            };
-            let next = language_model::QuotaWindow {
-                name: None,
-                used_percent,
-                duration_seconds: source["windowDurationMins"]
-                    .as_u64()
-                    .filter(|duration| *duration > 0)
-                    .and_then(|minutes| minutes.checked_mul(60)),
-                resets_at: source["resetsAt"].as_i64().filter(|seconds| *seconds > 0),
-            };
-            if window.as_ref() != Some(&next) {
-                *window = Some(next);
-                changed = true;
-            }
-        }
-        changed.then(|| self.windows.iter().flatten().cloned().collect())
-    }
 }
 
 #[derive(Default)]
@@ -650,6 +524,9 @@ enum Probe {
 }
 
 impl CompletionWatch {
+    pub(super) fn exhausted(&self) -> bool {
+        self.failed_reads >= 3
+    }
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -813,318 +690,85 @@ impl CompletionWatch {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Projection {
-    pub media: super::media::Budget,
-    text: HashMap<String, String>,
-    output: HashMap<String, String>,
-    finished: HashSet<String>,
-    pub patches: HashMap<String, String>,
+pub(super) use super::events::Projection;
+
+pub(super) fn commands_from_skills(catalog: &Value, cwd: &Path) -> Result<Vec<NativeCommand>> {
+    let mut commands = vec![NativeCommand {
+        name: "compact".into(),
+        description: ui::t("Context compaction").to_owned(),
+        codex_skill_path: None,
+    }];
+    for entry in catalog["data"].as_array().into_iter().flatten() {
+        if entry["cwd"].as_str().map(Path::new) != Some(cwd) {
+            continue;
+        }
+        for skill in entry["skills"].as_array().into_iter().flatten() {
+            if skill["enabled"] == true && skill["name"] != "compact" {
+                commands.push(NativeCommand {
+                    name: string(skill, "name")?,
+                    description: skill["description"].as_str().unwrap_or_default().to_owned(),
+                    codex_skill_path: Some(string(skill, "path")?),
+                });
+            }
+        }
+    }
+
+    Ok(commands)
 }
 
-impl Projection {
-    pub fn already_finished(&self, params: &Value) -> bool {
-        params["itemId"]
-            .as_str()
-            .or_else(|| params["item"]["id"].as_str())
-            .is_some_and(|id| self.finished.contains(id))
-    }
-
-    pub fn notification(&mut self, method: &str, params: &Value) -> Result<Option<Event>> {
-        Ok(match method {
-            "item/agentMessage/delta"
-            | "item/reasoning/summaryTextDelta"
-            | "item/reasoning/textDelta"
-            | "item/plan/delta" => {
-                let id = string(params, "itemId")?;
-                if self.finished.contains(&id) {
-                    return Ok(None);
-                }
-                let text = params["delta"]
-                    .as_str()
-                    .context("Missing Codex text delta")?
-                    .to_owned();
-                self.text.entry(id.clone()).or_default().push_str(&text);
-                Some(if method == "item/agentMessage/delta" {
-                    Event::Text { text, id: Some(id) }
-                } else {
-                    Event::Thought { text, id: Some(id) }
-                })
-            }
-            "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
-                let id = string(params, "itemId")?;
-                let delta = params["delta"].as_str().context("Missing output delta")?;
-                if self.finished.contains(&id) {
-                    return Ok(None);
-                }
-                let output = self.output.entry(id.clone()).or_default();
-                if output.len() < 1024 * 1024 {
-                    output.push_str(delta);
-                }
-                Some(Event::ToolDelta {
-                    id,
-                    text: delta.to_owned(),
-                })
-            }
-            "item/fileChange/patchUpdated" => self.item(
-                &json!({"id":params["itemId"],"type":"fileChange","changes":params["changes"]}),
-                false,
-                false,
-            )?,
-            "item/started" | "item/completed" => {
-                self.item(&params["item"], method == "item/completed", false)?
-            }
-            "thread/tokenUsage/updated" if !params["tokenUsage"].is_null() => {
-                let usage = &params["tokenUsage"];
-                let last = &usage["last"];
-                Some(Event::Usage {
-                    used: last["totalTokens"]
-                        .as_u64()
-                        .context("Missing token usage")?,
-                    total: usage["modelContextWindow"].as_u64(),
-                    input: last["inputTokens"].as_u64(),
-                    output: last["outputTokens"].as_u64(),
-                })
-            }
-            "turn/plan/updated" => {
-                let steps = params["plan"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|step| {
-                        Some((
-                            step["step"].as_str()?.to_owned(),
-                            step["status"].as_str()?.to_owned(),
-                        ))
-                    })
-                    .collect();
-                Some(Event::TurnPlan { steps })
-            }
-            "model/rerouted" => Some(Event::Extension {
-                title: format!("Codex · {}", string(params, "toModel")?),
-            }),
-            _ => None,
-        })
-    }
-
-    fn item(&mut self, item: &Value, done: bool, replay: bool) -> Result<Option<Event>> {
-        let id = string(item, "id")?;
-        let kind = string(item, "type")?;
-        if self.finished.contains(&id) {
-            return Ok(None);
-        }
-        if done {
-            self.finished.insert(id.clone());
-        }
-        let mut output = self.output.remove(&id);
-        let mut media = super::media::Blocks::default();
-        let mut path = None;
-        let mut additional_paths = Vec::new();
-        let (title, tool_kind) = match kind.as_str() {
-            "userMessage" if replay => {
-                let blocks = item["content"].as_array().context("Missing user content")?;
-                if blocks.iter().any(|block| {
-                    !matches!(block["type"].as_str(), Some("text" | "skill" | "mention"))
-                }) {
-                    return Ok(Some(Event::Message {
-                        id,
-                        user: true,
-                        content: self.media.blocks(blocks),
-                    }));
-                }
-                let text = blocks
-                    .iter()
-                    .filter_map(|block| match block["type"].as_str()? {
-                        "text" => block["text"].as_str(),
-                        "skill" | "mention" => block["name"].as_str(),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                return Ok(Some(Event::User { text, id: Some(id) }));
-            }
-            "userMessage" => return Ok(None),
-            "agentMessage" | "plan" | "reasoning" => {
-                if !done {
-                    return Ok(None);
-                }
-                let text = if kind == "reasoning" {
-                    item["summary"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    item["text"].as_str().unwrap_or_default().to_owned()
-                };
-                let text = match self.text.remove(&id) {
-                    Some(prefix)
-                        if !text.starts_with(&prefix)
-                            && (!text.is_empty() || kind == "agentMessage") =>
-                    {
-                        return Ok(Some(Event::Snapshot {
-                            id,
-                            text,
-                            thought: kind != "agentMessage",
-                        }));
-                    }
-                    Some(prefix) => text.strip_prefix(&prefix).unwrap_or_default().to_owned(),
-                    None => text,
-                };
-                if text.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some(if kind == "agentMessage" {
-                    Event::Text { text, id: Some(id) }
-                } else {
-                    Event::Thought { text, id: Some(id) }
-                }));
-            }
-            "contextCompaction" => {
-                return Ok(done.then(|| Event::Compaction {
-                    text: String::new(),
-                }));
-            }
-            "commandExecution" => {
-                output = item["aggregatedOutput"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or(output);
-                let command = string(item, "command")?;
-                // A single declared read is unambiguous. A pipeline with even one
-                // unknown action must keep the original executable command visible.
-                let read = matches!(item["commandActions"].as_array().map(Vec::as_slice),
-                    Some([action]) if action["type"] == "read" && action["command"] == command
-                        && action["path"].as_str().is_some_and(|path| !path.is_empty()));
-                (command, if read { "read" } else { "execute" })
-            }
-            "fileChange" => {
-                let changes = item["changes"].as_array().context("Missing file changes")?;
-                self.patches.remove(&id);
-                if !changes.is_empty() {
-                    let details = changes
-                        .iter()
-                        .map(|change| {
-                            let target = string(change, "path")?;
-                            let diff = change["diff"].as_str().context("Invalid file change")?;
-                            ensure!(
-                                !target.trim().is_empty() && !target.contains(char::is_control),
-                                "Invalid file change path"
-                            );
-                            Ok(format!("{target}\n{diff}"))
-                        })
-                        .collect::<Result<Vec<_>>>()?
-                        .join("\n");
-                    path = changes
-                        .first()
-                        .and_then(|change| change["path"].as_str())
-                        .map(str::to_owned);
-                    additional_paths.extend(
-                        changes
-                            .iter()
-                            .skip(1)
-                            .filter_map(|change| change["path"].as_str().map(str::to_owned)),
-                    );
-                    if !done {
-                        self.patches.insert(id.clone(), details.clone());
-                    }
-                    output = Some(details);
-                }
-                (
-                    path.clone()
-                        .filter(|_| additional_paths.is_empty())
-                        .unwrap_or_else(|| ui::t("File changes").to_owned()),
-                    "edit",
-                )
-            }
-            // This records an inspection performed by Codex. Its path is not
-            // an attachment or permission to read the file during replay.
-            "imageView" => (ui::t("Inspect image").to_owned(), "read"),
-            "imageGeneration" if done && item["status"] == "completed" => {
-                return Ok(Some(Event::Message {
-                    id,
-                    user: false,
-                    content: self.media.blocks(std::slice::from_ref(item)),
-                }));
-            }
-            "imageGeneration" if !done => return Ok(None),
-            "imageGeneration" => {
-                return Ok(Some(Event::Extension {
-                    title: ui::t("Image generation failed.").to_owned(),
-                }));
-            }
-            "mcpToolCall" => {
-                if let Some(items) = item["result"]["content"].as_array()
-                    && items.iter().any(|block| block["type"] == "image")
-                {
-                    media = self.media.blocks(items);
-                } else {
-                    output = item
-                        .get("result")
-                        .filter(|value| !value.is_null())
-                        .map(Value::to_string);
-                }
-                (
-                    format!("{} · {}", string(item, "server")?, string(item, "tool")?),
-                    "other",
-                )
-            }
-            "collabAgentToolCall" => {
-                output = item.get("agentsStates").map(Value::to_string);
-                (
-                    format!("{} · {}", ui::t("Subagents"), string(item, "tool")?),
-                    "other",
-                )
-            }
-            "subAgentActivity" => (
-                format!(
-                    "{} · {}",
-                    ui::t("Subagents"),
-                    item["agentPath"].as_str().unwrap_or_default()
-                ),
-                "other",
-            ),
-            "dynamicToolCall" => {
-                if let Some(items) = item["contentItems"].as_array() {
-                    media = self.media.blocks(items);
-                }
-                (string(item, "tool")?, "other")
-            }
-            "webSearch" => (
-                item["query"].as_str().unwrap_or("Web search").to_owned(),
-                "search",
-            ),
-            _ => return Ok(done.then_some(Event::Extension { title: kind })),
-        };
-        let status = if !done {
-            "running"
-        } else if matches!(
-            item["status"].as_str(),
-            Some("failed" | "declined" | "interrupted" | "cancelled" | "canceled")
-        ) || item["success"] == false
-            || item["exitCode"].as_i64().is_some_and(|code| code != 0)
+async fn replay_pages(
+    wire: &mut Wire,
+    session: &str,
+    projection: &mut Projection,
+    history: &mut Vec<Event>,
+) -> Result<()> {
+    let mut params =
+        json!({"threadId":session,"sortDirection":"asc","itemsView":"full","limit":32});
+    let mut seen = HashSet::default();
+    loop {
+        let response = wire.call("thread/turns/list", params.clone()).await?;
+        for source in response["data"]
+            .as_array()
+            .context("Missing Codex turn page")?
         {
-            "failed"
-        } else {
-            "completed"
+            if source["itemsView"]
+                .as_str()
+                .is_some_and(|view| view != "full")
+                || !source["items"].is_array()
+            {
+                let id = string(source, "id")?;
+                let mut turn = source.clone();
+                let mut items = Vec::new();
+                for_each_page(
+                    wire,
+                    "thread/items/list",
+                    json!({"threadId":session,"turnId":id,"sortDirection":"asc","limit":128}),
+                    |page| {
+                        for mut entry in page {
+                            ensure!(
+                                entry["turnId"] == id && entry["outputDeferred"] != true,
+                                "Incomplete or foreign history item"
+                            );
+                            items.push(entry["item"].take());
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
+                turn["items"] = Value::Array(items);
+                projection.replay(&turn, history)?;
+            } else {
+                projection.replay(source, history)?;
+            }
+        }
+        let Some(cursor) = response["nextCursor"].as_str() else {
+            break;
         };
-        Ok(Some(Event::Tool {
-            id,
-            title,
-            kind: tool_kind.to_owned(),
-            status: status.to_owned(),
-            output,
-            path,
-            additional_paths,
-            media,
-        }))
+        ensure!(
+            seen.insert(cursor.to_owned()) && seen.len() < 1024,
+            "Invalid turn pagination"
+        );
+        params["cursor"] = cursor.into();
     }
-}
-
-impl Account {
-    pub fn identity_matches(&self, previous: &Self) -> bool {
-        self.identity == previous.identity
-    }
+    Ok(())
 }

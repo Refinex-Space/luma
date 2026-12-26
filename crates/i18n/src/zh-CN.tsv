@@ -5190,7 +5190,7 @@ Remaining	剩余
 Limit	上限
 Available	可用
 Resets	重置时间
-Sign in to use ChatGPT models with Luma Agent. For the Codex runtime, choose Codex · ChatGPT in New Thread.	登录后，Luma 智能体可使用 ChatGPT 模型。要使用 Codex 原生运行时，请在新建会话时选择 Codex · ChatGPT。
+Sign in to use ChatGPT models with Luma Agent. For the Codex runtime, choose Codex · App Server in New Thread.	登录后，Luma 智能体可使用 ChatGPT 模型。要使用 Codex 原生运行时，请在新建会话时选择 Codex · App Server。
 Signed in as {}	已登录为 {}
 ChatGPT models for Luma Agent	供 Luma 智能体使用的 ChatGPT 模型
 Using built-in models while loading your account’s list…	正在加载账号模型列表，暂用内置列表…
@@ -6091,7 +6091,7 @@ Check connections and setup for Codex, Claude Code, and OpenCode.	查看 Codex�
 Connections across all Luma windows	所有 Luma 窗口的连接状态
 Check local dependencies without starting a runtime.	只检查本地依赖，不启动运行时。
 Start a thread in a trusted local folder to connect.	在受信任的本地文件夹中新建会话即可连接。
-Codex · ChatGPT	Codex · ChatGPT
+Codex · App Server	Codex · App Server
 Claude Code · SDK	Claude Code · SDK
 OpenCode · Server	OpenCode · Server
 Codex CLI	Codex CLI
@@ -7337,3 +7337,76 @@ Fail never	忽略失败退出码
 Set in Maven project settings	已在 Maven 项目设置中指定
 Use a thread count such as 4, 1C or 1.5C.	请输入有效线程数，如 4、1C 或 1.5C。
 Edit Maven home	编辑 Maven 安装目录
+Use a device code	使用设备码
+Use Codex API key	使用 Codex API 密钥
+Uses the API key already configured in the Codex CLI. API usage is billed separately.	使用已在 Codex CLI 中配置的 API 密钥。API 用量单独计费。
+A Codex account change is already in progress.	正在更改 Codex 账号，请稍候。
+The Codex account changed. Reopen the session.	Codex 账号已更改，请重新打开会话。
+Codex could not verify the signed-in ChatGPT user.	Codex 无法核实当前登录的 ChatGPT 用户。
+Sign in with ChatGPT or use an API key configured in the Codex CLI. API usage is billed separately.	请使用 ChatGPT 登录，或使用已在 Codex CLI 中配置的 API 密钥。API 用量单独计费。
+Codex could not verify the ChatGPT workspace.	Codex 无法核实 ChatGPT 工作区。
+Set up an API key in the Codex CLI, then retry. API usage is billed separately.	请在 Codex CLI 中配置 API 密钥后重试。API 用量单独计费。
+Codex could not confirm sign-out. Check your account in the Codex CLI.	Codex 无法确认是否已退出登录，请在 Codex CLI 中检查账号状态。
+Codex could not confirm cancellation. Check your account in the Codex CLI.	Codex 无法确认登录是否已取消，请在 Codex CLI 中检查账号状态。
+Codex rejected device sign-in. Try signing in with your browser.	Codex 拒绝了设备码登录，请尝试通过浏览器登录。
+Codex sign-in canceled.	已取消 Codex 登录。
+Codex sign-in timed out.	Codex 登录超时。
+Codex could not verify ChatGPT sign-in.	Codex 无法验证 ChatGPT 登录状态。
+Codex could not complete ChatGPT sign-in.	Codex 未能完成 ChatGPT 登录。
+Sign in to the shared Codex account?	要登录共享的 Codex 账号吗？
+Sign out of the shared Codex account?	要退出共享的 Codex 账号吗？
+Changing sign-in affects the Codex CLI and other clients that share CODEX_HOME. Open Codex sessions may need to be reopened.	更改登录状态会影响共用 CODEX_HOME 的 Codex CLI 和其他客户端。可能需要重新打开当前的 Codex 会话。
+Enter this code only at auth.openai.com. Never share it.	请只在 auth.openai.com 输入此设备码，切勿向他人透露。
+Codex sign-in	Codex 登录
+Response speed	响应速度
+Applies next turn	下一轮应用
+Requested	已请求
+Not yet confirmed	尚未确认
+Adjusted by the runtime	运行时已调整
+Last reported	上次回报
+Rerouted to	实际改用
+Some choices were reset for this model.	已重置此模型不支持的选项。
+Next turn only	仅下一轮
+Included usage	套餐内用量
+Reset credits	可用重置次数
+Spending limit reached	已达支出上限
+Spending	支出
+IDE project overview	IDE 项目概览
+Share only the indexed file count for this project with this session. No names or file contents.	仅向本会话提供当前项目的索引文件数，不提供文件名或内容。
+Result unconfirmed	结果待核实
+Temporary output may be unavailable	临时输出可能不可用
+Ask again	重新允许询问
+Each read requires approval. Access ends when the session closes.	每次读取都需要批准，关闭会话后访问权限失效。
+Current turn	当前轮次
+Plan mode	计划模式
+Sending	正在发送
+Stopping	正在停止
+The session changed. Open session details again.	会话状态已变化，请重新打开会话详情。
+Usage limit reached	已达到用量上限
+Goal budget reached	已达到目标预算
+Codex cannot verify ownership of API key history.	Codex 无法核实 API 密钥对应的历史会话归属。
+Signed out	未登录
+Review uncommitted changes?	审查未提交的更改？
+Codex will start a read-only review in this session. Model usage may be billed.	Codex 将在本会话中启动只读审查，使用模型可能产生费用。
+Restore archived thread?	恢复已归档的会话？
+Archive this thread?	归档此会话？
+Archiving closes the current Codex session.	归档将关闭当前 Codex 会话。
+Remove the last turn from Codex history?	从 Codex 历史中移除最后一轮对话？
+The last turn will be permanently removed from this conversation. Files on disk stay unchanged. Reopen the session to continue.	最后一轮对话将从本会话中永久移除。磁盘上的文件保持不变。重新打开会话后可继续。
+Remove last turn	移除最后一轮
+Save this goal in paused mode?	将此目标保存为暂停状态？
+Clear this session goal?	清除本会话的目标？
+Choose read-only permissions to start a review.	请先将权限设为只读，再启动审查。
+Session goal	会话目标
+Thread archived.	会话已归档。
+Session actions	会话操作
+Archived threads	已归档会话
+Review with Codex	用 Codex 审查
+Save paused	保存为暂停状态
+Could not load tools.	无法加载工具列表。
+Some plugin catalogs are unavailable.	部分插件目录不可用。
+Saved	已保存
+History changed. Reopen this session.	历史已变更，请重新打开此会话。
+Result unconfirmed. Reopen and verify before retrying.	操作结果尚未确认，请重新打开会话并核实后再重试。
+Signing out…	正在退出登录…
+Completion unconfirmed. Check the original session before retrying.	尚未确认本轮是否完成，请核对原会话后再重试。

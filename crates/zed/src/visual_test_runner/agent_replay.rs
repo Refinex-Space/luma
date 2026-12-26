@@ -123,7 +123,32 @@ fn gate(number: u64) -> Result<PathBuf> {
 
 pub(super) fn respond(request: &Value, turns: &mut usize) -> Result<bool> {
     let id = &request["id"];
-    if id == "order-check" {
+    if id == "overview-1" {
+        let result = &request["result"];
+        ensure!(
+            result["success"] == true
+                && result["contentItems"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("indexedFiles"))
+        );
+        request_overview("overview-2");
+    } else if id == "overview-2" {
+        ensure!(request["result"]["success"] == false);
+        let mut change = edit();
+        change["status"] = json!("inProgress");
+        notify("item/started", json!({"item":change}));
+        println!(
+            "{}",
+            json!({"method":"item/fileChange/requestApproval","id":"edit-pair","params":{"threadId":"sample","turnId":"order","itemId":"patch","reason":"修复空订单并调整回归测试"}})
+        );
+    } else if id == "edit-pair" {
+        ensure!(request["result"]["decision"] == "accept");
+        notify(
+            "turn/diff/updated",
+            json!({"diff":"OrderService.java\nOrderServiceTest.java"}),
+        );
+        commit_patch()?;
+    } else if id == "order-check" {
         ensure!(request["result"]["decision"] == "accept");
         notify(
             "item/started",
@@ -163,6 +188,31 @@ pub(super) fn respond(request: &Value, turns: &mut usize) -> Result<bool> {
     } else if request["method"] == "turn/start" {
         *turns += 1;
         let input = &request["params"]["input"][0]["text"];
+        if input == "first" {
+            let source = std::env::temp_dir().join("stop-trace.json");
+            ensure!(source.metadata()?.len() <= 8192);
+            let trace: Vec<Value> = serde_json::from_slice(&fs::read(source)?)?;
+            println!(
+                "{}",
+                json!({"id":id,"result":{"turn":{"id":"order","status":"inProgress"}}})
+            );
+            for row in trace {
+                let method = row["method"].as_str().context("missing trace method")?;
+                ensure!(matches!(
+                    method,
+                    "item/agentMessage/delta"
+                        | "item/completed"
+                        | "hook/started"
+                        | "hook/completed"
+                        | "turn/completed"
+                ));
+                notify(method, row["params"].clone());
+                if method == "hook/started" {
+                    fence(1)?;
+                }
+            }
+            return Ok(true);
+        }
         if input == "disconnect" {
             std::process::exit(0);
         }
@@ -183,6 +233,22 @@ pub(super) fn respond(request: &Value, turns: &mut usize) -> Result<bool> {
             "{}",
             json!({"id":id,"result":{"turn":{"id":"order","status":"inProgress"}}})
         );
+        if std::env::current_dir()?.ends_with("orders-native") {
+            notify(
+                "thread/settings/updated",
+                json!({"threadSettings":{"modelProvider":"openai",
+                "cwd":std::env::current_dir()?,"model":"test-model","effort":"medium","serviceTier":"priority",
+                    "sandboxPolicy":{"type":"readOnly","networkAccess":false},"approvalPolicy":"on-request","approvalsReviewer":"user"}}),
+            );
+            notify(
+                "item/plan/delta",
+                json!({"itemId":"formal","delta":"检查空订单"}),
+            );
+            notify(
+                "item/completed",
+                json!({"item":{"id":"formal","type":"plan","text":"检查空订单，运行回归测试。"}}),
+            );
+        }
         notify(
             "turn/plan/updated",
             json!({"plan":[{"step":"检查订单逻辑","status":"inProgress"},{"step":"补用例并验证","status":"pending"}]}),
@@ -208,18 +274,37 @@ pub(super) fn respond(request: &Value, turns: &mut usize) -> Result<bool> {
             );
         }
         fence(5)?;
-        notify("item/completed", json!({"item":edit()}));
-        fence(6)?;
-        println!(
-            "{}",
-            json!({"id":"order-check","method":"item/commandExecution/requestApproval",
-            "params":{"threadId":"sample","turnId":"order","itemId":"maven","cwd":"/fixture/orders",
-                "command":COMMAND,"reason":"在合成项目中运行订单测试。"}})
-        );
+        if std::env::current_dir()?.ends_with("orders-native") {
+            request_overview("overview-1");
+        } else {
+            commit_patch()?;
+        }
     } else {
         return Ok(false);
     }
     Ok(true)
+}
+
+fn request_overview(id: &str) {
+    println!(
+        "{}",
+        json!({"id":id,"method":"item/tool/call","params":{
+            "threadId":"sample","turnId":"order","callId":id,"namespace":null,
+            "tool":"luma_project_overview_v1","arguments":{}
+        }})
+    );
+}
+
+fn commit_patch() -> Result<()> {
+    notify("item/completed", json!({"item":edit()}));
+    fence(6)?;
+    println!(
+        "{}",
+        json!({"id":"order-check","method":"item/commandExecution/requestApproval",
+            "params":{"threadId":"sample","turnId":"order","itemId":"maven","cwd":"/fixture/orders",
+                "command":COMMAND,"reason":"在合成项目中运行订单测试。"}})
+    );
+    Ok(())
 }
 
 fn wait(cx: &mut VisualTestAppContext, ready: impl Fn(&App) -> bool) -> Result<()> {
@@ -356,6 +441,33 @@ pub(super) fn run(
         start: Instant::now(),
         elapsed: 0,
     };
+    if case == "recorded" {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.message_editor
+                    .update(cx, |editor, cx| editor.set_text("first", window, cx));
+                view.send(window, cx);
+            })
+        })?;
+        wait(cx, |cx| {
+            thread
+                .read(cx)
+                .token_usage()
+                .and_then(|usage| usage.used_tokens)
+                == Some(1001)
+        })?;
+        recording.frame("stop-hook", 150, cx)?;
+        fs::write(gate(1)?, [])?;
+        wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle)?;
+        recording.frame("result", 300, cx)?;
+        let session = cx
+            .read(|cx| agent_servers::SessionTools::for_thread(&thread, cx))
+            .context("session")?;
+        ensure!(session.facts.with(|state|state.turns.last().is_some_and(|turn|
+            turn.state==agent_servers::session::Execution::Succeeded && turn.hooks.get("stop").is_some_and(|status|status=="completed")
+            && turn.items.get("answer").is_some_and(|item|matches!(&item.content,agent_servers::session::Content::Text{text,..} if text=="ready")))));
+        return Ok(());
+    }
     if !case.contains('-') {
         return stress(case, &thread, &workspace, &mut recording, cx);
     }
@@ -385,6 +497,36 @@ pub(super) fn run(
         "chart",
         "late-image",
     ]) {
+        if number == 6 && case == "wide-native" {
+            for label in ["ide-approval", "ide-revoke", "edit-approval"] {
+                wait(cx, |cx| {
+                    thread
+                        .read(cx)
+                        .pending_permission_requests()
+                        .next()
+                        .is_some()
+                })
+                .with_context(|| format!("missing {label}"))?;
+                recording.frame(label, 125, cx)?;
+                if label == "ide-revoke" {
+                    cx.update(|cx| {
+                        agent_servers::SessionTools::for_thread(&thread, cx)
+                            .context("missing tools")?
+                            .toggle(cx)
+                    })?;
+                } else {
+                    thread.update(cx, |thread, cx| -> Result<()> {
+                        let id = thread
+                            .pending_permission_requests()
+                            .next()
+                            .context("approval was lost")?
+                            .id;
+                        thread.select_permission_option(id, "allow".into(), cx);
+                        Ok(())
+                    })?;
+                }
+            }
+        }
         if number == 7 {
             wait(cx, |cx| {
                 thread
@@ -472,6 +614,72 @@ pub(super) fn run(
     }
     wait(cx, |cx| thread.read(cx).status() == ThreadStatus::Idle).context("finish")?;
     recording.frame("complete", 450, cx)?;
+    let tools = cx
+        .read(|cx| agent_servers::SessionTools::for_thread(&thread, cx))
+        .context("no session facts")?;
+    let instance = tools.facts.with(|state| state.scope.instance);
+    tools.facts.with(|state|->Result<()>{
+        use agent_servers::session::{Content,Execution};
+        let turn=state.turns.last().context("missing order turn")?;
+        ensure!(state.pending.is_empty() && turn.state==Execution::Succeeded);
+        ensure!(turn.plan.as_ref().is_some_and(|plan|plan.steps.len()==2));
+        ensure!(matches!(turn.items.get("patch").map(|item|&item.content),Some(Content::Tool(tool)) if tool.changes.len()==2));
+        ensure!(matches!(turn.items.get("maven").map(|item|&item.content),Some(Content::Tool(tool)) if tool.exit_code==Some(0)));
+        ensure!(turn.final_message_seen);
+        Ok(())
+    })?;
+    if case == "wide-native" {
+        ensure!(tools.revoked());
+        let click = |x, y, cx: &mut VisualTestAppContext| {
+            cx.simulate_click(handle.into(), point(px(x), px(y)), Modifiers::none())
+        };
+        click(1104., 778., cx);
+        recording.frame("tiers", 200, cx)?;
+        cx.simulate_keystrokes(handle.into(), "escape");
+        click(1380., 58., cx);
+        recording.frame("overview", 200, cx)?;
+        click(1385., 401., cx);
+        recording.frame("ask-again", 125, cx)?;
+        let revoked = |cx: &App| {
+            agent_servers::SessionTools::for_thread(&thread, cx)
+                .is_some_and(|tools| tools.revoked())
+        };
+        ensure!(!cx.read(revoked), "IDE prompt action not reached");
+        click(1385., 401., cx);
+        recording.frame("revoke-control", 125, cx)?;
+        ensure!(cx.read(revoked), "IDE revocation action not reached");
+        click(1190., 431., cx);
+        recording.frame("operations", 175, cx)?;
+        click(1130., 472., cx);
+        wait(cx, |cx| view.read(cx).has_session_history_page())
+            .context("read-only history page")?;
+        recording.frame("history-picker", 250, cx)?;
+        click(1296., 58., cx);
+        recording.frame("usage", 200, cx)?;
+        let catalog = cx
+            .read(|cx| agent_servers::NativeCatalog::for_thread(&thread, cx))
+            .context("catalog")?;
+        ensure!(
+            catalog
+                .quota
+                .as_ref()
+                .is_some_and(|quota| quota.buckets.len() == 2)
+        );
+        click(1408., 418., cx);
+        wait(cx, |cx| {
+            agent_servers::NativeCatalog::for_thread(&thread, cx)
+                .and_then(|catalog| catalog.quota)
+                .is_some_and(|quota| {
+                    !quota.loading
+                        && quota
+                            .windows
+                            .iter()
+                            .any(|window| window.used_percent == 33.)
+                })
+        })?;
+        recording.frame("refreshed", 180, cx)?;
+        click(1380., 58., cx);
+    }
     let original = cx
         .read(|cx| panel.read(cx).active_thread_id(cx))
         .context("thread ID")?;
@@ -512,6 +720,28 @@ pub(super) fn run(
     })
     .context("reopen")?;
     recording.frame("reopened", 450, cx)?;
+    let current = cx
+        .read(|cx| panel.read(cx).active_agent_thread(cx))
+        .context("restored session")?;
+    let restored_tools = cx
+        .read(|cx| agent_servers::SessionTools::for_thread(&current, cx))
+        .context("no replay snapshot")?;
+    ensure!(
+        !restored_tools.revoked()
+            && restored_tools.facts.with(|state| {
+                state.scope.instance != instance
+                    && state.pending.is_empty()
+                    && state.turns.len() == 1
+                    && state
+                        .turns
+                        .first()
+                        .is_some_and(|turn| turn.origin == agent_servers::session::Origin::History)
+            })
+    );
+    ensure!(
+        cx.update(|cx| tools.toggle(cx)).is_err(),
+        "stale authority accepted"
+    );
     let restored = cx
         .read(|cx| panel.read(cx).active_thread_view(cx))
         .context("restored draft")?;

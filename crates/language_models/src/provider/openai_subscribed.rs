@@ -20,7 +20,7 @@ use ui::{ConfiguredApiCard, prelude::*};
 
 fn subscription_description() -> &'static str {
     ui::t(
-        "Sign in to use ChatGPT models with Luma Agent. For the Codex runtime, choose Codex · ChatGPT in New Thread.",
+        "Sign in to use ChatGPT models with Luma Agent. For the Codex runtime, choose Codex · App Server in New Thread.",
     )
 }
 
