@@ -1896,26 +1896,23 @@ fn markdown_page() -> SettingsPage {
         [
             SettingsPageItem::SectionHeader("Editing"),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Open Markdown Files in Preview",
-                description: "Whether to automatically open Markdown files in the preview.",
+                title: "Default Mode",
+                description: "Choose how newly opened Markdown files are displayed.",
                 field: Box::new(SettingField {
                     organization_override: None,
-                    json_path: Some("markdown_preview.open_markdown_files_in_preview"),
-                    pick: |settings_content| {
-                        settings_content
-                            .markdown_preview
-                            .as_ref()?
-                            .open_markdown_files_in_preview
-                            .as_ref()
-                    },
-                    write: |settings_content, value, _| {
-                        settings_content
-                            .markdown_preview
-                            .get_or_insert_default()
-                            .open_markdown_files_in_preview = value;
+                    json_path: Some("markdown_preview.default_mode"),
+                    pick: |content| content.markdown_preview.as_ref()?.configured_open_mode(),
+                    write: |content, value, _| {
+                        let preview = content.markdown_preview.get_or_insert_default();
+                        preview.default_mode = value;
+                        preview.open_markdown_files_in_preview = None;
+                        preview.start_in_writing_mode = None;
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    allow_unset: true,
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -1934,27 +1931,6 @@ fn markdown_page() -> SettingsPage {
                             .markdown_preview
                             .get_or_insert_default()
                             .image_asset_directory = value;
-                    },
-                }),
-                metadata: None,
-                files: USER,
-            }),
-            SettingsPageItem::SettingItem(SettingItem {
-                title: "Start in Writing Mode",
-                description: "Open the Markdown preview in writing mode so you can edit blocks in place.",
-                field: Box::new(SettingField {
-                    organization_override: None,
-                    json_path: Some("markdown_preview.start_in_writing_mode"),
-                    pick: |content| content
-                        .markdown_preview
-                        .as_ref()?
-                        .start_in_writing_mode
-                        .as_ref(),
-                    write: |content, value, _| {
-                        content
-                            .markdown_preview
-                            .get_or_insert_default()
-                            .start_in_writing_mode = value;
                     },
                 }),
                 metadata: None,
@@ -12588,6 +12564,113 @@ mod tests {
             (field.write)(&mut content, None, cx);
             assert!((field.pick)(&content).is_none());
         });
+    }
+
+    #[gpui::test]
+    fn markdown_default_mode_replaces_and_resets_legacy_preferences(cx: &mut gpui::App) {
+        use crate::{AnySettingField as _, SettingsUiFile};
+        use gpui::ReadGlobal as _;
+        use serde_json::json;
+        use settings::{MarkdownOpenMode, SettingsFile, SettingsStore};
+
+        let page = markdown_page();
+        let mut fields = page.items.iter().filter_map(|item| {
+            let SettingsPageItem::SettingItem(item) = item else {
+                return None;
+            };
+            match item.field.json_path()? {
+                "markdown_preview.default_mode" => {
+                    assert!(
+                        item.metadata
+                            .as_ref()
+                            .is_some_and(|metadata| metadata.allow_unset)
+                    );
+                    item.field
+                        .as_any()
+                        .downcast_ref::<SettingField<MarkdownOpenMode>>()
+                }
+                "markdown_preview.open_markdown_files_in_preview"
+                | "markdown_preview.start_in_writing_mode" => {
+                    panic!("legacy switches must not appear in the settings page")
+                }
+                _ => None,
+            }
+        });
+        let field = fields.next().expect("Markdown default mode");
+        assert!(fields.next().is_none());
+        settings::init(cx);
+        assert_eq!(
+            field.file_set_in(SettingsUiFile::User, cx),
+            (SettingsFile::Default, false)
+        );
+        for (preferences, expected) in [
+            (
+                json!({"start_in_writing_mode": true}),
+                MarkdownOpenMode::Write,
+            ),
+            (
+                json!({"open_markdown_files_in_preview": false, "start_in_writing_mode": true}),
+                MarkdownOpenMode::Source,
+            ),
+            (
+                json!({"default_mode": "preview", "open_markdown_files_in_preview": false}),
+                MarkdownOpenMode::Preview,
+            ),
+        ] {
+            let mut original = json!({"markdown_preview": preferences});
+            original["markdown_preview"]["font_size"] = json!(19);
+            SettingsStore::update(cx, |store, cx| {
+                store
+                    .set_user_settings(&original.to_string(), cx)
+                    .expect("legacy settings");
+            });
+            let store = SettingsStore::global(cx);
+            assert_eq!(
+                store.get_value_from_file(SettingsFile::User, field.pick),
+                (SettingsFile::User, Some(&expected))
+            );
+            assert!(
+                field
+                    .reset_to_default_fn(&SettingsUiFile::User, &SettingsFile::User, cx)
+                    .is_some()
+            );
+            for value in [Some(expected), Some(MarkdownOpenMode::Write), None] {
+                let updated = store
+                    .new_text_for_update(original.to_string(), |content| {
+                        (field.write)(content, value, cx);
+                    })
+                    .expect("edit preferences");
+                let mut expected_json = json!({"markdown_preview": {"font_size": 19}});
+                if let Some(mode) = value {
+                    expected_json["markdown_preview"]["default_mode"] = json!(mode);
+                }
+                assert_eq!(
+                    settings::parse_json_with_comments::<serde_json::Value>(&updated)
+                        .expect("valid preferences"),
+                    expected_json
+                );
+            }
+        }
+        let cleared = SettingsStore::global(cx)
+            .new_text_for_update(
+                json!({"markdown_preview": {"default_mode": "source"}}).to_string(),
+                |content| (field.write)(content, None, cx),
+            )
+            .expect("clear the last Markdown preference");
+        SettingsStore::update(cx, |store, cx| {
+            store
+                .set_user_settings(&cleared, cx)
+                .expect("cleared preferences");
+        });
+        assert_eq!(
+            field.file_set_in(SettingsUiFile::User, cx),
+            (SettingsFile::Default, false)
+        );
+        assert!(
+            field
+                .reset_to_default_fn(&SettingsUiFile::User, &SettingsFile::Default, cx)
+                .is_none()
+        );
     }
 
     #[test]

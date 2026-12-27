@@ -8107,3 +8107,14 @@ Server filter · Enter to apply, Tab to complete a column, Esc to reset	服务�
 Server sort · column ASC, column DESC	服务端排序 · 列名 ASC，列名 DESC
 Toggle formatted JSON	切换 JSON 格式化视图
 Use DEFAULT instead of zero for an auto-increment column.	自增列请用 DEFAULT 代替 0。
+Writing	写作
+Choose how newly opened Markdown files are displayed.	选择打开 Markdown 文件时使用的模式。
+Selected text	所选文本
+Markdown commands	Markdown 命令
+Diagrams	图表
+View and edit the Markdown source	查看和编辑 Markdown 源码
+Writing is unavailable for read-only files	只读文件无法进入写作模式
+Edit blocks in the rendered document	在排版后的文档中直接编辑段落
+Read the rendered document	阅读排版后的文档
+Show selection in source	在源码中定位选区
+Open Markdown preview to the side	在侧边打开 Markdown 预览

@@ -428,12 +428,13 @@ impl Editor {
             if self.can_use_markdown_tools(cx) {
                 menu = self.markdown_submenus(menu, editor.clone(), cx).separator();
             }
-            let action = |menu: ui::ContextMenu,
-                          label: &'static str,
-                          action: Box<dyn gpui::Action>,
-                          disabled: bool| {
-                if let Some(document) = &rendered {
-                    let dispatch = document.dispatch.clone();
+            let dispatch = rendered.as_ref().map(|document| document.dispatch.clone());
+            let action = move |menu: ui::ContextMenu,
+                               label: &'static str,
+                               action: Box<dyn gpui::Action>,
+                               disabled: bool| {
+                if let Some(dispatch) = &dispatch {
+                    let dispatch = dispatch.clone();
                     menu.item(
                         ui::ContextMenuEntry::new(label)
                             .action(action.boxed_clone())
@@ -442,6 +443,18 @@ impl Editor {
                     )
                 } else {
                     menu.action_disabled_when(disabled, label, action)
+                }
+            };
+            // Preserve the IDE commands, but keep the first screen of a Markdown
+            // menu available for text formatting and clipboard operations.
+            let document_menu = is_markdown || rendered.is_some();
+            let mut secondary = Vec::new();
+            let mut source_action = |menu, label, command: Box<dyn gpui::Action>, disabled| {
+                if document_menu {
+                    secondary.push((label, command, disabled));
+                    menu
+                } else {
+                    action(menu, label, command, disabled)
                 }
             };
             if run_to_cursor {
@@ -464,25 +477,25 @@ impl Editor {
                 Box::new(GoToDefinition::default()),
                 false,
             );
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("Go to Declaration"),
                 Box::new(GoToDeclaration::default()),
                 false,
             );
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("Go to Type Definition"),
                 Box::new(GoToTypeDefinition::default()),
                 false,
             );
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("Go to Implementation"),
                 Box::new(GoToImplementation::default()),
                 false,
             );
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("Find All References"),
                 Box::new(FindAllReferences::default()),
@@ -605,20 +618,24 @@ impl Editor {
                     false,
                 );
             }
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("Show Incoming Calls"),
                 Box::new(zed_actions::ShowIncomingCalls),
                 false,
             );
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("Show Outgoing Calls"),
                 Box::new(zed_actions::ShowOutgoingCalls),
                 false,
             );
-            menu = action(
-                menu.separator(),
+            menu = source_action(
+                if document_menu {
+                    menu
+                } else {
+                    menu.separator()
+                },
                 ui::t("Rename Symbol"),
                 Box::new(Rename),
                 read_only,
@@ -632,7 +649,7 @@ impl Editor {
                     read_only,
                 );
             }
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("Show Code Actions"),
                 Box::new(ToggleCodeActions {
@@ -735,24 +752,37 @@ impl Editor {
             if is_svg {
                 menu = menu.action(ui::t("Open SVG Preview"), Box::new(OpenSvgPreview));
             }
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("Open in Terminal"),
                 Box::new(OpenInTerminal),
                 !has_reveal_target,
             );
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("Copy Permalink to Line"),
                 Box::new(CopyPermalinkToLine),
                 !has_git_repo,
             );
-            menu = action(
+            menu = source_action(
                 menu,
                 ui::t("View File History"),
                 Box::new(git::FileHistory),
                 !has_git_repo,
             );
+            if !secondary.is_empty() {
+                menu = menu.submenu_with_icon(
+                    ui::t("More actions"),
+                    ui::IconName::Ellipsis,
+                    move |menu, _, _| {
+                        secondary
+                            .iter()
+                            .fold(menu, |menu, (label, command, disabled)| {
+                                action(menu, label, command.boxed_clone(), *disabled)
+                            })
+                    },
+                );
+            }
             menu.when_some(focus, |menu, focus| menu.context(focus))
         })
     }

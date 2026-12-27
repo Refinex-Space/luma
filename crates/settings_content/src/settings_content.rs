@@ -1553,17 +1553,37 @@ pub enum LineIndicatorFormat {
     Long,
 }
 
+/// The initial mode for newly opened Markdown documents.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkdownOpenMode {
+    Source,
+    Write,
+    #[default]
+    Preview,
+}
+
 /// The settings for the markdown preview.
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
 pub struct MarkdownPreviewSettingsContent {
+    /// How to open Markdown files. When unset, honors legacy preferences.
+    ///
+    /// Default: "preview"
+    pub default_mode: Option<MarkdownOpenMode>,
+    /// Legacy setting. Use `default_mode` instead.
+    #[schemars(extend("deprecated" = true))]
+    pub open_markdown_files_in_preview: Option<bool>,
+    /// Legacy setting. Use `default_mode` instead.
+    #[schemars(extend("deprecated" = true))]
+    pub start_in_writing_mode: Option<bool>,
     /// Folder, relative to the document, for locally inserted images. An empty
     /// value references selected files in place. Use `{stem}` for the document name.
     pub image_asset_directory: Option<String>,
     /// Show the heading navigator along the right edge of a Markdown document.
     pub show_table_of_contents: Option<bool>,
-    /// Open the Markdown preview in writing mode so you can edit blocks in place.
-    pub start_in_writing_mode: Option<bool>,
     /// Show Markdown block commands when typing a slash at the start of a paragraph.
     pub enable_slash_menu: Option<bool>,
     /// Show formatting actions beside selected Markdown text.
@@ -1586,10 +1606,6 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 600
     pub heading_font_weight: Option<FontWeightContent>,
-    /// Whether to automatically open Markdown files in the preview.
-    ///
-    /// Default: false
-    pub open_markdown_files_in_preview: Option<bool>,
     /// Whether to limit the width of the rendered markdown content. When
     /// enabled, content is constrained to `max_width` and centered
     /// horizontally within the preview pane, for optimal readability.
@@ -1601,6 +1617,25 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 800
     pub max_width: Option<PixelSetting>,
+}
+
+impl MarkdownPreviewSettingsContent {
+    /// Preserve the difference between an explicit preference and an inherited default
+    /// so the settings UI can reset even a legacy preference.
+    pub fn configured_open_mode(&self) -> Option<&MarkdownOpenMode> {
+        if let Some(mode) = self.default_mode.as_ref() {
+            return Some(mode);
+        }
+        match (
+            self.open_markdown_files_in_preview,
+            self.start_in_writing_mode,
+        ) {
+            (Some(false), _) => Some(&MarkdownOpenMode::Source),
+            (_, Some(true)) => Some(&MarkdownOpenMode::Write),
+            (None, None) => None,
+            _ => Some(&MarkdownOpenMode::Preview),
+        }
+    }
 }
 
 /// The settings for the image viewer.
@@ -1929,4 +1964,14 @@ impl std::str::FromStr for DelayMs {
             .map(DelayMs)
             .with_context(|| format!("failed to parse delay duration: {s}"))
     }
+}
+
+#[test]
+fn markdown_default_mode_round_trips() -> anyhow::Result<()> {
+    for mode in ["source", "write", "preview"] {
+        let json = serde_json::json!({ "default_mode": mode });
+        let content: MarkdownPreviewSettingsContent = serde_json::from_value(json.clone())?;
+        assert_eq!(serde_json::to_value(content)?, json);
+    }
+    Ok(())
 }

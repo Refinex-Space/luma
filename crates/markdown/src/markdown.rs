@@ -84,6 +84,8 @@ type SelectionCallback = Box<dyn Fn(Option<MarkdownSelection>, &mut App)>;
 type TextLayoutCallback = Box<dyn Fn(TextLayout<'_>, &mut Window, &mut App)>;
 
 pub struct MarkdownSelection {
+    pub range: Range<usize>,
+    pub reversed: bool,
     pub text: String,
     pub markdown: String,
 }
@@ -96,7 +98,7 @@ pub struct MarkdownMenuTarget {
     pub link: Option<SharedString>,
 }
 
-type SourceClickCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App) -> bool>;
+type SourceSelectionCallback = Box<dyn Fn(Range<usize>, &mut Window, &mut App)>;
 type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
 /// Invoked when a mermaid diagram's zoom level changes (via scroll gesture or
 /// the reset button), so a scroll container can keep the diagram anchored.
@@ -542,7 +544,6 @@ pub struct Markdown {
     autoscroll_request: Option<usize>,
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
-    active_root_block: Option<usize>,
     parsed_markdown: Arc<ParsedMarkdown>,
     images_by_source_offset: HashMap<usize, Arc<Image>>,
     should_reparse: bool,
@@ -775,7 +776,6 @@ impl Markdown {
             autoscroll_request: None,
             pending_heading_scroll: None,
             pending_autoscroll: None,
-            active_root_block: None,
             should_reparse: false,
             images_by_source_offset: Default::default(),
             parsed_markdown: Arc::default(),
@@ -1147,21 +1147,6 @@ impl Markdown {
             .copied()
     }
 
-    pub fn set_active_root_for_source_index(
-        &mut self,
-        source_index: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        let active_root_block =
-            source_index.and_then(|index| self.parsed_markdown.root_block_for_source_index(index));
-        if self.active_root_block == active_root_block {
-            return;
-        }
-
-        self.active_root_block = active_root_block;
-        cx.notify();
-    }
-
     pub fn reset(&mut self, source: SharedString, cx: &mut Context<Self>) {
         if &source == self.source() {
             if self.pending_parse.is_none() && !self.options.defer_parsing {
@@ -1416,7 +1401,6 @@ impl Markdown {
                 source: self.source.clone(),
                 ..Default::default()
             });
-            self.active_root_block = None;
             self.images_by_source_offset.clear();
             self.mermaid_state.clear(cx);
             Self::notify_parsed(cx);
@@ -1652,11 +1636,6 @@ impl Markdown {
                 }
                 this.parsed_markdown = Arc::new(parsed);
                 this.images_by_source_offset = images_by_source_offset;
-                if this.active_root_block.is_some_and(|block_index| {
-                    block_index >= this.parsed_markdown.root_block_starts.len()
-                }) {
-                    this.active_root_block = None;
-                }
                 if this.options.render_mermaid_diagrams {
                     let parsed_markdown = this.parsed_markdown.clone();
                     this.mermaid_views
@@ -1995,18 +1974,6 @@ impl ParsedMarkdown {
         None
     }
 
-    pub fn root_block_for_source_index(&self, source_index: usize) -> Option<usize> {
-        if self.root_block_starts.is_empty() {
-            return None;
-        }
-
-        let partition = self
-            .root_block_starts
-            .partition_point(|block_start| *block_start <= source_index);
-
-        Some(partition.saturating_sub(1))
-    }
-
     /// Extracts the markdown source for a selection, rebalancing inline
     /// delimiters (`**`, backticks, link syntax, etc.) so partial selections of
     /// styled spans stay well-formed.
@@ -2266,7 +2233,7 @@ pub struct MarkdownElement {
     on_text_layout: Option<TextLayoutCallback>,
     on_url_hover: Option<UrlHoverCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
-    on_source_click: Option<SourceClickCallback>,
+    on_source_selection: Option<SourceSelectionCallback>,
     on_formula_edit: Option<FormulaEditCallback>,
     on_image_click: Option<ImageClickCallback>,
     edit_code_language: Option<EditLanguageCallback>,
@@ -2280,7 +2247,6 @@ pub struct MarkdownElement {
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     image_renderer: Option<Box<dyn Fn(MarkdownImage) -> AnyElement>>,
-    show_root_block_markers: bool,
     editing_block: Option<(Range<usize>, AnyElement)>,
     editing_paragraph: Option<(Range<usize>, AnyElement)>,
     editing_task: Option<(Range<usize>, AnyElement)>,
@@ -2314,7 +2280,7 @@ impl MarkdownElement {
             on_text_layout: None,
             on_url_hover: None,
             code_span_link: None,
-            on_source_click: None,
+            on_source_selection: None,
             on_formula_edit: None,
             on_image_click: None,
             edit_code_language: None,
@@ -2328,7 +2294,6 @@ impl MarkdownElement {
             on_mermaid_zoom: None,
             image_resolver: None,
             image_renderer: None,
-            show_root_block_markers: false,
             editing_block: None,
             editing_paragraph: None,
             editing_task: None,
@@ -2456,11 +2421,11 @@ impl MarkdownElement {
         self
     }
 
-    pub fn on_source_click(
+    pub fn on_source_selection(
         mut self,
-        handler: impl Fn(usize, usize, &mut Window, &mut App) -> bool + 'static,
+        handler: impl Fn(Range<usize>, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.on_source_click = Some(Box::new(handler));
+        self.on_source_selection = Some(Box::new(handler));
         self
     }
 
@@ -2531,11 +2496,6 @@ impl MarkdownElement {
 
     pub fn editing_table_cell(mut self, range: Range<usize>, editor: impl IntoElement) -> Self {
         self.editing_cell = Some((range, editor.into_any_element()));
-        self
-    }
-
-    pub fn show_root_block_markers(mut self) -> Self {
-        self.show_root_block_markers = true;
         self
     }
 
@@ -3086,7 +3046,7 @@ impl MarkdownElement {
 
         let on_open_url = self.on_url_click.take();
         let on_url_hover = self.on_url_hover.take();
-        let on_source_click = self.on_source_click.take();
+        let on_source_selection = self.on_source_selection.take();
         let on_selection_finished = self.on_selection_finished.take();
         let selection_toolbar_bounds = self.selection_toolbar_bounds;
 
@@ -3149,16 +3109,6 @@ impl MarkdownElement {
                             let source_index = match position_result {
                                 Ok(ix) | Err(ix) => ix,
                             };
-                            if let Some(handler) = on_source_click.as_ref() {
-                                let blocked = handler(source_index, event.click_count, window, cx);
-                                if blocked {
-                                    markdown.selection = Selection::default();
-                                    markdown.pressed_link = None;
-                                    window.prevent_default();
-                                    cx.notify();
-                                    return;
-                                }
-                            }
                             let (range, mode, reversed) = match event.click_count {
                                 1 if event.modifiers.shift => {
                                     let tail = markdown.selection.tail();
@@ -3289,10 +3239,23 @@ impl MarkdownElement {
                     }
                 } else if markdown.selection.pending {
                     markdown.selection.pending = false;
+                    // Mounting an editor on mouse-down would swallow the first drag in a
+                    // rendered paragraph. Hand off the completed gesture, including direction.
+                    if let Some(callback) = &on_source_selection {
+                        let selection = &markdown.selection;
+                        let head = if selection.reversed {
+                            selection.start
+                        } else {
+                            selection.end
+                        };
+                        callback(selection.tail()..head, window, cx);
+                    }
                     if let Some(callback) = &on_selection_finished {
                         let range = markdown.selection.start..markdown.selection.end;
                         callback(
                             (!range.is_empty()).then(|| MarkdownSelection {
+                                range: range.clone(),
+                                reversed: markdown.selection.reversed,
                                 text: rendered_text.text_for_range(range.clone()),
                                 markdown: markdown
                                     .parsed_markdown
@@ -3433,12 +3396,11 @@ impl Element for MarkdownElement {
             }
         };
 
-        let (parsed_markdown, images, active_root_block, render_mermaid_diagrams, mermaid_state) = {
+        let (parsed_markdown, images, render_mermaid_diagrams, mermaid_state) = {
             let markdown = self.markdown.read(cx);
             (
                 markdown.parsed_markdown.clone(),
                 markdown.images_by_source_offset.clone(),
-                markdown.active_root_block,
                 markdown.options.render_mermaid_diagrams,
                 markdown.mermaid_state.clone(),
             )
@@ -3556,33 +3518,7 @@ impl Element for MarkdownElement {
             }
 
             match event {
-                MarkdownEvent::RootStart => {
-                    if self.show_root_block_markers {
-                        builder.push_root_block(range, markdown_end);
-                    }
-                }
-                MarkdownEvent::RootEnd(root_block_index) => {
-                    if self.show_root_block_markers {
-                        // The row controls occupy the same gutter as the active block stripe.
-                        if self.table_menu.is_some()
-                            && matches!(
-                                index
-                                    .checked_sub(1)
-                                    .and_then(|previous| parsed_markdown.events.get(previous)),
-                                Some((_, MarkdownEvent::End(MarkdownTagEnd::Table)))
-                            )
-                        {
-                            builder.pop_div();
-                            builder.pop_div();
-                        } else {
-                            builder.pop_root_block(
-                                active_root_block == Some(*root_block_index),
-                                colors.border,
-                                colors.border_variant,
-                            );
-                        }
-                    }
-                }
+                MarkdownEvent::RootStart | MarkdownEvent::RootEnd(_) => {}
                 MarkdownEvent::Start(tag) => {
                     match tag {
                         MarkdownTag::Image { .. } if self.style.links_as_text => {}
@@ -5369,15 +5305,6 @@ impl MarkdownElementBuilder {
         self.div_stack.push(DivStackEntry::new(div));
     }
 
-    fn push_root_block(&mut self, range: &Range<usize>, markdown_end: usize) {
-        self.push_div(
-            div().group("markdown-root-block").relative(),
-            range,
-            markdown_end,
-        );
-        self.push_div(div().pl_4(), range, markdown_end);
-    }
-
     fn push_image_child(&mut self, child: impl IntoElement) {
         let text_align = self.text_style().text_align;
         let table_cell_alignment = self
@@ -5445,35 +5372,6 @@ impl MarkdownElementBuilder {
             entry.div = f(entry.div);
             self.div_stack.push(entry);
         }
-    }
-
-    fn pop_root_block(
-        &mut self,
-        is_active: bool,
-        active_gutter_color: Hsla,
-        hovered_gutter_color: Hsla,
-    ) {
-        self.pop_div();
-        self.modify_current_div(|el| {
-            el.child(
-                div()
-                    .h_full()
-                    .w(px(4.0))
-                    .when(is_active, |this| this.bg(active_gutter_color))
-                    .group_hover("markdown-root-block", |this| {
-                        if is_active {
-                            this
-                        } else {
-                            this.bg(hovered_gutter_color)
-                        }
-                    })
-                    .rounded_xs()
-                    .absolute()
-                    .left_0()
-                    .top_0(),
-            )
-        });
-        self.pop_div();
     }
 
     fn pop_div(&mut self) {
@@ -8344,7 +8242,6 @@ mod tests {
                 let moved = self.2.clone();
                 div().size_full().p(px(40.)).child(
                     MarkdownElement::new(self.0.clone(), MarkdownStyle::default())
-                        .show_root_block_markers()
                         .table_menu(move |_, axis, window, cx| {
                             invoked.set(Some(axis));
                             Some(ui::ContextMenu::build(window, cx, |menu, _, _| {

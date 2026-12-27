@@ -605,6 +605,7 @@ fn init_renderers(cx: &mut App) {
                 render_toggle_button(field, file, metadata, title, description, window, cx)
             }
         })
+        .add_basic_renderer::<settings::MarkdownOpenMode>(render_markdown_open_mode)
         .add_basic_renderer::<page_data::MarkdownWidth>(render_markdown_width)
         .add_basic_renderer::<page_data::MavenReload>(render_dropdown)
         .add_basic_renderer::<settings::MavenOutput>(render_dropdown)
@@ -5654,6 +5655,55 @@ fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
             }
         })
         .into_any_element()
+}
+
+fn render_markdown_open_mode(
+    field: SettingField<settings::MarkdownOpenMode>,
+    file: SettingsUiFile,
+    _: Option<&SettingsFieldMetadata>,
+    _: &'static str,
+    _: &'static str,
+    _: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    use settings::MarkdownOpenMode::{Preview, Source, Write};
+
+    let current = get_current_value(SettingsStore::global(cx), &file, &field, cx)
+        .map(|value| *value.value)
+        .unwrap_or_default();
+    let options = [
+        (Source, ui::t("Source code")),
+        (Write, ui::t("Writing")),
+        (Preview, ui::t("Preview")),
+    ];
+    let selected = options
+        .iter()
+        .position(|(mode, _)| *mode == current)
+        .unwrap_or_default();
+    ui::ToggleButtonGroup::single_row(
+        "markdown-open-mode",
+        options.map(|(mode, label)| {
+            let file = file.clone();
+            ui::ToggleButtonSimple::new(label, move |_, window, cx| {
+                // Selecting a legacy preference again should still remove the old switches.
+                update_settings_file(
+                    file.clone(),
+                    field.json_path,
+                    window,
+                    cx,
+                    move |settings, cx| {
+                        (field.write)(settings, Some(mode), cx);
+                    },
+                )
+                .log_err();
+            })
+        }),
+    )
+    .tab_index(&mut 0)
+    .selected_index(selected)
+    .auto_width()
+    .style(ui::ToggleButtonGroupStyle::Outlined)
+    .into_any_element()
 }
 
 fn render_markdown_width(

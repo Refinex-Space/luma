@@ -124,12 +124,13 @@
   },
   // Markdown preview settings
   "markdown_preview": {
+    // Open Markdown files in "source", "write", or "preview" mode.
+    // When unset, honor legacy preferences and otherwise default to "preview".
+    "default_mode": null,
     // Copy selected images here, relative to the document. Empty references the original file.
     "image_asset_directory": "assert",
     // Show the heading navigator along the right edge of a Markdown document.
     "show_table_of_contents": true,
-    // Open the Markdown preview in writing mode so you can edit blocks in place.
-    "start_in_writing_mode": false,
     // Show Markdown block commands when typing a slash at the start of a paragraph.
     "enable_slash_menu": true,
     // Show formatting actions beside selected Markdown text.
@@ -142,8 +143,6 @@
     "code_font_family": null,
     // The font weight for headings in the markdown preview, in CSS units from 100 to 900.
     "heading_font_weight": 600,
-    // Whether to automatically open Markdown files in the preview.
-    "open_markdown_files_in_preview": false,
     // Whether to limit the width of the rendered markdown content. When
     // enabled, content is constrained to `max_width` and centered
     // horizontally within the preview pane.
