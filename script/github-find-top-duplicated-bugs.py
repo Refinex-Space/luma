@@ -8,8 +8,6 @@ Only includes issues that have been re-reported at least twice (2+ duplicates
 closed against them). Groups results by area: label. The output is formatted
 as markdown with issue URLs (GitHub renders the titles automatically).
 
-This script is run regularly by the update_duplicate_magnets.yml workflow.
-
 Requires: requests (pip install requests)
 GitHub token permissions: issues:write
 

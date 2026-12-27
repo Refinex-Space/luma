@@ -121,7 +121,7 @@ cargo build --locked --release -p zed --bin zed
 
 With Cargo's default target directory and the host architecture, these commands produce `target/debug/zed` and `target/release/zed`. Windows adds `.exe`. Supplying `--target` adds the target triple to the output path. These are editor binaries. Desktop bundles and installers also contain the CLI and other platform resources.
 
-The scripts below produce **Luma development artifacts**. They use [bundle-specific Cargo settings](./.cargo/bundle-config.toml), generate third-party notices, and may download build tools or bundled components. The inherited [bundling workflow](./.github/workflows/run_bundling.yml) records the target and artifact paths.
+The scripts below produce **Luma development artifacts**. They use [bundle-specific Cargo settings](./.cargo/bundle-config.toml), generate third-party notices, and may download build tools or bundled components.
 
 ### macOS app and DMG
 
@@ -172,7 +172,7 @@ On the corresponding native hosts, the desktop archives are `target/release/luma
 | [`crates/terminal`](./crates/terminal), [`crates/terminal_view`](./crates/terminal_view), [`crates/agent_ui`](./crates/agent_ui) | Terminal backend and UI, plus agent and Terminal Threads. |
 | [`crates/language`](./crates/language), [`crates/lsp`](./crates/lsp), [`crates/extension_host`](./crates/extension_host) | Language infrastructure, language server transport, and the WebAssembly extension runtime. |
 | [`crates/ui`](./crates/ui), [`Cargo.toml`](./Cargo.toml) | Shared UI components and the workspace's pinned GPUI dependency. |
-| [`script`](./script), [`.github/workflows`](./.github/workflows) | Build, lint, and packaging scripts, plus inherited CI definitions. |
+| [`script`](./script), [`.github/workflows`](./.github/workflows) | Build, lint, and packaging scripts, plus the Luma release workflow. |
 
 ## Contributor checks
 
@@ -184,7 +184,7 @@ cargo check --locked -p git -p git_ui
 cargo test --locked -p git -p git_ui
 ```
 
-Run `./script/clippy -p git_ui` on macOS or Linux, or `.\script\clippy.ps1 -p git_ui` in PowerShell. For workspace-wide checks, the inherited [test workflow](./.github/workflows/run_tests.yml) uses `cargo fmt --all -- --check` and `cargo nextest run --workspace --no-fail-fast --no-tests=warn` with platform-specific setup. Some suites need extra services such as PostgreSQL. The workflow orchestrator is restricted to upstream owners, and several jobs require upstream runners.
+Run `./script/clippy -p git_ui` on macOS or Linux, or `.\script\clippy.ps1 -p git_ui` in PowerShell. For workspace-wide checks, run `cargo fmt --all -- --check` and `cargo nextest run --workspace --no-fail-fast --no-tests=warn` locally. Some suites need extra services such as PostgreSQL.
 
 ## Roadmap
 

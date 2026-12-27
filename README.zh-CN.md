@@ -120,7 +120,7 @@ cargo build --locked --release -p zed --bin zed
 
 使用 Cargo 默认输出目录和宿主架构时，产物为 `target/debug/zed` 和 `target/release/zed`，Windows 文件名带 `.exe`。指定 `--target` 后，输出路径会多一层目标三元组。桌面应用包和安装包还包含 CLI 等平台资源。
 
-以下脚本生成 **Luma 开发包**。脚本使用[打包专用的 Cargo 配置](./.cargo/bundle-config.toml)，生成第三方许可声明，并可能下载构建工具或随包分发的组件。继承的[打包工作流](./.github/workflows/run_bundling.yml)记录了构建目标和产物路径。
+以下脚本生成 **Luma 开发包**。脚本使用[打包专用的 Cargo 配置](./.cargo/bundle-config.toml)，生成第三方许可声明，并可能下载构建工具或随包分发的组件。
 
 ### macOS 应用与 DMG
 
@@ -171,7 +171,7 @@ Cargo 构建产物为 `target/<target-triple>/release/zed.exe`。本地安装包
 | [`crates/terminal`](./crates/terminal)、[`crates/terminal_view`](./crates/terminal_view)、[`crates/agent_ui`](./crates/agent_ui) | 终端后端与界面，以及智能体和终端线程。 |
 | [`crates/language`](./crates/language)、[`crates/lsp`](./crates/lsp)、[`crates/extension_host`](./crates/extension_host) | 语言基础设施、语言服务器通信和 WebAssembly 扩展运行时。 |
 | [`crates/ui`](./crates/ui)、[`Cargo.toml`](./Cargo.toml) | 共享 UI 组件和工作区固定的 GPUI 依赖。 |
-| [`script`](./script)、[`.github/workflows`](./.github/workflows) | 构建、Lint、打包脚本和继承的 CI 配置。 |
+| [`script`](./script)、[`.github/workflows`](./.github/workflows) | 构建、Lint、打包脚本和 Luma 发布工作流。 |
 
 ## 贡献前的检查
 
@@ -183,7 +183,7 @@ cargo check --locked -p git -p git_ui
 cargo test --locked -p git -p git_ui
 ```
 
-macOS 或 Linux 上可运行 `./script/clippy -p git_ui`，PowerShell 中可运行 `.\script\clippy.ps1 -p git_ui`。继承的[测试工作流](./.github/workflows/run_tests.yml)按平台准备环境，用 `cargo fmt --all -- --check` 和 `cargo nextest run --workspace --no-fail-fast --no-tests=warn` 执行全仓检查。部分测试套件需要 PostgreSQL 等服务。工作流的编排任务仅对上游组织开放，部分任务依赖上游运行器。
+macOS 或 Linux 上可运行 `./script/clippy -p git_ui`，PowerShell 中可运行 `.\script\clippy.ps1 -p git_ui`。在本地执行全仓检查时，运行 `cargo fmt --all -- --check` 和 `cargo nextest run --workspace --no-fail-fast --no-tests=warn`。部分测试套件需要 PostgreSQL 等服务。
 
 ## 后续方向
 
